@@ -1038,8 +1038,8 @@ or depart from their letter. Phase 3a:
   or environment keeps the entry; the reconciler takes the entry off once the
   address is removed, renamed or bound elsewhere, and also takes off a custom
   domain's entry whose runs are all deleted. Everything else such an address
-  answers through stays too: its certificate, DNS record, tunnel choice, edge
-  rules, and the DNS provider and zone that manage its record. Undo asks whose
+  answers through stays too: its certificate, DNS record, tunnel choice and
+  edge rules (the DNS account and zones always stay, ADR 064 D4). Undo asks whose
   the address is before it removes any of them, and asks the user before it
   removes a tunnel that still publishes it. An Access app stays while any
   address still signs people in through it. Undo puts an address back behind

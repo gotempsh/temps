@@ -5,7 +5,8 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::acme_order_budget::AcmeOrderBudget;
@@ -245,6 +246,9 @@ pub enum DomainServiceError {
     NotFound(String),
     #[error("Invalid domain: {0}")]
     InvalidDomain(String),
+    /// A live row has the name already, or got it while this one was made.
+    #[error("Invalid domain: Domain {domain} already exists")]
+    AlreadyExists { domain: String },
     /// A name with characters beyond ASCII: no TLS client asks for one, and
     /// the database's and the runtime's lowercasing disagree on them.
     #[error("Domain {domain} is not ASCII; enter an international name as punycode (xn--...)")]
@@ -515,6 +519,23 @@ impl DomainService {
         self
     }
 
+    /// Row `domain_id` as it is now, held until `txn` ends: what a request
+    /// read before it asked the certificate authority may be out of date.
+    async fn locked_domain(
+        txn: &DatabaseTransaction,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        domains::Entity::find_by_id(domain_id)
+            .lock_exclusive()
+            .one(txn)
+            .await?
+            .ok_or_else(|| {
+                DomainServiceError::NotFound(format!(
+                    "Domain {domain_id} was deleted while its certificate was being ordered"
+                ))
+            })
+    }
+
     /// Whether a domain still holds a certificate that can safely keep being served:
     /// non-empty cert + key, and an expiration that is comfortably in the future.
     ///
@@ -705,10 +726,9 @@ impl DomainService {
             .one(conn)
             .await?
         {
-            return Err(DomainServiceError::InvalidDomain(format!(
-                "Domain {} already exists",
-                domain_name
-            )));
+            return Err(DomainServiceError::AlreadyExists {
+                domain: domain_name.to_string(),
+            });
         }
 
         // Create new domain record with specified challenge type
@@ -738,7 +758,9 @@ impl DomainService {
                 error.sql_err(),
                 Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
             ) {
-                DomainServiceError::InvalidDomain(format!("Domain {} already exists", domain_name))
+                DomainServiceError::AlreadyExists {
+                    domain: domain_name.to_string(),
+                }
             } else {
                 DomainServiceError::Database(error)
             }
@@ -877,7 +899,7 @@ impl DomainService {
         let domain_id = self.find_domain(target).await?.id;
         let challenge_lock = self.challenge_locks.for_domain(domain_id);
         let _one_request_at_a_time = challenge_lock.lock().await;
-        let mut domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
+        let domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
 
@@ -1046,13 +1068,17 @@ impl DomainService {
                     }
                 }
 
-                // Update domain status based on challenge type
-                let status = if Self::has_usable_certificate(&domain) {
+                // Update domain status based on challenge type, and on the
+                // certificate it has now: an import may have stored one while
+                // the order was going out.
+                let txn = self.db.begin().await?;
+                let current = Self::locked_domain(&txn, domain_id).await?;
+                let status = if Self::has_usable_certificate(&current) {
                     domains::STATUS_ACTIVE
                 } else {
                     "challenge_requested"
                 };
-                let mut domain_active: domains::ActiveModel = domain.into();
+                let mut domain_active: domains::ActiveModel = current.into();
                 domain_active.status = Set(status.to_string());
                 // A brand-new order supersedes whatever failed before it; leaving
                 // the previous attempt's error would show a stale failure next to
@@ -1093,7 +1119,8 @@ impl DomainService {
                     }
                 }
 
-                domain = domain_active.update(self.db.as_ref()).await?;
+                let domain = domain_active.update(&txn).await?;
+                txn.commit().await?;
 
                 self.record_renewal_attempt(
                     domain_id,
@@ -1145,7 +1172,20 @@ impl DomainService {
                     }
                 }
 
-                let mut domain_active: domains::ActiveModel = domain.into();
+                let txn = self.db.begin().await?;
+                let current = Self::locked_domain(&txn, domain_id).await?;
+                if current.certificate != domain.certificate
+                    && Self::has_usable_certificate(&current)
+                {
+                    // Someone stored a certificate while the order was going
+                    // out: it is newer than this request, and stays.
+                    txn.rollback().await?;
+                    return Err(DomainServiceError::Challenge(format!(
+                        "{domain_name} got another certificate while this one was being \
+                         ordered, so that one was kept"
+                    )));
+                }
+                let mut domain_active: domains::ActiveModel = current.into();
                 domain_active.status = Set("active".to_string());
                 domain_active.certificate = Set(Some(cert_data.certificate_pem.clone()));
                 domain_active.private_key = Set(Some(encrypted_private_key));
@@ -1156,7 +1196,6 @@ impl DomainService {
                 // it the same way.
                 domain_active.verification_method = Set(challenge_type_str.to_string());
 
-                let txn = self.db.begin().await?;
                 let domain = domain_active.update(&txn).await?;
                 if let Some(old_order) = existing_order
                     .as_ref()
@@ -5805,10 +5844,13 @@ mod tests {
             .await
             .unwrap_err();
         match duplicate {
-            DomainServiceError::InvalidDomain(message) => {
-                assert_eq!(message, "Domain example.com already exists");
+            error @ DomainServiceError::AlreadyExists { .. } => {
+                assert_eq!(
+                    error.to_string(),
+                    "Invalid domain: Domain example.com already exists"
+                );
             }
-            other => panic!("expected InvalidDomain, got: {other:?}"),
+            other => panic!("expected AlreadyExists, got: {other:?}"),
         }
         assert!(service
             .create_domain("EXAMPLE.COM", "http-01")
@@ -7372,6 +7414,128 @@ mod tests {
             copies, 0,
             "the certificate and its private key are not stored without their row"
         );
+    }
+
+    /// A provider that answers an order only after a certificate was imported
+    /// for the domain.
+    struct ImportedDuringOrderProvider {
+        db: Arc<DatabaseConnection>,
+        immediate: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CertificateProvider for ImportedDuringOrderProvider {
+        async fn provision(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            _email: &str,
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            let row = domains::find_live(self.db.as_ref(), domain)
+                .await
+                .expect("lookup")
+                .expect("the domain");
+            let mut row: domains::ActiveModel = row.into();
+            row.status = Set(domains::STATUS_ACTIVE.to_string());
+            row.certificate = Set(Some("imported certificate".to_string()));
+            row.private_key = Set(Some("imported key".to_string()));
+            row.expiration_time = Set(Some(Utc::now() + chrono::Duration::days(60)));
+            row.update(self.db.as_ref()).await.expect("import");
+            if self.immediate {
+                return Ok(ProvisioningResult::Certificate(mock_certificate(domain)));
+            }
+            Ok(ProvisioningResult::Challenge(
+                crate::tls::models::ChallengeData {
+                    challenge_type: challenge,
+                    domain: domain.to_string(),
+                    token: "token".to_string(),
+                    key_authorization: "token.key".to_string(),
+                    validation_url: Some("https://ca.example.test/chall/1".to_string()),
+                    dns_txt_records: vec![],
+                    order_url: Some("https://ca.example.test/order/1".to_string()),
+                },
+            ))
+        }
+
+        async fn complete_challenge(
+            &self,
+            domain: &str,
+            _challenge_data: &crate::tls::models::ChallengeData,
+            _email: &str,
+        ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
+            Ok(mock_certificate(domain))
+        }
+
+        fn supported_challenges(&self) -> Vec<ChallengeType> {
+            vec![ChallengeType::Http01]
+        }
+
+        async fn validate_prerequisites(
+            &self,
+            _domain: &str,
+            _email: &str,
+        ) -> Result<crate::tls::models::ValidationResult, crate::tls::ProviderError> {
+            Ok(crate::tls::models::ValidationResult {
+                is_valid: true,
+                errors: vec![],
+                warnings: vec![],
+            })
+        }
+
+        async fn cancel_order(&self, _domain: &str) -> Result<(), crate::tls::ProviderError> {
+            Ok(())
+        }
+    }
+
+    /// A certificate stored while an order was going out is newer than what
+    /// the order read: it stays, and stays active, whether the authority
+    /// answers with a challenge or with a certificate.
+    #[tokio::test]
+    async fn a_certificate_imported_during_an_order_stays_and_stays_active() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        for immediate in [false, true] {
+            let service = DomainService::new(
+                db.clone(),
+                Arc::new(ImportedDuringOrderProvider {
+                    db: db.clone(),
+                    immediate,
+                }),
+                Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                )),
+                encryption_service.clone(),
+            );
+            let row = service
+                .create_domain(&format!("import-{immediate}.example.org"), "http-01")
+                .await
+                .expect("create domain");
+            let answer = service
+                .request_challenge_for_id(row.id, "ops@example.com")
+                .await;
+            assert_eq!(answer.is_err(), immediate, "{answer:?}");
+            let now = domains::Entity::find_by_id(row.id)
+                .one(db.as_ref())
+                .await
+                .expect("read")
+                .expect("the domain");
+            assert_eq!(now.status, domains::STATUS_ACTIVE, "immediate: {immediate}");
+            assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
+            assert_eq!(now.private_key.as_deref(), Some("imported key"));
+        }
     }
 
     /// A provider whose CA "issues" only after a new provision request placed

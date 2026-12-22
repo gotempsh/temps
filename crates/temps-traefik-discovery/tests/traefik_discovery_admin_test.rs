@@ -481,6 +481,27 @@ async fn a_failed_order_can_be_tried_again() {
     assert!(!claim.cert_authorized);
     let row = claim.certificate_id.expect("linked");
 
+    // Ordered, but the authorization could not be saved: the route stays
+    // linked, so this names the claim (and is audited) like a refused order.
+    db.execute_unprepared(
+        "ALTER TABLE traefik_route_certificates ADD CONSTRAINT not_yet \
+         CHECK (NOT cert_authorized)",
+    )
+    .await
+    .expect("constraint");
+    let unsaved = with(Ok(()))
+        .authorize_acme_cert("app.example.com", &order, user)
+        .await
+        .expect_err("the authorization cannot be saved");
+    assert!(
+        matches!(&unsaved, TraefikDiscoveryAdminError::OrderFailed { claim, .. }
+            if claim.certificate_id == Some(row)),
+        "{unsaved:?}"
+    );
+    db.execute_unprepared("ALTER TABLE traefik_route_certificates DROP CONSTRAINT not_yet")
+        .await
+        .expect("constraint");
+
     let authorized = with(Ok(()))
         .authorize_acme_cert("app.example.com", &order, user)
         .await
@@ -488,4 +509,243 @@ async fn a_failed_order_can_be_tried_again() {
     assert!(authorized.cert_authorized);
     assert_eq!(authorized.certificate_id, Some(row));
     assert_eq!(domains::Entity::find().count(db.as_ref()).await.unwrap(), 1);
+}
+
+/// What someone else does to a route while its certificate is being ordered.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Deauthorize,
+    Import,
+    DeleteDomain,
+    Nothing,
+}
+
+/// [`RowProvisioner`], with something else happening during the order.
+struct ChangedDuringOrder {
+    db: Arc<sea_orm::DatabaseConnection>,
+    meanwhile: Meanwhile,
+}
+
+#[async_trait::async_trait]
+impl DiscoveredHostTlsProvisioner for ChangedDuringOrder {
+    async fn ensure_acme_domain(
+        &self,
+        txn: &DatabaseTransaction,
+        host: &str,
+        challenge_type: &str,
+    ) -> Result<EnsuredDomain, TlsProvisionerError> {
+        RowProvisioner { order: Ok(()) }
+            .ensure_acme_domain(txn, host, challenge_type)
+            .await
+    }
+
+    async fn request_acme_cert(
+        &self,
+        host: &str,
+        domain_id: i32,
+    ) -> Result<(), TlsProvisionerError> {
+        match self.meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::Deauthorize => {
+                TraefikDiscoveryAdminService::new(
+                    self.db.clone(),
+                    disabled_handle(),
+                    noop_provisioner(),
+                )
+                .deauthorize_cert(host)
+                .await
+                .expect("deauthorized");
+            }
+            Meanwhile::Import => {
+                let claim = certs::Entity::find()
+                    .filter(certs::Column::Host.eq(host))
+                    .one(self.db.as_ref())
+                    .await
+                    .expect("lookup")
+                    .expect("the claim");
+                let mut claim: certs::ActiveModel = claim.into();
+                claim.cert_authorized = Set(true);
+                claim.source = Set("imported".to_string());
+                claim.renewal_method = Set("dns-01".to_string());
+                claim.update(self.db.as_ref()).await.expect("imported");
+            }
+            Meanwhile::DeleteDomain => {
+                domains::Entity::delete_by_id(domain_id)
+                    .exec(self.db.as_ref())
+                    .await
+                    .expect("deleted");
+            }
+        }
+        Ok(())
+    }
+
+    async fn save_imported_cert(
+        &self,
+        _txn: &DatabaseTransaction,
+        _imported: ImportedCert<'_>,
+        _owned: Option<i32>,
+    ) -> Result<i32, TlsProvisionerError> {
+        unreachable!("nothing is imported through this one")
+    }
+
+    async fn dns_zone_is_auto_managed(&self, _host: &str) -> Result<bool, TlsProvisionerError> {
+        Ok(true)
+    }
+}
+
+/// Whoever changes a route while its certificate is being ordered has the
+/// last word: an authorization taken back stays so, for a first order and for
+/// one of a route authorized already, and an import keeps its own.
+#[tokio::test]
+async fn an_order_never_undoes_what_was_changed_while_it_was_out() {
+    let Some(test_db) = boot_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let user = seed_user(db.as_ref()).await;
+    let order = RequestDiscoveredRouteCertRequest {
+        challenge_type: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+    let with = |meanwhile| {
+        TraefikDiscoveryAdminService::new(
+            db.clone(),
+            disabled_handle(),
+            Arc::new(ChangedDuringOrder {
+                db: db.clone(),
+                meanwhile,
+            }),
+        )
+    };
+    for (n, (authorized_before, meanwhile)) in [
+        (false, Meanwhile::Deauthorize),
+        (true, Meanwhile::Deauthorize),
+        (true, Meanwhile::Import),
+        (true, Meanwhile::DeleteDomain),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = format!("route{n}.example.com");
+        seed_route(db.as_ref(), &host, "whoami", true).await;
+        if authorized_before {
+            with(Meanwhile::Nothing)
+                .authorize_acme_cert(&host, &order, user)
+                .await
+                .expect("authorized");
+        }
+        let error = with(meanwhile)
+            .authorize_acme_cert(&host, &order, user)
+            .await
+            .expect_err("the route changed meanwhile");
+        assert!(
+            matches!(error, TraefikDiscoveryAdminError::OrderFailed { .. }),
+            "{meanwhile:?}: {error:?}"
+        );
+        let claim = certs::Entity::find()
+            .filter(certs::Column::Host.eq(host.as_str()))
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the claim");
+        match meanwhile {
+            Meanwhile::Deauthorize => assert!(!claim.cert_authorized, "{claim:?}"),
+            Meanwhile::Import => {
+                assert_eq!(claim.source, "imported");
+                assert_eq!(claim.renewal_method, "dns-01");
+            }
+            Meanwhile::DeleteDomain => assert_eq!(claim.certificate_id, None),
+            Meanwhile::Nothing => unreachable!(),
+        }
+        // Asking again is a new decision, and goes through.
+        let again = with(Meanwhile::Nothing)
+            .authorize_acme_cert(&host, &order, user)
+            .await
+            .expect("authorized again");
+        assert!(again.cert_authorized);
+        assert_eq!(again.source, "acme");
+    }
+}
+
+/// A project attaching the hostname while a certificate is imported or
+/// ordered for its route gets it: the route waits for the project, sees the
+/// name is taken, and writes nothing.
+#[tokio::test]
+async fn a_hostname_a_project_is_attaching_is_not_taken_over() {
+    use sea_orm::TransactionTrait;
+    let Some(test_db) = boot_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    temps_core::tls_provider::install_default();
+    let user = seed_user(db.as_ref()).await;
+    let service = TraefikDiscoveryAdminService::new(
+        db.clone(),
+        disabled_handle(),
+        Arc::new(RowProvisioner { order: Ok(()) }),
+    );
+    for import in [true, false] {
+        let host = format!("attached-{import}.example.com");
+        seed_route(db.as_ref(), &host, "whoami", true).await;
+        let attaching = db.begin().await.expect("transaction");
+        // Only the hostname matters here, so no project is seeded.
+        attaching
+            .execute_unprepared("SET LOCAL session_replication_role = replica")
+            .await
+            .expect("no foreign keys");
+        temps_entities::status_page_domains::lock_hostname_claim(&attaching, &host)
+            .await
+            .expect("lock");
+        let now = chrono::Utc::now();
+        temps_entities::project_custom_domains::ActiveModel {
+            project_id: Set(1),
+            environment_id: Set(1),
+            domain: Set(host.clone()),
+            status: Set("active".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&attaching)
+        .await
+        .expect("attached");
+
+        let write = async {
+            if import {
+                let request = ImportTraefikAcmeJsonRequest {
+                    acme_json: acme_json(&host),
+                    hosts: vec![host.clone()],
+                    dry_run: false,
+                    renewal_method: "http-01".to_string(),
+                    acknowledge_manual_dns_renewal: false,
+                };
+                let answer = service
+                    .import_acme_json(&request, user)
+                    .await
+                    .expect("import");
+                answer.verdicts[0].error.clone()
+            } else {
+                let request = RequestDiscoveredRouteCertRequest {
+                    challenge_type: "http-01".to_string(),
+                    acknowledge_manual_dns_renewal: false,
+                };
+                service
+                    .authorize_acme_cert(&host, &request, user)
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
+            }
+        };
+        let (refusal, ()) = tokio::join!(write, async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            attaching.commit().await.expect("commit");
+        });
+        let refusal = refusal.expect("the name is the project's");
+        assert!(refusal.contains("project"), "{refusal}");
+        assert!(domains::find_live(db.as_ref(), &host)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(certs::Entity::find().count(db.as_ref()).await.unwrap(), 0);
 }

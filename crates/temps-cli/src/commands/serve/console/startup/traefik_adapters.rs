@@ -110,7 +110,12 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
                     .domain_service
                     .create_domain_on(txn, &host, challenge_type)
                     .await
-                    .map_err(|e| failed(e.to_string()))?;
+                    .map_err(|e| match e {
+                        temps_domains::DomainServiceError::AlreadyExists { domain } => {
+                            TlsProvisionerError::NameTaken { host: domain }
+                        }
+                        other => failed(other.to_string()),
+                    })?;
                 Ok(EnsuredDomain {
                     id: created.id,
                     created: true,

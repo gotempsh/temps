@@ -466,6 +466,12 @@ impl From<DomainServiceError> for Problem {
                 .title("Invalid Domain")
                 .detail(msg)
                 .build(),
+            DomainServiceError::AlreadyExists { domain } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .title("Invalid Domain")
+                    .detail(format!("Domain {domain} already exists"))
+                    .build()
+            }
             DomainServiceError::Challenge(msg) => ErrorBuilder::new(StatusCode::BAD_REQUEST)
                 .title("Challenge Error")
                 .detail(msg)

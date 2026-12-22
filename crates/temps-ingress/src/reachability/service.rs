@@ -3806,17 +3806,45 @@ impl LiveOps {
         &self,
         host: &str,
     ) -> Result<Option<project_custom_domains::Model>, String> {
+        self.own_address_in(self.deps.db.as_ref(), host, false)
+            .await
+    }
+
+    /// [`Self::own_address`] on `conn`. With `lock`, held until the
+    /// transaction ends: a move that is committing is waited for and seen,
+    /// and none starts before the caller has written.
+    async fn own_address_in<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        host: &str,
+        lock: bool,
+    ) -> Result<Option<project_custom_domains::Model>, String> {
         let Some(environment_id) = self.environment_id else {
             return Ok(None);
         };
         let known = self.known_address(&temps_domains::normalize_domain_name(host));
-        Ok(project_custom_domains::Entity::find()
+        let mut query = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
-            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
-            .one(self.deps.db.as_ref())
+            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id));
+        if lock {
+            query = query.lock_exclusive();
+        }
+        Ok(query
+            .one(conn)
             .await
             .map_err(text)?
             .filter(|row| known.is_none_or(|id| id == row.id)))
+    }
+
+    /// The run's own address, locked in `txn` for a write to it.
+    async fn own_address_to_change(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        host: &str,
+    ) -> Result<project_custom_domains::Model, String> {
+        self.own_address_in(txn, host, true)
+            .await?
+            .ok_or_else(|| format!("{host} is not attached to this environment any more."))
     }
 
     /// Of `ids` (address ids a run journaled, [`private_address_id`]), the
@@ -4242,41 +4270,6 @@ impl RunOps for LiveOps {
         })
     }
 
-    async fn dns_provider_needed_by(
-        &self,
-        id: i32,
-        zone: Option<&str>,
-        added: &[String],
-    ) -> Result<Option<String>, String> {
-        let same = |a: &str, b: &str| {
-            temps_domains::normalize_domain_name(a) == temps_domains::normalize_domain_name(b)
-        };
-        let tunnels = ingress_connectors::Entity::find()
-            .filter(ingress_connectors::Column::DnsProviderId.eq(id))
-            .all(self.deps.db.as_ref())
-            .await
-            .map_err(text)?;
-        if let Some(tunnel) = tunnels
-            .iter()
-            .find(|t| zone.is_none_or(|zone| same(zone, &t.domain)))
-        {
-            return Ok(Some(format!("tunnel {} still uses it", tunnel.name)));
-        }
-        if zone.is_some() {
-            return Ok(None);
-        }
-        let zones = self
-            .deps
-            .dns_providers
-            .list_managed_domains(id)
-            .await
-            .map_err(text)?;
-        Ok(zones
-            .iter()
-            .find(|z| !added.iter().any(|zone| same(zone, &z.domain)))
-            .map(|z| format!("it also manages {}, which this setup did not add", z.domain)))
-    }
-
     async fn save_dns_provider(
         &self,
         run_id: i32,
@@ -4306,10 +4299,6 @@ impl RunOps for LiveOps {
             .await
             .map_err(text)?;
         Ok(provider.id)
-    }
-
-    async fn delete_dns_provider(&self, id: i32) -> Result<(), String> {
-        self.deps.dns_providers.delete(id).await.map_err(text)
     }
 
     async fn managed_zone(
@@ -4373,14 +4362,6 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn remove_managed_zone(&self, provider_id: i32, zone: &str) -> Result<(), String> {
-        self.deps
-            .dns_providers
-            .remove_managed_domain(provider_id, zone)
-            .await
-            .map_err(text)
-    }
-
     async fn tunnel_status(&self, id: i32) -> Result<TunnelStatus, String> {
         let view = self.deps.connectors.get(id).await.map_err(text)?;
         Ok(TunnelStatus {
@@ -4435,6 +4416,17 @@ impl RunOps for LiveOps {
         host: &str,
         initial: Option<&AddressAudience>,
     ) -> Result<i32, String> {
+        // The setup is for the address it found: one removed since is not
+        // put back, nor its choices on an address made in its place.
+        if self
+            .known_address(&temps_domains::normalize_domain_name(host))
+            .is_some()
+        {
+            return Err(format!(
+                "{host} was attached when this setup started and was removed since. Make it \
+                 reachable again to attach it."
+            ));
+        }
         let Some(initial) = initial else {
             return self
                 .deps
@@ -4849,32 +4841,43 @@ impl RunOps for LiveOps {
             .map(|row| row.http_policy.as_deref().and_then(HttpPolicy::parse)))
     }
 
-    async fn set_http_policy(&self, host: &str, policy: Option<HttpPolicy>) -> Result<(), String> {
-        let row = self
-            .own_address(host)
-            .await?
-            .ok_or_else(|| format!("{host} is not attached to this environment any more."))?;
+    async fn set_http_policy(
+        &self,
+        host: &str,
+        policy: Option<HttpPolicy>,
+        held: Option<Option<HttpPolicy>>,
+    ) -> Result<(), String> {
+        use sea_orm::TransactionTrait;
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        let row = self.own_address_to_change(&txn, host).await?;
+        let current = row.http_policy.as_deref().and_then(HttpPolicy::parse);
+        if held.is_some_and(|held| held != current) {
+            return Err(format!("{host}'s HTTP choice was just changed."));
+        }
         let mut active: project_custom_domains::ActiveModel = row.into();
         active.http_policy = Set(policy.map(|p| p.as_str().to_string()));
-        active.update(self.deps.db.as_ref()).await.map_err(text)?;
-        Ok(())
+        active.update(&txn).await.map_err(text)?;
+        txn.commit().await.map_err(text)
     }
 
     async fn set_address_audience(
         &self,
         host: &str,
         audience: &AddressAudience,
+        held: Option<&AddressAudience>,
     ) -> Result<(), String> {
-        let row = self
-            .own_address(host)
-            .await?
-            .ok_or_else(|| format!("{host} is not attached to this environment any more."))?;
-        refuse_signed_in_wildcard(&row.domain, audience)?;
-        let current = address_audience_of(&row);
         use sea_orm::TransactionTrait;
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        let row = self.own_address_to_change(&txn, host).await?;
+        refuse_signed_in_wildcard(&row.domain, audience)?;
+        let current = with_principals(&txn, &row, address_audience_of(&row))
+            .await
+            .map_err(text)?;
+        if held.is_some_and(|held| *held != current) {
+            return Err(format!("Who {host} is for was just changed."));
+        }
         // ADR 065 D6: the audience and who it admits change together.
         let address_id = private_address_id(true, row.id);
-        let txn = self.deps.db.begin().await.map_err(text)?;
         let mut active: project_custom_domains::ActiveModel = row.into();
         set_address_audience_on(&mut active, &current, audience);
         active.update(&txn).await.map_err(text)?;

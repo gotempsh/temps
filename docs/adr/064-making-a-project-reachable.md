@@ -206,6 +206,13 @@ never shown as reachable.
 - **Undo** walks the journal newest first:
   - a resource the run **created** is removed, found by the same key; a
     resource the run found already there is never removed;
+  - **the DNS account the run connected, and the zones it lets Temps manage,
+    stay**, with automatic DNS as the run left it. From the moment they exist
+    other tunnels, records of other projects and certificate renewals can rely
+    on them, Temps cannot list everything that does, and deleting an account
+    takes its zones and its token with it. The result says so and points to
+    DNS providers, where a person removes them; it names nothing that uses
+    them, which a reader of the run may not be allowed to see;
   - a record the run **changed** is put back to its *before* state, but only
     if it still holds exactly the run's *after* state. If it was changed
     again since, undo writes nothing to it, pauses, and reports the conflict
@@ -439,7 +446,8 @@ the move is refused with the same message, naming the rule.
   would bring back a public hostname the user just took down.
 - Undo deletes only what the run recorded as created. Credentials pasted into
   a run are handled as in ADR 058: `EncryptionService`, never returned,
-  audited.
+  audited. A Cloudflare token saved by a run stays saved after undo (D4), until
+  someone removes its account under DNS providers.
 - A token is checked before anything is created, with calls that cannot
   create anything (D8), and one that reaches zones beyond the chosen one is
   not stored by this flow. That limits its **DNS** reach to the zone it
@@ -581,9 +589,8 @@ Where the build differs from the text above, and why.
 - **A tunnel serving more than the run set up.** Before marking, undo asks
   the connector service what the tunnel publishes now (its publications and
   what the D9 plan sends through it). Hostnames the run never journaled
-  pause undo as a conflict naming them. `keep` keeps the tunnel and, since
-  it runs on them, the DNS provider and managed zone the run created for it;
-  `overwrite` removes it anyway.
+  pause undo as a conflict naming them. `keep` keeps the tunnel; `overwrite`
+  removes it anyway.
 - **A tunnel that could not be removed** stops undo there (it stays
   `deleting` and the reconciler keeps removing it): the older steps, its DNS
   provider above all, are what removing it needs. Other failed removals are

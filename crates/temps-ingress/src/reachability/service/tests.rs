@@ -2950,11 +2950,118 @@ async fn undo_never_opens_an_address_attached_again() {
     }
 }
 
+/// Waits until a statement on `table` waits for a lock another transaction
+/// holds.
+async fn wait_until_blocked_on(db: &DatabaseConnection, table: &str) {
+    use sea_orm::{ConnectionTrait, Statement};
+    for _ in 0..200 {
+        let waiting: i32 = db
+            .query_one(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "SELECT count(*)::int4 AS n FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query ILIKE '%' || $1 || '%'",
+                [table.into()],
+            ))
+            .await
+            .expect("activity")
+            .and_then(|row| row.try_get("", "n").ok())
+            .unwrap_or(0);
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("undo never waited for the address to finish moving");
+}
+
+/// The address moves to another project while undo is putting back who it is
+/// for or what it answers: undo waits for the move, sees it, and leaves the
+/// address as it is there. A choice made after undo read the address stays
+/// too.
+#[tokio::test]
+async fn undo_never_changes_an_address_moving_away() {
+    use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+    let Some((test_db, service)) = reachability_service("undo_choices_racing_a_move").await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let (project_id, environment_id) = seed_environment(&db, "gated-from").await;
+    let (other_project, other_environment) = seed_environment(&db, "gated-to").await;
+    let signed_in = AddressAudience::signed_in(GateKind::Temps, None);
+    for (host, audience) in [("gate.example.com", true), ("http.example.com", false)] {
+        let row = seed_custom_domain(&db, project_id, environment_id, host).await;
+        let mut active: project_custom_domains::ActiveModel = row.into();
+        set_address_audience_on(&mut active, &AddressAudience::public(), &signed_in);
+        active.http_policy = Set(Some(HttpPolicy::HttpsOnly.as_str().into()));
+        let before = active.update(db.as_ref()).await.expect("gated");
+        // The run knows the address by its name only: its id would still match
+        // once it moved.
+        let ops = service.ops(Some(project_id), Some(environment_id));
+        let put_back = {
+            let signed_in = signed_in.clone();
+            async move |held: bool| {
+                if audience {
+                    let held = held.then_some(&signed_in);
+                    ops.set_address_audience(host, &AddressAudience::public(), held)
+                        .await
+                } else {
+                    let held = held.then_some(Some(HttpPolicy::HttpsOnly));
+                    ops.set_http_policy(host, None, held).await
+                }
+            }
+        };
+
+        let moving = db.begin().await.expect("transaction");
+        project_custom_domains::ActiveModel {
+            id: Set(before.id),
+            project_id: Set(other_project),
+            environment_id: Set(other_environment),
+            ..Default::default()
+        }
+        .update(&moving)
+        .await
+        .expect("moved");
+        let (undone, ()) = tokio::join!(put_back(false), async {
+            wait_until_blocked_on(&db, "project_custom_domains").await;
+            moving.commit().await.expect("commit");
+        });
+        let error = undone.expect_err("the address is another project's");
+        assert!(error.contains("not attached"), "{error}");
+        let now = project_custom_domains::Entity::find_by_id(before.id)
+            .one(db.as_ref())
+            .await
+            .expect("read")
+            .expect("the address");
+        assert_eq!(now.project_id, other_project);
+        assert_eq!(now.audience, "signed_in", "{host}");
+        assert_eq!(now.http_policy, before.http_policy, "{host}");
+
+        // Back on this run's environment, with another choice made since.
+        let mut active: project_custom_domains::ActiveModel = now.into();
+        active.project_id = Set(project_id);
+        active.environment_id = Set(environment_id);
+        active.gate_allow = Set(Some(serde_json::json!({ "users": [7] })));
+        active.http_policy = Set(Some(HttpPolicy::AllowHttp.as_str().into()));
+        let chosen = active.update(db.as_ref()).await.expect("chosen again");
+        let error = put_back(true).await.expect_err("chosen again since");
+        assert!(error.contains("just changed"), "{error}");
+        let now = project_custom_domains::Entity::find_by_id(before.id)
+            .one(db.as_ref())
+            .await
+            .expect("read")
+            .expect("the address");
+        assert_eq!(now, chosen, "{host}");
+        // What was read last is what is there: put back.
+        put_back(false).await.expect("put back");
+    }
+}
+
 /// The address moves to another project while undo is removing its
 /// certificate: undo waits for the move, sees it, and keeps the certificate.
 #[tokio::test]
 async fn undo_never_deletes_the_certificate_of_an_address_moving_away() {
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set, Statement, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
     let Some((test_db, service)) = reachability_service("undo_racing_a_move").await else {
         return;
     };
@@ -2988,29 +3095,7 @@ async fn undo_never_deletes_the_certificate_of_an_address_moving_away() {
         "nobody sees the move yet"
     );
     let undo = tokio::spawn(async move { ops.delete_certificate(host, Some(row), &of_run).await });
-    let mut blocked = false;
-    for _ in 0..200 {
-        let waiting: i32 = db
-            .query_one(Statement::from_string(
-                db.get_database_backend(),
-                "SELECT count(*)::int4 AS n FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                 AND query ILIKE '%project_custom_domains%'",
-            ))
-            .await
-            .expect("activity")
-            .and_then(|row| row.try_get("", "n").ok())
-            .unwrap_or(0);
-        if waiting > 0 {
-            blocked = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(
-        blocked,
-        "undo never waited for the address to finish moving"
-    );
+    wait_until_blocked_on(&db, "project_custom_domains").await;
     moving.commit().await.expect("commit");
 
     assert_eq!(
@@ -3120,30 +3205,6 @@ async fn a_run_finds_again_only_what_it_made() {
         let answer = ops.find_credential(run, "client").await.expect("find");
         assert_eq!(answer.is_some(), found, "run {run}");
     }
-
-    // An account counts as used by a tunnel, or by a zone the run did not
-    // add; a zone, only by a tunnel on it.
-    let zone_name = format!("zone{}.example.com", own.id);
-    let added = [zone_name.clone()];
-    let needed = |zone, added| {
-        let ops = service.ops(None, None);
-        async move {
-            ops.dns_provider_needed_by(own.id, zone, added)
-                .await
-                .expect("read")
-        }
-    };
-    assert_eq!(needed(None, &added[..]).await, None);
-    assert!(needed(None, &[]).await.is_some());
-    let mut other = connector("other", "cloudflare_tunnel", serde_json::json!({}));
-    other.dns_provider_id = Set(Some(own.id));
-    other.domain = Set("elsewhere.example.com".into());
-    other.insert(db).await.expect("tunnel");
-    assert!(needed(None, &added[..]).await.is_some());
-    assert_eq!(needed(Some(zone_name.as_str()), &added[..]).await, None);
-    assert!(needed(Some("Elsewhere.example.com"), &added[..])
-        .await
-        .is_some());
 }
 
 /// Lets everything through, once the run was changed.

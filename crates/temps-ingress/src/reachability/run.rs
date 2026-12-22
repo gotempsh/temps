@@ -282,22 +282,11 @@ pub trait RunOps: Send + Sync {
         zone: &str,
         token: &str,
     ) -> Result<i32, String>;
-    /// What needs the DNS provider `id` besides this run: a tunnel, or a
-    /// zone other than `added`, the ones the run added to it. With `zone`,
-    /// only a tunnel on that zone counts. `None` when nothing does.
-    async fn dns_provider_needed_by(
-        &self,
-        id: i32,
-        zone: Option<&str>,
-        added: &[String],
-    ) -> Result<Option<String>, String>;
-    async fn delete_dns_provider(&self, id: i32) -> Result<(), String>;
     async fn managed_zone(&self, provider_id: i32, zone: &str)
         -> Result<Option<ZoneState>, String>;
     async fn add_managed_zone(&self, provider_id: i32, zone: &str) -> Result<(), String>;
     async fn set_auto_manage(&self, provider_id: i32, zone: &str, on: bool) -> Result<(), String>;
     async fn verify_zone(&self, provider_id: i32, zone: &str) -> Result<bool, String>;
-    async fn remove_managed_zone(&self, provider_id: i32, zone: &str) -> Result<(), String>;
     async fn tunnel_status(&self, id: i32) -> Result<TunnelStatus, String>;
     /// Marks the connector `id` named `name` `deleting`, so sync never
     /// recreates it; returns its provider tunnel id. `Ok(None)` when it is
@@ -422,18 +411,28 @@ pub trait RunOps: Send + Sync {
     async fn reachability(&self, host: &str) -> AddressReachability;
     /// Who `host` is for now, on the environment it is attached to.
     async fn address_audience(&self, host: &str) -> Result<Option<AddressAudience>, String>;
-    /// Sets who `host` is for (ADR 064 D5).
+    /// Sets who `host` is for (ADR 064 D5), in one transaction with the check
+    /// that it is still this run's own address and, with `held`, still for
+    /// who the caller last read: a move or a change that commits meanwhile
+    /// refuses the write.
     async fn set_address_audience(
         &self,
         host: &str,
         audience: &AddressAudience,
+        held: Option<&AddressAudience>,
     ) -> Result<(), String>;
     /// The HTTPS-only choice `host` keeps (ADR 070 D1); `None` when it is
     /// not attached to this run's environment, `Some(None)` when no choice
     /// was ever recorded.
     async fn http_policy(&self, host: &str) -> Result<Option<Option<HttpPolicy>>, String>;
-    /// Records the HTTPS-only choice of `host`; `None` forgets it.
-    async fn set_http_policy(&self, host: &str, policy: Option<HttpPolicy>) -> Result<(), String>;
+    /// Records the HTTPS-only choice of `host`; `None` forgets it. Refused as
+    /// [`Self::set_address_audience`] is, `held` being the choice last read.
+    async fn set_http_policy(
+        &self,
+        host: &str,
+        policy: Option<HttpPolicy>,
+        held: Option<Option<HttpPolicy>>,
+    ) -> Result<(), String>;
     /// Whether connector `id` publishes every environment's host
     /// (ADR 068 D3).
     async fn environment_hosts(&self, connector_id: i32) -> Result<bool, String>;
@@ -1715,7 +1714,7 @@ impl Runner<'_> {
         match self.begin(&intent).await {
             Err(hold) => hold.into(),
             Ok(Begin::Have(_)) => Outcome::Done(Some(done)),
-            Ok(Begin::Go) => match self.ops.set_http_policy(address, Some(after)).await {
+            Ok(Begin::Go) => match self.ops.set_http_policy(address, Some(after), None).await {
                 Ok(()) => {
                     self.finish(
                         &intent.key(self.input.run_id),
@@ -2673,29 +2672,31 @@ impl Runner<'_> {
                     Ok(Begin::Have(_)) => {
                         Outcome::Done(Some(format!("{address} is {}.", after.describe())))
                     }
-                    Ok(Begin::Go) => match self.ops.set_address_audience(&address, &after).await {
-                        Ok(()) => {
-                            let Intent::AddressAudience { before, .. } = intent.clone() else {
-                                return Outcome::Failed(
-                                    "The audience could not be recorded.".into(),
-                                );
-                            };
-                            self.finish(
-                                &intent.key(input.run_id),
-                                Some(RunResource::AddressAudience {
-                                    hostname: address.clone(),
-                                    before,
-                                    after: after.clone(),
-                                }),
-                            )
-                            .await;
-                            Outcome::Done(Some(format!("{address} is {}.", after.describe())))
+                    Ok(Begin::Go) => {
+                        match self.ops.set_address_audience(&address, &after, None).await {
+                            Ok(()) => {
+                                let Intent::AddressAudience { before, .. } = intent.clone() else {
+                                    return Outcome::Failed(
+                                        "The audience could not be recorded.".into(),
+                                    );
+                                };
+                                self.finish(
+                                    &intent.key(input.run_id),
+                                    Some(RunResource::AddressAudience {
+                                        hostname: address.clone(),
+                                        before,
+                                        after: after.clone(),
+                                    }),
+                                )
+                                .await;
+                                Outcome::Done(Some(format!("{address} is {}.", after.describe())))
+                            }
+                            Err(error) => {
+                                self.finish_failed(&intent, true).await;
+                                Outcome::Failed(error)
+                            }
                         }
-                        Err(error) => {
-                            self.finish_failed(&intent, true).await;
-                            Outcome::Failed(error)
-                        }
-                    },
+                    }
                 }
             }
             StepKind::CheckToken
@@ -3224,14 +3225,39 @@ pub struct UndoOutcome {
     pub stopped: Option<Stop>,
 }
 
+/// Why undo leaves the DNS account a run connected, and the zones it lets
+/// Temps manage, as they are.
+///
+/// From the moment they exist anything may rely on them: other tunnels,
+/// records of other projects, certificate renewals, zones added later. What
+/// does is never fully known, and deleting an account takes its zones and
+/// its token with it, so only a person removes them. The reason names nothing
+/// that uses them: whoever reads the run may not be allowed to see that.
+fn stays_connected(resource: &RunResource) -> Option<&'static str> {
+    match resource {
+        RunResource::DnsProvider { .. } => Some(
+            "other tunnels, DNS records and certificates can use it. If nothing does, remove it \
+             under DNS providers",
+        ),
+        RunResource::ManagedDomain { .. } => Some(
+            "other tunnels, DNS records and certificates can use it. If nothing does, stop \
+             managing it under DNS providers",
+        ),
+        RunResource::AutoManageEnabled { .. } => Some(
+            "other tunnels, DNS records and certificates can rely on it. If nothing does, turn it \
+             off under DNS providers",
+        ),
+        _ => None,
+    }
+}
+
 pub(crate) fn undo_conflict_message(entry: &JournalEntry) -> String {
     match &entry.intent {
         Intent::Connector { name } => format!(
             "Tunnel {name} now also publishes {}, which this run did not set up (sync published \
              them through the tunnel's automatic publishing). Removing the tunnel takes them \
              off the internet. Temps did not touch it, nor anything this run did before it. \
-             Keep the tunnel (undo leaves it and the Cloudflare account it uses), or remove it \
-             anyway.",
+             Keep the tunnel, or remove it anyway.",
             entry.conflict.as_deref().unwrap_or("other hostnames")
         ),
         Intent::AccessApp { name, .. } => format!(
@@ -3427,13 +3453,6 @@ pub async fn undo(
         stop(results, why)
     };
     let journaled = journaled_hostnames(journal);
-    // Those this run did something for, what an earlier undo took off
-    // included: an address it was refused never had its DNS there.
-    let written: std::collections::BTreeSet<String> = journal
-        .iter()
-        .filter(|e| (e.state != JournalState::Absent || e.resource.is_some()) && !e.unwritten)
-        .filter_map(|e| intent_hostname(&e.intent))
-        .collect();
     let changed = first_changed(journal);
     // The run's own address ids per address, read before undo touches any
     // entry.
@@ -3444,10 +3463,6 @@ pub async fn undo(
     // An address no entry names (never expected) counts from the run's
     // earliest change, so a doubt keeps what another setup uses.
     let earliest_change = changed.values().min().copied();
-    let kept_tunnel = journal.iter().find_map(|e| match &e.intent {
-        Intent::Connector { name } if e.undo_decision == Some(Decision::Keep) => Some(name.clone()),
-        _ => None,
-    });
     // Addresses this run attached itself: undo removes them, so their
     // audience is never put back first (a private one would be public in
     // between).
@@ -3520,16 +3535,6 @@ pub async fn undo(
         _ => None,
     });
     let address_ids: std::collections::BTreeMap<String, i32> = served_ids.chain(attached).collect();
-    // Zones this run added to an account: deleting the account takes them
-    // along, so they never keep it.
-    let added_zones: Vec<String> = journal
-        .iter()
-        .filter(|e| e.state != JournalState::Kept)
-        .filter_map(|e| match &e.resource {
-            Some(RunResource::ManagedDomain { domain, .. }) => Some(address_key(domain)),
-            _ => None,
-        })
-        .collect();
     // Addresses an earlier undo of this run took off.
     let taken_off: std::collections::BTreeSet<String> = journal
         .iter()
@@ -3604,6 +3609,16 @@ pub async fn undo(
                 None => continue,
             },
         };
+        if let Some(why) = stays_connected(&resource) {
+            entry.state = JournalState::Kept;
+            entry.at = now;
+            results.push(UndoResult::kept(
+                resource.clone(),
+                format!("Kept {}", resource.describe()),
+                why,
+            ));
+            continue;
+        }
         let checked = entry.undo_decision == Some(Decision::Overwrite);
         // Asked before anything of an address goes, and for the tunnel it
         // may answer through: the address itself is older than most of what
@@ -3612,9 +3627,6 @@ pub async fn undo(
             RunResource::Connector { .. } if !entry.deleting && !checked => {
                 journaled.iter().cloned().collect()
             }
-            RunResource::DnsProvider { .. }
-            | RunResource::ManagedDomain { .. }
-            | RunResource::AutoManageEnabled { .. } => written.iter().cloned().collect(),
             _ if entry.deleting => Vec::new(),
             // A choice on an address this run attached goes with it, by its id.
             resource => answers_through(resource)
@@ -3668,69 +3680,6 @@ pub async fn undo(
                     other.why(),
                 ));
                 continue;
-            }
-        }
-        // The DNS of an address in other hands is still managed through what
-        // this run connected.
-        let dns_for = match &resource {
-            RunResource::DnsProvider { .. }
-            | RunResource::ManagedDomain { .. }
-            | RunResource::AutoManageEnabled { .. } => not_ours
-                .iter()
-                .find_map(|(host, why)| (why.is_some() && written.contains(host)).then_some(host)),
-            _ => None,
-        };
-        if let Some(host) = dns_for {
-            entry.state = JournalState::Kept;
-            entry.at = now;
-            let why = format!("{host}, no longer this run's address, still has its DNS there");
-            results.push(UndoResult::kept(
-                resource.clone(),
-                format!("Kept {}", resource.describe()),
-                why,
-            ));
-            continue;
-        }
-        // So is what another setup built on the account since.
-        let account = match &resource {
-            RunResource::DnsProvider { id, .. } => Some((*id, None)),
-            RunResource::ManagedDomain {
-                provider_id,
-                domain,
-            }
-            | RunResource::AutoManageEnabled {
-                provider_id,
-                domain,
-            } => Some((*provider_id, Some(domain.as_str()))),
-            _ => None,
-        };
-        if let Some((provider_id, zone)) = account.filter(|_| kept_tunnel.is_none()) {
-            match ops
-                .dns_provider_needed_by(provider_id, zone, &added_zones)
-                .await
-            {
-                Ok(None) => {}
-                Ok(Some(why)) => {
-                    entry.state = JournalState::Kept;
-                    entry.at = now;
-                    results.push(UndoResult::kept(
-                        resource.clone(),
-                        format!("Kept {}", resource.describe()),
-                        why,
-                    ));
-                    continue;
-                }
-                Err(error) => {
-                    return stop_at(
-                        results,
-                        &resource,
-                        Stop::Failed(format!(
-                            "Temps could not tell whether something else uses {}, so it left it \
-                             and everything this run did before it: {error} Undo again to retry.",
-                            resource.describe()
-                        )),
-                    )
-                }
             }
         }
         // A provider's own resource is undone, or checked, by the provider
@@ -3942,25 +3891,6 @@ pub async fn undo(
                 results.push(UndoResult::kept(
                     resource.clone(),
                     format!("Kept the certificate record for {domain}"),
-                    why,
-                ));
-                continue;
-            }
-            // What the kept tunnel runs on stays.
-            RunResource::DnsProvider { .. }
-            | RunResource::ManagedDomain { .. }
-            | RunResource::AutoManageEnabled { .. }
-                if kept_tunnel.is_some() =>
-            {
-                entry.state = JournalState::Absent;
-                entry.at = now;
-                let why = format!(
-                    "tunnel {} still uses it",
-                    kept_tunnel.as_deref().unwrap_or_default()
-                );
-                results.push(UndoResult::kept(
-                    resource.clone(),
-                    format!("Kept {}: {why}", resource.describe()),
                     why,
                 ));
                 continue;
@@ -4214,15 +4144,10 @@ pub async fn undo(
         let outcome = match (&provider, &resource) {
             (Some(provider), resource) => provider.remove(resource).await,
             (None, resource) => match resource {
-                RunResource::DnsProvider { id, .. } => ops.delete_dns_provider(*id).await,
-                RunResource::ManagedDomain {
-                    provider_id,
-                    domain,
-                } => ops.remove_managed_zone(*provider_id, domain).await,
-                RunResource::AutoManageEnabled {
-                    provider_id,
-                    domain,
-                } => ops.set_auto_manage(*provider_id, domain, false).await,
+                // Kept before this (`stays_connected`).
+                RunResource::DnsProvider { .. }
+                | RunResource::ManagedDomain { .. }
+                | RunResource::AutoManageEnabled { .. } => Ok(()),
                 RunResource::Connector { id, .. } => {
                     ops.delete_tunnel(*id, entry.tunnel_id.as_deref()).await
                 }
@@ -4281,7 +4206,10 @@ pub async fn undo(
                     before,
                     after,
                 } => match restored_binding(ops, hostname, before, after).await {
-                    Ok(Binding::AsBefore) => ops.set_address_audience(hostname, before).await,
+                    Ok(Binding::AsBefore) => {
+                        let held = (!checked).then_some(after);
+                        ops.set_address_audience(hostname, before, held).await
+                    }
                     // Who it admits goes back; the worker it is bound to
                     // stays the one that still serves it.
                     Ok(Binding::Current(why)) => {
@@ -4292,7 +4220,9 @@ pub async fn undo(
                             private_service: after.private_service.clone(),
                             ..before.clone()
                         };
-                        let written = ops.set_address_audience(hostname, &target).await;
+                        let written = ops
+                            .set_address_audience(hostname, &target, (!checked).then_some(after))
+                            .await;
                         if written.is_ok() {
                             kept = Some(why);
                         }
@@ -4327,8 +4257,13 @@ pub async fn undo(
                     }
                 },
                 RunResource::HttpPolicy {
-                    hostname, before, ..
-                } => ops.set_http_policy(hostname, *before).await,
+                    hostname,
+                    before,
+                    after,
+                } => {
+                    let held = (!checked).then_some(Some(*after));
+                    ops.set_http_policy(hostname, *before, held).await
+                }
                 RunResource::Certificate { domain, domain_id } => {
                     match ops
                         .delete_certificate(
@@ -4358,9 +4293,6 @@ pub async fn undo(
             },
         };
         let label = match &resource {
-            RunResource::AutoManageEnabled { domain, .. } => {
-                format!("Turned automatic DNS for {domain} back off")
-            }
             RunResource::EnvironmentHosts { name, .. } => {
                 format!("Withdrew the environment addresses from tunnel {name}")
             }
@@ -4662,8 +4594,6 @@ mod tests {
         not_ours: Option<NotOurs>,
         /// What the next questions about it answer, before `not_ours`.
         next_not_ours: Mutex<Vec<Option<NotOurs>>>,
-        /// The DNS provider something else uses, and on which zone.
-        provider_needed: Option<(i32, &'static str)>,
     }
 
     impl Fake {
@@ -4705,20 +4635,6 @@ mod tests {
                 .find(|(k, _)| *k == key)
                 .map(|(_, r)| r.clone()))
         }
-        async fn dns_provider_needed_by(
-            &self,
-            id: i32,
-            zone: Option<&str>,
-            _added: &[String],
-        ) -> Result<Option<String>, String> {
-            if self.fail.contains(&"dns_provider_needed_by") {
-                return Err("database is down".into());
-            }
-            Ok(self
-                .provider_needed
-                .filter(|(needed, on)| *needed == id && zone.is_none_or(|zone| zone == *on))
-                .map(|(_, zone)| format!("a tunnel on {zone} still uses it")))
-        }
         async fn save_dns_provider(
             &self,
             _run_id: i32,
@@ -4729,10 +4645,6 @@ mod tests {
             self.result("save_dns_provider")?;
             assert_eq!(name, "Cloudflare example.com");
             Ok(30)
-        }
-        async fn delete_dns_provider(&self, id: i32) -> Result<(), String> {
-            self.log(format!("delete_dns_provider {id}"));
-            Ok(())
         }
         async fn managed_zone(&self, _p: i32, _z: &str) -> Result<Option<ZoneState>, String> {
             self.log("managed_zone");
@@ -4748,10 +4660,6 @@ mod tests {
         async fn verify_zone(&self, _p: i32, _z: &str) -> Result<bool, String> {
             self.log("verify_zone");
             Ok(!self.fail.contains(&"verify_zone"))
-        }
-        async fn remove_managed_zone(&self, _p: i32, zone: &str) -> Result<(), String> {
-            self.log(format!("remove_managed_zone {zone}"));
-            Ok(())
         }
         async fn tunnel_status(&self, _id: i32) -> Result<TunnelStatus, String> {
             self.log("tunnel_status");
@@ -4991,9 +4899,14 @@ mod tests {
             &self,
             _host: &str,
             audience: &AddressAudience,
+            held: Option<&AddressAudience>,
         ) -> Result<(), String> {
+            let mut current = self.audience.lock().expect("lock");
+            if held.is_some() && held != current.as_ref() {
+                return Err("just changed".into());
+            }
             self.log(format!("set_address_audience {}", audience.describe()));
-            *self.audience.lock().expect("lock") = Some(audience.clone());
+            *current = Some(audience.clone());
             Ok(())
         }
         async fn http_policy(&self, _host: &str) -> Result<Option<Option<HttpPolicy>>, String> {
@@ -5003,12 +4916,17 @@ mod tests {
             &self,
             _host: &str,
             policy: Option<HttpPolicy>,
+            held: Option<Option<HttpPolicy>>,
         ) -> Result<(), String> {
+            let mut current = self.http_policy.lock().expect("lock");
+            if held.is_some_and(|held| held != *current) {
+                return Err("just changed".into());
+            }
             self.log(format!(
                 "set_http_policy {}",
                 policy.map_or("none", HttpPolicy::as_str)
             ));
-            *self.http_policy.lock().expect("lock") = policy;
+            *current = policy;
             Ok(())
         }
         async fn environment_hosts(&self, connector_id: i32) -> Result<bool, String> {
@@ -6217,11 +6135,8 @@ mod tests {
             .collect();
         assert_eq!(
             undo_calls,
-            vec![
-                "delete_tunnel 40",
-                "remove_managed_zone example.com",
-                "delete_dns_provider 30"
-            ]
+            vec!["delete_tunnel 40"],
+            "the account and its zone are not undone"
         );
         assert!(record.undo.iter().all(|u| u.ok));
         let attach = record
@@ -6279,9 +6194,10 @@ mod tests {
             results.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
             vec![
                 "Removed Tunnel example-com",
-                "Turned automatic DNS for example.com back off"
+                "Kept Automatic DNS for example.com"
             ]
         );
+        assert!(!ops.calls().contains(&"set_auto_manage false".to_string()));
         assert!(!ops.calls().iter().any(|c| c.starts_with("detach_domain")));
     }
 
@@ -6348,10 +6264,7 @@ mod tests {
         assert!(
             matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("never brings it back"))
         );
-        assert!(!ops
-            .calls()
-            .iter()
-            .any(|c| c.starts_with("delete_dns_provider")));
+        assert_eq!(journal[0].state, JournalState::Done, "not settled yet");
         assert!(journal[1].deleting);
         assert_eq!(journal[1].state, JournalState::Done);
 
@@ -6368,7 +6281,7 @@ mod tests {
                 .into_iter()
                 .filter(|c| c.starts_with("delete_"))
                 .collect::<Vec<_>>(),
-            vec!["delete_tunnel 40", "delete_dns_provider 30"]
+            vec!["delete_tunnel 40"]
         );
     }
 
@@ -6491,7 +6404,7 @@ mod tests {
                 .into_iter()
                 .filter(|c| c.starts_with("delete_"))
                 .collect::<Vec<_>>(),
-            vec!["delete_tunnel 40", "delete_dns_provider 30"]
+            vec!["delete_tunnel 40"]
         );
     }
 
@@ -10540,7 +10453,7 @@ mod tests {
         );
     }
 
-    /// The same setup, its address still its own, goes entirely.
+    /// The same setup, its address still its own: all of the address goes.
     #[tokio::test]
     async fn undo_removes_what_its_own_address_answered_through() {
         let ops = Fake {
@@ -10551,60 +10464,19 @@ mod tests {
         let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
         assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
         assert!(
-            outcome.results.iter().all(|r| r.ok && r.kept.is_none()),
+            outcome.results.iter().all(|r| r.ok),
             "{:?}",
             outcome.results
         );
-        assert!(journal.iter().all(|e| e.state == JournalState::Absent));
+        // The account and its zone, the oldest two, are for a person to
+        // remove.
+        let states: Vec<JournalState> = journal.iter().map(|e| e.state).collect();
+        assert_eq!(states[..2], [JournalState::Kept; 2]);
+        assert_eq!(states[2..], [JournalState::Absent; 3]);
         assert!(ops
             .calls()
             .iter()
             .any(|c| c.starts_with("delete_certificate")));
-    }
-
-    /// An address the run was refused never had its DNS in the account the
-    /// run saved: the account goes, though the address is someone else's.
-    #[tokio::test]
-    async fn an_address_the_run_never_got_keeps_none_of_its_dns() {
-        let provider = done(
-            Intent::DnsProvider {
-                name: "Cloudflare".into(),
-            },
-            RunResource::DnsProvider {
-                id: 3,
-                name: "Cloudflare".into(),
-            },
-        );
-        for (state, kept) in [(JournalState::Absent, false), (JournalState::Done, true)] {
-            let ops = Fake {
-                not_ours: Some(NotOurs::Moved),
-                ..Default::default()
-            };
-            let mut address = done(
-                Intent::CustomDomain {
-                    domain: "myapp.example.com".into(),
-                    environment_id: 2,
-                },
-                RunResource::CustomDomain {
-                    id: 50,
-                    domain: "myapp.example.com".into(),
-                },
-            );
-            if state == JournalState::Absent {
-                address.resource = None;
-            }
-            address.state = state;
-            let mut journal = vec![provider.clone(), address];
-            let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-            assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
-            let account = outcome
-                .results
-                .iter()
-                .find(|r| matches!(r.resource, RunResource::DnsProvider { .. }))
-                .expect("the account's result");
-            assert!(account.ok, "{account:?}");
-            assert_eq!(account.kept.is_some(), kept, "{account:?}");
-        }
     }
 
     /// An address that changes hands between two steps of an undo keeps what
@@ -10630,51 +10502,55 @@ mod tests {
         );
     }
 
-    /// The account and zone a run connected stay while something else uses
-    /// them, and nothing is removed when Temps cannot tell.
+    /// The DNS account a run connected, a zone it added and one it let Temps
+    /// manage stay, whatever became of the rest: anything may rely on them by
+    /// then. The reason says where to remove them, and names nothing that
+    /// uses them.
     #[tokio::test]
-    async fn undo_keeps_a_dns_account_something_else_uses() {
-        for (needed, zone_kept, account_kept) in [
-            (Some((3, "example.com")), true, true),
-            (Some((3, "other.example")), false, true),
-            (Some((4, "example.com")), false, false),
-            (None, false, false),
-        ] {
-            let ops = Fake {
-                provider_needed: needed,
-                ..Default::default()
-            };
-            let mut journal = direct_managed_journal();
-            let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-            assert_eq!(outcome.stopped, None, "{needed:?}: {:?}", outcome.results);
-            let settled = |kept| {
-                if kept {
-                    JournalState::Kept
-                } else {
-                    JournalState::Absent
-                }
-            };
-            assert_eq!(journal[0].state, settled(account_kept), "{needed:?}");
-            assert_eq!(journal[1].state, settled(zone_kept), "{needed:?}");
-            assert_eq!(
-                ops.calls().iter().any(|c| c == "delete_dns_provider 3"),
-                !account_kept,
-                "{needed:?}"
-            );
-            assert_eq!(journal[4].state, JournalState::Absent);
-        }
-        let ops = Fake {
-            fail: vec!["dns_provider_needed_by"],
-            ..Default::default()
-        };
-        let mut journal = direct_managed_journal();
-        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
-        assert!(
-            matches!(&outcome.stopped, Some(Stop::Failed(_))),
-            "{:?}",
-            outcome.stopped
+    async fn undo_leaves_the_dns_account_and_its_zones_for_a_person_to_remove() {
+        let turned_on = done(
+            Intent::AutoManageEnabled {
+                provider_id: 4,
+                domain: "other.example".into(),
+            },
+            RunResource::AutoManageEnabled {
+                provider_id: 4,
+                domain: "other.example".into(),
+            },
         );
-        assert_eq!(journal[0].state, JournalState::Done);
+        for pending in [false, true] {
+            let ops = Fake::default();
+            let mut journal = direct_managed_journal();
+            journal.insert(0, turned_on.clone());
+            if pending {
+                // Interrupted before what the run made was recorded.
+                for entry in &mut journal[..3] {
+                    let resource = entry.resource.take().expect("resource");
+                    ops.exists(&entry.intent, resource);
+                    entry.state = JournalState::Pending;
+                }
+            }
+            let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+            assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+            let states: Vec<JournalState> = journal.iter().map(|e| e.state).collect();
+            assert_eq!(states[..3], [JournalState::Kept; 3], "{pending}");
+            assert_eq!(states[3..], [JournalState::Absent; 3], "{pending}");
+            assert!(
+                !ops.calls().contains(&"set_auto_manage false".to_string()),
+                "{:?}",
+                ops.calls()
+            );
+            let kept: Vec<&str> = outcome
+                .results
+                .iter()
+                .filter_map(|r| r.kept.as_deref())
+                .collect();
+            assert_eq!(kept.len(), 3, "{:?}", outcome.results);
+            assert!(
+                kept.iter().all(|why| why.contains("under DNS providers")),
+                "{kept:?}"
+            );
+        }
     }
 
     /// Who an address is for, and what it answers besides HTTPS, are the
