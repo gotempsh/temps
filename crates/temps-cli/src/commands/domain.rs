@@ -1939,7 +1939,7 @@ async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     let db = establish_connection(database.url()).await?;
 
     let is_wildcard = cmd.domain.starts_with("*.");
-    let (_, replaced) = super::certificate_import::store(
+    let (_, existed) = super::certificate_import::store(
         db.as_ref(),
         crate::host_audit::operations::DOMAIN_IMPORT,
         super::certificate_import::ImportedCertificate {
@@ -1954,8 +1954,8 @@ async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     println!(
         "{} {}",
         "→".bright_blue(),
-        if replaced {
-            "Replaced the existing domain's certificate"
+        if existed {
+            "Updated the existing domain's certificate"
         } else {
             "Created the domain with its certificate"
         }

@@ -14,12 +14,16 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use std::fs;
 use std::io::{self, Write};
+mod acme_audit;
 mod eager_dns;
 mod generated_hostname;
 mod git_provider;
+use acme_audit::AcmeAudit;
 use eager_dns::issuance_contact;
 use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopback_zone};
 use git_provider::create_git_provider;
@@ -1241,15 +1245,6 @@ async fn import_external_certificate(
     Ok(domain)
 }
 
-/// What asking the CA for a certificate did: open an order, or issue at once.
-fn requested_order(challenge_status: &str) -> audit::DomainChange {
-    if challenge_status == "completed" {
-        audit::DomainChange::Provisioned
-    } else {
-        audit::DomainChange::OrderCreated
-    }
-}
-
 /// Update application settings with preview domain and external URL
 async fn update_app_settings(
     db: &sea_orm::DatabaseConnection,
@@ -1262,7 +1257,12 @@ async fn update_app_settings(
 
     // Get existing settings or create default
     let txn = db.begin().await?;
-    let existing = settings::Entity::find_by_id(1).one(&txn).await?;
+    // Locked: a change saved meanwhile must be neither lost nor left out of
+    // the audit record.
+    let existing = settings::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&txn)
+        .await?;
 
     let mut app_settings = existing
         .as_ref()
@@ -2479,16 +2479,7 @@ impl SetupCommand {
         print_substep(&format!("{} Services ready", "✓".bright_green()));
         println!();
 
-        let audit_domain = |change| {
-            rt.block_on(host_audit::record(
-                db.as_ref(),
-                &audit::DomainAudit {
-                    actor: audit::SETUP,
-                    change,
-                    domain: wildcard_domain.clone(),
-                },
-            ));
-        };
+        let acme_audit = AcmeAudit::new(db.as_ref(), &wildcard_domain);
 
         // Step 3: Create or get existing domain
         print_step(3, 8, "Creating domain record");
@@ -2499,7 +2490,7 @@ impl SetupCommand {
                     "✓".bright_green(),
                     wildcard_domain
                 ));
-                audit_domain(audit::DomainChange::Created);
+                rt.block_on(acme_audit.record(audit::DomainChange::Created));
                 d
             }
             Err(e) => {
@@ -2568,10 +2559,11 @@ impl SetupCommand {
         // Step 4: Request DNS-01 challenge from Let's Encrypt
         print_step(4, 8, "Requesting Let's Encrypt DNS-01 challenge");
         print_spinner_step("Contacting Let's Encrypt ACME server");
-        let challenge_data =
-            rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email))?;
+        let challenge_data = rt.block_on(acme_audit.observe(
+            audit::DomainChange::Provisioned,
+            domain_service.request_challenge(&wildcard_domain, acme_email),
+        ))?;
         print_spinner_done();
-        audit_domain(requested_order(&challenge_data.status));
 
         if challenge_data.status == "completed" {
             println!(
@@ -2773,15 +2765,19 @@ impl SetupCommand {
                 // CRITICAL: On retry, we need to cancel the old order and create a new one
                 // ACME orders move to 'invalid' state after validation failure and cannot be reused
                 print_substep("Canceling previous order and requesting fresh challenge...");
-                match rt.block_on(domain_service.cancel_order(&wildcard_domain)) {
-                    Ok(_) => audit_domain(audit::DomainChange::OrderCancelled),
-                    Err(e) => warn!("Failed to cancel previous order (may not exist): {}", e),
+                if let Err(e) = rt.block_on(acme_audit.observe(
+                    audit::DomainChange::Provisioned,
+                    domain_service.cancel_order(&wildcard_domain),
+                )) {
+                    warn!("Failed to cancel previous order (may not exist): {}", e);
                 }
 
                 // Request a new challenge (this creates a new ACME order)
-                match rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email)) {
+                match rt.block_on(acme_audit.observe(
+                    audit::DomainChange::Provisioned,
+                    domain_service.request_challenge(&wildcard_domain, acme_email),
+                )) {
                     Ok(new_challenge) => {
-                        audit_domain(requested_order(&new_challenge.status));
                         if new_challenge.status == "completed" {
                             // Certificate was issued immediately (unlikely but possible)
                             print_substep(&format!(
@@ -2879,7 +2875,10 @@ impl SetupCommand {
                 "Requesting certificate issuance (attempt {}/{})",
                 attempt, max_retries
             ));
-            match rt.block_on(domain_service.complete_challenge(&wildcard_domain, acme_email)) {
+            match rt.block_on(acme_audit.observe(
+                audit::DomainChange::OrderFinalized,
+                domain_service.complete_challenge(&wildcard_domain, acme_email),
+            )) {
                 Ok(completed_domain) => {
                     print_spinner_done();
                     // Success means a cert is being served. "active_renewal_failed" also
@@ -2893,7 +2892,6 @@ impl SetupCommand {
                             "{} SSL certificate issued successfully!",
                             "✓".bright_green()
                         ));
-                        audit_domain(audit::DomainChange::OrderFinalized);
                         certificate_success = true;
                         println!();
 
@@ -3496,7 +3494,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "DOMAIN_CERTIFICATE_IMPORTED");
         assert_eq!(rows[0].1["domain"], "imported.example.com");
-        assert_eq!(rows[0].1["replaced"], true);
+        assert_eq!(rows[0].1["replaced"], false, "it had none yet");
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {

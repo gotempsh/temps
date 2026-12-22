@@ -185,54 +185,52 @@ fn a_status_or_change_selects_the_recorded_operation() {
     assert_eq!(data["actor"]["command"], "temps backup restore-service");
 }
 
-/// `temps network setup-multi-node` needs a WireGuard kernel and Docker, so
-/// what it records is checked here rather than through the command.
+/// Whatever holds the audit table must not hold up a recovery command, and
+/// the shorter wait must not leak into the rest of the caller's transaction.
 #[tokio::test]
-async fn multi_node_setup_records_each_change_it_makes() {
+async fn a_locked_audit_table_delays_the_change_only_briefly() {
     let Some(test_db) = test_db().await else {
         return;
     };
     let db = test_db.db.as_ref();
-    record(
-        db,
-        &ClusterComputePoolChangedAudit {
-            actor: SETUP_MULTI_NODE,
-            from: "10.200.0.0/16/24".to_string(),
-            to: "10.210.0.0/16/24".to_string(),
-            reassigned: vec!["worker-1: 10.200.1.0/24 -> 10.210.1.0/24".to_string()],
-        },
-    )
-    .await;
-    record(
-        db,
-        &WireguardMeshEnabledAudit {
-            actor: SETUP_MULTI_NODE,
-            cidr: "10.201.0.0/16".to_string(),
-            listen_port: 51820,
-            node_api_port: 3100,
-        },
-    )
-    .await;
-    record(
-        db,
-        &ControlPlaneNetworkConfiguredAudit {
-            actor: SETUP_MULTI_NODE,
-            private_address: "192.0.2.10".to_string(),
-        },
-    )
-    .await;
+    settings::Entity::delete_by_id(1).exec(db).await.unwrap();
+    let callers_timeout = |txn: sea_orm::DatabaseTransaction| async move {
+        let row = txn
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT current_setting('lock_timeout') AS value",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        (txn, row.try_get::<String>("", "value").unwrap())
+    };
 
-    let rows = host_rows(db, "temps network setup-multi-node").await;
-    let operations: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        operations,
-        [
-            "CLUSTER_COMPUTE_POOL_CHANGED",
-            "WIREGUARD_MESH_ENABLED",
-            "CONTROL_PLANE_NETWORK_CONFIGURED",
-        ]
-    );
-    assert_eq!(rows[0].1["to"], "10.210.0.0/16/24");
-    assert_eq!(rows[1].1["listen_port"], 51820);
-    assert_eq!(rows[2].1["private_address"], "192.0.2.10");
+    let txn = db.begin().await.unwrap();
+    txn.execute_unprepared("SET LOCAL lock_timeout = '42s'")
+        .await
+        .unwrap();
+    insert(&txn, &settings_audit()).await.report();
+    let (txn, timeout) = callers_timeout(txn).await;
+    assert_eq!(timeout, "42s");
+    txn.rollback().await.unwrap();
+
+    let holder = db.begin().await.unwrap();
+    holder
+        .execute_unprepared("LOCK TABLE audit_logs IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let txn = db.begin().await.unwrap();
+    insert_settings(&txn).await;
+    let audited = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        insert(&txn, &settings_audit()),
+    )
+    .await
+    .expect("the insert gives up on its own");
+    let warning = audited.warning().expect("the operator is told");
+    assert!(warning.contains("lock timeout"), "{warning}");
+    txn.commit().await.unwrap();
+    holder.rollback().await.unwrap();
+    assert!(settings_exist(db).await);
 }

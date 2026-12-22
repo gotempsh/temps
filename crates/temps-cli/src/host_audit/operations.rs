@@ -153,7 +153,7 @@ pub(crate) struct CertificateImportedAudit {
     pub actor: HostCommandActor,
     pub domain_id: i32,
     pub domain: String,
-    /// Whether the domain already existed, so its certificate was replaced.
+    /// Whether the domain already had a certificate.
     pub replaced: bool,
     pub expires_at: UtcDateTime,
 }
@@ -209,11 +209,12 @@ pub(crate) struct WireguardMeshEnabledAudit {
 }
 impl_host_operation!(WireguardMeshEnabledAudit, |_| "WIREGUARD_MESH_ENABLED");
 
-/// The control plane joined the cluster overlay and published its address.
+/// The control plane joined the cluster overlay with these addresses.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ControlPlaneNetworkConfiguredAudit {
     pub actor: HostCommandActor,
-    pub private_address: String,
+    pub underlay_address: String,
+    pub compute_cidr: String,
 }
 impl_host_operation!(ControlPlaneNetworkConfiguredAudit, |_| {
     "CONTROL_PLANE_NETWORK_CONFIGURED"
@@ -236,7 +237,8 @@ pub(crate) struct ControlPlaneRestoredAudit {
     pub backup_id: String,
     pub backup_created_at: String,
 }
-impl_host_operation!(ControlPlaneRestoredAudit, |_| "CONTROL_PLANE_RESTORED");
+pub(crate) const CONTROL_PLANE_RESTORED: &str = "CONTROL_PLANE_RESTORED";
+impl_host_operation!(ControlPlaneRestoredAudit, |_| CONTROL_PLANE_RESTORED);
 
 /// A managed service's data was overwritten from a backup. One row before
 /// the data is touched and one with the outcome, so an interrupted restore

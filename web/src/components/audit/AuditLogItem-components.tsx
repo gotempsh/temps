@@ -336,7 +336,13 @@ function describe(
           : status === 'failed'
             ? 'Failed to restore'
             : 'Started restoring'
-      return `${verb} external service${sourceServiceName ? ` "${sourceServiceName}"` : ''} from a backup`
+      const target = get<string>(data, 'target_service_name')
+      const from =
+        target && sourceServiceName
+          ? `a backup of "${sourceServiceName}"`
+          : 'a backup'
+      const restored = target ?? sourceServiceName
+      return `${verb} external service${restored ? ` "${restored}"` : ''} from ${from}`
     }
     case 'EXTERNAL_SERVICE_PROJECT_LINKED':
       return projectSlug ? (
@@ -730,32 +736,32 @@ export function AuditLogItemRow({
           </Badge>
         </TableCell>
         <TableCell className="min-w-0">
-          <div className="font-medium text-sm">
+          <div className="font-medium text-sm [overflow-wrap:anywhere]">
             {describe(operation_type, data, user)}
           </div>
-          <div className="text-xs text-muted-foreground font-mono mt-0.5">
+          <div className="text-xs text-muted-foreground font-mono mt-0.5 [overflow-wrap:anywhere]">
             {operation_type}
           </div>
           {pluginActor && (
-            <div className="mt-1 text-xs text-muted-foreground md:hidden">
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
               Plugin: {pluginActor.name}
             </div>
           )}
           {tokenActor && (
-            <div className="mt-1 text-xs text-muted-foreground md:hidden">
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
               {deploymentTokenLabel(tokenActor)}
             </div>
           )}
           {hostActor && (
-            <div className="mt-1 text-xs text-muted-foreground md:hidden">
+            <div className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] @2xl:hidden">
               {HOST_ACTOR_LABEL} · {hostActor.command}
             </div>
           )}
         </TableCell>
-        <TableCell className="hidden md:table-cell text-sm">
+        <TableCell className="hidden text-sm [overflow-wrap:anywhere] @2xl:table-cell">
           {actorCell(user, pluginActor, tokenActor, hostActor)}
         </TableCell>
-        <TableCell className="hidden lg:table-cell text-sm text-muted-foreground">
+        <TableCell className="hidden text-sm text-muted-foreground @4xl:table-cell">
           {ip_address ? (
             <div className="flex flex-col">
               <IpLink ip={ip_address.ip} />

@@ -78,7 +78,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'MFA_DISABLED', label: 'MFA disabled' },
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },
-      { value: 'ADMIN_MFA_RESET', label: 'MFA removed on the server host' },
+      { value: 'ADMIN_MFA_RESET', label: 'MFA reset by admin' },
     ],
   },
   {

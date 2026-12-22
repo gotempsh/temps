@@ -29,6 +29,12 @@ test('descriptions name the thing that changed and survive a bare payload', () =
     'Removed multi-factor authentication from Ada'
   )
   expect(
+    describeHostOperation('ADMIN_MFA_RESET', {
+      username: 'Ada',
+      had_mfa: false,
+    })
+  ).toBe('Reset multi-factor authentication of Ada (none was set up)')
+  expect(
     describeHostOperation('DOMAIN_CERTIFICATE_IMPORTED', {
       domain: 'example.com',
       replaced: true,

@@ -42,7 +42,10 @@ pub(super) async fn store(
         .filter(domains::Column::Domain.eq(domain))
         .one(&txn)
         .await?;
-    let replaced = existing.is_some();
+    let existed = existing.is_some();
+    let had_certificate = existing
+        .as_ref()
+        .is_some_and(|domain| domain.certificate.is_some());
 
     let stored = if let Some(existing) = existing {
         if !overwrite {
@@ -85,14 +88,14 @@ pub(super) async fn store(
             actor,
             domain_id: stored.id,
             domain: stored.domain.clone(),
-            replaced,
+            replaced: had_certificate,
             expires_at: expiration_time,
         },
     )
     .await;
     txn.commit().await?;
     audited.report();
-    Ok((stored, replaced))
+    Ok((stored, existed))
 }
 
 #[cfg(test)]
@@ -124,14 +127,14 @@ mod tests {
             )
         };
 
-        let (created, replaced) = import(false).await.unwrap();
+        let (created, existed) = import(false).await.unwrap();
         assert!(created.is_wildcard);
-        assert!(!replaced);
+        assert!(!existed);
         let refused = import(false).await.unwrap_err().to_string();
         assert!(refused.contains("--force"), "{refused}");
-        let (updated, replaced) = import(true).await.unwrap();
+        let (updated, existed) = import(true).await.unwrap();
         assert_eq!(updated.id, created.id);
-        assert!(replaced);
+        assert!(existed);
 
         let rows = host_rows(db, "temps domain import").await;
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -144,6 +147,38 @@ mod tests {
             assert!(!text.contains("private-key"), "{text}");
             assert!(!text.contains("certificate-pem"), "{text}");
         }
+    }
+
+    /// A domain still waiting for its first certificate has none to replace.
+    #[tokio::test]
+    async fn the_first_certificate_of_a_pending_domain_replaces_nothing() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        domains::ActiveModel {
+            domain: Set("pending.example.com".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let (_, existed) = store(
+            db,
+            audit::DOMAIN_IMPORT,
+            certificate("pending.example.com"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(existed);
+        let rows = host_rows(db, "temps domain import").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1["replaced"], false);
     }
 
     #[tokio::test]

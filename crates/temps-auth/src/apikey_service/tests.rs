@@ -2372,6 +2372,12 @@ async fn resending_the_stored_expiry_does_not_write_it() {
 #[tokio::test]
 async fn create_in_a_transaction_commits_with_the_caller() {
     use sea_orm::TransactionTrait;
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        println!("Docker not available, skipping test");
+        return;
+    }
     let (db, service, user) = setup_test_env().await;
     let request = |name: &str, role_type: &str| CreateApiKeyRequest {
         project_id: None,

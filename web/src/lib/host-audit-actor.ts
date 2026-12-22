@@ -34,15 +34,22 @@ function quoted(value: string | undefined): string {
   return value ? ` "${value}"` : ''
 }
 
-/** Operations only a host command records, or that it names more precisely. */
+/**
+ * Operations the server host's commands record. Most are also recorded for a
+ * signed-in user, with the same field names, so nothing here says who did it.
+ */
 export function describeHostOperation(
   operation: string,
   data?: Record<string, unknown>
 ): string | undefined {
   const domain = quoted(text(data, 'domain'))
   switch (operation) {
-    case 'ADMIN_MFA_RESET':
-      return `Removed multi-factor authentication from ${text(data, 'username') ?? 'a user'}`
+    case 'ADMIN_MFA_RESET': {
+      const username = text(data, 'username') ?? 'a user'
+      return data?.had_mfa === false
+        ? `Reset multi-factor authentication of ${username} (none was set up)`
+        : `Removed multi-factor authentication from ${username}`
+    }
     case 'API_KEY_CREATED':
       return `Created API key${quoted(text(data, 'api_key_name'))}`
     case 'DNS_PROVIDER_CREATED':

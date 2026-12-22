@@ -677,7 +677,19 @@ impl BackupCommand {
 
         println!("{}", "Restoring PostgreSQL database...".bright_white());
         let is_plain_sql = backup_key.ends_with(".sql.gz") || backup_key.ends_with(".sql");
-        Self::restore_postgres(&rt, &database_url, &final_backup_path, is_plain_sql)?;
+        // The verified manifest, not the index, says which backup this is.
+        let restored_from = audit::ControlPlaneRestoredAudit {
+            actor: audit::BACKUP_RESTORE,
+            backup_id: metadata.backup_id.clone(),
+            backup_created_at: metadata.created_at.clone(),
+        };
+        Self::restore_postgres(
+            &rt,
+            &database_url,
+            &final_backup_path,
+            is_plain_sql,
+            &restored_from,
+        )?;
         drop(decompressed_backup);
 
         // The PostgreSQL restore is the primary mutation the operator
@@ -694,16 +706,6 @@ impl BackupCommand {
                     error
                 )
             })?;
-        // The restore replaced the audit log too, so this is the first moment
-        // a record of it survives.
-        rt.block_on(host_audit::record(
-            &restored_db,
-            &audit::ControlPlaneRestoredAudit {
-                actor: audit::BACKUP_RESTORE,
-                backup_id: backup.backup_id.clone(),
-                backup_created_at: backup.created_at.clone(),
-            },
-        ));
         let restored_mode = rt.block_on(temps_config::installation_mode(&restored_db))?;
         if restored_mode.is_stateless() && !bootstrap_stateless {
             return Err(anyhow::anyhow!(
@@ -1405,6 +1407,7 @@ impl BackupCommand {
         database_url: &str,
         backup_file: &Path,
         is_plain_sql: bool,
+        restored_from: &audit::ControlPlaneRestoredAudit,
     ) -> anyhow::Result<()> {
         let target = RestoreTarget::from_database_url(database_url)?;
         let server_major = rt.block_on(Self::begin_restoring_mode(database_url))?;
@@ -1413,6 +1416,12 @@ impl BackupCommand {
         // Whatever happened, the database doesn't stay in restoring mode: its
         // background jobs are stopped there.
         let ended = rt.block_on(Self::end_restoring_mode(database_url));
+        if restored.is_ok() {
+            rt.block_on(Self::record_control_plane_restore(
+                database_url,
+                restored_from,
+            ));
+        }
         match (restored, ended) {
             (Ok(()), Ok(())) => {}
             (Ok(()), Err(error)) => return Err(error),
@@ -1427,6 +1436,21 @@ impl BackupCommand {
             "✓ PostgreSQL database restored successfully".bright_green()
         );
         Ok(())
+    }
+
+    /// Record a replay that succeeded, whether or not the cleanup after it did:
+    /// the database, its audit log included, has been replaced, so this is the
+    /// first moment a record of it survives.
+    async fn record_control_plane_restore(
+        database_url: &str,
+        restored_from: &audit::ControlPlaneRestoredAudit,
+    ) {
+        match sea_orm::Database::connect(temps_database::connect_options(database_url)).await {
+            Ok(db) => host_audit::record(&db, restored_from).await,
+            Err(error) => {
+                host_audit::not_written(audit::CONTROL_PLANE_RESTORED, error).report();
+            }
+        }
     }
 
     /// Prepare the target and return its major version. The connection is closed
@@ -2494,6 +2518,25 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_restore_is_recorded_in_the_restored_database() {
+        use crate::host_audit::tests::{host_rows, test_db};
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let restored_from = audit::ControlPlaneRestoredAudit {
+            actor: audit::BACKUP_RESTORE,
+            backup_id: "backup-uuid".to_string(),
+            backup_created_at: "2026-09-02T12:00:00Z".to_string(),
+        };
+        BackupCommand::record_control_plane_restore(&test_db.database_url, &restored_from).await;
+        let rows = host_rows(test_db.db.as_ref(), "temps backup restore").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "CONTROL_PLANE_RESTORED");
+        assert_eq!(rows[0].1["backup_id"], "backup-uuid");
+        assert_eq!(rows[0].1["backup_created_at"], "2026-09-02T12:00:00Z");
     }
 
     /// The restore itself needs S3 and a running service; one that fails

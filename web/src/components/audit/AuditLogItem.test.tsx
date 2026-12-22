@@ -182,3 +182,25 @@ test.each([
   expect(markup).toContain(`${verb} external service`)
   expect(markup).toContain('orders-db')
 })
+
+test('a restore into a new service names that service and its source', () => {
+  const markup = renderToStaticMarkup(
+    <table>
+      <tbody>
+        <AuditLogItemRow
+          id={10}
+          audit_date="1970-01-01T00:00:00Z"
+          operation_type="EXTERNAL_SERVICE_RESTORE_RUN"
+          data={{
+            status: 'started',
+            source_service_name: 'original',
+            target_service_name: 'new-db',
+          }}
+        />
+      </tbody>
+    </table>
+  )
+  expect(markup).toContain(
+    'Started restoring external service &quot;new-db&quot; from a backup of &quot;original&quot;'
+  )
+})

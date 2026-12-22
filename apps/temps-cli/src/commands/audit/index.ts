@@ -69,10 +69,29 @@ export function hostCommand(data: unknown): string | undefined {
     : undefined
 }
 
+/** The plugin or deployment token named in a record made without a user account. */
+function credentialActor(data: unknown): string | undefined {
+  const record = data as
+    | {
+        actor?: { kind?: unknown; name?: unknown }
+        actor_kind?: unknown
+        deployment_token_name?: unknown
+      }
+    | null
+    | undefined
+  const named = (label: string, name: unknown) =>
+    typeof name === 'string' && name !== '' ? `${label} ${name}` : label
+  if (record?.actor?.kind === 'plugin') return named('plugin', record.actor.name)
+  if (record?.actor_kind === 'deployment_token') {
+    return named('deployment token', record.deployment_token_name)
+  }
+  return undefined
+}
+
 /**
  * Who performed the action: display name, falling back to email, then the raw
- * ID. A record without a user was written by a command run on the server host
- * or by the server itself.
+ * ID. A record without a user was made by a command run on the server host, a
+ * plugin, a deployment token, or the server itself.
  */
 export function formatAuditUser(log: {
   user?: AuditLogUserInfo | null
@@ -81,7 +100,8 @@ export function formatAuditUser(log: {
 }): string {
   if (log.user) return log.user.name || log.user.email
   if (log.user_id != null) return `ID: ${log.user_id}`
-  return hostCommand(log.data) ? 'server host' : 'system'
+  if (hostCommand(log.data)) return 'server host'
+  return credentialActor(log.data) ?? 'system'
 }
 
 /** City/country summary for the table view; `-` when nothing is known. */

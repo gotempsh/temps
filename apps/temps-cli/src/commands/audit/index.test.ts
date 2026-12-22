@@ -29,6 +29,21 @@ describe('formatAuditUser', () => {
     expect(hostCommand(data)).toBe('temps setup')
   })
 
+  test('names the plugin or deployment token that made a change', () => {
+    expect(
+      formatAuditUser({ user_id: null, data: { actor: { kind: 'plugin', name: 'example' } } }),
+    ).toBe('plugin example')
+    expect(
+      formatAuditUser({
+        user_id: null,
+        data: { actor_kind: 'deployment_token', deployment_token_name: 'checkout-app' },
+      }),
+    ).toBe('deployment token checkout-app')
+    expect(formatAuditUser({ user_id: null, data: { actor_kind: 'deployment_token' } })).toBe(
+      'deployment token',
+    )
+  })
+
   test('says system, never a null ID, for a record with no user at all', () => {
     expect(formatAuditUser({ user: null, user_id: null, data: {} })).toBe('system')
     expect(formatAuditUser({})).toBe('system')

@@ -170,15 +170,22 @@ async fn insert_node(db: &DatabaseConnection, name: &str, underlay: Option<&str>
 async fn pool_can_change_before_first_allocation() {
     let Some(fx) = fixture().await else { return };
     let allocator = PostgresAllocator::new(fx.db.clone());
+    let initial = allocator.cluster_config().await.unwrap();
     let configured = allocator
         .configure_pool("10.240.0.0/16".parse().unwrap(), 24)
         .await
         .unwrap();
+    assert_eq!(configured.previous, initial);
     assert_eq!(
         configured.config.compute_pool_cidr.to_string(),
         "10.240.0.0/16"
     );
     assert!(configured.reassigned.is_empty());
+    let confirmed = allocator
+        .configure_pool("10.240.0.0/16".parse().unwrap(), 24)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.previous, confirmed.config);
 
     let node_id = insert_node(&fx.db, "node-custom", Some("10.0.0.1")).await;
     let allocation = allocator.allocate_for_node(node_id).await.unwrap();

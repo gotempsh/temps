@@ -265,6 +265,41 @@ impl NetworkCommand {
     }
 }
 
+/// The record of a compute pool change, or `None` when the pool was already
+/// the requested one.
+fn pool_change_audit(
+    change: &temps_network::allocator::PoolChange,
+) -> Option<audit::ClusterComputePoolChangedAudit> {
+    if change.previous == change.config {
+        return None;
+    }
+    let named = |config: &temps_network::allocator::ClusterNetworkConfig| {
+        format!("{}/{}", config.compute_pool_cidr, config.subnet_prefix_len)
+    };
+    Some(audit::ClusterComputePoolChangedAudit {
+        actor: audit::SETUP_MULTI_NODE,
+        from: named(&change.previous),
+        to: named(&change.config),
+        reassigned: change
+            .reassigned
+            .iter()
+            .map(|moved| format!("{}: {} -> {}", moved.node_name, moved.from, moved.to))
+            .collect(),
+    })
+}
+
+/// The record of the overlay as it was set up. With the WireGuard mesh the
+/// underlay is the mesh address, not the `--private-address` that was given.
+fn control_plane_audit(
+    alloc: &temps_network::NodeAlloc,
+) -> audit::ControlPlaneNetworkConfiguredAudit {
+    audit::ControlPlaneNetworkConfiguredAudit {
+        actor: audit::SETUP_MULTI_NODE,
+        underlay_address: alloc.underlay_address.to_string(),
+        compute_cidr: alloc.compute_cidr.to_string(),
+    }
+}
+
 async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<()> {
     let cmd_wireguard = cmd.wireguard;
     // Environment-only (never a flag), then the installed service: run with
@@ -324,27 +359,10 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
             moved.node_name, moved.from, moved.to
         );
     }
-    let previous_network = current_network;
-    let cluster_network = pool_change.config;
-    if previous_network != cluster_network {
-        let named = |config: &temps_network::allocator::ClusterNetworkConfig| {
-            format!("{}/{}", config.compute_pool_cidr, config.subnet_prefix_len)
-        };
-        host_audit::record(
-            db.as_ref(),
-            &audit::ClusterComputePoolChangedAudit {
-                actor: audit::SETUP_MULTI_NODE,
-                from: named(&previous_network),
-                to: named(&cluster_network),
-                reassigned: pool_change
-                    .reassigned
-                    .iter()
-                    .map(|moved| format!("{}: {} -> {}", moved.node_name, moved.from, moved.to))
-                    .collect(),
-            },
-        )
-        .await;
+    if let Some(changed) = pool_change_audit(&pool_change) {
+        host_audit::record(db.as_ref(), &changed).await;
     }
+    let cluster_network = pool_change.config;
 
     let settings = temps_entities::settings::Entity::find_by_id(1)
         .one(db.as_ref())
@@ -413,14 +431,7 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
     )
     .await
     .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
-    host_audit::record(
-        db.as_ref(),
-        &audit::ControlPlaneNetworkConfiguredAudit {
-            actor: audit::SETUP_MULTI_NODE,
-            private_address: private_address.trim().to_string(),
-        },
-    )
-    .await;
+    host_audit::record(db.as_ref(), &control_plane_audit(&overlay.alloc)).await;
     let dns_registry = Arc::new(temps_dns::DnsRegistry::new(db.clone()));
     let services =
         temps_providers::ExternalServiceManager::new(db.clone(), encryption, docker, dns_registry);
@@ -815,6 +826,68 @@ async fn fetch_peers(auth: &ResolvedAuth) -> anyhow::Result<WirePeerListResponse
 mod tests {
     use super::*;
     use clap::Parser;
+    use temps_core::AuditOperation;
+
+    fn payload(operation: &dyn AuditOperation) -> serde_json::Value {
+        assert_eq!(operation.user_id(), None);
+        let payload: serde_json::Value =
+            serde_json::from_str(&operation.serialize().unwrap()).unwrap();
+        assert_eq!(
+            payload["actor"]["command"],
+            "temps network setup-multi-node"
+        );
+        payload
+    }
+
+    #[test]
+    fn a_pool_change_is_recorded_and_a_confirmed_pool_is_not() {
+        let pool = |cidr: &str| temps_network::allocator::ClusterNetworkConfig {
+            compute_pool_cidr: cidr.parse().unwrap(),
+            subnet_prefix_len: 24,
+        };
+        let mut change = temps_network::allocator::PoolChange {
+            previous: pool("10.200.0.0/16"),
+            config: pool("10.200.0.0/16"),
+            reassigned: Vec::new(),
+        };
+        assert!(pool_change_audit(&change).is_none());
+
+        change.config = pool("10.210.0.0/16");
+        change.reassigned = vec![temps_network::allocator::Reassignment {
+            node_id: 3,
+            node_name: "worker-1".to_string(),
+            from: "10.200.1.0/24".to_string(),
+            to: "10.210.1.0/24".parse().unwrap(),
+        }];
+        let changed = pool_change_audit(&change).expect("the pool changed");
+        assert_eq!(changed.operation_type(), "CLUSTER_COMPUTE_POOL_CHANGED");
+        let payload = payload(&changed);
+        assert_eq!(payload["from"], "10.200.0.0/16/24");
+        assert_eq!(payload["to"], "10.210.0.0/16/24");
+        assert_eq!(
+            payload["reassigned"],
+            serde_json::json!(["worker-1: 10.200.1.0/24 -> 10.210.1.0/24"])
+        );
+    }
+
+    /// With the mesh the underlay is the control plane's mesh address,
+    /// whatever `--private-address` said.
+    #[test]
+    fn the_overlay_is_recorded_with_the_addresses_it_uses() {
+        let configured = control_plane_audit(&temps_network::NodeAlloc {
+            node_id: uuid::Uuid::nil(),
+            compute_cidr: "10.200.0.0/24".parse().unwrap(),
+            bridge_address: "10.200.0.1".parse().unwrap(),
+            underlay_address: "10.201.0.1".parse().unwrap(),
+        });
+        assert_eq!(
+            configured.operation_type(),
+            "CONTROL_PLANE_NETWORK_CONFIGURED"
+        );
+        let payload = payload(&configured);
+        assert_eq!(payload["underlay_address"], "10.201.0.1");
+        assert_eq!(payload["compute_cidr"], "10.200.0.0/24");
+    }
 
     #[test]
     fn setup_multi_node_command_is_explicitly_scoped() {
