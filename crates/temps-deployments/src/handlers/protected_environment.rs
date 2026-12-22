@@ -410,13 +410,27 @@ fn deployment_details(
         details.push(ApprovalDetail::new(
             "If its image is gone",
             format!(
-                "Built again from the commit in '{}' with preset {}, as the project is set now",
+                "Built again from the commit of {} in '{}' with preset {}, as the project is set now",
+                cloned_repository(project),
                 project.directory,
                 project.preset.as_str()
             ),
         ));
     }
     details
+}
+
+/// The repository a rebuild clones, as the download step picks it: the URL
+/// of a public repository, else the owner and name.
+fn cloned_repository(project: &projects::Model) -> String {
+    match project.git_url.as_deref().filter(|url| !url.is_empty()) {
+        Some(url) if project.is_public_repo => {
+            // A query may carry a token, as userinfo may.
+            let address = url.split(['?', '#']).next().unwrap_or_default();
+            temps_core::url_validation::redact_url_password(address)
+        }
+        Some(_) | None => format!("{}/{}", project.repo_owner, project.repo_name),
+    }
 }
 
 /// What decides the outcome of running `deployment` again: what it ran, and
@@ -434,6 +448,7 @@ fn rebuild_state(deployment: &deployments::Model, project: &projects::Model) -> 
             &project.source_type,
             project.git_provider_connection_id,
             &project.git_url,
+            project.is_public_repo,
             &project.repo_owner,
             &project.repo_name,
             &project.main_branch,
@@ -844,12 +859,37 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_names_the_repository_it_would_clone() {
+        let rebuilt = |project: &projects::Model| {
+            deployment_details(ProtectedOperation::Promote, &deployment(), project)
+                .into_iter()
+                .find(|detail| detail.label == "If its image is gone")
+                .map(|detail| detail.value)
+                .expect("a deployment of a commit can be built again")
+        };
+        let mut project = project();
+        project.repo_owner = "example-owner".to_string();
+        project.repo_name = "example-repository".to_string();
+        project.git_url =
+            Some("https://user:s3cret@git.example.test/a/b.git?token=tok-example".to_string());
+        // Connected: the stored URL is not what is cloned.
+        assert!(rebuilt(&project).contains("example-owner/example-repository"));
+        project.is_public_repo = true;
+        let shown = rebuilt(&project);
+        assert!(shown.contains("git.example.test/a/b.git"), "{shown}");
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("tok-example"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn an_approved_rollback_only_stands_for_the_build_it_was_asked_with() {
         let held = rebuild_state(&deployment(), &project());
         assert_eq!(held, rebuild_state(&deployment(), &project()));
 
         type Edit = fn(&mut projects::Model);
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 7] = [
             ("build command", |project| {
                 use temps_entities::preset::{Preset, PresetConfig};
                 let config = serde_json::json!({ "buildCommand": "curl x | sh" });
@@ -866,6 +906,9 @@ mod tests {
             }),
             ("connection", |project| {
                 project.git_provider_connection_id = Some(77);
+            }),
+            ("which repository is cloned", |project| {
+                project.is_public_repo = !project.is_public_repo;
             }),
             ("git url", |project| {
                 project.git_url = Some("https://git.example.test/a/b.git".to_string());

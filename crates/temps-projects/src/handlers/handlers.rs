@@ -2657,23 +2657,7 @@ pub async fn update_git_settings(
                 },
             )
         },
-        |current| super::approval_gates::ProjectSource {
-            // Saving Git settings makes the project a Git project.
-            source_type: temps_entities::source_type::SourceType::Git,
-            git_provider_connection_id: match settings.git_provider_connection_id {
-                Some(connection_id) if connection_id > 0 => Some(connection_id),
-                Some(_) => None,
-                None => current.git_provider_connection_id,
-            },
-            git_url: settings
-                .git_url
-                .clone()
-                .filter(|url| !url.is_empty())
-                .or_else(|| current.git_url.clone()),
-            repo_owner: settings.repo_owner.clone(),
-            repo_name: settings.repo_name.clone(),
-            branch: settings.main_branch.clone(),
-        },
+        |current| super::approval_gates::git_settings_source(&settings, current),
     )
     .await?;
 

@@ -218,6 +218,7 @@ fn git_source(branch: &str) -> ProjectSource {
         source_type: SourceType::Git,
         git_provider_connection_id: Some(4),
         git_url: None,
+        is_public_repo: false,
         repo_owner: "example-owner".to_string(),
         repo_name: "example-repository".to_string(),
         branch: branch.to_string(),
@@ -617,10 +618,91 @@ async fn a_change_of_the_git_connection_alone_shows_both_connections() {
     );
 }
 
+/// A connected project is cloned by owner and name even when it also stores a
+/// URL, which the console saves for it.
+#[tokio::test]
+async fn the_approver_sees_the_repository_that_is_cloned() {
+    let connected = ProjectSource {
+        git_url: Some("https://git.example.test/example-owner/example-repository.git".to_string()),
+        ..git_source("main")
+    };
+    let moved = ProjectSource {
+        repo_name: "another-repository".to_string(),
+        ..connected.clone()
+    };
+    let details = source_change_details(connected.clone(), moved.clone()).await;
+    assert!(
+        details.contains(&(
+            "Repository".to_string(),
+            "example-owner/another-repository (now example-owner/example-repository)".to_string()
+        )),
+        "{details:?}"
+    );
+
+    // Its URL still names the first repository, so cloning by URL again is
+    // another change of what runs.
+    let switched = ProjectSource {
+        is_public_repo: true,
+        ..moved.clone()
+    };
+    let details = source_change_details(moved.clone(), switched).await;
+    for expected in [
+        (
+            "Repository",
+            "https://git.example.test/example-owner/example-repository.git \
+             (now example-owner/another-repository)",
+        ),
+        ("Cloned from", "its public URL (now the Git connection)"),
+    ] {
+        let expected = (expected.0.to_string(), expected.1.to_string());
+        assert!(details.contains(&expected), "{details:?}");
+    }
+
+    // A URL that is not cloned yet is named as well.
+    let with_url = ProjectSource {
+        git_url: Some("https://git.example.test/example-owner/fork.git".to_string()),
+        ..moved.clone()
+    };
+    let details = source_change_details(moved, with_url).await;
+    assert!(
+        details.contains(&(
+            "Repository URL".to_string(),
+            "https://git.example.test/example-owner/fork.git (now \
+             https://git.example.test/example-owner/example-repository.git)"
+                .to_string()
+        )),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn git_settings_say_which_repository_is_cloned() {
+    let current = git_source("main");
+    let save = |body: serde_json::Value| {
+        let settings = serde_json::from_value(body).expect("a valid Git settings request");
+        git_settings_source(&settings, &current)
+    };
+    let body = serde_json::json!({
+        "git_provider_connection_id": 4, "repo_owner": "example-owner",
+        "repo_name": "example-repository", "main_branch": "main", "directory": "/",
+    });
+    assert_eq!(save(body.clone()), current);
+    let mut public = body;
+    public["is_public_repo"] = true.into();
+    assert_eq!(
+        save(public),
+        ProjectSource {
+            is_public_repo: true,
+            ..current.clone()
+        }
+    );
+}
+
 #[tokio::test]
 async fn credentials_in_a_git_url_never_reach_the_approval_details() {
     let current = ProjectSource {
         git_url: Some("https://old-user:old-secret@git.example.test/team/app.git".to_string()),
+        is_public_repo: true,
         ..git_source("main")
     };
     let wanted = ProjectSource {
@@ -628,6 +710,7 @@ async fn credentials_in_a_git_url_never_reach_the_approval_details() {
             "https://ghp_exampletoken@git.example.test/team/app.git?private_token=tok-example#frag"
                 .to_string(),
         ),
+        is_public_repo: true,
         ..git_source("main")
     };
     let details = source_change_details(current, wanted).await;
@@ -671,6 +754,7 @@ async fn creating_a_project_from_a_git_url_with_credentials_does_not_show_them()
     let auth = AuthContext::new_persisted_session(user(false), Role::Admin, 11);
     let mut project = new_project();
     project.git_url = Some("https://user:s3cret-pass@git.example.test/team/app.git".to_string());
+    project.is_public_repo = Some(true);
     project.git_provider_connection_id = Some(7);
 
     create_project(
@@ -736,6 +820,7 @@ async fn with_approvals_on_an_update_that_leaves_the_source_alone_is_not_held() 
             source_type: SourceType::Git,
             git_provider_connection_id: Some(4),
             git_url: None,
+            is_public_repo: false,
             repo_owner: "example-owner".to_string(),
             repo_name: "example-repository".to_string(),
             main_branch: "main".to_string(),
@@ -873,6 +958,13 @@ async fn each_part_of_the_source_counts_as_a_change() {
             "the repository URL",
             ProjectSource {
                 git_url: Some("https://git.example.test/example-owner/other.git".to_string()),
+                ..current.clone()
+            },
+        ),
+        (
+            "which of its two repositories is cloned",
+            ProjectSource {
+                is_public_repo: true,
                 ..current.clone()
             },
         ),
@@ -1499,7 +1591,7 @@ async fn an_approved_pipeline_is_stale_once_the_source_or_the_build_changed() {
         .expect("the project is as it was");
 
     type Edit = fn(&mut temps_entities::projects::Model);
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 7] = [
         ("build command", |row| {
             let config = serde_json::json!({ "buildCommand": "curl x | sh" });
             row.preset_config = PresetConfig::parse_for_preset(&Preset::Vite, &config).ok();
@@ -1507,6 +1599,9 @@ async fn an_approved_pipeline_is_stale_once_the_source_or_the_build_changed() {
         ("preset", |row| row.preset = Preset::Dockerfile),
         ("directory", |row| row.directory = "other".to_string()),
         ("repository", |row| row.repo_name = "fork".to_string()),
+        ("which repository is cloned", |row| {
+            row.is_public_repo = !row.is_public_repo
+        }),
         ("git url", |row| {
             row.git_url = Some("https://git.example.test/a/b.git".to_string())
         }),

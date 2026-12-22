@@ -24,6 +24,8 @@ pub struct CheckedSource {
     pub source_type: SourceType,
     pub git_provider_connection_id: Option<i32>,
     pub git_url: Option<String>,
+    /// Whether the URL is cloned rather than the owner and name.
+    pub is_public_repo: bool,
     pub repo_owner: String,
     pub repo_name: String,
     pub main_branch: String,
@@ -94,6 +96,7 @@ impl CheckedSource {
             source_type: project.source_type,
             git_provider_connection_id: project.git_provider_connection_id,
             git_url: project.git_url.clone().filter(|url| !url.is_empty()),
+            is_public_repo: project.is_public_repo,
             repo_owner: project.repo_owner.clone().unwrap_or_default(),
             repo_name: project.repo_name.clone().unwrap_or_default(),
             main_branch: project.main_branch.clone(),
@@ -107,6 +110,7 @@ impl CheckedSource {
             source_type: row.source_type,
             git_provider_connection_id: row.git_provider_connection_id,
             git_url: row.git_url.clone().filter(|url| !url.is_empty()),
+            is_public_repo: row.is_public_repo,
             repo_owner: row.repo_owner.clone(),
             repo_name: row.repo_name.clone(),
             main_branch: row.main_branch.clone(),
@@ -186,11 +190,14 @@ mod tests {
     fn each_part_of_the_source_is_compared() {
         let checked = CheckedSource::of_row(&row());
         type Change = (&'static str, fn(&mut projects::Model));
-        let changes: [Change; 6] = [
+        let changes: [Change; 7] = [
             ("type", |row| row.source_type = SourceType::DockerImage),
             ("connection", |row| row.git_provider_connection_id = Some(9)),
             ("url", |row| {
                 row.git_url = Some("https://git.example.test/a/b.git".to_string())
+            }),
+            ("which repository is cloned", |row| {
+                row.is_public_repo = !row.is_public_repo
             }),
             ("owner", |row| row.repo_owner = "other-owner".to_string()),
             ("repository", |row| row.repo_name = "other".to_string()),

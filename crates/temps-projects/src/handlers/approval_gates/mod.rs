@@ -114,6 +114,24 @@ fn repository(owner: Option<&str>, name: Option<&str>) -> String {
     }
 }
 
+/// The repository a deployment clones, as the download step picks it: the
+/// URL of a public repository, else the one named by owner and name, read
+/// through the Git connection. A project can hold both, and the console saves
+/// a URL for connected repositories too, so showing the wrong one would hide
+/// a move to another repository.
+fn cloned_repository(
+    is_public_repo: bool,
+    git_url: Option<&str>,
+    owner: Option<&str>,
+    name: Option<&str>,
+) -> String {
+    let named = name.is_some_and(|name| !name.is_empty());
+    match git_url.filter(|url| !url.is_empty()) {
+        Some(url) if is_public_repo || !named => shown_git_url(url),
+        Some(_) | None => repository(owner, name),
+    }
+}
+
 /// `PUT /projects/{id}/compose-security`.
 pub(super) async fn compose_security_policy(
     call: GateCall<'_>,
@@ -176,19 +194,12 @@ pub(super) async fn create_project(
                     ApprovalDetail::new("Source", source_label(&project.source_type)),
                     ApprovalDetail::new(
                         "Repository",
-                        project
-                            .git_url
-                            .as_deref()
-                            .filter(|url| !url.is_empty())
-                            .map_or_else(
-                                || {
-                                    repository(
-                                        project.repo_owner.as_deref(),
-                                        project.repo_name.as_deref(),
-                                    )
-                                },
-                                shown_git_url,
-                            ),
+                        cloned_repository(
+                            project.is_public_repo.unwrap_or(false),
+                            project.git_url.as_deref(),
+                            project.repo_owner.as_deref(),
+                            project.repo_name.as_deref(),
+                        ),
                     ),
                     ApprovalDetail::new(
                         "Git connection",
@@ -307,11 +318,15 @@ pub(super) async fn create_project_from_template(
 /// Where a project's code comes from, as far as a source change is
 /// concerned: the kind of source, the repository, the connection it is read
 /// through and the branch deployed.
+///
+/// A project may hold both a URL and an owner and name; `is_public_repo`
+/// says which of them is cloned, so it is as much a part of the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectSource {
     pub source_type: SourceType,
     pub git_provider_connection_id: Option<i32>,
     pub git_url: Option<String>,
+    pub is_public_repo: bool,
     pub repo_owner: String,
     pub repo_name: String,
     pub branch: String,
@@ -323,6 +338,7 @@ impl ProjectSource {
             source_type: project.source_type,
             git_provider_connection_id: project.git_provider_connection_id,
             git_url: project.git_url.clone().filter(|url| !url.is_empty()),
+            is_public_repo: project.is_public_repo,
             repo_owner: project.repo_owner.clone().unwrap_or_default(),
             repo_name: project.repo_name.clone().unwrap_or_default(),
             branch: project.main_branch.clone(),
@@ -330,15 +346,26 @@ impl ProjectSource {
     }
 
     fn repository(&self) -> String {
-        self.git_url.as_deref().map_or_else(
-            || {
-                repository(
-                    Some(self.repo_owner.as_str()),
-                    Some(self.repo_name.as_str()),
-                )
-            },
-            shown_git_url,
+        cloned_repository(
+            self.is_public_repo,
+            self.git_url.as_deref(),
+            Some(self.repo_owner.as_str()),
+            Some(self.repo_name.as_str()),
         )
+    }
+
+    fn url(&self) -> String {
+        self.git_url
+            .as_deref()
+            .map_or_else(|| "(none)".to_string(), shown_git_url)
+    }
+
+    fn cloned_from(&self) -> &'static str {
+        if self.is_public_repo {
+            "its public URL"
+        } else {
+            "the Git connection"
+        }
     }
 }
 
@@ -348,6 +375,7 @@ impl From<&ProjectSource> for crate::services::CheckedSource {
             source_type: source.source_type,
             git_provider_connection_id: source.git_provider_connection_id,
             git_url: source.git_url.clone(),
+            is_public_repo: source.is_public_repo,
             repo_owner: source.repo_owner.clone(),
             repo_name: source.repo_name.clone(),
             main_branch: source.branch.clone(),
@@ -452,6 +480,21 @@ where
                     ),
                 ),
             ];
+            // Which of the two repositories a project may hold is cloned, and
+            // the one that is not: changing either decides what runs, now or
+            // once the other is switched.
+            if wanted.is_public_repo != current.is_public_repo {
+                details.push(ApprovalDetail::new(
+                    "Cloned from",
+                    format!("{} (now {})", wanted.cloned_from(), current.cloned_from()),
+                ));
+            }
+            if wanted.git_url != current.git_url {
+                details.push(ApprovalDetail::new(
+                    "Repository URL",
+                    format!("{} (now {})", wanted.url(), current.url()),
+                ));
+            }
             details.extend(changed_build.iter().map(|setting| {
                 let value = format!(
                     "{} (now {})",
@@ -505,6 +548,31 @@ pub(super) fn settings_save_checks_source(
         || settings.preset.is_some()
         || settings.preset_config.is_some()
         || approved
+}
+
+/// The source `POST /projects/{id}/git` leaves the project with.
+pub(super) fn git_settings_source(
+    settings: &super::types::UpdateGitSettingsRequest,
+    current: &ProjectSource,
+) -> ProjectSource {
+    ProjectSource {
+        // Saving Git settings makes the project a Git project.
+        source_type: SourceType::Git,
+        git_provider_connection_id: match settings.git_provider_connection_id {
+            Some(connection_id) if connection_id > 0 => Some(connection_id),
+            Some(_) => None,
+            None => current.git_provider_connection_id,
+        },
+        git_url: settings
+            .git_url
+            .clone()
+            .filter(|url| !url.is_empty())
+            .or_else(|| current.git_url.clone()),
+        is_public_repo: settings.is_public_repo.unwrap_or(current.is_public_repo),
+        repo_owner: settings.repo_owner.clone(),
+        repo_name: settings.repo_name.clone(),
+        branch: settings.main_branch.clone(),
+    }
 }
 
 /// The source a settings save leaves the project with: what it names, the
@@ -648,6 +716,7 @@ fn deploy_state(
         source.source_type,
         source.git_provider_connection_id,
         &source.git_url,
+        source.is_public_repo,
         &source.repo_owner,
         &source.repo_name,
         &source.branch,
