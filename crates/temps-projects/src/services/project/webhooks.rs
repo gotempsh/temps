@@ -322,41 +322,97 @@ impl ProjectService {
             }
         }
 
-        if !moved.is_changed() {
-            return after;
+        if moved.is_changed() {
+            self.store_moved_webhooks(after, moved).await
+        } else {
+            after
         }
-        // Another save may have moved the project on by now, and stored its own
-        // webhooks: these belong to this repository only.
+    }
+
+    /// Store the webhooks installed for `project` on its row, unless another
+    /// save has moved the project to another repository since: then they are
+    /// removed again. GitHub refuses a second hook with the same URL, so one
+    /// left behind without its ID could not be replaced later.
+    async fn store_moved_webhooks(
+        &self,
+        project: projects::Model,
+        moved: projects::ActiveModel,
+    ) -> projects::Model {
+        let project_id = project.id;
+        let connection_id = project.git_provider_connection_id;
+        let (owner, name) = (project.repo_owner.as_str(), project.repo_name.as_str());
         let connection = projects::Column::GitProviderConnectionId;
         let stored = projects::Entity::update_many()
-            .set(moved)
+            .set(moved.clone())
             .filter(projects::Column::Id.eq(project_id))
-            .filter(match new_connection_id {
+            .filter(match connection_id {
                 Some(id) => connection.eq(id),
                 None => connection.is_null(),
             })
-            .filter(projects::Column::RepoOwner.eq(repo_owner))
-            .filter(projects::Column::RepoName.eq(repo_name))
+            .filter(projects::Column::RepoOwner.eq(owner))
+            .filter(projects::Column::RepoName.eq(name))
             .exec(self.db.as_ref())
             .await;
-        match stored {
-            Ok(result) if result.rows_affected == 0 => warn!(
+        let failure = match stored {
+            Ok(result) if result.rows_affected > 0 => None,
+            Ok(_) => Some("the project changed repository meanwhile".to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = failure {
+            warn!(
                 project_id,
-                "The project changed repository while its webhooks were moved; the ones installed on {repo_owner}/{repo_name} are not used"
-            ),
-            Ok(_) => {}
-            Err(error) => warn!(
-                project_id,
-                %error,
-                "Failed to store the webhooks installed on {repo_owner}/{repo_name}; pushes do not deploy until they are reinstalled"
-            ),
+                reason,
+                "Removing the webhooks installed on {owner}/{name}: they could not be stored"
+            );
+            if let Some(connection_id) = connection_id {
+                self.remove_installed_webhooks(connection_id, owner, name, moved)
+                    .await;
+            }
         }
         match projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await
         {
-            Ok(Some(project)) => project,
-            _ => after,
+            Ok(Some(stored)) => stored,
+            _ => project,
+        }
+    }
+
+    /// Take the webhooks in `installed` off `owner/name` again. Best-effort.
+    async fn remove_installed_webhooks(
+        &self,
+        connection_id: i32,
+        owner: &str,
+        name: &str,
+        mut installed: projects::ActiveModel,
+    ) {
+        let mut failures = Vec::new();
+        if let Some(hook_id) = installed.gitlab_webhook_id.take().flatten() {
+            failures.extend(
+                self.delete_gitlab_webhook_for_connection(connection_id, owner, name, hook_id)
+                    .await
+                    .err(),
+            );
+        }
+        if let Some(hook_id) = installed.bitbucket_webhook_hook_id.take().flatten() {
+            failures.extend(
+                self.delete_bitbucket_webhook_for_connection(connection_id, owner, name, &hook_id)
+                    .await
+                    .err(),
+            );
+        }
+        if let Some(hook_id) = installed.github_webhook_id.take().flatten() {
+            failures.extend(
+                self.delete_github_webhook_for_connection(connection_id, owner, name, hook_id)
+                    .await
+                    .err(),
+            );
+        }
+        for error in failures {
+            warn!(
+                connection_id,
+                error, "A webhook left on {owner}/{name} has to be removed by hand"
+            );
         }
     }
 

@@ -899,6 +899,52 @@ async fn a_refused_git_save_leaves_the_webhook_alone() {
     assert_eq!(stored.github_webhook_signing_token, Some(secret));
 }
 
+/// Two saves overlap: this one moved the project to `other-repository`, and
+/// by the time its webhook is installed the project is elsewhere. The hook is
+/// taken off again, since nothing would know its ID.
+#[tokio::test]
+async fn a_webhook_installed_for_a_repository_the_project_has_left_is_removed() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let secret = test_db_encrypt("secret");
+    let current = insert_project_with_github_hook(
+        db.as_ref(),
+        "overlapping-saves",
+        connection_id,
+        11,
+        secret.clone(),
+    )
+    .await;
+    let before = projects::Model {
+        github_webhook_id: None,
+        repo_name: "first-repository".to_string(),
+        ..current.clone()
+    };
+    let saved = projects::Model {
+        github_webhook_id: None,
+        repo_name: "other-repository".to_string(),
+        ..current.clone()
+    };
+    let (create, _) = mock_github_hook_creation(&mut server, "other-repository", 33).await;
+    let removal = server
+        .mock("DELETE", "/repos/example-owner/other-repository/hooks/33")
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let stored = service.move_webhooks(&before, saved, true).await;
+
+    create.assert_async().await;
+    removal.assert_async().await;
+    assert_eq!(stored.repo_name, "example-repository");
+    assert_eq!(stored.github_webhook_id, Some(11));
+    assert_eq!(stored.github_webhook_signing_token, Some(secret));
+}
+
 /// A second connection like `like`, personal to a new user.
 async fn insert_github_connection_taken_back(db: &temps_database::DbConnection, like: i32) -> i32 {
     use temps_entities::git_provider_connections::{self, GitConnectionScope};
