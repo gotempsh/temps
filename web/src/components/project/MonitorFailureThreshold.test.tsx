@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from '@tanstack/react-query'
 import {
   cleanup,
   fireEvent,
@@ -15,7 +19,12 @@ import type { MonitorResponse } from '@/api/client'
 import { getMonitorOptions } from '@/api/client/@tanstack/react-query.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import {
+  MonitorAcceptedStatusesForm,
+  TreatAsHealthy,
+} from './MonitorAcceptedStatuses'
 import { MonitorFailureThresholdForm } from './MonitorFailureThreshold'
+import { MonitorPathForm } from './MonitorPathForm'
 
 installBrowserWindow()
 afterEach(() => {
@@ -179,4 +188,125 @@ test('a poll that started before the save does not bring the old value back', as
   answerPoll(MONITOR)
   await poll
   expect(client.getQueryData<MonitorResponse>(key)?.failure_threshold).toBe(3)
+})
+
+/** The monitor's own page: every form reads the same cached monitor. */
+function DetailForms() {
+  const { data: monitor } = useQuery({
+    ...getMonitorOptions({ path: { monitor_id: 5 } }),
+    enabled: false,
+  })
+  if (!monitor) return null
+  return (
+    <>
+      <MonitorPathForm monitor={monitor} />
+      <MonitorAcceptedStatusesForm monitor={monitor} />
+      <MonitorFailureThresholdForm monitor={monitor} />
+      <TreatAsHealthy monitor={monitor} status="degraded" httpStatus={401} />
+    </>
+  )
+}
+
+/**
+ * The page against a server that saves one field per request and answers with
+ * the whole monitor as it was then. `hold` keeps back the answer to saves of
+ * one field until `release` is called.
+ */
+function showDetail(hold: keyof MonitorResponse) {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  let stored = {
+    ...MONITOR,
+    check_path: '/',
+    accepted_statuses: ['200', '201'],
+  } as MonitorResponse
+  const saved: unknown[] = []
+  let release: () => void = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  mockApi({
+    'PATCH /monitors/5': async (request) => {
+      const body = (await request.json()) as Partial<MonitorResponse>
+      saved.push(body)
+      stored = { ...stored, ...body }
+      const answer = stored
+      if (hold in body) await held
+      return jsonResponse(answer)
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const key = getMonitorOptions({ path: { monitor_id: 5 } }).queryKey
+  client.setQueryData(key, stored)
+  render(
+    <QueryClientProvider client={client}>
+      <DetailForms />
+    </QueryClientProvider>
+  )
+  return {
+    saved,
+    release: () => release(),
+    shown: () => client.getQueryData<MonitorResponse>(key),
+  }
+}
+
+function save(label: string, value: string, button: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } })
+  fireEvent.click(screen.getByRole('button', { name: button }))
+}
+
+test('a late threshold answer keeps the status codes saved meanwhile', async () => {
+  const page = showDetail('failure_threshold')
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() => expect(page.saved).toEqual([{ failure_threshold: 3 }]))
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  )
+
+  page.release()
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Failure threshold updated')
+  )
+  expect(page.shown()?.failure_threshold).toBe(3)
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+
+  fireEvent.click(screen.getByRole('button', { name: 'Accept HTTP 401' }))
+  await waitFor(() =>
+    expect(page.saved[page.saved.length - 1]).toEqual({
+      accepted_statuses: ['200', '201', '204', '401'],
+    })
+  )
+})
+
+test.each([
+  {
+    field: 'accepted_statuses' as const,
+    label: 'Status codes',
+    value: '200, 204',
+    button: 'Save status codes',
+    done: 'Healthy status codes updated',
+    shown: ['200', '204'],
+  },
+  {
+    field: 'check_path' as const,
+    label: 'Monitor path',
+    value: '/healthz',
+    button: 'Save monitor path',
+    done: 'Monitor path updated',
+    shown: '/healthz',
+  },
+])('a late $field answer keeps the threshold saved meanwhile', async (late) => {
+  const page = showDetail(late.field)
+  save(late.label, late.value, late.button)
+  await waitFor(() => expect(page.saved).toHaveLength(1))
+  save('Failed checks before an outage', '3', 'Save threshold')
+  await waitFor(() => expect(page.shown()?.failure_threshold).toBe(3))
+
+  page.release()
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith(late.done))
+  expect(page.shown()).toMatchObject({ [late.field]: late.shown })
+  expect(page.shown()?.failure_threshold).toBe(3)
+  expect(thresholdInput().value).toBe('3')
 })

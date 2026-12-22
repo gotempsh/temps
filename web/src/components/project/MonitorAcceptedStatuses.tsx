@@ -4,7 +4,6 @@
 import type { MonitorResponse } from '@/api/client'
 import {
   getCurrentMonitorStatusQueryKey,
-  getMonitorOptions,
   listMonitorsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import { updateMonitorAcceptedStatuses } from '@/api/monitors'
@@ -29,6 +28,7 @@ import {
   splitAcceptedStatuses,
 } from '@/lib/accepted-statuses'
 import { queryKeyPrefix } from '@/lib/refresh'
+import { showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Callout } from '@temps-sdk/ds'
@@ -82,11 +82,11 @@ function useAcceptedStatusesMutation(monitor: MonitorResponse) {
   return useMutation({
     mutationFn: (patterns: string[]) =>
       updateMonitorAcceptedStatuses(monitor.id, patterns),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(
-        getMonitorOptions({ path: { monitor_id: monitor.id } }).queryKey,
-        updated
-      )
+    onSuccess: async (updated) => {
+      await showSavedMonitor(queryClient, updated, [
+        'accepted_statuses',
+        'next_check_at',
+      ])
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },

@@ -2,10 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { MonitorResponse } from '@/api/client'
-import {
-  getMonitorOptions,
-  listMonitorsQueryKey,
-} from '@/api/client/@tanstack/react-query.gen'
+import { listMonitorsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { updateMonitorPath } from '@/api/monitors'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -17,6 +14,7 @@ import {
   FormLabel,
   FormMessage,
 } from '@/components/ui/form'
+import { showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
@@ -53,11 +51,12 @@ export function MonitorPathForm({ monitor }: { monitor: MonitorResponse }) {
   const mutation = useMutation({
     mutationFn: (values: z.infer<typeof schema>) =>
       updateMonitorPath(monitor.id, values.check_path),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(
-        getMonitorOptions({ path: { monitor_id: monitor.id } }).queryKey,
-        updated
-      )
+    onSuccess: async (updated) => {
+      await showSavedMonitor(queryClient, updated, [
+        'check_path',
+        'monitor_url',
+        'next_check_at',
+      ])
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },

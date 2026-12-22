@@ -2,10 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { MonitorResponse } from '@/api/client'
-import {
-  getMonitorOptions,
-  listMonitorsQueryKey,
-} from '@/api/client/@tanstack/react-query.gen'
+import { listMonitorsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { updateMonitorFailureThreshold } from '@/api/monitors'
 import { Button } from '@/components/ui/button'
 import {
@@ -17,6 +14,7 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { showSavedMonitor } from '@/lib/saved-monitor'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useForm } from 'react-hook-form'
@@ -58,12 +56,7 @@ export function MonitorFailureThresholdForm({
         })
         return
       }
-      const monitorKey = getMonitorOptions({
-        path: { monitor_id: monitor.id },
-      }).queryKey
-      // A poll that started before the save would answer with the old value.
-      await queryClient.cancelQueries({ queryKey: monitorKey })
-      queryClient.setQueryData(monitorKey, updated)
+      await showSavedMonitor(queryClient, updated, ['failure_threshold'])
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },
