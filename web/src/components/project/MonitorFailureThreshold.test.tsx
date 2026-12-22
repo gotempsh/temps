@@ -331,19 +331,18 @@ test('a threshold save shows the status codes another tab saved at once, so the 
   )
 })
 
-test('a late answer does not put back status codes that a later save replaced', async () => {
+test('the status code list cannot be saved while Accept HTTP is on its way', async () => {
   const page = showDetail('accepted_statuses')
+  type('Status codes', '200, 201, 204')
   fireEvent.click(button('Accept HTTP 401'))
   await waitFor(() =>
     expect(page.saved).toEqual([{ accepted_statuses: ['200', '201', '401'] }])
   )
-  // The list itself stays usable while that answer is on its way.
-  save('Status codes', '200, 201, 204', 'Save status codes')
-  await waitFor(() =>
-    expect(toast.success).toHaveBeenCalledWith('Healthy status codes updated')
-  )
-  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
-  expect(page.reads()).toBe(0)
+  // Both replace the whole list, built from the one shown.
+  await waitFor(() => expect(button('Save status codes').disabled).toBe(true))
+  expect(
+    (screen.getByLabelText('Status codes') as HTMLInputElement).disabled
+  ).toBe(true)
 
   page.release()
   await waitFor(() =>
@@ -351,12 +350,40 @@ test('a late answer does not put back status codes that a later save replaced', 
       'HTTP 401 is healthy from the next check on'
     )
   )
-  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '401'])
+  // What was typed is still there to save, on top of what is saved now.
+  await waitFor(() => expect(button('Save status codes').disabled).toBe(false))
   expect(valueOf('Status codes')).toBe('200, 201, 204')
-  // Which of the two the server kept is its to say: the page asks.
-  await waitFor(() => expect(page.reads()).toBe(1))
-  await waitFor(() => expect(page.reading()).toBe(false))
-  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  expect(page.saved).toHaveLength(1)
+})
+
+test('Accept HTTP waits for a status code list that is being saved, and adds to it', async () => {
+  const page = showDetail('accepted_statuses')
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(page.saved).toEqual([{ accepted_statuses: ['200', '201', '204'] }])
+  )
+  await waitFor(() => expect(button('Accept HTTP 401').disabled).toBe(true))
+  fireEvent.click(button('Accept HTTP 401'))
+  expect(page.saved).toHaveLength(1)
+
+  page.release()
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Healthy status codes updated')
+  )
+  expect(valueOf('Status codes')).toBe('200, 201, 204')
+  await waitFor(() => expect(button('Accept HTTP 401').disabled).toBe(false))
+  fireEvent.click(button('Accept HTTP 401'))
+  await waitFor(() =>
+    expect(page.saved[page.saved.length - 1]).toEqual({
+      accepted_statuses: ['200', '201', '204', '401'],
+    })
+  )
+  // The list follows what the button saved.
+  await waitFor(() =>
+    expect(valueOf('Status codes')).toBe('200, 201, 204, 401')
+  )
+  expect(page.reads()).toBe(0)
 })
 
 test('a setting saved here before a request was sent is taken from its answer', async () => {

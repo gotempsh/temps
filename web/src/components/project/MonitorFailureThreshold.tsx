@@ -61,7 +61,7 @@ export function MonitorFailureThresholdForm({
         })
         return
       }
-      await showSavedMonitor(
+      const shown = await showSavedMonitor(
         queryClient,
         updated,
         ['failure_threshold'],
@@ -72,7 +72,7 @@ export function MonitorFailureThresholdForm({
           path: { project_id: monitor.project_id },
         }),
       })
-      form.reset({ failure_threshold: updated.failure_threshold })
+      form.reset({ failure_threshold: shown.failure_threshold })
       toast.success('Failure threshold updated')
     },
     onError: () => {

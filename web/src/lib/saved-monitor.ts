@@ -47,13 +47,16 @@ export function monitorSaveStarted(queryClient: QueryClient): number {
  * - its own setting, when a save of it sent later has already answered. The
  *   server may have taken the two in either order, so the monitor is read
  *   again.
+ *
+ * Returns the monitor as it is shown now, which is what a form goes back to:
+ * not always what its own save was answered with.
  */
 export async function showSavedMonitor(
   queryClient: QueryClient,
   saved: MonitorResponse,
   fields: Field[],
   started: number
-) {
+): Promise<MonitorResponse> {
   const queryKey = getMonitorOptions({
     path: { monitor_id: saved.id },
   }).queryKey
@@ -77,6 +80,8 @@ export async function showSavedMonitor(
   for (const field of fields) {
     if (!(field in kept)) shown.set(field, { sent: started, at: all.clock })
   }
-  queryClient.setQueryData<MonitorResponse>(queryKey, { ...saved, ...kept })
+  const shownNow = { ...saved, ...kept }
+  queryClient.setQueryData<MonitorResponse>(queryKey, shownNow)
   if (overtaken) void queryClient.invalidateQueries({ queryKey })
+  return shownNow
 }

@@ -53,7 +53,7 @@ export function MonitorPathForm({ monitor }: { monitor: MonitorResponse }) {
       updateMonitorPath(monitor.id, values.check_path),
     onMutate: () => monitorSaveStarted(queryClient),
     onSuccess: async (updated, _values, started) => {
-      await showSavedMonitor(
+      const shown = await showSavedMonitor(
         queryClient,
         updated,
         ['check_path', 'monitor_url', 'next_check_at'],
@@ -64,7 +64,7 @@ export function MonitorPathForm({ monitor }: { monitor: MonitorResponse }) {
           path: { project_id: monitor.project_id },
         }),
       })
-      form.reset({ check_path: updated.check_path || '/' })
+      form.reset({ check_path: shown.check_path || '/' })
       toast.success('Monitor path updated')
     },
     onError: () => {
