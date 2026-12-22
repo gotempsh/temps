@@ -9,6 +9,9 @@
 //! previous configuration, administrators included when the change left no
 //! email provider reaching them.
 
+use super::security_delivery::{
+    Administrators, Sent, SECURITY_DESTINATION_TIMEOUT, SECURITY_SEND_CONCURRENCY,
+};
 use super::*;
 
 /// The configuration fields that decide where a provider's messages go, by
@@ -35,27 +38,12 @@ fn has_recipient_list(provider_type: &str) -> bool {
 /// The mailbox a recipient value delivers to, for comparing two values:
 /// its address without a display name, lowercased (`Ops <ops@example.test>`
 /// and `ops@example.test` are the same mailbox).
-fn mailbox_address(value: &str) -> String {
+pub(super) fn mailbox_address(value: &str) -> String {
     match value.parse::<Mailbox>() {
         Ok(mailbox) => mailbox.email.to_string().to_ascii_lowercase(),
         Err(_) => value.trim().to_ascii_lowercase(),
     }
 }
-
-/// Most notices to departed destinations in flight at once: a route can name
-/// many providers, and this runs on small machines.
-const DEPARTED_SEND_CONCURRENCY: usize = 4;
-
-/// Longest telling one departed destination may take once its turn comes:
-/// providers have their own timeouts, up to 120 seconds for a webhook. The
-/// recipients of an email provider share it.
-const DEPARTED_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
-
-/// Longest one removed email provider may take to tell one administrator
-/// before they are tried on the next, or less while many wait; all of them
-/// together have twice as long (see [`security_delivery::mail_each`]). Every
-/// carrier gets its own.
-const ADMINISTRATOR_CARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
 fn recipients(config: &serde_json::Value) -> Vec<String> {
@@ -306,24 +294,18 @@ impl NotificationService {
         departures: Departures,
         notification: &Notification,
     ) -> usize {
-        self.tell_departed_within(
-            departures,
-            notification,
-            DEPARTED_DESTINATION_TIMEOUT,
-            ADMINISTRATOR_CARRIER_TIMEOUT,
-        )
-        .await
+        self.tell_departed_within(departures, notification, SECURITY_DESTINATION_TIMEOUT)
+            .await
     }
 
-    /// [`Self::tell_departed`], giving each destination `per_destination`
-    /// (counted once its turn comes) and each administrators' message
-    /// through a carrier `per_carrier` ([`ADMINISTRATOR_CARRIER_TIMEOUT`]).
+    /// [`Self::tell_departed`] with the time limit of a security
+    /// notification: `within` for each destination once its turn comes, and
+    /// for each message of an email provider.
     async fn tell_departed_within(
         &self,
         departures: Departures,
         notification: &Notification,
-        per_destination: std::time::Duration,
-        per_carrier: std::time::Duration,
+        within: std::time::Duration,
     ) -> usize {
         let Departures {
             destinations,
@@ -369,30 +351,20 @@ impl NotificationService {
         } else {
             administrators
         };
-        let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
+        let sending = tokio::sync::Semaphore::new(SECURITY_SEND_CONCURRENCY);
         // The administrators' notice comes first here, and so has the first
         // carrier before that carrier's own recipients do.
         let (carried, told, cloud_told) = futures::future::join3(
-            self.tell_administrators_departed(&carriers, to_tell, notification, per_carrier),
+            self.tell_administrators_departed(&carriers, to_tell, notification, within),
             futures::future::join_all(destinations.iter().map(|destination| async {
                 let _sending = destination.sending.lock().await;
                 let Ok(_permit) = sending.acquire().await else {
                     return false;
                 };
-                self.tell_one_departed(
-                    destination,
-                    &administrator_mailboxes,
-                    notification,
-                    per_destination,
-                )
-                .await
+                self.tell_one_departed(destination, &administrator_mailboxes, notification, within)
+                    .await
             })),
-            async {
-                temps_cloud
-                    && self
-                        .tell_temps_cloud_departed(notification, per_destination)
-                        .await
-            },
+            async { temps_cloud && self.tell_temps_cloud_departed(notification, within).await },
         )
         .await;
         let mut accepted: std::collections::HashSet<i32> = destinations
@@ -415,17 +387,17 @@ impl NotificationService {
         let Some(cloud) = self.temps_cloud_provider() else {
             return false;
         };
-        match tokio::time::timeout(within, cloud.send(notification)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(error)) => {
-                warn!(error = %error, "could not tell Temps Cloud that a change took it away");
-                false
-            }
-            Err(_) => {
+        match Self::send_to_temps_cloud(&cloud, notification, within).await {
+            Ok(Sent::Accepted) => true,
+            Ok(_) => {
                 warn!(
                     timeout_secs = within.as_secs(),
                     "telling Temps Cloud that a change took it away timed out"
                 );
+                false
+            }
+            Err(error) => {
+                warn!(error = %error, "could not tell Temps Cloud that a change took it away");
                 false
             }
         }
@@ -443,49 +415,18 @@ impl NotificationService {
         within: std::time::Duration,
     ) -> bool {
         let provider = &destination.provider;
-        let delivered = if provider.provider_type == "email" {
-            match self
-                .email_from_config(provider.id, &destination.config)
-                .await
-            {
-                Ok(email) => {
-                    let recipients: Vec<String> = email
-                        .to_addresses
-                        .iter()
-                        .filter(|address| {
-                            !told_as_administrators.contains(&mailbox_address(address))
-                        })
-                        .cloned()
-                        .collect();
-                    if recipients.is_empty() {
-                        return false;
-                    }
-                    // Which takes up to twice the limit of one message.
-                    security_delivery::mail_each(&email, recipients, within / 2, notification)
-                        .await
-                        .into_sent(provider.id)
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            match self
-                .encryption_service
-                .encrypt_string(&destination.config.to_string())
-            {
-                Ok(encrypted) => {
-                    let mut model = provider.clone();
-                    model.config = encrypted;
-                    self.send_through_provider(&model, notification, within)
-                        .await
-                }
-                Err(error) => Err(NotificationError::ConfigDecryption {
-                    provider_id: Some(provider.id),
-                    reason: error.to_string(),
-                }),
-            }
-        };
-        match delivered {
-            Ok(security_delivery::Sent::Accepted | security_delivery::Sent::Partly) => {
+        let sent = self
+            .send_through_provider(
+                provider,
+                &destination.config,
+                Administrators::LeftOut(told_as_administrators),
+                notification,
+                within,
+            )
+            .await;
+        match sent {
+            Ok(Sent::Nobody) => false,
+            Ok(Sent::Accepted | Sent::Partly) => {
                 info!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,
@@ -493,7 +434,7 @@ impl NotificationService {
                 );
                 true
             }
-            Ok(security_delivery::Sent::TimedOut | security_delivery::Sent::Refused) => {
+            Ok(Sent::TimedOut | Sent::Refused) => {
                 warn!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,
@@ -517,14 +458,14 @@ impl NotificationService {
     /// Tell each of `administrators` once, through the first of `carriers`
     /// (email providers the change removed) that accepts a message to them:
     /// an administrator one server refuses twice, or does not answer for in
-    /// time ([`ADMINISTRATOR_CARRIER_TIMEOUT`]), is tried on the next.
+    /// time, is tried on the next.
     /// Returns the carriers that told at least one.
     async fn tell_administrators_departed(
         &self,
         carriers: &[&DepartedDestination],
         administrators: Vec<String>,
         notification: &Notification,
-        per_carrier: std::time::Duration,
+        within: std::time::Duration,
     ) -> std::collections::HashSet<i32> {
         let mut remaining = administrators;
         let mut accepted_by = std::collections::HashSet::new();
@@ -548,7 +489,7 @@ impl NotificationService {
             };
             let _sending = carrier.sending.lock().await;
             let told =
-                security_delivery::mail_each(&email, remaining.clone(), per_carrier, notification)
+                security_delivery::mail_each(&email, remaining.clone(), within, notification)
                     .await
                     .accepted;
             if !told.is_empty() {
@@ -914,6 +855,48 @@ mod tests {
         }
     }
 
+    /// A removed Cloudflare provider writes one message per recipient too, so
+    /// one it never gets an answer for does not cost the others theirs.
+    #[tokio::test]
+    async fn a_removed_cloudflare_provider_tells_the_recipients_it_can_reach() {
+        use wiremock::matchers::body_partial_json;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (recipient, delay) in [("stall", 60), ("zoe", 0)] {
+            Mock::given(body_partial_json(
+                serde_json::json!({"to": format!("{recipient}@example.test")}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(delay)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        }
+        let mut removed = departed_email(1, 1, &[]);
+        removed.provider.provider_type = "cloudflare".to_string();
+        removed.config = serde_json::json!({
+            "account_id": "account",
+            "api_token": "token",
+            "from_address": "temps@example.test",
+            "to_addresses": ["stall@example.test", "zoe@example.test"],
+            "api_base": server.uri(),
+        });
+        let departures = Departures {
+            destinations: vec![removed],
+            tell_administrators: true,
+            temps_cloud: false,
+        };
+        let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+        let told = service_with_one_administrator()
+            .tell_departed_within(departures, &notice, std::time::Duration::from_secs(5))
+            .await;
+
+        assert_eq!(told, 1);
+    }
+
     /// An administrator the first removed email provider cannot deliver to
     /// is told through the next one; each administrator is told once.
     #[tokio::test]
@@ -938,7 +921,7 @@ mod tests {
                     "root@example.test".to_string(),
                 ],
                 &notice,
-                ADMINISTRATOR_CARRIER_TIMEOUT,
+                SECURITY_DESTINATION_TIMEOUT,
             )
             .await;
 
@@ -1032,7 +1015,7 @@ mod tests {
         );
         let silent = silent_smtp_port().await;
         let (port, delivered) = start_recording_smtp_server().await;
-        let mut destinations: Vec<DepartedDestination> = (1..=DEPARTED_SEND_CONCURRENCY as i32)
+        let mut destinations: Vec<DepartedDestination> = (1..=SECURITY_SEND_CONCURRENCY as i32)
             .map(|id| {
                 let mut dead = departed_email(id, silent, &["dead@example.test"]);
                 dead.gone = false;
@@ -1051,12 +1034,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let told = service
-            .tell_departed_within(
-                departures,
-                &notice,
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(1),
-            )
+            .tell_departed_within(departures, &notice, std::time::Duration::from_secs(2))
             .await;
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10));

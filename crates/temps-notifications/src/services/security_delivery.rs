@@ -5,6 +5,13 @@
 //! approved ([`crate::security_events::destinations`]), never through the
 //! notification routes, and without the throttle and the notification record
 //! of ordinary alerts. The audit log is the record of a security event.
+//!
+//! The notice to a destination a change took away ([`super::departures`]) is
+//! sent here too. Every one of these messages goes through
+//! [`NotificationService::send_through_provider`] or
+//! [`NotificationService::send_to_temps_cloud`], and every email of them
+//! through [`send_to_each`], which alone decides the order, the connections,
+//! the time each message has and the second try.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -21,7 +28,7 @@ use crate::security_events::destinations::{
 
 /// Most destinations sent to at once: few enough for a small machine, enough
 /// that some that never answer do not hold up the others.
-const SECURITY_SEND_CONCURRENCY: usize = 8;
+pub(super) const SECURITY_SEND_CONCURRENCY: usize = 8;
 
 /// Longest one destination may take to accept a security notification once
 /// its turn comes. It holds whatever limits the provider has of its own. An
@@ -29,7 +36,8 @@ const SECURITY_SEND_CONCURRENCY: usize = 8;
 /// less while many wait (`message_limit`); all of them together have twice as
 /// long, so that three attempts stay within the time the dispatcher gives one
 /// event.
-const SECURITY_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const SECURITY_DESTINATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 /// Longest the last notice through Temps Cloud holds up the change that
 /// switches it off.
@@ -52,6 +60,18 @@ pub(super) enum Sent {
     Partly,
     Refused,
     TimedOut,
+    /// There was no recipient to send it to.
+    Nobody,
+}
+
+/// Whether an email provider writes to the administrators besides the
+/// recipients it lists.
+pub(super) enum Administrators<'a> {
+    /// They come first: no listed recipient takes their time.
+    First,
+    /// They are told some other way: these mailboxes ([`mailbox_address`])
+    /// are left out of the listed recipients too.
+    LeftOut(&'a HashSet<String>),
 }
 
 /// A destination an administrator can approve, for the settings page.
@@ -142,24 +162,18 @@ impl NotificationService {
     ) -> Sent {
         let send = async {
             match (provider, cloud) {
-                (Some(provider), _) if provider.provider_type == "email" => {
-                    self.send_to_mailboxes(provider, notification, within).await
-                }
-                (Some(provider), _) if provider.provider_type == "cloudflare" => {
-                    let cloudflare: CloudflareProvider = serde_json::from_value(
-                        self.readable_config(provider)?,
-                    )
-                    .map_err(|error| NotificationError::ConfigParse {
-                        provider_id: Some(provider.id),
-                        reason: config_parse_reason(&error),
-                    })?;
-                    send_through_cloudflare(provider.id, &cloudflare, notification, within).await
-                }
                 (Some(provider), _) => {
-                    self.send_through_provider(provider, notification, within)
+                    let config = self.stored_config(provider).ok_or_else(|| {
+                        NotificationError::ConfigDecryption {
+                            provider_id: Some(provider.id),
+                            reason: "the stored configuration cannot be read".to_string(),
+                        }
+                    })?;
+                    let to = Administrators::First;
+                    self.send_through_provider(provider, &config, to, notification, within)
                         .await
                 }
-                (None, Some(cloud)) => sent_within(within, cloud.send(notification)).await,
+                (None, Some(cloud)) => Self::send_to_temps_cloud(cloud, notification, within).await,
                 // Never listed without its sender.
                 (None, None) => Ok(Sent::Refused),
             }
@@ -173,6 +187,13 @@ impl NotificationService {
                 );
                 Sent::TimedOut
             }
+            Ok(Sent::Nobody) => {
+                warn!(
+                    destination = %id,
+                    "a destination has no recipient to send a security notification to"
+                );
+                Sent::Refused
+            }
             Ok(sent) => sent,
             Err(error) => {
                 warn!(
@@ -185,49 +206,63 @@ impl NotificationService {
         }
     }
 
-    /// Send through `provider` as it is configured, `within` a limit that
-    /// covers loading it too: a webhook looks its host up in DNS to load.
+    /// Send through `provider`. An email or Cloudflare provider writes one
+    /// message to each recipient in `config`, its configuration or a copy
+    /// narrowed to some of them, and each message has a limit of its own.
+    /// Any other type sends one message as it is stored, `within` a limit
+    /// that covers loading it too: a webhook looks its host up in DNS to
+    /// load.
     pub(super) async fn send_through_provider(
         &self,
         provider: &notification_providers::Model,
+        config: &serde_json::Value,
+        administrators: Administrators<'_>,
         notification: &Notification,
         within: std::time::Duration,
     ) -> Result<Sent> {
-        sent_within(within, async {
-            self.load_provider(provider).await?.send(notification).await
-        })
-        .await
+        match provider.provider_type.as_str() {
+            "email" => {
+                let email = self.email_from_config(provider.id, config).await?;
+                let listed = email.to_addresses.iter().cloned();
+                let mailboxes = match administrators {
+                    Administrators::First => {
+                        let mut mailboxes = administrator_addresses(self.db.as_ref())
+                            .await
+                            .map_err(NotificationError::database("get administrators"))?;
+                        mailboxes.extend(listed);
+                        mailboxes
+                    }
+                    Administrators::LeftOut(told) => listed
+                        .filter(|address| !told.contains(&departures::mailbox_address(address)))
+                        .collect(),
+                };
+                mail_each(&email, mailboxes, within, notification)
+                    .await
+                    .into_sent(provider.id)
+            }
+            "cloudflare" => {
+                let cloudflare: CloudflareProvider = serde_json::from_value(config.clone())
+                    .map_err(|error| NotificationError::ConfigParse {
+                        provider_id: Some(provider.id),
+                        reason: config_parse_reason(&error),
+                    })?;
+                send_through_cloudflare(provider.id, &cloudflare, notification, within).await
+            }
+            _ => {
+                sent_within(within, async {
+                    self.load_provider(provider).await?.send(notification).await
+                })
+                .await
+            }
+        }
     }
 
-    /// Send through an email provider to its recipients and the
-    /// administrators, each message with a limit of its own.
-    async fn send_to_mailboxes(
-        &self,
-        provider: &notification_providers::Model,
+    pub(super) async fn send_to_temps_cloud(
+        cloud: &TempsCloudProvider,
         notification: &Notification,
         within: std::time::Duration,
     ) -> Result<Sent> {
-        let config = self.readable_config(provider)?;
-        let email = self.email_from_config(provider.id, &config).await?;
-        // The administrators first: no other recipient takes their time.
-        let mut mailboxes = administrator_addresses(self.db.as_ref())
-            .await
-            .map_err(NotificationError::database("get administrators"))?;
-        mailboxes.extend(email.to_addresses.iter().cloned());
-        mail_each(&email, mailboxes, within, notification)
-            .await
-            .into_sent(provider.id)
-    }
-
-    fn readable_config(
-        &self,
-        provider: &notification_providers::Model,
-    ) -> Result<serde_json::Value> {
-        self.stored_config(provider)
-            .ok_or_else(|| NotificationError::ConfigDecryption {
-                provider_id: Some(provider.id),
-                reason: "the stored configuration cannot be read".to_string(),
-            })
+        sent_within(within, cloud.send(notification)).await
     }
 
     async fn deliver_security_event(
@@ -277,7 +312,7 @@ impl NotificationService {
                     attempt.accepted.push(id);
                     attempt.partly.push(id);
                 }
-                Sent::Refused => attempt.refused.push(id),
+                Sent::Refused | Sent::Nobody => attempt.refused.push(id),
                 Sent::TimedOut => attempt.timed_out.push(id),
             }
         }
@@ -385,6 +420,9 @@ impl SentToEach {
         }
         if self.timed_out > 0 {
             return Ok(Sent::TimedOut);
+        }
+        if self.refused == 0 {
+            return Ok(Sent::Nobody);
         }
         Err(self
             .last_error
@@ -624,6 +662,8 @@ mod tests {
                 std::time::Duration::from_secs(10),
                 service.send_through_provider(
                     &webhook,
+                    &service.stored_config(&webhook).unwrap(),
+                    Administrators::First,
                     &notice(),
                     std::time::Duration::from_millis(50),
                 ),

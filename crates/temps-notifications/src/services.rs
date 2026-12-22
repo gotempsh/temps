@@ -787,8 +787,10 @@ pub struct CloudflareProvider {
     pub to_addresses: Vec<String>,
     /// Override for the Cloudflare API base URL. Never serialized into stored
     /// config — it exists only so integration tests can point the provider at a
-    /// local mock server. Production always uses [`Self::API_BASE`].
-    #[serde(skip)]
+    /// local mock server. Production always uses [`Self::API_BASE`]; only this
+    /// crate's own unit tests read it from a configuration.
+    #[cfg_attr(not(test), serde(skip))]
+    #[cfg_attr(test, serde(default, skip_serializing))]
     pub api_base: Option<String>,
 }
 
