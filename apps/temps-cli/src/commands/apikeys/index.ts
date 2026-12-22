@@ -526,6 +526,13 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       keyValue('Expires', new Date(result.expires_at).toLocaleString())
     }
     keyValue('Allowed from', allowedFrom(result.allowed_cidrs))
+    // A server from before source networks ignores the list it was sent.
+    if (allowedCidrs !== undefined && !result.allowed_cidrs?.length) {
+      warning(
+        'The server did not restrict this key to --allowed-cidrs: it works from any address. ' +
+          `The server is older than this option; if that is not acceptable, remove the key with: temps apikeys remove --id ${result.id}`,
+      )
+    }
     newline()
   }
 }
@@ -557,14 +564,22 @@ async function setApiKeyNetworks(options: NetworksOptions): Promise<void> {
     if (error || !data) {
       throw new Error(getErrorMessage(error) ?? `API key ${options.id} not found`)
     }
-    return data
+    // A server from before source networks ignores the field and answers 200
+    // without it. The key still works from anywhere: never report otherwise.
+    if (!data.allowed_cidrs?.length) {
+      throw new Error(
+        `The server did not restrict API key "${data.name}": it still works from any address. ` +
+          'The server is older than this command; upgrade it, then set the networks again.',
+      )
+    }
+    return { ...data, allowed_cidrs: data.allowed_cidrs }
   })
 
   if (options.json) {
     json(key)
     return
   }
-  success(`API key "${key.name}" is now accepted only from ${(key.allowed_cidrs ?? parsed.value).join(', ')}`)
+  success(`API key "${key.name}" is now accepted only from ${key.allowed_cidrs.join(', ')}`)
 }
 
 async function showApiKey(options: ShowOptions): Promise<void> {

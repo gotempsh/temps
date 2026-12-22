@@ -101,9 +101,12 @@ describe('apikeys create --yes', () => {
   const LOGIN_EXPIRES = new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString()
   // When set, the server refuses an expiry later than this.
   let loginExpires: string | null = null
+  // When set, the server is from before source networks.
+  let ignoresNetworks = false
 
   beforeEach(() => {
     bodies = []
+    ignoresNetworks = false
     printed = []
     loginExpires = null
     process.env.TEMPS_TOKEN = 'tk_test'
@@ -133,6 +136,7 @@ describe('apikeys create --yes', () => {
           key_prefix: 'tk_crea',
           role_type: body.role_type,
           permissions: body.permissions,
+          ...(ignoresNetworks ? {} : { allowed_cidrs: body.allowed_cidrs }),
           created_at: '2026-01-01T00:00:00Z',
           expires_at: '2027-01-01T00:00:00Z',
         }),
@@ -195,6 +199,16 @@ describe('apikeys create --yes', () => {
     await create('--name', 'ci', '--role', 'reader', '--allowed-cidrs', '203.0.113.0/24, 2001:db8::/32')
     expect(bodies).toHaveLength(1)
     expect(bodies[0]!.allowed_cidrs).toEqual(['203.0.113.0/24', '2001:db8::/32'])
+    expect(printed.join('\n')).toContain('203.0.113.0/24')
+    expect(printed.join('\n')).not.toContain('did not restrict')
+  })
+
+  test('a server that ignores --allowed-cidrs is called out, with how to remove the key', async () => {
+    ignoresNetworks = true
+    await create('--name', 'ci', '--role', 'reader', '--allowed-cidrs', '203.0.113.0/24')
+    const output = printed.join('\n')
+    expect(output).toContain('did not restrict this key to --allowed-cidrs: it works from any address')
+    expect(output).toContain('temps apikeys remove --id 1')
   })
 
   test('without --allowed-cidrs or --expires-in neither is sent, so the server defaults apply', async () => {
@@ -353,6 +367,17 @@ describe('apikeys networks', () => {
     } finally {
       process.exitCode = previous
     }
+  })
+
+  test('a server that ignores the list is an error, never a restricted key', async () => {
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ id: 7, name: 'ci', key_prefix: 'tk_crea', role_type: 'reader', is_active: true }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )) as unknown as typeof fetch
+    await expect(networks('--id', '7', '--set', '203.0.113.0/24')).rejects.toThrow(
+      'did not restrict API key "ci": it still works from any address',
+    )
+    expect(printed.join('\n')).not.toContain('accepted only from')
   })
 
   test('a refused widening shows why, with where it can be done', async () => {
