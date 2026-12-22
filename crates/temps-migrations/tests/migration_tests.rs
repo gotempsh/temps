@@ -14617,7 +14617,7 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Ok(())
 }
 
-/// `vault_access_events` (ADR-130 §4) is a hypertable with 30-day retention,
+/// `vault_access_events` (ADR-132 §4) is a hypertable with 30-day retention,
 /// keyed for idempotent writes, with no column for headers, bodies or query
 /// strings, and `down` removes it.
 ///
@@ -14998,7 +14998,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .try_get::<i64>("", "n")?)
 }
 
-/// `m20261221_000002_network_policy_settings`: an upgrade leaves every
+/// `m20261222_000001_network_policy_settings`: an upgrade leaves every
 /// environment as open as it was, the default applies only to environments
 /// created after it is changed, and rolling back never widens a profile.
 #[tokio::test]
@@ -15038,7 +15038,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261221_000002_network_policy_settings";
+    let target = "m20261222_000001_network_policy_settings";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
 

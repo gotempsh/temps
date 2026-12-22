@@ -74,6 +74,7 @@ export function EnvironmentDashboard({
     data: environment,
     isLoading: isEnvironmentLoading,
     error: environmentError,
+    isFetching: isEnvironmentFetching,
     refetch,
   } = useQuery({
     ...getEnvironmentOptions({
@@ -96,7 +97,9 @@ export function EnvironmentDashboard({
     staleTime: 30_000,
   })
 
-  if (environmentError) {
+  // Only when there is nothing to show: a refresh that fails after a save
+  // keeps the loaded environment, and any unsaved edit, on screen.
+  if (environmentError && !environment) {
     return (
       <div>
         <ErrorAlert
@@ -132,6 +135,31 @@ export function EnvironmentDashboard({
 
   return (
     <div className="min-w-0 space-y-6">
+      {/* A refresh failed with an environment already loaded: every tab
+          keeps showing it, and says that it may be out of date. */}
+      {environmentError && (
+        <div
+          role="status"
+          className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm text-muted-foreground sm:flex-row sm:items-center sm:justify-between"
+        >
+          <p>
+            Couldn&apos;t refresh this environment (
+            {environmentError instanceof Error
+              ? environmentError.message
+              : 'an unexpected error occurred'}
+            ). Showing the last copy loaded.
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0 self-start sm:self-auto"
+            disabled={isEnvironmentFetching}
+            onClick={() => void refetch()}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
       <ReachabilityWarningBanner
         warning={deployment.data?.reachability_warning}
         projectId={project.id}

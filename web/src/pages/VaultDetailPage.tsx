@@ -7,6 +7,7 @@ import { serviceProviderName } from '@/components/service-access/service-provide
 import {
   Clock3,
   History,
+  KeyRound,
   Pencil,
   ScrollText,
   Link2,
@@ -51,6 +52,7 @@ import {
 import { AccessSessionsList } from '@/components/service-access/AccessSessionsList'
 import { VaultLinks } from '@/components/service-access/VaultLinks'
 import { VaultAccessLog } from '@/components/service-access/VaultAccessLog'
+import { VaultAgentKeys } from '@/components/service-access/VaultAgentKeys'
 import { VaultEditor } from '@/components/service-access/VaultEditor'
 import { AuditLogView } from './AuditLogs-components'
 import { useCanViewAuditLogs } from '@/hooks/useAuditAccess'
@@ -138,7 +140,10 @@ function VaultDetail({
   const tab =
     requestedTab === 'bundles' ||
     requestedTab === 'sessions' ||
-    ((requestedTab === 'links' || requestedTab === 'access-log') && canWrite) ||
+    ((requestedTab === 'links' ||
+      requestedTab === 'agent-keys' ||
+      requestedTab === 'access-log') &&
+      canWrite) ||
     (requestedTab === 'audit' && canViewAuditLogs)
       ? requestedTab
       : 'services'
@@ -217,6 +222,11 @@ function VaultDetail({
               Sessions
             </TabsTrigger>
             {canWrite && (
+              <TabsTrigger value="agent-keys" icon={KeyRound}>
+                Agent keys
+              </TabsTrigger>
+            )}
+            {canWrite && (
               <TabsTrigger value="links" icon={Link2}>
                 Linked to
               </TabsTrigger>
@@ -232,6 +242,15 @@ function VaultDetail({
               </TabsTrigger>
             )}
           </TabsList>
+          {canWrite && (
+            <TabsContent
+              value="agent-keys"
+              forceMount
+              hidden={tab !== 'agent-keys'}
+            >
+              <VaultAgentKeys vaultId={vaultId} active={tab === 'agent-keys'} />
+            </TabsContent>
+          )}
           {canWrite && (
             <TabsContent value="links" forceMount hidden={tab !== 'links'}>
               <VaultLinks vaultId={vaultId} active={tab === 'links'} />
