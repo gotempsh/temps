@@ -15219,6 +15219,7 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 - `profile` - Manage a workload's egress and ingress profile
 - `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
 - `settings` - Instance-wide network policy settings
+- `isolation` - Keep workloads of different projects from reaching each other on the nodes
 - `list-node-modes` - List node modes
 - `set-node-mode` - Set node mode
 
@@ -15369,6 +15370,39 @@ Set the egress profile new environments start with; existing environments keep t
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--default-environment-egress <profile>` | Egress profile of a newly created environment (open, restricted) | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy isolation`
+
+Keep workloads of different projects from reaching each other on the nodes
+
+**Subcommands:**
+
+- `show` - Show the setting, what each node confirmed, and recent traffic between projects
+- `set` - Set project isolation: off, observe (list traffic between projects, block nothing) or enforce (block it unless a rule allows it)
+
+#### `network-policy isolation show`
+
+Show the setting, what each node confirmed, and recent traffic between projects
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `network-policy isolation set`
+
+Set project isolation: off, observe (list traffic between projects, block nothing) or enforce (block it unless a rule allows it)
+
+**Usage:** `network-policy isolation set <mode> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-f, --force` | Skip confirmation | - | No |
+| `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy list-node-modes`

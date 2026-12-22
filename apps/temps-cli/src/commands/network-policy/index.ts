@@ -40,6 +40,7 @@ import {
   formatRelativeTime,
   cancelled,
 } from '../../ui/output.js'
+import { registerIsolationCommands } from './isolation.js'
 
 /** Workload kinds a rule or profile can be attached to. */
 export const SUBJECT_KINDS = ['deployment', 'sandbox', 'service', 'function', 'job'] as const
@@ -275,6 +276,8 @@ export function registerNetworkPolicyCommands(program: Command): void {
     )
     .option('--json', 'Output in JSON format')
     .action(settingsSetAction)
+
+  registerIsolationCommands(netpol)
 }
 
 function ruleColumns(): TableColumn<NetworkPolicyRuleResponse>[] {

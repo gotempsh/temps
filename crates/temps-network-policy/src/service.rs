@@ -19,7 +19,7 @@ use temps_workload::{WorkloadKind, WorkloadRef};
 use temps_workload_netpol::dns::NamedWorkload;
 use temps_workload_netpol::{
     Action, Cidr, Direction, EgressPolicy, IdentityMap, L4Protocol, NodeMode, NodePolicy,
-    NodePolicyReport, PolicySnapshot, PortRange, Profile, SystemContainer,
+    NodePolicyReport, PolicySnapshot, PortRange, Profile, SegmentationMode, SystemContainer,
     PROTOCOL_SNAPSHOT_IN_EVERY_MODE,
 };
 
@@ -238,6 +238,9 @@ pub struct NetworkPolicyService {
     /// Worker id → what its agent said about recording outbound
     /// connections ([`crate::recording`]).
     pub(crate) recording: crate::recording::RecordingReports,
+    /// Node id (0 included) → what it said about project isolation
+    /// ([`crate::isolation`]).
+    pub(crate) isolation: crate::isolation::IsolationReports,
     /// When each report map was last swept of expired entries (see
     /// [`SweepClock`]).
     pub(crate) swept: SweepClocks,
@@ -299,6 +302,7 @@ pub(crate) struct SweepClocks {
     pub(crate) reports: SweepClock,
     pub(crate) observed: SweepClock,
     pub(crate) recording: SweepClock,
+    pub(crate) isolation: SweepClock,
 }
 
 impl NetworkPolicyService {
@@ -308,6 +312,7 @@ impl NetworkPolicyService {
             reports: std::sync::Mutex::new(HashMap::new()),
             observed: std::sync::Mutex::new(HashMap::new()),
             recording: std::sync::Mutex::new(HashMap::new()),
+            isolation: std::sync::Mutex::new(HashMap::new()),
             swept: SweepClocks::default(),
             local_recording: std::sync::Mutex::new(
                 temps_workload_netpol::EgressRecordingCapability::detect(false),
@@ -995,7 +1000,7 @@ impl NetworkPolicyService {
             .unwrap_or(0))
     }
 
-    async fn query<T: FromQueryResult>(
+    pub(crate) async fn query<T: FromQueryResult>(
         &self,
         operation: &'static str,
         sql: &str,
@@ -1006,9 +1011,9 @@ impl NetworkPolicyService {
             .map_err(NetworkPolicyError::db(operation))
     }
 
-    /// Node 0's snapshot.
+    /// Node 0's snapshot, outside `off`.
     pub async fn snapshot(&self) -> Result<PolicySnapshot, NetworkPolicyError> {
-        self.node_snapshot(CONTROL_PLANE_NODE_ID).await
+        self.enforced_snapshot(CONTROL_PLANE_NODE_ID).await
     }
 
     /// What `node_id` returns to its agent: its mode and its snapshot.
@@ -1031,13 +1036,27 @@ impl NetworkPolicyService {
         // The answer names the mode for the agent: `legacy` for `off` to an
         // agent older than PROTOCOL_OFF_MODE.
         let protocol = report.protocol;
+        let isolation = report.segmentation;
+        if mode == NodeMode::Off {
+            // Before anything that can fail: a node told to filter nothing
+            // confirms nothing.
+            self.record_isolation(node_id, isolation.clone(), SegmentationMode::Off);
+        }
         match mode {
-            NodeMode::Shadow | NodeMode::Enforce => Ok(NodePolicy {
-                mode,
-                snapshot: Some(self.node_snapshot(node_id).await?),
-                protocol,
-                ..Default::default()
-            }),
+            NodeMode::Shadow | NodeMode::Enforce => {
+                let snapshot = self.enforced_snapshot(node_id).await?;
+                let asked = snapshot
+                    .segmentation
+                    .as_ref()
+                    .map_or(SegmentationMode::Off, |s| s.mode.on_node(mode));
+                self.record_isolation(node_id, isolation, asked);
+                Ok(NodePolicy {
+                    mode,
+                    snapshot: Some(snapshot),
+                    protocol,
+                    ..Default::default()
+                })
+            }
             NodeMode::Off if protocol < PROTOCOL_SNAPSHOT_IN_EVERY_MODE => Ok(NodePolicy {
                 mode,
                 protocol,
@@ -1228,7 +1247,7 @@ impl NetworkPolicyService {
 
     /// Every node's compute subnet, node 0's from the cluster network
     /// config.
-    async fn compute_subnets(&self) -> Result<HashMap<i32, Cidr>, NetworkPolicyError> {
+    pub(crate) async fn compute_subnets(&self) -> Result<HashMap<i32, Cidr>, NetworkPolicyError> {
         let rows: Vec<ComputeSubnetRow> = self
             .query(
                 "list node compute subnets",

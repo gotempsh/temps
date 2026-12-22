@@ -3,7 +3,8 @@
 
 name: Network Kernel Tests
 
-# Privileged kernel + DinD tests for crates/temps-network. Runs only when
+# Privileged kernel + DinD tests for crates/temps-network, and the project
+# isolation rules of crates/temps-workload-netpol. Runs only when
 # explicitly requested (manual trigger, PR label, or change to the crate)
 # because the job needs a privileged runner-on-runner Docker setup that
 # costs more time than the regular unit suite.
@@ -13,6 +14,7 @@ on:
   pull_request:
     paths:
       - "crates/temps-network/**"
+      - "crates/temps-workload-netpol/**"
       - "scripts/network-poc/**"
       - ".github/workflows/network-kernel-tests.yml"
   # The unit job's cache saves from `main` only, so without a push trigger
@@ -22,6 +24,7 @@ on:
     branches: [main]
     paths:
       - "crates/temps-network/**"
+      - "crates/temps-workload-netpol/**"
       - "scripts/network-poc/**"
       - ".github/workflows/network-kernel-tests.yml"
 
@@ -55,6 +58,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run unit tests
         run: cargo test -p temps-network --lib
+      # As root, but only inside the network namespaces the test creates. The
+      # module makes bridged traffic visible to netfilter, as Docker does.
+      - name: Project isolation in the kernel
+        env:
+          TEMPS_SEGMENTATION_KERNEL_TEST: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=TEMPS_SEGMENTATION_KERNEL_TEST,RUST_BACKTRACE
+        run: |
+          sudo modprobe br_netfilter
+          command -v nft || (sudo apt-get update && sudo apt-get install -y nftables)
+          cargo test -p temps-workload-netpol --test segmentation_kernel -- --nocapture
 
   single-node-kernel:
     name: Single-node kernel integration

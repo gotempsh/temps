@@ -36,6 +36,9 @@ use crate::nft::{removal_ruleset, TableName};
 /// Where the kernel says whether bridged frames reach netfilter.
 pub const BRIDGE_NF_SYSCTL: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
 
+/// The same for IPv6.
+const BRIDGE_NF6_SYSCTL: &str = "/proc/sys/net/bridge/bridge-nf-call-ip6tables";
+
 /// Exit code the helper uses for "bridged traffic would bypass the rules".
 const EXIT_BRIDGE_NF_DISABLED: i64 = 3;
 
@@ -88,6 +91,17 @@ pub trait NftExecutor: Send + Sync {
     /// VM), so a node that never enforced pays nothing for the check.
     async fn clear_leftover_tables(&self, table: &TableName) -> Result<(), NftError> {
         self.apply(&node_removal_ruleset(table)).await
+    }
+
+    /// Whether IPv6 frames between two ports of one bridge reach netfilter.
+    async fn filters_bridged_ipv6(&self) -> bool {
+        true
+    }
+
+    /// Why project isolation ([`crate::segmentation`]) cannot be enforced
+    /// through this executor, when it cannot.
+    fn segmentation_unsupported(&self) -> Option<String> {
+        None
     }
 
     /// Where the rules land, for logs and errors.
@@ -222,6 +236,12 @@ impl NftExecutor for HostNft {
             }
             Ok((status, output)) => rejected_unless_ok(self.location(), status, output),
         }
+    }
+
+    async fn filters_bridged_ipv6(&self) -> bool {
+        tokio::fs::read_to_string(BRIDGE_NF6_SYSCTL)
+            .await
+            .is_ok_and(|value| value.trim() == "1")
     }
 
     fn location(&self) -> String {
@@ -551,6 +571,20 @@ impl NftExecutor for DockerVmNft {
             )
             .await?;
         rejected_unless_ok(self.location(), status, output)
+    }
+
+    /// Isolation is only claimed where it can be checked on every pass and
+    /// guarded at boot. Rules in a VM allow neither: reading them back takes
+    /// a container each time, and nothing loads them before the VM's Docker
+    /// restarts its containers.
+    fn segmentation_unsupported(&self) -> Option<String> {
+        Some(
+            "This node's containers run inside a virtual machine (Docker on macOS, or a remote \
+             Docker daemon), where Temps cannot check the isolation rules on every pass or load \
+             them before containers start. Project isolation needs a Linux node with a local \
+             Docker daemon"
+                .to_string(),
+        )
     }
 
     fn location(&self) -> String {

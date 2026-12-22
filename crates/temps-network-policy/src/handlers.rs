@@ -35,6 +35,13 @@ use crate::model::{
 use crate::service::{EffectivePolicy, NetworkPolicyService, NewRule, NodeModeEntry, RuleFilter};
 use crate::settings::InstanceSettings;
 
+mod isolation;
+
+pub use isolation::{
+    NodeProjectIsolationResponse, ProjectIsolationFlow, ProjectIsolationResponse,
+    ProjectIsolationWorkload, SetProjectIsolationRequest,
+};
+
 #[derive(Clone)]
 pub struct NetworkPolicyAppState {
     pub service: Arc<NetworkPolicyService>,
@@ -67,6 +74,10 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
             "/network-policy/settings",
             get(get_network_policy_settings).patch(update_network_policy_settings),
         )
+        .route(
+            "/network-policy/project-isolation",
+            get(isolation::get_project_isolation).put(isolation::set_project_isolation),
+        )
         .route("/network-policy/nodes", get(list_node_modes))
         .route("/network-policy/nodes/{node_id}", patch(set_node_mode))
         .with_state(state)
@@ -84,6 +95,8 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
         set_profile,
         get_network_policy_settings,
         update_network_policy_settings,
+        isolation::get_project_isolation,
+        isolation::set_project_isolation,
         list_node_modes,
         set_node_mode
     ),
@@ -99,6 +112,11 @@ pub fn router(state: Arc<NetworkPolicyAppState>) -> Router {
         EnforcementNodeResponse,
         NetworkPolicySettingsResponse,
         UpdateNetworkPolicySettingsRequest,
+        ProjectIsolationResponse,
+        NodeProjectIsolationResponse,
+        ProjectIsolationFlow,
+        ProjectIsolationWorkload,
+        SetProjectIsolationRequest,
         NodeNetworkPolicyModeResponse,
         NodeNetworkPolicyModeListResponse,
         SetNodeNetworkPolicyModeRequest
