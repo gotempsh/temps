@@ -1060,7 +1060,9 @@ impl ApprovalService {
             return Ok(());
         };
         // Whoever approves a password reset is shown the new password. The
-        // latest reset decides: it replaced every password before it.
+        // latest reset decides: it replaced every password before it. That
+        // the account has chosen another since proves nothing, as whoever
+        // held the temporary one could have been the one to choose it.
         let reset = approval_requests::Entity::find()
             .filter(
                 approval_requests::Column::Action.eq(SensitiveAction::ResetUserPassword {

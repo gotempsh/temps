@@ -82,9 +82,9 @@ pub enum ApprovalError {
     ApproverIsTarget { request_id: i32, user_id: i32 },
 
     #[error(
-        "User {user_id} was shown the current temporary password of user {requester_id} when \
-         they approved request {reset_request_id}, so someone else must approve request \
-         {request_id}, which user {requester_id} asked for"
+        "User {user_id} approved the latest password reset of user {requester_id} (request \
+         {reset_request_id}) and was shown the new password, so someone else must approve \
+         request {request_id}, which user {requester_id} asked for"
     )]
     ApproverHoldsRequesterPassword {
         request_id: i32,

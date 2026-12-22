@@ -207,8 +207,8 @@ whole subject, and its precondition is a fingerprint of that:
 
 - An image deploy that leaves its image, command or health check to the
   project's saved runtime: that runtime.
-- A pipeline: the project's repository, branch and Git connection, its root
-  directory, preset and preset settings, and the environment's branch.
+- A pipeline: the project's repository (and whether its URL or its owner and
+  name is cloned), branch and Git connection, its root directory, preset and preset settings, and the environment's branch.
 - A promotion or a rollback: the deployment that runs again, and the same
   source and build settings, since one whose image is gone is built again.
 
@@ -250,8 +250,9 @@ and not against the session's cached copy:
 1. The approver is signed in with a browser session. API keys and CLI tokens
    can request; they can never approve or reject.
 2. The approver is not the requester, did not create the credential that
-   asked, is not the account the request changes, and was not shown the
-   requester's current temporary password by an earlier approval (D8). An API
+   asked, is not the account the request changes, and did not approve the
+   latest password reset of the requester, which showed them its new password
+   (D8). An API
    key issued for another user records who issued it, and that person stands
    behind the request as much as its owner does. A key made with a key records
    the person behind the key that made it. Rotating a key keeps the person it
@@ -383,9 +384,11 @@ No password is ever part of a held request. Creating a user with one is
 refused (`403 APPROVAL_NOT_AVAILABLE`); without one, the owner sets it from
 the reset email. An approved password reset makes the temporary password when
 it runs and answers it once, to the approver, with `Cache-Control: no-store`.
-It is not stored, logged or audited. The approver then knows a password of
-that account, so they cannot approve what it asks for until it has been
-changed.
+It is not stored, logged or audited. The approver then held a password of
+that account, so they cannot approve what it asks for. The owner choosing a
+new password does not lift this: whoever holds the temporary one can sign in
+and choose the new one too, and Temps cannot tell the two apart. Another
+approved reset lifts it, once somebody else approves that one.
 
 #### Protected environments
 
