@@ -38,7 +38,7 @@ const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// Most messages of one email provider in flight at once, each on a
 /// connection of its own. Mail services limit the connections of one account;
 /// Exchange Online refuses a fourth.
-const SECURITY_EMAIL_CONCURRENCY: usize = 3;
+pub(super) const SECURITY_EMAIL_CONCURRENCY: usize = 3;
 
 /// How long a refused message waits before its second try. A connection that
 /// has just sent one goes back to its pool in the meantime, so the second try
@@ -46,7 +46,7 @@ const SECURITY_EMAIL_CONCURRENCY: usize = 3;
 const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What became of one send.
-enum Sent {
+pub(super) enum Sent {
     Accepted,
     /// Accepted for some of the recipients and not for the others.
     Partly,
@@ -200,21 +200,9 @@ impl NotificationService {
             .await
             .map_err(NotificationError::database("get administrators"))?;
         mailboxes.extend(email.to_addresses.iter().cloned());
-        // Each sender has a connection pool of its own, so that one given up
-        // on takes its connection with it.
-        let open = || {
-            let mut sender = email.clone();
-            sender.initialize_mailer(email.db.clone())?;
-            Ok(sender)
-        };
-        send_to_each(
-            provider.id,
-            mailboxes,
-            within,
-            open,
-            |sender, mailbox| async move { sender.send_only_to(notification, vec![mailbox]).await },
-        )
-        .await
+        mail_each(&email, mailboxes, within, notification)
+            .await
+            .into_sent(provider.id)
     }
 
     fn readable_config(
@@ -323,7 +311,6 @@ async fn send_through_cloudflare(
 ) -> Result<Sent> {
     let mailboxes = cloudflare.to_addresses.clone();
     send_to_each(
-        provider_id,
         mailboxes,
         within,
         || Ok(cloudflare.clone()),
@@ -333,6 +320,62 @@ async fn send_through_cloudflare(
         },
     )
     .await
+    .into_sent(provider_id)
+}
+
+/// Send through `email` to exactly `mailboxes`; see [`send_to_each`].
+pub(super) async fn mail_each(
+    email: &EmailProvider,
+    mailboxes: Vec<String>,
+    within: std::time::Duration,
+    notification: &Notification,
+) -> SentToEach {
+    // Each sender has a connection pool of its own, so that one given up on
+    // takes its connection with it.
+    let open = || {
+        let mut sender = email.clone();
+        sender.initialize_mailer(email.db.clone())?;
+        Ok(sender)
+    };
+    send_to_each(mailboxes, within, open, |sender, mailbox| async move {
+        sender.send_only_to(notification, vec![mailbox]).await
+    })
+    .await
+}
+
+/// What became of the messages of one [`send_to_each`].
+pub(super) struct SentToEach {
+    /// The mailboxes whose message was accepted.
+    pub(super) accepted: HashSet<String>,
+    refused: usize,
+    timed_out: usize,
+    last_error: Option<NotificationError>,
+}
+
+impl SentToEach {
+    /// As one send: accepted, or partly, when anyone was reached, since
+    /// sending again would repeat it to them.
+    pub(super) fn into_sent(self, provider_id: i32) -> Result<Sent> {
+        if !self.accepted.is_empty() {
+            if self.refused + self.timed_out == 0 {
+                return Ok(Sent::Accepted);
+            }
+            warn!(
+                provider_id,
+                accepted = self.accepted.len(),
+                refused = self.refused,
+                timed_out = self.timed_out,
+                "an email provider sent a security notification to only some of its recipients"
+            );
+            return Ok(Sent::Partly);
+        }
+        if self.timed_out > 0 {
+            return Ok(Sent::TimedOut);
+        }
+        Err(self
+            .last_error
+            .unwrap_or(NotificationError::TransactionalUndelivered))
+    }
 }
 
 /// How long the next message may take with `left` until the deadline and
@@ -353,21 +396,19 @@ fn message_limit(
 }
 
 /// Send one message to each of `mailboxes` with `send`, in their order, each
-/// in `within` or its share of the time ([`message_limit`]): one the server
-/// never answers for does not keep the others from theirs.
-/// Accepted, or partly, when anyone was reached, since sending again would
-/// repeat it to them; that is why a refused message is tried once more here.
+/// in `within` or its share of the time ([`message_limit`]), all of them in
+/// twice that: one the server never answers for does not keep the others from
+/// theirs. A refused message is tried once more.
 ///
 /// `open` makes a sender, which is used for one message at a time and again
 /// for the next. One that did not answer in time is not used again: its
 /// connection is still waiting for that answer.
 async fn send_to_each<S, F>(
-    provider_id: i32,
     mut mailboxes: Vec<String>,
     within: std::time::Duration,
     open: impl Fn() -> Result<S>,
     send: impl Fn(S, String) -> F,
-) -> Result<Sent>
+) -> SentToEach
 where
     S: Clone,
     F: std::future::Future<Output = Result<()>>,
@@ -398,7 +439,7 @@ where
     let mut idle: Vec<S> = Vec::new();
     let mut at_once = SECURITY_EMAIL_CONCURRENCY;
     let mut sending = FuturesUnordered::new();
-    let (mut accepted, mut refused) = (0, 0);
+    let (mut accepted, mut refused) = (HashSet::new(), 0);
     let mut last_error = None;
     loop {
         while sending.len() < at_once {
@@ -423,7 +464,7 @@ where
         };
         match sent {
             Ok(Ok(())) => {
-                accepted += 1;
+                accepted.insert(mailbox);
                 idle.extend(sender);
             }
             Ok(Err(error)) => {
@@ -442,27 +483,15 @@ where
             Err(_) => {}
         }
     }
-    let timed_out = total - accepted - refused;
-    if accepted > 0 {
-        if accepted < total {
-            warn!(
-                provider_id,
-                accepted,
-                refused,
-                timed_out,
-                "an email provider sent a security notification to only some of its recipients"
-            );
-            return Ok(Sent::Partly);
-        }
-        return Ok(Sent::Accepted);
+    SentToEach {
+        timed_out: total - accepted.len() - refused,
+        accepted,
+        refused,
+        last_error,
     }
-    if timed_out > 0 {
-        return Ok(Sent::TimedOut);
-    }
-    Err(last_error.unwrap_or(NotificationError::TransactionalUndelivered))
 }
 
-async fn sent_within(
+pub(super) async fn sent_within(
     within: std::time::Duration,
     send: impl std::future::Future<Output = Result<()>>,
 ) -> Result<Sent> {

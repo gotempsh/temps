@@ -47,52 +47,15 @@ fn mailbox_address(value: &str) -> String {
 const DEPARTED_SEND_CONCURRENCY: usize = 4;
 
 /// Longest telling one departed destination may take once its turn comes:
-/// providers have their own timeouts, up to 120 seconds for a webhook.
+/// providers have their own timeouts, up to 120 seconds for a webhook. The
+/// recipients of an email provider share it.
 const DEPARTED_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
 
-/// Longest one removed email provider may take to tell one administrator,
-/// once that message's turn comes, before the administrator is tried on the
-/// next: a server that accepts connections and never answers holds each
-/// message up this long at most, and every carrier gets its own.
+/// Longest one removed email provider may take to tell one administrator
+/// before they are tried on the next, or less while many wait; all of them
+/// together have twice as long (see [`security_delivery::mail_each`]). Every
+/// carrier gets its own.
 const ADMINISTRATOR_CARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
-
-/// Send `notification` through `email` to each of `recipients` on its own,
-/// a few at a time, giving each at most `within` once its turn comes, so a
-/// recipient queued behind slow ones still gets its full share. Returns the
-/// indexes of the recipients it reached; one not reached in time counts as
-/// not reached.
-async fn send_to_each_within(
-    email: &EmailProvider,
-    recipients: &[String],
-    notification: &Notification,
-    within: std::time::Duration,
-    provider_id: i32,
-) -> std::collections::HashSet<usize> {
-    let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
-    let sending = &sending;
-    let sends = recipients.iter().enumerate().map(|(index, recipient)| async move {
-        let Ok(_permit) = sending.acquire().await else {
-            return None;
-        };
-        let send = email.send_only_to(notification, vec![recipient.clone()]);
-        match tokio::time::timeout(within, send).await {
-            Ok(sent) => sent.is_ok().then_some(index),
-            Err(_) => {
-                warn!(
-                    provider_id,
-                    timeout_secs = within.as_secs(),
-                    "an email provider did not tell an administrator in time; they are tried on the next"
-                );
-                None
-            }
-        }
-    });
-    futures::future::join_all(sends)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
-}
 
 /// The mailboxes in `config`'s `to_addresses`; see [`mailbox_address`].
 fn recipients(config: &serde_json::Value) -> Vec<String> {
@@ -206,6 +169,10 @@ struct DepartedDestination {
     config: serde_json::Value,
     /// No longer reached at all, as opposed to reached somewhere else.
     gone: bool,
+    /// Held while something is sent through it: an email provider's notice to
+    /// its own recipients and the one to the administrators would otherwise
+    /// open more connections together than some mail services accept.
+    sending: tokio::sync::Mutex<()>,
 }
 
 impl Departures {
@@ -313,6 +280,7 @@ impl NotificationService {
                     provider,
                     config,
                     gone,
+                    sending: tokio::sync::Mutex::new(()),
                 });
             }
         }
@@ -349,7 +317,7 @@ impl NotificationService {
 
     /// [`Self::tell_departed`], giving each destination `per_destination`
     /// (counted once its turn comes) and each administrators' message
-    /// through a carrier `per_carrier` (likewise).
+    /// through a carrier `per_carrier` ([`ADMINISTRATOR_CARRIER_TIMEOUT`]).
     async fn tell_departed_within(
         &self,
         departures: Departures,
@@ -402,27 +370,23 @@ impl NotificationService {
             administrators
         };
         let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
-        let (told, carried, cloud_told) = futures::future::join3(
+        // The administrators' notice comes first here, and so has the first
+        // carrier before that carrier's own recipients do.
+        let (carried, told, cloud_told) = futures::future::join3(
+            self.tell_administrators_departed(&carriers, to_tell, notification, per_carrier),
             futures::future::join_all(destinations.iter().map(|destination| async {
+                let _sending = destination.sending.lock().await;
                 let Ok(_permit) = sending.acquire().await else {
                     return false;
                 };
-                let telling =
-                    self.tell_one_departed(destination, &administrator_mailboxes, notification);
-                match tokio::time::timeout(per_destination, telling).await {
-                    Ok(told) => told,
-                    Err(_) => {
-                        warn!(
-                            provider_id = destination.provider.id,
-                            provider_type = %destination.provider.provider_type,
-                            timeout_secs = per_destination.as_secs(),
-                            "telling a notification destination that a change took it away timed out"
-                        );
-                        false
-                    }
-                }
+                self.tell_one_departed(
+                    destination,
+                    &administrator_mailboxes,
+                    notification,
+                    per_destination,
+                )
+                .await
             })),
-            self.tell_administrators_departed(&carriers, to_tell, notification, per_carrier),
             async {
                 temps_cloud
                     && self
@@ -469,12 +433,14 @@ impl NotificationService {
 
     /// Tell one departed destination; an email provider leaves out the
     /// mailboxes in `told_as_administrators`. `false` when it was not told:
-    /// it failed (logged), or an email provider listed nobody else.
+    /// it failed or did not answer `within` that time (logged), or an email
+    /// provider listed nobody else.
     async fn tell_one_departed(
         &self,
         destination: &DepartedDestination,
         told_as_administrators: &std::collections::HashSet<String>,
         notification: &Notification,
+        within: std::time::Duration,
     ) -> bool {
         let provider = &destination.provider;
         let delivered = if provider.provider_type == "email" {
@@ -494,7 +460,10 @@ impl NotificationService {
                     if recipients.is_empty() {
                         return false;
                     }
-                    email.send_only_to(notification, recipients).await
+                    // Which takes up to twice the limit of one message.
+                    security_delivery::mail_each(&email, recipients, within / 2, notification)
+                        .await
+                        .into_sent(provider.id)
                 }
                 Err(error) => Err(error),
             }
@@ -507,7 +476,9 @@ impl NotificationService {
                     let mut model = provider.clone();
                     model.config = encrypted;
                     match self.load_provider(&model).await {
-                        Ok(loaded) => loaded.send(notification).await,
+                        Ok(loaded) => {
+                            security_delivery::sent_within(within, loaded.send(notification)).await
+                        }
                         Err(error) => Err(error),
                     }
                 }
@@ -518,13 +489,22 @@ impl NotificationService {
             }
         };
         match delivered {
-            Ok(()) => {
+            Ok(security_delivery::Sent::Accepted | security_delivery::Sent::Partly) => {
                 info!(
                     provider_id = provider.id,
                     provider_type = %provider.provider_type,
                     "told a notification destination that a change took it away"
                 );
                 true
+            }
+            Ok(security_delivery::Sent::TimedOut | security_delivery::Sent::Refused) => {
+                warn!(
+                    provider_id = provider.id,
+                    provider_type = %provider.provider_type,
+                    timeout_secs = within.as_secs(),
+                    "a notification destination did not accept in time that a change took it away"
+                );
+                false
             }
             Err(error) => {
                 warn!(
@@ -540,8 +520,8 @@ impl NotificationService {
 
     /// Tell each of `administrators` once, through the first of `carriers`
     /// (email providers the change removed) that accepts a message to them:
-    /// an administrator one server refuses, or does not answer for within
-    /// `per_carrier` of their message starting, is tried on the next.
+    /// an administrator one server refuses twice, or does not answer for in
+    /// time ([`ADMINISTRATOR_CARRIER_TIMEOUT`]), is tried on the next.
     /// Returns the carriers that told at least one.
     async fn tell_administrators_departed(
         &self,
@@ -570,24 +550,15 @@ impl NotificationService {
                     continue;
                 }
             };
-            let attempted = std::mem::take(&mut remaining);
-            let told = send_to_each_within(
-                &email,
-                &attempted,
-                notification,
-                per_carrier,
-                carrier.provider.id,
-            )
-            .await;
+            let _sending = carrier.sending.lock().await;
+            let told =
+                security_delivery::mail_each(&email, remaining.clone(), per_carrier, notification)
+                    .await
+                    .accepted;
             if !told.is_empty() {
                 accepted_by.insert(carrier.provider.id);
             }
-            remaining = attempted
-                .into_iter()
-                .enumerate()
-                .filter(|(index, _)| !told.contains(index))
-                .map(|(_, administrator)| administrator)
-                .collect();
+            remaining.retain(|administrator| !told.contains(administrator));
         }
         if !remaining.is_empty() {
             warn!(
@@ -631,7 +602,8 @@ impl NotificationService {
 mod tests {
     use super::*;
     use crate::services::tests::{
-        refused_smtp_port, smtp_test_provider, start_recording_smtp_server, user_with_email,
+        refused_smtp_port, smtp_test_provider, start_recording_smtp_server,
+        start_smtp_server_allowing, user_with_email,
     };
     use sea_orm::MockDatabase;
     use temps_test_utils::TestDatabase;
@@ -841,14 +813,20 @@ mod tests {
                 "accept_invalid_certs": false,
             }),
             gone: true,
+            sending: tokio::sync::Mutex::new(()),
         }
     }
 
     /// A service whose database has one administrator, `lead@example.test`,
     /// and answers nothing else.
     fn service_with_one_administrator() -> NotificationService {
+        service_with_administrators(&["lead@example.test"])
+    }
+
+    fn service_with_administrators(emails: &[&str]) -> NotificationService {
+        let administrators: Vec<_> = emails.iter().map(|email| user_with_email(email)).collect();
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![user_with_email("lead@example.test")]]);
+            .append_query_results([administrators]);
         NotificationService::new(
             Arc::new(db.into_connection()),
             Arc::new(temps_core::EncryptionService::new_from_password(
@@ -905,6 +883,39 @@ mod tests {
         // lists nobody but the administrators); the second carried theirs.
         assert_eq!(told, 1);
         assert_eq!(*delivered.lock().unwrap(), vec!["lead@example.test"]);
+    }
+
+    /// The last email provider is removed, and its server limits the
+    /// connections of one account, as Exchange Online does at three: there is
+    /// no other to tell anyone through, so everybody is told through it, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_limits_connections_still_tells_everybody_it_is_removed() {
+        for allowed in [3, 2, 1] {
+            let administrators: Vec<String> =
+                (1..=5).map(|n| format!("admin{n}@example.test")).collect();
+            let listed: Vec<String> = (1..=5).map(|n| format!("ops{n}@example.test")).collect();
+            fn borrowed(emails: &[String]) -> Vec<&str> {
+                emails.iter().map(String::as_str).collect()
+            }
+            let service = service_with_administrators(&borrowed(&administrators));
+            let (port, delivered) = start_smtp_server_allowing(allowed).await;
+            let departures = Departures {
+                destinations: vec![departed_email(1, port, &borrowed(&listed))],
+                tell_administrators: true,
+                temps_cloud: false,
+            };
+            let notice = Notification::new("Notification channel changed or removed", "Notice");
+
+            assert_eq!(service.tell_departed(departures, &notice).await, 1);
+
+            let mut told = delivered.lock().unwrap().clone();
+            told.sort();
+            assert_eq!(
+                told,
+                [administrators, listed].concat(),
+                "{allowed} connections allowed"
+            );
+        }
     }
 
     /// An administrator the first removed email provider cannot deliver to
@@ -1002,7 +1013,7 @@ mod tests {
                     "root@example.test".to_string(),
                 ],
                 &notice,
-                std::time::Duration::from_millis(300),
+                std::time::Duration::from_secs(1),
             )
             .await;
 
@@ -1047,8 +1058,8 @@ mod tests {
             .tell_departed_within(
                 departures,
                 &notice,
-                std::time::Duration::from_millis(300),
-                std::time::Duration::from_millis(300),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(1),
             )
             .await;
 
@@ -1113,26 +1124,25 @@ mod tests {
         (port, most_seen)
     }
 
-    /// Each recipient gets the whole limit once its send starts: the one
-    /// queued behind as many slow sends as run at once is still reached,
-    /// though the batch takes longer than the limit.
+    /// A recipient queued behind as many slow sends as run at once is still
+    /// reached, though the batch takes longer than the limit of one.
     #[tokio::test]
     async fn a_recipient_queued_behind_slow_sends_gets_its_own_time() {
-        let (port, _) = start_counting_smtp_server(std::time::Duration::from_millis(300)).await;
+        let (port, _) = start_counting_smtp_server(std::time::Duration::from_millis(600)).await;
         let email = smtp_test_provider(port, &[]).await;
-        let recipients: Vec<String> = (0..=DEPARTED_SEND_CONCURRENCY)
+        let recipients: Vec<String> = (0..=security_delivery::SECURITY_EMAIL_CONCURRENCY)
             .map(|index| format!("admin{index}@example.test"))
             .collect();
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let reached = send_to_each_within(
+        let reached = security_delivery::mail_each(
             &email,
-            &recipients,
+            recipients.clone(),
+            std::time::Duration::from_secs(1),
             &notice,
-            std::time::Duration::from_millis(500),
-            1,
         )
-        .await;
+        .await
+        .accepted;
 
         assert_eq!(reached.len(), recipients.len(), "{reached:?}");
     }
@@ -1148,19 +1158,19 @@ mod tests {
             .collect();
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let reached = send_to_each_within(
+        let reached = security_delivery::mail_each(
             &email,
-            &recipients,
-            &notice,
+            recipients.clone(),
             std::time::Duration::from_secs(30),
-            1,
+            &notice,
         )
-        .await;
+        .await
+        .accepted;
 
         assert_eq!(reached.len(), recipients.len());
         let most_open = most_open.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
-            most_open <= DEPARTED_SEND_CONCURRENCY,
+            most_open <= security_delivery::SECURITY_EMAIL_CONCURRENCY,
             "{most_open} messages were being sent at once"
         );
     }
