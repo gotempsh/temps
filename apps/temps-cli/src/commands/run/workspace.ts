@@ -969,7 +969,20 @@ const SNAPSHOT_TREE = [
   `  xargs -0 sh -c 'for p; do if [ -d "$p" ] && [ ! -L "$p" ] && [ ! -e "$p/.git" ]; then continue; fi; printf "%s\\0" "$p"; done' sh < "$lst" > "$lst.keep" && mv -f "$lst.keep" "$lst" || { rm -f "$idx" "$lst" "$lst.keep"; echo "could not snapshot the sandbox working tree (filtering ignored files failed)" >&2; exit 4; }`,
   'fi',
   'GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin < "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
-  'rm -f "$lst"',
+  // A submodule that is not checked out is an empty directory, which
+  // `git add` takes as unchanged. Uploads leave every submodule like that,
+  // and an agent that checks out another commit moves, adds or removes one
+  // only in its index, so for those directories the agent's index decides.
+  // During a merge conflict its own side (stage 2) counts.
+  'links() { LC_ALL=C grep -az "^160000 " "$1"; [ $? -le 1 ]; }',
+  '{ GIT_INDEX_FILE="$idx" git ls-files -s -z > "$lst" && links "$lst" > "$lst.old" && git ls-files -s -z > "$lst" && links "$lst" > "$lst.new"; } ||' +
+    ' { rm -f "$idx" "$lst" "$lst.old" "$lst.new"; echo "could not snapshot the sandbox working tree (listing submodules failed)" >&2; exit 4; }',
+  'if [ -s "$lst.old" ] || [ -s "$lst.new" ]; then',
+  `  each='side=$1; shift; t=$(printf "\\t"); for e; do p=\${e#*"$t"}; if [ ! -d "$p" ] || [ -L "$p" ] || [ -e "$p/.git" ]; then continue; fi; h=\${e%%"$t"*}; id=\${h#* }; id=\${id%% *}; case "$side\${h##* }" in old*) printf "0 %s\\t%s\\0" "$id" "$p";; new0|new2) printf "160000 %s\\t%s\\0" "$id" "$p";; esac; done'`,
+  '  { xargs -0 sh -c "$each" sh old < "$lst.old" && xargs -0 sh -c "$each" sh new < "$lst.new"; } > "$lst" && GIT_INDEX_FILE="$idx" git update-index --replace -z --index-info < "$lst" ||' +
+    ' { rm -f "$idx" "$lst" "$lst.old" "$lst.new"; echo "could not snapshot the sandbox working tree (recording submodules failed)" >&2; exit 4; }',
+  'fi',
+  'rm -f "$lst" "$lst.old" "$lst.new"',
   'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
   // Kept for the next snapshot; losing it only costs speed.
   'mv -f "$idx" "$cache" 2>/dev/null || rm -f "$idx"',
@@ -1025,9 +1038,9 @@ export function pullScript(dir: string, outDir: string): string {
     ...SNAPSHOT_TREE,
     `mkdir -p ${out} || exit 5`,
     // Every option the transfer format depends on is given here: the agent's
-    // git config (`diff.noprefix`, `diff.context`, an external diff, color)
-    // must not change it.
-    'git diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color -U3 ' +
+    // git config (`diff.noprefix`, `diff.context`, an external diff, color,
+    // `diff.submodule`, a submodule's `ignore`) must not change it.
+    'git diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color --submodule=short --ignore-submodules=none -U3 ' +
       `--src-prefix=a/ --dst-prefix=b/ "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
     `size=$(wc -c < ${out}/patch | tr -d ' ') || exit 5`,
     `hash=$(git hash-object --no-filters ${out}/patch) || exit 5`,
@@ -1251,8 +1264,12 @@ const GITLINK_MODE = '160000'
  */
 function submoduleCommit(root: string, rel: string): string | null {
   if (existsSync(join(root, rel, '.git'))) return git(join(root, rel), ['rev-parse', '-q', '--verify', 'HEAD'])
-  const entry = git(root, ['--literal-pathspecs', 'ls-files', '--stage', '--', rel])
-  return /^160000 ([0-9a-f]+) /.exec(entry ?? '')?.[1] ?? null
+  return /^160000 ([0-9a-f]+) /.exec(indexEntry(root, rel) ?? '')?.[1] ?? null
+}
+
+/** What the index of the checkout at `root` has at `rel` (`''`: nothing), or null when it cannot be told. */
+function indexEntry(root: string, rel: string): string | null {
+  return git(root, ['--literal-pathspecs', 'ls-files', '--stage', '--', rel])
 }
 
 /**
@@ -1311,8 +1328,16 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
     // Git tracks no directories: a directory where a file was (a file
     // replaced by a directory of files) is no file there.
     if (want.absent) {
-      // A submodule is gone when its repository is; git may leave the directory.
-      if (want.gitlink && st?.isDirectory()) return !existsSync(Buffer.concat([path, Buffer.from('/.git')]))
+      // Git may leave a removed submodule's directory behind. But one that
+      // was never checked out is an empty directory too, so it is gone only
+      // when the index no longer has it either.
+      if (want.gitlink && st?.isDirectory()) {
+        if (existsSync(Buffer.concat([path, Buffer.from('/.git')]))) return false
+        const name = rel.toString()
+        // A name that is not UTF-8 cannot be looked up: not known to be gone.
+        const entry = Buffer.from(name).equals(rel) ? indexEntry(root, name) : null
+        return entry !== null && !/^160000 /m.test(entry)
+      }
       return st === null || st.isDirectory()
     }
     if (st === null) return false
@@ -1483,7 +1508,8 @@ export function applyPatchFile(
       message:
         `Nothing was applied: the sandbox changed which commit a submodule or nested git repository is on (${names}${more}), ` +
         'and that cannot be brought back in a patch. If it is a repository the agent cloned into the workspace, remove it ' +
-        'or add it to .gitignore in the sandbox. Otherwise push its commits from the sandbox and check them out here, ' +
+        'or add it to .gitignore in the sandbox. Otherwise push its commits from the sandbox and check them out here ' +
+        '(or `git rm` a submodule the sandbox removed), ' +
         `then apply the rest with \`git apply --3way ${saved}\`. Syncing resumes once the checkout matches; ` +
         'if you resolve it differently, run `temps sandbox pull --mark-synced`.',
     }

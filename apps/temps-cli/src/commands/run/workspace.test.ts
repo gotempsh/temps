@@ -1389,9 +1389,11 @@ describe('syncOnce', () => {
       signal?: AbortSignal
       /** Called on each piece read (lets a test act mid-transfer). */
       onRead?: () => void
+      /** The local checkout (default: a new small repository). */
+      root?: string
     } = {},
   ) {
-    const root = gitRepo()
+    const root = opts.root ?? gitRepo()
     const ws = identifyWorkspace(root, 'u')
     const box = join(scratch(), 'workspace')
     mkdirSync(box)
@@ -1776,6 +1778,155 @@ describe('syncOnce', () => {
     expect(t.logs.at(-1)).toContain('"sub"')
     rmSync(join(t.root, 'sub'), { recursive: true })
     expect(await t.sync()).toBe(true)
+  })
+
+  describe('a submodule that is not checked out in the sandbox, as every upload leaves it', () => {
+    const g = (dir: string, ...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-C', dir, '-c', 'user.email=d@example.test', '-c', 'user.name=D', '-c', 'protocol.file.allow=always', ...args],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim()
+    const gitlink = (dir: string, rel = 'lib') =>
+      /^160000 ([0-9a-f]+) /.exec(g(dir, 'ls-files', '--stage', '--', rel))?.[1] ?? null
+
+    /**
+     * A sandbox seeded from a checkout with submodule `lib`, whose upstream
+     * has moved on: on `next`, `lib` is on a new commit; on `without`, it is
+     * gone; on `more`, there is a second one, `extra`. Every branch changes
+     * `a.txt` too. `init` checks the submodule out locally.
+     */
+    function withSubmodule(init: boolean) {
+      const lib = join(scratch(), 'lib')
+      execFileSync('git', ['init', '-q', '-b', 'main', lib])
+      writeFileSync(join(lib, 'l.txt'), '1\n')
+      g(lib, 'add', '.')
+      g(lib, 'commit', '-q', '-m', 'one')
+      const one = g(lib, 'rev-parse', 'HEAD')
+      g(lib, 'commit', '-q', '--allow-empty', '-m', 'two')
+      const two = g(lib, 'rev-parse', 'HEAD')
+
+      const upstream = join(scratch(), 'upstream')
+      execFileSync('git', ['init', '-q', '-b', 'main', upstream])
+      writeFileSync(join(upstream, 'a.txt'), 'one\n')
+      g(upstream, 'submodule', '--quiet', 'add', lib, 'lib')
+      g(join(upstream, 'lib'), 'checkout', '-q', one)
+      g(upstream, 'add', '.')
+      g(upstream, 'commit', '-q', '-m', 'init')
+      const branch = (name: string, change: () => void) => {
+        g(upstream, 'checkout', '-q', '-b', name, 'main')
+        change()
+        writeFileSync(join(upstream, 'a.txt'), `${name}\n`)
+        g(upstream, 'add', 'a.txt')
+        g(upstream, 'commit', '-q', '-m', name)
+      }
+      branch('next', () => g(upstream, 'update-index', '--cacheinfo', `160000,${two},lib`))
+      branch('without', () => g(upstream, 'rm', '-q', '--cached', 'lib'))
+      branch('more', () => g(upstream, 'update-index', '--add', '--cacheinfo', `160000,${one},extra`))
+
+      const root = join(scratch(), 'checkout')
+      execFileSync('git', ['clone', '-q', '-b', 'main', upstream, root], { stdio: 'ignore' })
+      if (init) g(root, 'submodule', '--quiet', 'update', '--init')
+      const t = setup({ root })
+      expect(readdirSync(join(t.box, 'lib'))).toEqual([])
+      expect(gitlink(t.box)).toBe(one)
+      const baseline = () => g(t.box, 'rev-parse', 'refs/temps-run/baseline')
+      const checkout = (name: string) => {
+        g(t.box, 'fetch', '-q', upstream, name)
+        g(t.box, 'checkout', '-q', '-f', 'FETCH_HEAD')
+      }
+      return { ...t, one, two, baseline, checkout }
+    }
+
+    test('an unchanged one does not stop a sync', async () => {
+      const t = withSubmodule(true)
+      writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+      expect(await t.sync()).toBe(true)
+      expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('agent\n')
+      expect(await t.sync()).toBe(true)
+      expect(t.logs.at(-1)).toContain('No changes in the sandbox')
+      expect(gitlink(t.root)).toBe(t.one)
+    })
+
+    test('one moved by checking out another commit is reported until the checkout has it', async () => {
+      const t = withSubmodule(true)
+      const before = t.baseline()
+      t.checkout('next')
+      // The premise: git sees nothing to stage in the empty directory.
+      expect(readdirSync(join(t.box, 'lib'))).toEqual([])
+      expect(gitlink(t.box)).toBe(t.two)
+      expect(await t.sync()).toBe(false)
+      expect(t.logs.at(-1)).toContain('"lib"')
+      expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+      expect(t.baseline()).toBe(before)
+
+      g(join(t.root, 'lib'), 'checkout', '-q', t.two)
+      writeFileSync(join(t.root, 'a.txt'), 'next\n')
+      expect(await t.sync()).toBe(true)
+      expect(t.baseline()).not.toBe(before)
+      expect(await t.sync()).toBe(true)
+      expect(t.logs.at(-1)).toContain('No changes in the sandbox')
+    })
+
+    test('one added or removed by checking out another commit is reported', async () => {
+      for (const [name, rel] of [
+        ['more', 'extra'],
+        ['without', 'lib'],
+      ] as const) {
+        const t = withSubmodule(true)
+        const before = t.baseline()
+        t.checkout(name)
+        expect(await t.sync()).toBe(false)
+        expect(t.logs.at(-1)).toContain(`"${rel}"`)
+        expect(t.baseline()).toBe(before)
+      }
+      // Removed from the index only: its empty directory is still there.
+      const t = withSubmodule(true)
+      g(t.box, 'rm', '-q', '--cached', 'lib')
+      expect(existsSync(join(t.box, 'lib'))).toBe(true)
+      expect(await t.sync()).toBe(false)
+      expect(t.logs.at(-1)).toContain('"lib"')
+    })
+
+    test('one removed in the sandbox is not taken as removed from a checkout that never had it checked out', async () => {
+      const t = withSubmodule(false)
+      const before = t.baseline()
+      expect(readdirSync(join(t.root, 'lib'))).toEqual([])
+      rmSync(join(t.box, 'lib'), { recursive: true })
+      expect(await t.sync()).toBe(false)
+      expect(t.logs.at(-1)).toContain('"lib"')
+      expect(t.baseline()).toBe(before)
+      expect(gitlink(t.root)).toBe(t.one)
+
+      // Removed here as well, with its empty directory left behind.
+      g(t.root, 'rm', '-q', '--cached', 'lib')
+      mkdirSync(join(t.root, 'lib'), { recursive: true })
+      expect(await t.sync()).toBe(true)
+      expect(t.baseline()).not.toBe(before)
+    })
+
+    test("the sandbox's git settings cannot hide a moved one", async () => {
+      for (const [key, value] of [
+        ['diff.submodule', 'log'],
+        ['diff.ignoreSubmodules', 'all'],
+      ] as const) {
+        const t = withSubmodule(true)
+        t.checkout('next')
+        g(t.box, 'config', key, value)
+        expect(await t.sync()).toBe(false)
+        expect(t.logs.at(-1)).toContain('"lib"')
+      }
+    })
+
+    test('during a merge conflict the snapshot still works, on the side the agent had', async () => {
+      const t = withSubmodule(true)
+      g(t.box, 'update-index', '--force-remove', 'lib')
+      const stages = [1, 2, 3].map((n) => `160000 ${n === 3 ? t.two : t.one} ${n}\tlib\n`).join('')
+      execFileSync('git', ['-C', t.box, 'update-index', '--index-info'], { input: stages })
+      writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+      expect(await t.sync()).toBe(true)
+      expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('agent\n')
+    })
   })
 
   test('a truncated piece is refused and nothing is applied', async () => {
