@@ -506,13 +506,6 @@ impl OidcService {
         if let Some(jit_provisioning) = request.jit_provisioning {
             active.jit_provisioning = Set(jit_provisioning);
         }
-        // Track whether this PATCH is *disabling* a previously-enabled
-        // provider so we can revoke active sessions after the update.
-        // Same reasoning as `delete_provider`: an admin disabling a
-        // provider in an incident expects the SSO-linked users to
-        // lose access right away, not at session-cookie expiry.
-        let was_enabled = matches!(active.enabled, sea_orm::ActiveValue::Unchanged(true));
-        let disabling = matches!(request.enabled, Some(false)) && was_enabled;
         if let Some(enabled) = request.enabled {
             active.enabled = Set(enabled);
         }
@@ -536,6 +529,19 @@ impl OidcService {
         // ingress grants commit together. If any of it fails the provider
         // stays enabled, so disabling it again runs the whole cleanup.
         let txn = self.db.begin().await?;
+        // Whether this PATCH *disables* the provider is decided from the
+        // locked row, not the one read above: an enable that commits in
+        // between may already have let someone sign in. Same reasoning as
+        // `delete_provider`: an admin disabling a provider in an incident
+        // expects the SSO-linked users to lose access right away, not at
+        // session-cookie expiry.
+        let was_enabled = oidc_providers::Entity::find_by_id(provider_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OidcError::ProviderNotFound { provider_id })?
+            .enabled;
+        let disabling = request.enabled == Some(false) && was_enabled;
         let updated = active.update(&txn).await?;
         if disabling {
             Self::revoke_sessions_for_provider(&txn, provider_id).await?;
@@ -585,7 +591,9 @@ impl OidcService {
         // the provider's current users: a full session keeps the origin it
         // was issued by, so the `mfa_pending_origin` arm also ends sessions
         // of users since linked to another provider. A pending MFA challenge
-        // never minted a grant, so deleting one revokes nothing.
+        // never minted a grant, so deleting one revokes nothing. Both sets of
+        // users go in this one update, so it does not hold the grants of one
+        // while it waits for those of the other.
         let ended = conn
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -594,13 +602,15 @@ impl OidcService {
                  OR mfa_pending_origin = $2 RETURNING user_id, mfa_pending), \
                  revoked AS (UPDATE ingress_login_grants SET revoked_at = now() \
                  WHERE revoked_at IS NULL AND expires_at > now() \
-                 AND user_id IN (SELECT user_id FROM ended WHERE NOT mfa_pending) RETURNING id) \
+                 AND (user_id IN (SELECT user_id FROM ended WHERE NOT mfa_pending) \
+                 OR user_id IN (SELECT id FROM users \
+                 WHERE oidc_provider_id = $1 AND deleted_at IS NULL)) RETURNING id) \
                  SELECT (SELECT count(*) FROM ended) AS sessions, \
                  (SELECT count(*) FROM revoked) AS grants",
                 params(),
             ))
             .await?;
-        let (sessions_revoked, grants_of_ended) = match ended {
+        let (sessions_revoked, grants_revoked) = match ended {
             Some(row) => (
                 row.try_get::<i64>("", "sessions")?,
                 row.try_get::<i64>("", "grants")?,
@@ -608,18 +618,17 @@ impl OidcService {
             None => (0, 0),
         };
 
-        // Current users of the provider with no session left may still hold
-        // a grant, which would keep opening protected environments for up to
-        // twelve hours. This also covers a session one of them started since
-        // the lock above.
-        let grants_of_users =
+        // One of the provider's current users may have started a session, and
+        // a grant from it, between the two statements above. This one starts
+        // after that session is gone, so it sees the grant.
+        let late_grants =
             crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id).await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
             provider_id = provider_id,
             sessions_revoked,
-            ingress_grants_revoked = grants_of_ended.unsigned_abs() + grants_of_users,
+            ingress_grants_revoked = grants_revoked.unsigned_abs() + late_grants,
             "Revoked SSO sessions and ingress login grants for provider"
         );
 
@@ -3871,6 +3880,80 @@ mod tests {
             .is_none());
     }
 
+    async fn example_provider(db: &DatabaseConnection, enabled: bool) -> oidc_providers::Model {
+        oidc_providers::ActiveModel {
+            name: Set("Example IdP".to_string()),
+            issuer_url: Set("https://idp.example.com".to_string()),
+            client_id: Set("client".to_string()),
+            client_secret_encrypted: Set("sealed".to_string()),
+            scopes: Set("openid".to_string()),
+            jit_provisioning: Set(true),
+            enabled: Set(enabled),
+            template: Set("generic".to_string()),
+            group_claim: Set("groups".to_string()),
+            role_claim: Set("roles".to_string()),
+            default_role: Set(RoleType::User.as_str().to_string()),
+            trust_idp_email: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("provider must insert")
+    }
+
+    fn disable_request() -> UpdateOidcProviderRequest {
+        UpdateOidcProviderRequest {
+            name: None,
+            issuer_url: None,
+            client_id: None,
+            client_secret: None,
+            scopes: None,
+            jit_provisioning: None,
+            enabled: Some(false),
+            template: None,
+            group_claim: None,
+            role_claim: None,
+            default_role: None,
+            trust_idp_email: None,
+        }
+    }
+
+    /// Whether a disable ends sessions is decided from the row as it is when
+    /// the disable takes effect, not as it was when the request arrived.
+    #[tokio::test]
+    async fn a_provider_enabled_while_it_is_being_disabled_ends_its_sessions() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = example_provider(&db.db, false).await;
+        relinked_user(&db.db, provider.id).await;
+
+        // Another admin enables it, held before the commit.
+        let enabling = db.db.begin().await.expect("begin");
+        let mut enabled: oidc_providers::ActiveModel = provider.clone().into();
+        enabled.enabled = Set(true);
+        enabled.update(&enabling).await.expect("enable");
+        let disable = tokio::spawn(async move {
+            service
+                .update_provider(provider.id, disable_request())
+                .await
+        });
+        wait_until_blocked_by(&db.db, &enabling).await;
+        enabling.commit().await.expect("commit enable");
+
+        assert!(!disable.await.expect("task").expect("disable").enabled);
+        assert!(
+            sessions::Entity::find()
+                .one(db.db.as_ref())
+                .await
+                .expect("query must succeed")
+                .is_none(),
+            "a session issued while the provider was enabled must end with it"
+        );
+    }
+
     /// Disabling a provider is one transaction: when the ingress grants
     /// cannot be revoked the provider stays enabled, so trying again ends the
     /// sessions instead of finding nothing to do.
@@ -3881,24 +3964,7 @@ mod tests {
         let Some((db, service)) = test_oidc_service().await else {
             return;
         };
-        let provider = oidc_providers::ActiveModel {
-            name: Set("Example IdP".to_string()),
-            issuer_url: Set("https://idp.example.com".to_string()),
-            client_id: Set("client".to_string()),
-            client_secret_encrypted: Set("sealed".to_string()),
-            scopes: Set("openid".to_string()),
-            jit_provisioning: Set(true),
-            enabled: Set(true),
-            template: Set("generic".to_string()),
-            group_claim: Set("groups".to_string()),
-            role_claim: Set("roles".to_string()),
-            default_role: Set(RoleType::User.as_str().to_string()),
-            trust_idp_email: Set(false),
-            ..Default::default()
-        }
-        .insert(db.db.as_ref())
-        .await
-        .expect("provider must insert");
+        let provider = example_provider(&db.db, true).await;
         let user = users::ActiveModel {
             name: Set("Member".to_string()),
             email: Set("member@example.com".to_string()),
@@ -3921,26 +3987,12 @@ mod tests {
         .await
         .expect("test session must insert");
         let grant = crate::ingress_grants::test_support::live_grant(&db.db, user.id).await;
-        let disable = || UpdateOidcProviderRequest {
-            name: None,
-            issuer_url: None,
-            client_id: None,
-            client_secret: None,
-            scopes: None,
-            jit_provisioning: None,
-            enabled: Some(false),
-            template: None,
-            group_claim: None,
-            role_claim: None,
-            default_role: None,
-            trust_idp_email: None,
-        };
 
         db.execute_sql("ALTER TABLE ingress_login_grants RENAME TO unavailable_grants")
             .await
             .expect("hide the grants table");
         service
-            .update_provider(provider.id, disable())
+            .update_provider(provider.id, disable_request())
             .await
             .expect_err("grants cannot be revoked");
         db.execute_sql("ALTER TABLE unavailable_grants RENAME TO ingress_login_grants")
@@ -3956,7 +4008,7 @@ mod tests {
         );
 
         let disabled = service
-            .update_provider(provider.id, disable())
+            .update_provider(provider.id, disable_request())
             .await
             .expect("disable again");
         assert!(!disabled.enabled);
