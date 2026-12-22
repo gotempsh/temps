@@ -11,6 +11,7 @@ export const sections = [
   { title: 'Available service types', id: 'available-service-types' },
   { title: 'Create a service', id: 'create-a-service' },
   { title: 'Link a service to a project', id: 'link-a-service-to-a-project' },
+  { title: 'Limit what an app can reach', id: 'limit-database-access' },
   { title: 'Import an existing container', id: 'import-an-existing-container' },
   { title: 'Manage service lifecycle', id: 'manage-service-lifecycle' },
   { title: 'Upgrade a service', id: 'upgrade-a-service' },
@@ -190,6 +191,46 @@ curl -X DELETE "https://your-temps-instance/api/external-services/{service_id}/p
 ```
 
 Unlinking does not delete the database or data inside the service — it only stops injecting environment variables. You can re-link later.
+
+---
+
+## Limit what an app can reach {{ anchor: true, id: 'limit-database-access' }}
+
+A project can connect to its PostgreSQL databases with the service's administrator login, which can read every database on that server, or with a login of its own, which can open only the project's databases. New projects use their own login. Projects created before this existed keep the administrator login until an instance administrator switches them under **Project → Settings → PostgreSQL login**.
+
+Project logins need PostgreSQL 16 or newer. Services on an older version keep the administrator login.
+
+### Before you switch
+
+Click **Check databases**, or run:
+
+```bash
+bunx @temps-sdk/cli projects preview-postgres-login --project my-app
+```
+
+The check changes nothing. For each database it reports one of these:
+
+| Result | What the next deployment does |
+|---|---|
+| Ready | Makes the project's login the owner of the database and of the listed number of objects |
+| New database | Creates the database with the project's login as its owner |
+| In use | Nothing. The database already belongs to the project's login |
+| Not supported | Nothing. The administrator login stays in use |
+| Blocked | Fails, for the reason shown. A database linked to a second project is the usual one: give each project its own database first |
+| Not checked | Unknown. Temps could not read the database server |
+
+### What changes for the app
+
+- **Migrations** keep working. The login owns the database, so the app can create, alter and drop its own tables and schemas.
+- **Extensions** that are already installed keep working, and the app can still install the ones PostgreSQL marks as trusted. Installing or updating any other extension needs the administrator login. The check lists the installed ones this applies to.
+- **Other logins** that could read the app's tables keep that access, including to tables the app creates later.
+- **Server-wide commands**, such as creating a database or a role, stop working.
+
+### Switch and switch back
+
+The switch applies at the next deployment, in one transaction: either everything changes owner or nothing does. Containers that are already running keep the administrator login until they are replaced.
+
+To go back, turn the setting off and redeploy. The app connects as the administrator again, which can reach everything the project's login owns. Temps leaves the ownership as it is, drops nothing, and picks up from there if you turn the setting on again.
 
 ---
 

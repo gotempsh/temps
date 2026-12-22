@@ -80,6 +80,7 @@ pub use manager::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use manager::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
 pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

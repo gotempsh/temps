@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{handlers::external_service_problem, types::AppState};
-use crate::services::ExternalServiceError;
+use crate::services::{self, ExternalServiceError, LoginPreviewOutcome};
 use axum::{
     extract::{Extension, Path, State},
     routing::get,
@@ -25,6 +25,83 @@ use utoipa::{OpenApi, ToSchema};
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct ProjectPostgresLoginSettings {
     pub enabled: bool,
+}
+
+/// What using the project's PostgreSQL login would do, before switching.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProjectPostgresLoginPreview {
+    pub databases: Vec<PostgresLoginDatabasePreview>,
+    /// The project has more databases than one preview inspects.
+    pub truncated: bool,
+}
+
+/// What the next deployment would do to one linked database.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PostgresLoginDatabasePreview {
+    pub service_id: i32,
+    pub service_name: String,
+    pub database: String,
+    /// Absent when every environment of the project shares the database.
+    pub environment: Option<String>,
+    pub outcome: PostgresLoginPreviewOutcome,
+    /// Why the database is blocked, unsupported or could not be read.
+    pub reasons: Vec<String>,
+    /// Tables, functions and other objects whose owner would change.
+    pub objects: i64,
+    /// Installed extensions that only the service administrator can update.
+    pub administrator_extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresLoginPreviewOutcome {
+    /// The next deployment creates the database.
+    New,
+    /// The next deployment transfers the database to the project login.
+    Ready,
+    /// The database already belongs to the project login.
+    AlreadyScoped,
+    /// The service keeps using its administrator login.
+    Unsupported,
+    /// The next deployment would fail.
+    Blocked,
+    /// The database could not be read.
+    Unknown,
+}
+
+impl From<LoginPreviewOutcome> for PostgresLoginPreviewOutcome {
+    fn from(outcome: LoginPreviewOutcome) -> Self {
+        match outcome {
+            LoginPreviewOutcome::New => Self::New,
+            LoginPreviewOutcome::Ready => Self::Ready,
+            LoginPreviewOutcome::AlreadyScoped => Self::AlreadyScoped,
+            LoginPreviewOutcome::Unsupported => Self::Unsupported,
+            LoginPreviewOutcome::Blocked => Self::Blocked,
+            LoginPreviewOutcome::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<services::PostgresLoginPreview> for ProjectPostgresLoginPreview {
+    fn from(preview: services::PostgresLoginPreview) -> Self {
+        Self {
+            databases: preview
+                .databases
+                .into_iter()
+                .map(|database| PostgresLoginDatabasePreview {
+                    service_id: database.service_id,
+                    service_name: database.service_name,
+                    database: database.database,
+                    environment: database.environment,
+                    outcome: database.outcome.into(),
+                    reasons: database.reasons,
+                    objects: database.objects,
+                    administrator_extensions: database.administrator_extensions,
+                })
+                .collect(),
+            truncated: preview.truncated,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -149,6 +226,49 @@ async fn set_project_postgres_login(
     Ok(Json(request))
 }
 
+/// Report what using the project login would change, without changing it
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/postgres-login/preview",
+    tag = "External Services",
+    params(("project_id" = i32, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "What the next deployment would do to each linked database", body = ProjectPostgresLoginPreview),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Instance administrator required"),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn preview_project_postgres_login(
+    State(state): State<Arc<AppState>>,
+    RequireAuth(auth): RequireAuth,
+    Path(project_id): Path<i32>,
+) -> Result<Json<ProjectPostgresLoginPreview>, Problem> {
+    // It names roles and objects of the server, so it takes the same
+    // authority as the switch it previews.
+    deny_deployment_token!(auth);
+    project_permission_guard!(
+        auth,
+        ExternalServicesRead,
+        project_id,
+        state.project_access_checker
+    );
+    project_scope_guard!(auth, project_id);
+    if !auth.is_instance_admin() {
+        return Err(forbidden()
+            .detail("Only an instance administrator can preview the project PostgreSQL login")
+            .build());
+    }
+    let preview = state
+        .external_service_manager
+        .preview_project_postgres_login(project_id)
+        .await
+        .map_err(|error| external_service_problem(&error, error.to_string()))?;
+    Ok(Json(preview.into()))
+}
+
 fn project_login_change_problem(error: ExternalServiceError) -> Problem {
     if matches!(
         error,
@@ -160,16 +280,30 @@ fn project_login_change_problem(error: ExternalServiceError) -> Problem {
 }
 
 pub fn configure_routes() -> Router<Arc<AppState>> {
-    Router::new().route(
-        "/projects/{project_id}/postgres-login",
-        get(get_project_postgres_login).put(set_project_postgres_login),
-    )
+    Router::new()
+        .route(
+            "/projects/{project_id}/postgres-login",
+            get(get_project_postgres_login).put(set_project_postgres_login),
+        )
+        .route(
+            "/projects/{project_id}/postgres-login/preview",
+            get(preview_project_postgres_login),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(get_project_postgres_login, set_project_postgres_login),
-    components(schemas(ProjectPostgresLoginSettings))
+    paths(
+        get_project_postgres_login,
+        set_project_postgres_login,
+        preview_project_postgres_login
+    ),
+    components(schemas(
+        ProjectPostgresLoginSettings,
+        ProjectPostgresLoginPreview,
+        PostgresLoginDatabasePreview,
+        PostgresLoginPreviewOutcome
+    ))
 )]
 pub struct ProjectPostgresLoginApiDoc;
 
@@ -206,17 +340,17 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres),
             RecordingAuditLogger::default(),
         );
-        let response = configure_routes()
-            .with_state(state)
-            .oneshot(
-                Request::builder()
-                    .uri("/projects/10/postgres-login")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for path in [
+            "/projects/10/postgres-login",
+            "/projects/10/postgres-login/preview",
+        ] {
+            let response = configure_routes()
+                .with_state(state.clone())
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -236,6 +370,55 @@ mod tests {
         .unwrap_err()
         .into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_project_member_cannot_read_the_preview() {
+        let state = state(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            RecordingAuditLogger::default(),
+        );
+        for role in [Role::Reader, Role::User] {
+            let response = preview_project_postgres_login(
+                State(state.clone()),
+                RequireAuth(auth(role)),
+                Path(10),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_without_databases_has_an_empty_preview() {
+        let database = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![crate::services::environment_preview_project(10)]])
+            .append_query_results([Vec::<temps_entities::project_services::Model>::new()]);
+        let Json(preview) = preview_project_postgres_login(
+            State(state(database, RecordingAuditLogger::default())),
+            RequireAuth(auth(Role::Admin)),
+            Path(10),
+        )
+        .await
+        .unwrap();
+        assert!(preview.databases.is_empty() && !preview.truncated);
+    }
+
+    #[tokio::test]
+    async fn previewing_an_unknown_project_is_not_found() {
+        let database = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::projects::Model>::new()]);
+        let response = preview_project_postgres_login(
+            State(state(database, RecordingAuditLogger::default())),
+            RequireAuth(auth(Role::Admin)),
+            Path(77),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ mod networking;
 mod node_loss;
 mod pending_removals;
 mod persistence;
+mod postgres_login_preview;
 mod project_links;
 mod project_postgres_login;
 mod readiness;
@@ -81,6 +82,7 @@ pub use node_loss::{
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use pending_removals::FinishedMemberRemovals;
+pub use postgres_login_preview::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
 pub use restore_network::{routes_to, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

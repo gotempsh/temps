@@ -12,6 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { problemDetail } from '@/lib/api-problem'
+import { PostgresLoginPreview } from './PostgresLoginPreview'
 import { clearFormDraft, readFormDraft, saveFormDraft } from '@/lib/form-draft'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { SaveRow, SettingsSection } from '@temps-sdk/ds'
@@ -158,6 +159,7 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
               }}
             />
           </div>
+          {isAdmin && enabled && <PostgresLoginPreview projectId={projectId} />}
           <SaveRow
             dirty={dirty}
             saving={save.isPending}
