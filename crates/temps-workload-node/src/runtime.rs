@@ -103,10 +103,17 @@ pub struct NodeRuntime {
     /// This node's own host entries for deployments (the PostgreSQL HA
     /// primary endpoint), read at each create.
     node_hosts: Option<temps_workload::HostsSource>,
+    /// The networks Temps manages on this node, read at each create. An
+    /// instance that names any other is refused, so without this only one
+    /// that names none is created.
+    managed_networks: Option<ManagedNetworks>,
 }
 
 /// Answers this node's current private address.
 pub type PublishHostIp = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Answers the Docker networks Temps manages on this node.
+pub type ManagedNetworks = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// A condition with a caller-chosen transition time, so a state reported on
 /// every pass compares equal to the last report (and is not re-sent, nor
@@ -189,7 +196,14 @@ impl NodeRuntime {
             publish_host_ip: None,
             cluster_dns: None,
             node_hosts: None,
+            managed_networks: None,
         })
+    }
+
+    /// Let instances join the networks `networks` answers at create time.
+    pub fn with_managed_networks(mut self, networks: ManagedNetworks) -> Self {
+        self.managed_networks = Some(networks);
+        self
     }
 
     /// Bind published ports to the address `host_ip` answers at create
@@ -591,6 +605,33 @@ impl NodeRuntime {
                          provide through its state stream",
                         handle.name, self.node_id
                     ),
+                )],
+                ..base
+            });
+        }
+        // The template is the control plane's word. Refused here, before the
+        // environment is asked for or Docker is touched, whatever it says.
+        let networks = self
+            .managed_networks
+            .as_ref()
+            .map(|networks| networks())
+            .unwrap_or_default();
+        if let Err(refused) = temps_workload::AttachmentGuard::new(&handle.name, &networks)
+            .attachments(instance.template.security, &instance.template.attachments)
+        {
+            outcome.errors += 1;
+            tracing::warn!(
+                node_id = self.node_id,
+                instance = %handle.name,
+                "Refused an instance's attachments: {refused}"
+            );
+            return Some(InstanceReport {
+                phase: "failed".to_string(),
+                finished_at: Some(Utc::now()),
+                conditions: vec![condition(
+                    ConditionKind::Running,
+                    "AttachmentRefused",
+                    format!("node {}: {refused}", self.node_id),
                 )],
                 ..base
             });
@@ -1175,6 +1216,67 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// The template is the control plane's word: a host path, the Docker
+    /// socket, the host's network or another container's never reach the
+    /// driver, and the instance's environment is never asked for.
+    #[tokio::test]
+    async fn an_instance_attached_to_the_host_is_refused_before_the_driver_runs() {
+        fn socket(attach: &mut Attachments) {
+            attach
+                .volumes
+                .push("/var/run/docker.sock:/var/run/docker.sock".into());
+        }
+        type Attach = fn(&mut Attachments);
+        let attached: [(&str, Attach); 6] = [
+            ("'/'", |a| a.volumes.push("/:/host".into())),
+            ("/var/run/docker.sock", socket),
+            ("'host'", |a| a.network.primary = Some("host".into())),
+            ("container:x", |a| {
+                a.network.primary = Some("container:x".into())
+            }),
+            ("'host'", |a| a.network.required.push("host".into())),
+            ("other", |a| a.network.optional.push("other".into())),
+        ];
+        for (names, attach) in attached {
+            let dir = tempfile::tempdir().expect("tempdir");
+            // The control plane does not answer: a create that asked it for
+            // the environment would report that instead.
+            let (runtime, docker, _) = runtime(dir.path(), false);
+            let runtime = runtime.with_managed_networks(Arc::new(|| vec!["temps-app".into()]));
+            let mut bad = instance(11, 1, "pending");
+            attach(&mut bad.template.attachments);
+            runtime
+                .apply(full("100", vec![bad]))
+                .await
+                .expect("applied");
+
+            let outcome = runtime.reconcile().await;
+            assert_eq!((outcome.created, outcome.errors), (0, 1), "{names}");
+            assert!(docker.containers.lock().expect("lock").is_empty());
+            let report = &runtime.pending_reports().await[0];
+            assert_eq!(report.phase, "failed", "{names}");
+            assert_eq!(report.conditions[0].reason, "AttachmentRefused");
+            let message = &report.conditions[0].message;
+            assert!(message.contains(names), "{names}: {message}");
+        }
+    }
+
+    /// What a real instance names: this node's app network and a volume.
+    #[tokio::test]
+    async fn an_instance_on_a_managed_network_with_a_named_volume_is_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (runtime, _, _) = runtime(dir.path(), true);
+        let runtime = runtime.with_managed_networks(Arc::new(|| vec!["temps-app".into()]));
+        let mut good = instance(11, 1, "pending");
+        good.template.attachments.network.primary = Some("temps-app".into());
+        good.template.attachments.volumes = vec!["temps-vol-environment-3-uploads:/data".into()];
+        runtime
+            .apply(full("100", vec![good]))
+            .await
+            .expect("applied");
+        assert_eq!(runtime.reconcile().await.created, 1);
     }
 
     #[tokio::test]

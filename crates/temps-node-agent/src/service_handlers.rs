@@ -224,6 +224,8 @@ async fn ensure_service_network<'a>(
 
 mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
+mod attachments;
+pub(crate) use attachments::managed_networks;
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
 use overlay_address::{created_as_managed_service, extract_overlay_ip};
@@ -332,6 +334,10 @@ async fn run_service_create(
         image = %request.image,
         "Creating external service container"
     );
+
+    if let Err(refused) = attachments::ensure_create_allowed(&request) {
+        return attachments::refused(&refused);
+    }
 
     let docker = match state.docker.as_ref() {
         Some(d) => d,
@@ -1000,6 +1006,11 @@ pub async fn create_service_workload(
         }
     };
     let container_name = plan.container_name().to_string();
+    if let Err(refused) =
+        attachments::ensure_plan_allowed(plan.as_ref(), request.network.as_deref())
+    {
+        return attachments::refused(&refused);
+    }
     tracing::info!(
         service = %request.service_name,
         container = %container_name,
@@ -4389,6 +4400,102 @@ mod failed_create_cleanup_tests {
             "/var/lib/postgresql/backup".to_string(),
         );
         request
+    }
+
+    /// The network modes and mount sources that hand a container this
+    /// machine. Refused with no policy file on it (ADR-135).
+    const HOST_NETWORKS: [&str; 3] = ["host", "container:x", "someone-elses-network"];
+    const HOST_SOURCES: [&str; 4] = ["/", "/etc", "/var/run/docker.sock", ".."];
+
+    /// The refusal's status and text, having reached no Docker endpoint.
+    async fn assert_refused_before_docker(
+        daemon: &StubDaemon,
+        response: axum::response::Response,
+        names: &str,
+    ) {
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "{names}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .expect("response body");
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert!(body.contains(names), "{names}: {body}");
+        assert_eq!(daemon.events(), Vec::<String>::new(), "{names}");
+    }
+
+    #[tokio::test]
+    async fn a_service_create_never_reaches_docker_with_a_host_path_or_network() {
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        for source in HOST_SOURCES {
+            let request = create_request(&unique("svc-host-path"), source);
+            let response = start_create(state.clone(), request).await.expect("answers");
+            assert_refused_before_docker(&daemon, response, source).await;
+        }
+        for network in HOST_NETWORKS {
+            let mut request = create_request(&unique("svc-host-net"), "orders_data");
+            request.network = Some(network.to_string());
+            let response = start_create(state.clone(), request).await.expect("answers");
+            assert_refused_before_docker(&daemon, response, network).await;
+        }
+        server.abort();
+    }
+
+    /// The database route, whose plan is admitted but whose network is not
+    /// part of the plan.
+    #[tokio::test]
+    async fn a_database_create_never_reaches_docker_with_a_host_path_or_network() {
+        use axum::response::IntoResponse;
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let docker = state.docker.clone().expect("the stub daemon's client");
+        let create = |volume: &'static str, network: Option<&str>| {
+            let state = crate::test_engines::agent_state_with_docker(
+                std::sync::Arc::new(crate::test_engines::StubRuntime {
+                    admission: crate::test_engines::Admission::Admitted { volume },
+                    ..Default::default()
+                }),
+                crate::test_engines::plugin_builder(),
+                docker.clone(),
+            );
+            let body = temps_service_protocol::WorkloadCreateBody {
+                service_name: "orders".to_string(),
+                plan: serde_json::json!({}),
+                secrets: Default::default(),
+                network: network.map(str::to_string),
+                replace_existing: false,
+                overlay: None,
+            };
+            async move {
+                super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                    .await
+                    .into_response()
+            }
+        };
+        for source in HOST_SOURCES {
+            let response = create(source, None).await;
+            assert_refused_before_docker(&daemon, response, source).await;
+        }
+        for network in HOST_NETWORKS {
+            let response = create("orders_data", Some(network)).await;
+            assert_refused_before_docker(&daemon, response, network).await;
+        }
+        // The network and volume a real database asks for get past the check.
+        let response = create("orders_data", Some(temps_core::NETWORK_NAME.as_str())).await;
+        assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(!daemon.events().is_empty());
+        server.abort();
     }
 
     /// Each failure before or during the start answers with its own error and

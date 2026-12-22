@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What a managed-service create may attach its container to. The volumes
+//! and the network of a request are raw Docker input, so they are checked
+//! before any Docker call, with or without a host policy file: see
+//! [`AttachmentGuard`].
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use temps_service_protocol::AdmittedWorkload;
+use temps_workload::{AttachmentGuard, AttachmentRefused};
+
+use super::error_response;
+use crate::ServiceCreateRequest;
+
+/// The Docker networks Temps manages on this machine: the app network and
+/// the overlay, under the names this agent uses for them. The only ones a
+/// container the control plane asks for may name.
+pub(crate) fn managed_networks() -> Vec<String> {
+    vec![
+        temps_core::NETWORK_NAME.to_string(),
+        temps_network::overlay_name::current().docker_network,
+    ]
+}
+
+/// `POST /agent/services`.
+pub(super) fn ensure_create_allowed(
+    request: &ServiceCreateRequest,
+) -> Result<(), AttachmentRefused> {
+    let networks = managed_networks();
+    let guard = AttachmentGuard::new(&request.name, &networks);
+    for (volume, path) in &request.volumes {
+        guard.mount(volume, path)?;
+    }
+    guard.network(request.network.as_deref())
+}
+
+/// `POST /agent/services/workload`. Admission already refuses a volume that
+/// is a path; the network is not part of the plan it admits.
+pub(super) fn ensure_plan_allowed(
+    plan: &dyn AdmittedWorkload,
+    network: Option<&str>,
+) -> Result<(), AttachmentRefused> {
+    let networks = managed_networks();
+    let guard = AttachmentGuard::new(plan.container_name(), &networks);
+    for volume in plan.volumes() {
+        guard.volume(&volume)?;
+    }
+    guard.network(network)
+}
+
+pub(super) fn refused(refused: &AttachmentRefused) -> Response {
+    tracing::warn!("Refused a managed-service create: {refused}");
+    error_response(StatusCode::BAD_REQUEST, refused.to_string()).into_response()
+}

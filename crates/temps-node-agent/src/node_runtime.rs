@@ -233,7 +233,8 @@ pub fn spawn(
             }))
             // This node's PostgreSQL HA primary endpoint name, as the legacy
             // deployer gives it.
-            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(node_endpoint)),
+            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(node_endpoint))
+            .with_managed_networks(Arc::new(crate::service_handlers::managed_networks)),
     );
     let reconcile_now = Arc::new(tokio::sync::Notify::new());
     tokio::spawn(stream_loop(runtime.clone(), reconcile_now.clone()));

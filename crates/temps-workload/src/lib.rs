@@ -10,12 +10,14 @@
 //! - [`WorkloadSpec`]: the desired state a product submits;
 //! - [`SecurityProfile`] and [`Resources`]: the admission inputs;
 //! - [`Condition`] and [`WorkloadEvent`]: how the plane explains state;
-//! - [`RuntimeDriver`]: the one trait a runtime implements.
+//! - [`RuntimeDriver`]: the one trait a runtime implements;
+//! - [`AttachmentGuard`]: what a worker refuses to attach a container to.
 //!
 //! It depends on nothing in Temps, so drivers, concern crates
 //! (`temps-workload-env`, `-netpol`, `-ingress`, `-volumes`) and products
 //! can all use it without depending on each other.
 
+pub mod attachment_guard;
 pub mod capability;
 pub mod condition;
 pub mod driver;
@@ -28,6 +30,7 @@ pub mod sandbox;
 pub mod spec;
 pub mod stream;
 
+pub use attachment_guard::{AttachmentGuard, AttachmentRefused};
 pub use capability::{
     decode_file_capabilities, CapabilityError, ContainerCapability, FileCapabilities,
     LINUX_CAPABILITIES,
