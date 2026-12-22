@@ -134,6 +134,16 @@ impl NotificationService {
                 (Some(provider), _) if provider.provider_type == "email" => {
                     self.send_to_mailboxes(provider, notification, within).await
                 }
+                (Some(provider), _) if provider.provider_type == "cloudflare" => {
+                    let cloudflare: CloudflareProvider = serde_json::from_value(
+                        self.readable_config(provider)?,
+                    )
+                    .map_err(|error| NotificationError::ConfigParse {
+                        provider_id: Some(provider.id),
+                        reason: config_parse_reason(&error),
+                    })?;
+                    send_through_cloudflare(provider.id, &cloudflare, notification, within).await
+                }
                 (Some(provider), _) => {
                     let sender = self.load_provider(provider).await?;
                     sent_within(within, sender.send(notification)).await
@@ -165,64 +175,33 @@ impl NotificationService {
     }
 
     /// Send through an email provider to its recipients and the
-    /// administrators, each message with a limit of its own: one the server
-    /// never answers for does not keep the others from theirs. Accepted when
-    /// anyone was reached, since sending again would repeat it to them.
+    /// administrators, each message with a limit of its own.
     async fn send_to_mailboxes(
         &self,
         provider: &notification_providers::Model,
         notification: &Notification,
         within: std::time::Duration,
     ) -> Result<Sent> {
-        let config =
-            self.stored_config(provider)
-                .ok_or_else(|| NotificationError::ConfigDecryption {
-                    provider_id: Some(provider.id),
-                    reason: "the stored configuration cannot be read".to_string(),
-                })?;
+        let config = self.readable_config(provider)?;
         let email = self.email_from_config(provider.id, &config).await?;
         let mut mailboxes = email.to_addresses.clone();
         mailboxes.extend(email.admin_emails().await);
-        mailboxes.sort();
-        mailboxes.dedup();
-
-        let total = mailboxes.len();
-        let deadline = tokio::time::Instant::now() + within * 2;
         let email = &email;
-        let mut sending = futures::stream::iter(mailboxes)
-            .map(|mailbox| {
-                tokio::time::timeout(within, email.send_only_to(notification, vec![mailbox]))
+        send_to_each(provider.id, mailboxes, within, |mailbox| {
+            email.send_only_to(notification, vec![mailbox])
+        })
+        .await
+    }
+
+    fn readable_config(
+        &self,
+        provider: &notification_providers::Model,
+    ) -> Result<serde_json::Value> {
+        self.stored_config(provider)
+            .ok_or_else(|| NotificationError::ConfigDecryption {
+                provider_id: Some(provider.id),
+                reason: "the stored configuration cannot be read".to_string(),
             })
-            .buffer_unordered(SECURITY_EMAIL_CONCURRENCY);
-        let (mut accepted, mut refused) = (0, 0);
-        let mut last_error = None;
-        while let Ok(Some(sent)) = tokio::time::timeout_at(deadline, sending.next()).await {
-            match sent {
-                Ok(Ok(())) => accepted += 1,
-                Ok(Err(error)) => {
-                    refused += 1;
-                    last_error = Some(error);
-                }
-                Err(_) => {}
-            }
-        }
-        let timed_out = total - accepted - refused;
-        if accepted > 0 {
-            if accepted < total {
-                warn!(
-                    provider_id = provider.id,
-                    accepted,
-                    refused,
-                    timed_out,
-                    "an email provider sent a security notification to only some of its recipients"
-                );
-            }
-            return Ok(Sent::Accepted);
-        }
-        if timed_out > 0 {
-            return Ok(Sent::TimedOut);
-        }
-        Err(last_error.unwrap_or(NotificationError::TransactionalUndelivered))
     }
 
     async fn deliver_security_event(
@@ -274,6 +253,76 @@ impl NotificationService {
         }
         Ok(attempt)
     }
+}
+
+/// Send through a Cloudflare email provider to its recipients, each message
+/// with a limit of its own.
+async fn send_through_cloudflare(
+    provider_id: i32,
+    cloudflare: &CloudflareProvider,
+    notification: &Notification,
+    within: std::time::Duration,
+) -> Result<Sent> {
+    let mailboxes = cloudflare.to_addresses.clone();
+    send_to_each(provider_id, mailboxes, within, |mailbox| {
+        let one = CloudflareProvider {
+            to_addresses: vec![mailbox],
+            ..cloudflare.clone()
+        };
+        async move { one.send(notification).await }
+    })
+    .await
+}
+
+/// Send one message to each of `mailboxes` with `send`, each in `within`: one
+/// the server never answers for does not keep the others from theirs.
+/// Accepted when anyone was reached, since sending again would repeat it to
+/// them.
+async fn send_to_each<F>(
+    provider_id: i32,
+    mut mailboxes: Vec<String>,
+    within: std::time::Duration,
+    send: impl Fn(String) -> F,
+) -> Result<Sent>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    mailboxes.sort();
+    mailboxes.dedup();
+    let total = mailboxes.len();
+    let deadline = tokio::time::Instant::now() + within * 2;
+    let mut sending = futures::stream::iter(mailboxes)
+        .map(|mailbox| tokio::time::timeout(within, send(mailbox)))
+        .buffer_unordered(SECURITY_EMAIL_CONCURRENCY);
+    let (mut accepted, mut refused) = (0, 0);
+    let mut last_error = None;
+    while let Ok(Some(sent)) = tokio::time::timeout_at(deadline, sending.next()).await {
+        match sent {
+            Ok(Ok(())) => accepted += 1,
+            Ok(Err(error)) => {
+                refused += 1;
+                last_error = Some(error);
+            }
+            Err(_) => {}
+        }
+    }
+    let timed_out = total - accepted - refused;
+    if accepted > 0 {
+        if accepted < total {
+            warn!(
+                provider_id,
+                accepted,
+                refused,
+                timed_out,
+                "an email provider sent a security notification to only some of its recipients"
+            );
+        }
+        return Ok(Sent::Accepted);
+    }
+    if timed_out > 0 {
+        return Ok(Sent::TimedOut);
+    }
+    Err(last_error.unwrap_or(NotificationError::TransactionalUndelivered))
 }
 
 async fn sent_within(
@@ -512,6 +561,42 @@ mod tests {
         let mut told = delivered.lock().unwrap().clone();
         told.sort();
         assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
+    }
+
+    /// The same for Cloudflare, which also sends one message per recipient.
+    #[tokio::test]
+    async fn a_cloudflare_recipient_never_answered_for_does_not_cost_the_others_theirs() {
+        use wiremock::matchers::body_partial_json;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (recipient, delay) in [("ada", 0), ("stall", 60), ("zoe", 0)] {
+            Mock::given(body_partial_json(
+                serde_json::json!({"to": format!("{recipient}@example.test")}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(delay)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        }
+        let provider = CloudflareProvider {
+            account_id: "account".to_string(),
+            api_token: "token".to_string(),
+            from_address: "temps@example.test".to_string(),
+            from_name: None,
+            to_addresses: ["ada", "stall", "zoe"]
+                .map(|name| format!("{name}@example.test"))
+                .to_vec(),
+            api_base: Some(server.uri()),
+        };
+
+        let within = std::time::Duration::from_secs(3);
+        let sent = send_through_cloudflare(1, &provider, &notice(), within)
+            .await
+            .unwrap();
+        assert!(matches!(sent, Sent::Accepted));
     }
 
     /// Temps Cloud approved, its notifications switched on, and the instance

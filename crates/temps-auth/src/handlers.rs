@@ -5432,6 +5432,55 @@ mod tests {
             assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::UNAUTHORIZED]);
         }
 
+        /// The new-network notification is judged by this row, so it exists only
+        /// for a sign-in that completed and says whose it is.
+        #[tokio::test]
+        async fn a_completed_mfa_sign_in_records_whether_it_is_an_administrators() {
+            let Some(test_db) = test_db().await else {
+                return;
+            };
+            let db = test_db.db.clone();
+            for administrator in [true, false] {
+                let audit =
+                    std::sync::Arc::new(crate::http_test_support::RecordingAudit::default());
+                let state =
+                    crate::http_test_support::auth_state_with_audit(db.clone(), audit.clone());
+                let app = router(state.clone(), db.clone());
+                let (user, secret) = mfa_user(&db, true, &[]).await;
+                if administrator {
+                    make_admin(&state, &db, user.id).await;
+                }
+                let challenge = mfa_challenge_cookie(&state, user.id).await;
+                let verified = || -> Vec<serde_json::Value> {
+                    audit
+                        .events()
+                        .into_iter()
+                        .filter(|(operation, _)| operation == "MFA_VERIFIED")
+                        .map(|(_, payload)| payload)
+                        .collect()
+                };
+                for (code, expected) in [
+                    (wrong_code(&secret), StatusCode::UNAUTHORIZED),
+                    (code_at(&secret, Utc::now()), StatusCode::NO_CONTENT),
+                ] {
+                    assert!(verified().is_empty());
+                    let (status, body) = send(
+                        &app,
+                        "POST",
+                        "/auth/verify-mfa",
+                        Some(("cookie", &challenge)),
+                        Some(serde_json::json!({ "code": code })),
+                    )
+                    .await;
+                    assert_eq!(status, expected, "{body}");
+                }
+                let verified = verified();
+                assert_eq!(verified.len(), 1, "{verified:?}");
+                assert_eq!(verified[0]["context"]["user_id"], user.id);
+                assert_eq!(verified[0]["administrator"], administrator);
+            }
+        }
+
         #[tokio::test]
         async fn exhausted_challenge_tells_the_client_to_sign_in_again() {
             let Some(test_db) = test_db().await else {

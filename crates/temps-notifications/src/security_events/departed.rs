@@ -76,7 +76,7 @@ pub fn departed_destination_notice(
     }
     push_origin(&mut lines, ip_address, when);
     lines.push(
-        "The administrators are told of this change through the destinations that still receive security notifications."
+        "Security events from just before it may not have been sent here; the audit log has them. The administrators are told of this change through the destinations that still receive security notifications."
             .to_string(),
     );
     Some(notice(rule, rule.label, operation_type, lines, when))
@@ -206,7 +206,7 @@ mod tests {
              Provider ID: 6\n\
              From: 203.0.113.9\n\
              When: 2026-12-20T06:00:00Z\n\
-             The administrators are told of this change through the destinations that still receive security notifications."
+             Security events from just before it may not have been sent here; the audit log has them. The administrators are told of this change through the destinations that still receive security notifications."
         );
         assert_eq!(notice.severity, Some(NotificationSeverity::Critical));
         assert!(matches!(notice.priority, NotificationPriority::Critical));
