@@ -78,11 +78,13 @@ fn pending(status: &str, enabled: bool, linked: Option<i32>, open: bool) -> Vec<
         ("alarm_id", linked.into()),
         ("active_alarm_id", linked.filter(|_| open).into()),
         ("pending_alarm_severity", None::<String>.into()),
+        ("scope_live", true.into()),
+        ("alarm_resolved", (linked.is_some() && !open).into()),
     ])]
 }
-/// `rows` with their failure recorded at `severity`.
-fn recorded_at(mut rows: Vec<Row>, severity: &str) -> Vec<Row> {
-    rows[0].insert("pending_alarm_severity", severity.into());
+/// `rows` with `column` set to `value`.
+fn with(mut rows: Vec<Row>, column: &'static str, value: impl Into<sea_orm::Value>) -> Vec<Row> {
+    rows[0].insert(column, value.into());
     rows
 }
 fn alarm(id: i32, severity: &str, status: &str) -> Alarm {
@@ -117,6 +119,8 @@ struct Swept {
     sent: Vec<(String, Option<String>)>,
     /// The statements the alarm service ran, with their values.
     alarms: Vec<String>,
+    /// How many reads the sweep made of the monitors' database.
+    reads: usize,
     /// The alarm link and pending flag it left on the monitor.
     left: String,
 }
@@ -143,10 +147,15 @@ async fn sweep(monitors: MockDatabase, alarms: MockDatabase) -> Swept {
             .map(|statement| format!("{} {:?}", statement.sql, statement.values))
             .collect()
     };
+    let monitors = statements(monitors);
     Swept {
         sent: sent.all(),
         alarms: statements(alarms),
-        left: statements(monitors)
+        reads: monitors
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT"))
+            .count(),
+        left: monitors
             .into_iter()
             .find(|statement| statement.starts_with("UPDATE cron_monitors"))
             .expect("the monitor was updated"),
@@ -161,19 +170,16 @@ fn page(severity: &str) -> (String, Option<String>) {
 
 #[tokio::test]
 async fn a_failing_monitor_fires_and_pages_at_its_severity() {
-    // No lost link, a live scope and no run; then no cooldown.
-    let monitors = mock().append_query_results([
-        pending("failing", true, None, false),
-        none(),
-        row("live", 1),
-        none(),
-    ]);
+    // No lost link and no run; then no cooldown.
+    let monitors =
+        mock().append_query_results([pending("failing", true, None, false), none(), none()]);
     let alarms = mock()
         .append_query_results([row("num_items", 0_i64)])
         .append_query_results([[alarm(7, "critical", "firing")]])
         .append_query_results([none()]);
     let swept = sweep(monitors, alarms).await;
     assert_eq!(swept.sent, vec![page("critical")]);
+    assert_eq!(swept.reads, 3, "the batch, a lost link and the latest run");
     let insert = &swept.alarms[1];
     assert!(insert.starts_with("INSERT INTO \"alarms\""), "{insert}");
     assert!(insert.contains("\"critical\""), "{insert}");
@@ -195,9 +201,12 @@ async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
         ("unheard-of", "critical"),
     ] {
         let monitors = mock().append_query_results([
-            recorded_at(pending("failing", true, None, false), recorded),
+            with(
+                pending("failing", true, None, false),
+                "pending_alarm_severity",
+                recorded,
+            ),
             none(),
-            row("live", 1),
             none(),
         ]);
         let alarms = mock()
@@ -249,7 +258,12 @@ async fn a_failure_records_the_severity_it_failed_at() {
         .find(|statement| statement.sql.starts_with("UPDATE cron_monitors"))
         .expect("the result was recorded");
     assert!(
-        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
+        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
+        "{}",
+        update.sql
+    );
+    assert!(
+        update.sql.contains("alarm_id=CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN NULL ELSE alarm_id END"),
         "{}",
         update.sql
     );
@@ -278,9 +292,8 @@ async fn an_open_alarm_is_left_as_it_was_paged() {
 #[tokio::test]
 async fn a_monitor_of_a_deleted_scope_raises_no_alarm() {
     let monitors = mock().append_query_results([
-        pending("failing", true, None, false),
+        with(pending("failing", true, None, false), "scope_live", false),
         none(),
-        none(), // not live
     ]);
     let swept = sweep(monitors, mock()).await;
     assert!(swept.sent.is_empty() && swept.alarms.is_empty());
@@ -294,31 +307,15 @@ async fn a_monitor_of_a_deleted_scope_raises_no_alarm() {
 /// even when its monitor is pending for another reason.
 #[tokio::test]
 async fn a_failure_resolved_by_hand_is_not_raised_again() {
-    // Its linked alarm is closed, it has no other, and its scope is live.
-    let resolved = |since_last_failure: Vec<Row>| {
-        mock().append_query_results([
-            pending("failing", true, Some(7), false),
-            none(),
-            row("live", 1),
-            since_last_failure,
-            none(),
-        ])
-    };
-    let swept = sweep(resolved(row("id", 7)), mock()).await;
+    // Its linked alarm is resolved, and it has no other.
+    let monitors = mock().append_query_results([pending("failing", true, Some(7), false), none()]);
+    let swept = sweep(monitors, mock()).await;
     assert!(swept.sent.is_empty() && swept.alarms.is_empty());
     assert!(
         swept.left.contains("Int(Some(7)), Bool(Some(false))"),
         "{}",
         swept.left
     );
-
-    let alarms = mock()
-        .append_query_results([row("num_items", 0_i64)])
-        .append_query_results([[alarm(8, "critical", "firing")]])
-        .append_query_results([none()]);
-    let swept = sweep(resolved(none()), alarms).await;
-    assert_eq!(swept.sent, vec![page("critical")], "a run failed since");
-    assert!(swept.left.contains("Int(Some(8)), Bool(Some(false))"));
 }
 /// A paused monitor's alarm is closed and unlinked in the same sweep.
 #[tokio::test]
@@ -666,6 +663,38 @@ async fn pausing_closes_and_unlinks_the_alarm_in_one_sweep() {
         real.monitor(slug).await.alarm_id,
         Some(open.expect("an open alarm").id)
     );
+}
+/// A run that failed before an operator resolved the open alarm, but was
+/// recorded after, raises a new alarm: the operator could not have seen it.
+/// One recorded before the resolution is settled by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_recorded_after_a_manual_resolution_is_raised() {
+    let Some(real) = Real::new("Synthetic late failure").await else {
+        return;
+    };
+    let slug = "synthetic-late";
+    real.check_in(slug, 'a', "error", None).await;
+    real.sync().await;
+    // The second failure arrives, waits for its locks, and is recorded once
+    // the alarm is resolved: its times are older than the resolution.
+    let arrived = Utc::now();
+    let resolve = |alarm: i32| real.alarms.resolve_alarm(alarm, Some(real.project));
+    resolve(real.monitor(slug).await.alarm_id.unwrap())
+        .await
+        .unwrap();
+    assert!(real.alarms().await[0].resolved_at.unwrap() > arrived);
+    real.check_in_at(slug, 'b', "error", None, arrived).await;
+    real.sync().await;
+    assert_eq!(real.alarms().await.len(), 2, "the late failure raises one");
+    assert_eq!(real.sent.counts(), (2, 1));
+
+    // A failure recorded while the alarm is open, which is then resolved.
+    real.check_in(slug, 'c', "error", None).await;
+    resolve(real.monitor(slug).await.alarm_id.unwrap())
+        .await
+        .unwrap();
+    real.sync().await;
+    assert_eq!(real.alarms().await.len(), 2, "that failure was resolved");
 }
 /// Editing a monitor whose alarm an operator resolved raises no alarm for the
 /// failure they resolved, even when the monitor is due for a sweep for

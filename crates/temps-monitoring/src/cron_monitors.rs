@@ -852,7 +852,12 @@ impl CronMonitorService {
         // failed at, so a severity changed before the sweep raises its alarm
         // applies from the next failure. One already waiting is kept, and a
         // recovery clears it.
-        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, pending_alarm_severity=CASE WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        //
+        // A failure also drops the link to an alarm that is resolved by now,
+        // so a resolved alarm still linked was resolved after the last
+        // failure was recorded. The run's own times cannot tell: they are
+        // from when the check-in arrived, before it waited for its locks.
+        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, alarm_id=CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN NULL ELSE alarm_id END, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
         Ok(())
     }
     async fn reschedule(
@@ -1028,7 +1033,9 @@ impl CronMonitorService {
     pub async fn sync_alarms(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
         async {
         let tx = self.db.begin().await?;
-        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
+        // Everything a monitor's alarm depends on is read with the batch, so
+        // its locks are not held for further reads of each monitor.
+        let pending=tx.query_all(sql(&format!("SELECT m.*,a.id AS active_alarm_id,({}) AS scope_live,EXISTS(SELECT 1 FROM alarms r WHERE r.id=m.alarm_id AND r.status='resolved') AS alarm_resolved FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",live_scope("m.project_id","m.environment_id")),vec![])).await?;
         for row in pending {
             let monitor = CronMonitor::from_query_result(&row, "")?;
             let project_id = monitor.project_id;
@@ -1059,8 +1066,10 @@ impl CronMonitorService {
                 // An open alarm keeps the severity it was paged at: a changed
                 // one applies from the next failure.
                 if alarm_id.is_none() {
-                    settled = !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await?
-                        || Self::resolved_since_last_failure(&tx, &monitor).await?;
+                    // `record_result` unlinks a resolved alarm when a run fails:
+                    // one still linked was resolved knowing of this failure.
+                    settled = !row.try_get::<bool>("", "scope_live")?
+                        || row.try_get::<bool>("", "alarm_resolved")?;
                     if settled {
                         alarm_id = monitor.alarm_id;
                     } else {
@@ -1095,17 +1104,6 @@ impl CronMonitorService {
         Ok(())
 
         }.await.map_err(|error: CronMonitorError| error.with_context("sync_alarms", None, None))
-    }
-    /// Whether an operator resolved a monitor's alarm after its last failed
-    /// run finished, and so already knows of that failure.
-    async fn resolved_since_last_failure(
-        tx: &DatabaseTransaction,
-        monitor: &CronMonitor,
-    ) -> Result<bool, DbErr> {
-        let Some(alarm) = monitor.alarm_id else {
-            return Ok(false);
-        };
-        Ok(tx.query_one(sql("SELECT a.id FROM alarms a WHERE a.id=$1 AND a.status='resolved' AND NOT EXISTS(SELECT 1 FROM cron_monitor_runs r WHERE r.monitor_id=$2 AND r.status IN ('error','missed','timeout') AND r.finished_at > a.resolved_at)",vec![alarm.into(),monitor.id.into()])).await?.is_some())
     }
     pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
         let service = self.clone();
