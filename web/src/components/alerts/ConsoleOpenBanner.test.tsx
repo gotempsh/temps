@@ -62,3 +62,7 @@ test('stays dismissed', () => {
   cleanup()
   expect(banner().container.textContent).toBe('')
 })
+
+test('an answer cached for an administrator is not shown to anybody else', () => {
+  expect(banner({ role: 'user' }).container.textContent).toBe('')
+})

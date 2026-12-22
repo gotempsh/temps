@@ -17,6 +17,7 @@ use rand::RngExt;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::fs;
 use std::io::{self, Write};
+mod completion;
 mod console_access;
 mod eager_dns;
 mod generated_hostname;
@@ -1669,12 +1670,17 @@ impl SetupCommand {
                 && !matches!(self.output_format, OutputFormat::Json),
             json_output: matches!(self.output_format, OutputFormat::Json),
         };
-        self.provision()?;
+        let completion = self.provision()?;
+        // Before Docker may restart, which can take the database with it.
+        let access = console_access.run();
+        // Reported last, and also when the list was not saved: the generated
+        // password is shown nowhere else.
+        completion.report(access.as_ref().err())?;
         pools.run();
-        console_access.run()
+        access
     }
 
-    fn provision(mut self) -> anyhow::Result<()> {
+    fn provision(mut self) -> anyhow::Result<completion::Completion> {
         // Setup provisions the database it is given, never a discovered one.
         let database_url = crate::database_url_source::resolve_database_url(
             self.database_url.as_deref(),
@@ -2287,14 +2293,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // Check if SSL provisioning is skipped
@@ -2414,14 +2420,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // SSL Certificate Provisioning
@@ -2638,14 +2644,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         };
 
         // Step 4: Request DNS-01 challenge from Let's Encrypt
@@ -2681,14 +2687,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         print_substep(&format!(
@@ -3128,25 +3134,15 @@ impl SetupCommand {
         }
         println!();
 
-        finish_setup(
-            &user,
-            &password,
-            &wildcard_domain,
-            self.non_interactive,
-            self.admin_password.is_some(),
-            &self.output_format,
-        )
+        Ok(completion::Completion {
+            user,
+            password,
+            wildcard_domain,
+            non_interactive: self.non_interactive,
+            password_was_provided: self.admin_password.is_some(),
+            output_format: self.output_format,
+        })
     }
-}
-
-/// JSON output structure for automation
-#[derive(serde::Serialize)]
-struct SetupResult {
-    success: bool,
-    admin_email: String,
-    admin_password: Option<String>,
-    wildcard_domain: String,
-    message: String,
 }
 
 /// Docker's address pool, configured once setup succeeded (the server is
@@ -3196,131 +3192,6 @@ impl DockerPoolsStep {
             println!("{line}");
         }
     }
-}
-
-fn finish_setup(
-    user: &users::Model,
-    password: &str,
-    wildcard_domain: &str,
-    non_interactive: bool,
-    password_was_provided: bool,
-    output_format: &OutputFormat,
-) -> anyhow::Result<()> {
-    // JSON output for automation
-    if matches!(output_format, OutputFormat::Json) {
-        let result = SetupResult {
-            success: true,
-            admin_email: user.email.clone(),
-            admin_password: if password.is_empty() {
-                None
-            } else {
-                Some(password.to_string())
-            },
-            wildcard_domain: wildcard_domain.to_string(),
-            message: "Setup completed successfully".to_string(),
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result)
-                .unwrap_or_else(|_| r#"{"success":true}"#.to_string())
-        );
-        return Ok(());
-    }
-
-    // Text output (default)
-    print_section("Setup Complete!");
-
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!("{}", "   🎉 Temps is ready to use!".bright_white().bold());
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    println!(
-        "{} {}",
-        "Wildcard Domain:".bright_white().bold(),
-        wildcard_domain.bright_cyan()
-    );
-
-    // Only show password and prompt if password was auto-generated (not user-provided)
-    // and we're not in non-interactive mode
-    let show_password_prompt = !password.is_empty() && !password_was_provided;
-
-    if show_password_prompt {
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
-        println!(
-            "{} {}",
-            "Admin Password:".bright_white().bold(),
-            password.bright_yellow().bold()
-        );
-        println!();
-        println!(
-            "{}",
-            "⚠️  IMPORTANT: Save this password now!"
-                .bright_yellow()
-                .bold()
-        );
-        println!(
-            "{}",
-            "This is the only time it will be displayed.".bright_white()
-        );
-        println!();
-
-        if !non_interactive {
-            loop {
-                if ask_confirmation("Have you saved the password? (y/n):")? {
-                    break;
-                }
-                println!();
-                println!(
-                    "{} {}",
-                    "Password:".bright_white().bold(),
-                    password.bright_yellow().bold()
-                );
-                println!();
-            }
-        }
-    } else if !password.is_empty() {
-        // Password was provided by user, just show email
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
-    }
-
-    println!();
-    println!("{}", "Next steps:".bright_white().bold());
-    println!();
-    println!("   {} Start the server:", "1.".bright_cyan());
-    println!(
-        "      {} TEMPS_DATABASE_URL=<URL> temps serve",
-        "$".bright_cyan()
-    );
-    println!();
-    println!(
-        "   {} Access the admin panel at http://localhost:3000",
-        "2.".bright_cyan()
-    );
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    debug!("Setup completed successfully");
-    Ok(())
 }
 
 #[cfg(test)]

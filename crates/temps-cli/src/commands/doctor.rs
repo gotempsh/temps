@@ -1579,25 +1579,36 @@ fn ignored_probes(probes: &[ServiceProbe]) -> impl Iterator<Item = (&Path, &str)
     })
 }
 
-/// Whether an allowlist restricts who may open the console. A list given to
-/// the server through its environment is not visible here, so an empty stored
-/// one says so instead of claiming the console is open.
+/// Which allowlist is stored for the console. One given to the server through
+/// its environment replaces it and is not visible here, so no result claims
+/// more than what is stored.
 fn console_access_result(data: &serde_json::Value) -> CheckResult {
     use super::serve::admin_gate_service::{AdminGateSettings, ADMIN_GATE_SETTINGS_HINT};
+    use temps_core::admin_gate::{AdminGateConfig, AdminGateSource};
+
+    let unusable = |error: String| {
+        CheckResult::Fail(format!(
+            "The stored console allowlist cannot be used ({error}); the server refuses to start on \
+             it. Store a new one with `temps setup --console-allowed-ip`"
+        ))
+    };
 
     let stored = match data.get("admin_gate").filter(|value| !value.is_null()) {
         None => AdminGateSettings::default(),
         Some(value) => match serde_json::from_value::<AdminGateSettings>(value.clone()) {
             Ok(stored) => stored,
-            Err(error) => {
-                return CheckResult::Fail(format!(
-                    "The stored console allowlist cannot be read ({error}); the server refuses to \
-                     start on it. Store a new one with `temps setup --console-allowed-ip`"
-                ))
-            }
+            Err(error) => return unusable(error.to_string()),
         },
+    };
+    if let Err(error) = AdminGateConfig::from_parts(
+        &stored.allowed_ips,
+        &stored.allowed_hosts,
+        stored.trust_forwarded_for,
+        AdminGateSource::Db,
+    ) {
+        return unusable(error.to_string());
     }
-    .normalized();
+    let stored = stored.normalized();
     let mut limits = Vec::new();
     if !stored.allowed_ips.is_empty() {
         limits.push(format!("addresses {}", stored.allowed_ips.join(", ")));
@@ -1612,7 +1623,11 @@ fn console_access_result(data: &serde_json::Value) -> CheckResult {
              {ADMIN_GATE_SETTINGS_HINT}"
         ))
     } else {
-        CheckResult::Pass(format!("Limited to {}", limits.join(" and ")))
+        CheckResult::Pass(format!(
+            "The stored allowlist limits it to {}. A TEMPS_ADMIN_* variable on the server replaces \
+             that list",
+            limits.join(" and ")
+        ))
     }
 }
 

@@ -74,6 +74,12 @@ pub struct AdminGateSettings {
 }
 
 impl AdminGateSettings {
+    /// No list limits the console: it answers any address and host name.
+    pub(crate) fn is_open(&self) -> bool {
+        let blank = |list: &[String]| list.iter().all(|entry| entry.trim().is_empty());
+        blank(&self.allowed_ips) && blank(&self.allowed_hosts)
+    }
+
     /// The same rules in the form the live config reports them (bare IPs as
     /// `/32` or `/128`, hosts lowercased), so an audit record compares like
     /// with like. A stored document this build cannot parse is returned as
@@ -657,6 +663,26 @@ pub(crate) async fn persist_to_db(
     db: &DatabaseConnection,
     new_settings: &AdminGateSettings,
 ) -> Result<PreviousAdminGate, AdminGateServiceError> {
+    persist(db, new_settings, false)
+        .await
+        .map(|(previous, _)| previous)
+}
+
+/// [`persist_to_db`], but only while no allowlist is stored: an answer given
+/// for an open console must not replace a list saved while it was being
+/// typed. `false` when something was stored and stays.
+pub(crate) async fn persist_over_open_gate(
+    db: &DatabaseConnection,
+    new_settings: &AdminGateSettings,
+) -> Result<(PreviousAdminGate, bool), AdminGateServiceError> {
+    persist(db, new_settings, true).await
+}
+
+async fn persist(
+    db: &DatabaseConnection,
+    new_settings: &AdminGateSettings,
+    only_over_open: bool,
+) -> Result<(PreviousAdminGate, bool), AdminGateServiceError> {
     let now = chrono::Utc::now();
     let new_value = serde_json::to_value(new_settings)?;
     let is_postgres = matches!(
@@ -677,6 +703,11 @@ pub(crate) async fn persist_to_db(
         row.as_ref()
             .and_then(|existing| existing.data.get("admin_gate")),
     );
+    let was_open = matches!(&previous, PreviousAdminGate::Rules(rules) if rules.is_open());
+    if only_over_open && !was_open {
+        txn.rollback().await?;
+        return Ok((previous, false));
+    }
 
     match row {
         Some(existing) => {
@@ -709,7 +740,7 @@ pub(crate) async fn persist_to_db(
     }
 
     txn.commit().await?;
-    Ok(previous)
+    Ok((previous, true))
 }
 
 /// Classify the stored `admin_gate` document a write is about to replace.

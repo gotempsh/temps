@@ -43,7 +43,12 @@ export function ConsoleOpenBanner() {
   })
 
   // The security page has its own notice, next to the lists.
-  if (dismissed || !data?.open || pathname === SECURITY_SETTINGS_PATH) {
+  if (
+    !isAdmin ||
+    dismissed ||
+    !data?.open ||
+    pathname === SECURITY_SETTINGS_PATH
+  ) {
     return null
   }
 
@@ -67,7 +72,7 @@ export function ConsoleOpenBanner() {
         anyone who reaches this server gets its sign-in page.{' '}
         <Link
           to={SECURITY_SETTINGS_PATH}
-          className="font-medium underline-offset-2 hover:underline"
+          className="font-medium underline underline-offset-2"
         >
           Limit access
         </Link>

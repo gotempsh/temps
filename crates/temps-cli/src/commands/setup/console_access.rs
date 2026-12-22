@@ -288,13 +288,27 @@ pub struct ConsoleAccessStep {
     pub json_output: bool,
 }
 
+const KEPT: &str = "The stored console allowlist stays as it is.";
+
+/// Why the step did not finish.
+#[derive(Debug, thiserror::Error)]
+enum StepError {
+    /// The operator chose rules, by flag or by answering, that are not stored.
+    #[error(
+        "Setup finished, but the console allowlist was not saved, so the console still answers \
+         as before: {reason}"
+    )]
+    NotSaved { reason: String },
+    #[error("could not check who may open the console: {reason}")]
+    NotChecked { reason: String },
+}
+
 impl ConsoleAccessStep {
-    /// A flag that cannot be stored fails setup: the operator asked for a
+    /// Rules that cannot be stored fail setup: the operator asked for a
     /// closed console and must not be told it worked. Everything else only
     /// reports, since the console is then as reachable as before this step.
     pub fn run(self) -> anyhow::Result<()> {
         let rules = self.args.rules()?;
-        let requested = !rules.is_empty();
         match self.apply(rules) {
             Ok(lines) => {
                 for line in lines {
@@ -302,14 +316,9 @@ impl ConsoleAccessStep {
                 }
                 Ok(())
             }
-            Err(error) if requested => Err(anyhow::anyhow!(
-                "Setup finished, but the console allowlist was not saved, so the console still \
-                 answers as before: {error}"
-            )),
-            Err(error) => {
-                self.print(&format!(
-                    "Warning: could not check who may open the console: {error}"
-                ));
+            Err(error @ StepError::NotSaved { .. }) => Err(error.into()),
+            Err(error @ StepError::NotChecked { .. }) => {
+                self.print(&format!("Warning: {error}"));
                 Ok(())
             }
         }
@@ -323,7 +332,55 @@ impl ConsoleAccessStep {
         }
     }
 
-    fn apply(&self, requested: Rules) -> anyhow::Result<Vec<String>> {
+    fn apply(&self, requested: Rules) -> Result<Vec<String>, StepError> {
+        if !requested.is_empty() {
+            return self
+                .connect()
+                .and_then(|connected| connected.save(&requested, Some(&requested)))
+                .map_err(|error| StepError::NotSaved {
+                    reason: error.to_string(),
+                });
+        }
+        let not_checked = |error: anyhow::Error| StepError::NotChecked {
+            reason: error.to_string(),
+        };
+        let connected = self.connect().map_err(not_checked)?;
+        // A document this build cannot read may be restricting access; only
+        // an explicit flag replaces it.
+        if connected
+            .stored()
+            .map_err(not_checked)?
+            .is_some_and(|current| !current.is_open())
+        {
+            return Ok(vec![KEPT.to_string()]);
+        }
+        let asked = if self.interactive {
+            ask_rules(
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                connected.host.as_deref(),
+            )
+            .map_err(|error| not_checked(error.into()))?
+        } else {
+            None
+        };
+        match asked {
+            // The questions already showed the warnings.
+            Some(rules) => connected
+                .save(&rules, None)
+                .map_err(|error| StepError::NotSaved {
+                    reason: error.to_string(),
+                }),
+            None => Ok(vec![format!(
+                "{} The console answers anyone who reaches this server. Limit it with \
+                 `temps setup --console-allowed-ip` / `--console-allowed-host`, or under \
+                 {ADMIN_GATE_SETTINGS_HINT}.",
+                "⚠".bright_yellow()
+            )]),
+        }
+    }
+
+    fn connect(&self) -> anyhow::Result<Connected> {
         let database_url = crate::database_url_source::resolve_database_url(
             self.database_url.as_deref(),
             crate::database_url_source::UrlDiscovery::ThisProcess,
@@ -331,72 +388,60 @@ impl ConsoleAccessStep {
         .into_url();
         let runtime = tokio::runtime::Runtime::new()?;
         let db = runtime.block_on(temps_database::connect_without_migrations(&database_url))?;
-        let stored = runtime.block_on(admin_gate_service::load_stored(db.as_ref()));
         let external_url = runtime
             .block_on(super::load_existing_app_settings(db.as_ref()))?
             .and_then(|settings| settings.external_url);
-        let host = console_host(external_url.as_deref());
-
-        let rules = if !requested.is_empty() {
-            requested
-        } else {
-            match stored {
-                Ok(Some(current)) if !is_open(&current) => {
-                    return Ok(vec![
-                        "The stored console allowlist stays as it is.".to_string()
-                    ]);
-                }
-                Ok(_) => {}
-                // A document this build cannot read may be restricting
-                // access; only an explicit flag replaces it.
-                Err(error) => return Err(error.into()),
-            }
-            let asked = if self.interactive {
-                ask_rules(
-                    &mut std::io::stdin().lock(),
-                    &mut std::io::stdout(),
-                    host.as_deref(),
-                )?
-            } else {
-                None
-            };
-            match asked {
-                Some(rules) => rules,
-                None => {
-                    return Ok(vec![format!(
-                        "{} The console answers anyone who reaches this server. Limit it with \
-                         `temps setup --console-allowed-ip` / `--console-allowed-host`, or under \
-                         {ADMIN_GATE_SETTINGS_HINT}.",
-                        "⚠".bright_yellow()
-                    )]);
-                }
-            }
-        };
-
-        let audit = audit_logger(db.clone());
-        runtime.block_on(store(db.as_ref(), &audit, &rules))?;
-        let mut lines = vec![format!(
-            "{} {} A running server applies this within a minute.",
-            "✓".bright_green(),
-            describe(&rules)
-        )];
-        if !self.interactive {
-            lines.extend(
-                warnings(&rules, host.as_deref())
-                    .into_iter()
-                    .map(|warning| format!("{} {warning}", "⚠".bright_yellow())),
-            );
-        }
-        Ok(lines)
+        Ok(Connected {
+            host: console_host(external_url.as_deref()),
+            runtime,
+            db,
+        })
     }
 }
 
-fn is_open(settings: &AdminGateSettings) -> bool {
-    settings.allowed_ips.iter().all(|ip| ip.trim().is_empty())
-        && settings
-            .allowed_hosts
-            .iter()
-            .all(|host| host.trim().is_empty())
+/// The step's connection to the database it reads and stores the list in.
+struct Connected {
+    runtime: tokio::runtime::Runtime,
+    db: Arc<sea_orm::DatabaseConnection>,
+    /// The name the console is opened at.
+    host: Option<String>,
+}
+
+impl Connected {
+    fn stored(&self) -> anyhow::Result<Option<AdminGateSettings>> {
+        Ok(self
+            .runtime
+            .block_on(admin_gate_service::load_stored(self.db.as_ref()))?)
+    }
+
+    /// Store `rules`. Given by flag they replace a stored list, and their
+    /// warnings (`warn_about`) are still to be shown.
+    fn save(&self, rules: &Rules, warn_about: Option<&Rules>) -> anyhow::Result<Vec<String>> {
+        let audit = audit_logger(self.db.clone());
+        let replace = warn_about.is_some();
+        if !self
+            .runtime
+            .block_on(store(self.db.as_ref(), &audit, rules, replace))?
+        {
+            return Ok(vec![format!(
+                "{} An allowlist was saved while you answered. {KEPT}",
+                "⚠".bright_yellow()
+            )]);
+        }
+        let mut lines = vec![format!(
+            "{} Saved. {} A running server applies this within a minute, unless a TEMPS_ADMIN_* \
+             variable is set on it: those replace the stored list.",
+            "✓".bright_green(),
+            describe(rules)
+        )];
+        lines.extend(
+            warn_about
+                .into_iter()
+                .flat_map(|rules| warnings(rules, self.host.as_deref()))
+                .map(|warning| format!("{} {warning}", "⚠".bright_yellow())),
+        );
+        Ok(lines)
+    }
 }
 
 /// The audit record of an allowlist chosen at setup. Same operation type as a
@@ -445,11 +490,14 @@ fn audit_logger(db: Arc<sea_orm::DatabaseConnection>) -> impl AuditLogger {
     AuditService::new(db, ip_service)
 }
 
+/// Store and audit `rules`; `false` when a stored list was kept because
+/// `replace` does not allow writing over one.
 async fn store(
     db: &sea_orm::DatabaseConnection,
     audit: &dyn AuditLogger,
     rules: &Rules,
-) -> Result<(), AdminGateServiceError> {
+    replace: bool,
+) -> Result<bool, AdminGateServiceError> {
     let settings = to_settings(rules);
     // The server refuses to start on a stored list it cannot parse, so build
     // the live form first.
@@ -459,11 +507,18 @@ async fn store(
         settings.trust_forwarded_for,
         AdminGateSource::Db,
     )?;
-    let (old, old_unreadable_document) =
-        match admin_gate_service::persist_to_db(db, &settings).await? {
-            PreviousAdminGate::Rules(rules) => (rules.normalized(), None),
-            PreviousAdminGate::Unreadable(raw) => (AdminGateSettings::default(), Some(raw)),
-        };
+    let previous = if replace {
+        admin_gate_service::persist_to_db(db, &settings).await?
+    } else {
+        match admin_gate_service::persist_over_open_gate(db, &settings).await? {
+            (previous, true) => previous,
+            (_, false) => return Ok(false),
+        }
+    };
+    let (old, old_unreadable_document) = match previous {
+        PreviousAdminGate::Rules(rules) => (rules.normalized(), None),
+        PreviousAdminGate::Unreadable(raw) => (AdminGateSettings::default(), Some(raw)),
+    };
     tracing::info!(
         allowed_ips = ?settings.allowed_ips,
         allowed_hosts = ?settings.allowed_hosts,
@@ -482,7 +537,7 @@ async fn store(
     if let Err(error) = audit.create_audit_log(&record).await {
         tracing::error!("Failed to write ADMIN_GATE_UPDATED audit log: {error}");
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -609,6 +664,50 @@ mod tests {
         );
     }
 
+    /// A list somebody saved while the questions were being answered stays.
+    #[tokio::test]
+    async fn an_answer_does_not_replace_a_list_saved_in_the_meantime() {
+        let now = chrono::Utc::now();
+        for admin_gate in [
+            serde_json::json!({"allowed_ips": ["192.0.2.1"]}),
+            serde_json::json!({"allowed_ips": 3}),
+        ] {
+            let row = temps_entities::settings::Model {
+                id: 1,
+                data: serde_json::json!({"admin_gate": admin_gate}),
+                created_at: now,
+                updated_at: now,
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[row]])
+                .into_connection();
+            let audit = RecordingAudit::default();
+            let rules = args(&["203.0.113.0/24"], &[]).rules().unwrap();
+            assert!(!store(&db, &audit, &rules, false).await.unwrap());
+            assert!(audit.0.lock().unwrap().is_empty());
+            let writes = format!("{:?}", db.into_transaction_log());
+            assert!(!writes.contains("UPDATE \\\"settings"), "{writes}");
+        }
+    }
+
+    /// The operator chose rules, so being unable to store them is not a
+    /// warning; being unable to look is.
+    #[test]
+    fn only_chosen_rules_that_are_not_stored_fail_setup() {
+        let step = |args| ConsoleAccessStep {
+            args,
+            database_url: Some("postgres://temps@127.0.0.1:1/none".into()),
+            interactive: false,
+            json_output: true,
+        };
+        let error = step(args(&["203.0.113.0/24"], &[]))
+            .run()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("allowlist was not saved"), "{error}");
+        step(args(&[], &[])).run().unwrap();
+    }
+
     #[tokio::test]
     async fn the_choice_is_stored_beside_other_settings_and_audited() {
         let now = chrono::Utc::now();
@@ -628,7 +727,7 @@ mod tests {
         let rules = args(&["203.0.113.0/24"], &["console.example.com"])
             .rules()
             .unwrap();
-        store(&db, &audit, &rules).await.unwrap();
+        assert!(store(&db, &audit, &rules, true).await.unwrap());
 
         let writes = db.into_transaction_log();
         let saved = writes

@@ -1128,6 +1128,13 @@ fn an_open_console_is_a_warning_and_a_limited_one_names_its_limits() {
         "{result:?}"
     );
 
-    let result = console_access_result(&serde_json::json!({"admin_gate": {"allowed_ips": 3}}));
-    assert!(matches!(result, CheckResult::Fail(_)), "{result:?}");
+    // The server refuses to start on either.
+    for allowed_ips in [serde_json::json!(3), serde_json::json!(["not-an-ip"])] {
+        let result =
+            console_access_result(&serde_json::json!({"admin_gate": {"allowed_ips": allowed_ips}}));
+        assert!(
+            matches!(&result, CheckResult::Fail(message) if message.contains("refuses to start")),
+            "{result:?}"
+        );
+    }
 }
