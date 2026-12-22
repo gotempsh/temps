@@ -10,15 +10,17 @@
  * (`claude`, or Codex's `app-server`) runs in the sandbox linked to the
  * agent's directory, its credential comes from the daemon's environment,
  * and its changes are applied back to the directory every few seconds so
- * Paseo's diff view follows along.
+ * Paseo's diff view follows along. Changes come back as git patches, so a
+ * directory outside git runs without `--sync-every`, which the CLI refuses
+ * there; it says that the changes stay in the sandbox.
  *
  * `--workspace` matters: Paseo starts Codex's app-server from the daemon's
  * own directory and passes each thread's directory over JSON-RPC, so the
  * process cwd does not say which workspace an agent belongs to.
  */
 
-import { accessSync, constants, statSync } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** Opt in per provider: any provider id ending in this suffix. */
 export const PROVIDER_SUFFIX = '-temps'
@@ -33,16 +35,17 @@ export function wantsSandbox(provider: string, labels: Readonly<Record<string, s
   return provider.endsWith(PROVIDER_SUFFIX) || labels[LABEL_KEY] === LABEL_VALUE
 }
 
+/** Whether `dir` is in a git checkout: a `.git` (a file in a worktree) there or above. */
+function inGitCheckout(dir: string): boolean {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    if (existsSync(join(d, '.git'))) return true
+    if (dirname(d) === d) return false
+  }
+}
+
 export function launchWrap(tempsBin: string, cwd: string): [string, ...string[]] {
-  return [
-    tempsBin,
-    'run',
-    '--workspace',
-    cwd,
-    '--sync-every',
-    String(SYNC_EVERY_SECONDS),
-    '--',
-  ]
+  const sync = inGitCheckout(cwd) ? ['--sync-every', String(SYNC_EVERY_SECONDS)] : []
+  return [tempsBin, 'run', '--workspace', cwd, ...sync, '--']
 }
 
 /**

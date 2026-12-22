@@ -494,15 +494,18 @@ pub async fn terminal(
         .await
         .map_err(Problem::from)?;
 
-    let attachment = bounded_attach(
-        &id,
-        ATTACH_TIMEOUT,
-        state
-            .sandbox_service
-            .registry()
-            .provider()
-            .attach_pty(&handle),
-    )
+    // A session that brings its own variables sends credentials through this
+    // channel, so on a worker node its input is encrypted to that node, or
+    // the attach is refused here, before the client sends them.
+    let await_session_env = params.session_env.unwrap_or(false);
+    let provider = state.sandbox_service.registry().provider();
+    let attachment = bounded_attach(&id, ATTACH_TIMEOUT, async {
+        if await_session_env {
+            provider.attach_pty_sealed(&handle).await
+        } else {
+            provider.attach_pty(&handle).await
+        }
+    })
     .await?
     .map_err(|e| attach_failure_problem(&id, handle.backend, e))?;
 
@@ -517,7 +520,6 @@ pub async fn terminal(
     let cmd = wrap_shell(&params.cmd.unwrap_or_else(default_shell_cmd), environ);
     let cols = params.cols.unwrap_or(80);
     let rows = params.rows.unwrap_or(24);
-    let await_session_env = params.session_env.unwrap_or(false);
     // Take the working directory from the provider handle, not the DB row.
     // The handle is what the backend actually created; rows written before
     // the work_dir fix carry a "/workspace" that does not exist in the

@@ -1219,7 +1219,7 @@ function filteredBlobId(root: string, rel: Buffer): string | null {
 }
 
 /** What a path must be for one side of a patch: absent, or present with a known content and mode. */
-type PathExpectation = { absent: true } | { absent: false; blob: string | null; mode: string | null }
+type PathExpectation = { absent: true; gitlink?: boolean } | { absent: false; blob: string | null; mode: string | null }
 
 /** One file's change in a patch, as {@link patchCheckoutState} reads it. */
 interface PatchSection {
@@ -1240,6 +1240,45 @@ interface PatchSection {
 }
 
 const ZERO_BLOB = /^0+$/
+
+/** Git's mode for a submodule: the entry's id is a commit in it, not contents. */
+const GITLINK_MODE = '160000'
+
+/**
+ * The commit a submodule of the checkout at `root` is on: its own HEAD when
+ * it is checked out, otherwise the one the index records. Null when neither
+ * can be told.
+ */
+function submoduleCommit(root: string, rel: string): string | null {
+  if (existsSync(join(root, rel, '.git'))) return git(join(root, rel), ['rev-parse', '-q', '--verify', 'HEAD'])
+  const entry = git(root, ['--literal-pathspecs', 'ls-files', '--stage', '--', rel])
+  return /^160000 ([0-9a-f]+) /.exec(entry ?? '')?.[1] ?? null
+}
+
+/**
+ * The submodules (or repositories nested in the checkout, which git records
+ * the same way) a patch adds, removes or moves to another commit. A patch
+ * names only the commit, and `git apply` skips it while reporting success,
+ * so these can never be brought back by applying it.
+ */
+export function submoduleChanges(file: string): string[] {
+  const found = new Set<string>()
+  let path = ''
+  let inHeader = false
+  scanLines(file, (l, cut) => {
+    if (l.startsWith('diff --git ')) {
+      const target = cut ? null : diffGitTarget(l.slice('diff --git '.length))
+      path = target?.toString() ?? 'an unreadable path'
+      inHeader = true
+    } else if (l.startsWith('@@') || l.startsWith('GIT binary patch') || l.startsWith('Binary files ')) {
+      inHeader = false
+    } else if (inHeader && /^(old mode|new mode|new file mode|deleted file mode|index \S+) 160000\s*$/.test(l)) {
+      found.add(path)
+    }
+    return true
+  })
+  return [...found]
+}
 
 /**
  * Where the checkout at `root` stands against `file` (a
@@ -1271,8 +1310,15 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
     }
     // Git tracks no directories: a directory where a file was (a file
     // replaced by a directory of files) is no file there.
-    if (want.absent) return st === null || st.isDirectory()
+    if (want.absent) {
+      // A submodule is gone when its repository is; git may leave the directory.
+      if (want.gitlink && st?.isDirectory()) return !existsSync(Buffer.concat([path, Buffer.from('/.git')]))
+      return st === null || st.isDirectory()
+    }
     if (st === null) return false
+    if (want.mode === GITLINK_MODE) {
+      return st.isDirectory() && want.blob !== null && submoduleCommit(root, rel.toString()) === want.blob
+    }
     if (want.mode === '120000' && !st.isSymbolicLink()) return false
     // Git reads only the owner's execute bit.
     if (
@@ -1295,11 +1341,11 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
   const check = (first: PatchSection, last: PatchSection, side: 'pre' | 'post'): boolean => {
     if (first.unreadable || last.unreadable) return false
     if (side === 'pre') {
-      if (first.created) return matches(first.to, { absent: true })
+      if (first.created) return matches(first.to, { absent: true, gitlink: first.newMode === GITLINK_MODE })
       const ok = matches(first.from, { absent: false, blob: blobOrNull(first.oldBlob), mode: first.oldMode })
       return ok && (!first.renamed && !first.copied ? true : matches(first.to, { absent: true }))
     }
-    if (last.deleted) return matches(last.from, { absent: true })
+    if (last.deleted) return matches(last.from, { absent: true, gitlink: last.oldMode === GITLINK_MODE })
     // A pure rename or copy carries no content id, so what is at its target
     // cannot be proven to be it. Sync patches have none (`--no-renames`).
     if ((last.renamed || last.copied) && blobOrNull(last.newBlob) === null) return false
@@ -1405,7 +1451,9 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
  * copy that is already there unchanged is reported as `repeated`: a
  * periodic sync stuck on one conflict neither fills the disk nor repeats
  * itself. `partial`: git stopped while writing, and the checkout is neither
- * as it was nor as the patch leaves it.
+ * as it was nor as the patch leaves it. A patch that moves a submodule is
+ * refused whole: git would skip that part, and recording it as synced would
+ * lose it.
  */
 export function applyPatchFile(
   root: string,
@@ -1424,6 +1472,22 @@ export function applyPatchFile(
   if (inCheckout) {
     return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
   }
+  const submodules = submoduleChanges(file)
+  if (submodules.length > 0) {
+    const { saved, repeated } = keepPatch(file, saveTo)
+    const names = submodules.slice(0, 5).map((s) => JSON.stringify(s)).join(', ')
+    const more = submodules.length > 5 ? ` and ${submodules.length - 5} more` : ''
+    return {
+      ok: false,
+      repeated,
+      message:
+        `Nothing was applied: the sandbox changed which commit a submodule or nested git repository is on (${names}${more}), ` +
+        'and that cannot be brought back in a patch. If it is a repository the agent cloned into the workspace, remove it ' +
+        'or add it to .gitignore in the sandbox. Otherwise push its commits from the sandbox and check them out here, ' +
+        `then apply the rest with \`git apply --3way ${saved}\`. Syncing resumes once the checkout matches; ` +
+        'if you resolve it differently, run `temps sandbox pull --mark-synced`.',
+    }
+  }
   // Checked first, which writes nothing: a failure after a passed check (a
   // read-only directory, a full disk) can have written some files already.
   const fits = spawnSync('git', ['apply', '--binary', '--check', file], { cwd: root, stdio: 'ignore' }).status === 0
@@ -1441,17 +1505,7 @@ export function applyPatchFile(
       partial = true
     }
   }
-  const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)
-  const repeated =
-    existsSync(saved) && statSync(saved).size === statSync(file).size && fileDigest(saved) === fileDigest(file)
-  if (!repeated) {
-    mkdirSync(dirname(saved), { recursive: true, mode: 0o700 })
-    const tmp = `${saved}.${process.pid}.tmp`
-    copyFileSync(file, tmp)
-    // Owner only: a diff can hold private code or secrets.
-    chmodSync(tmp, 0o600)
-    renameSync(tmp, saved)
-  }
+  const { saved, repeated } = keepPatch(file, saveTo)
   if (partial) {
     return {
       ok: false,
@@ -1470,6 +1524,22 @@ export function applyPatchFile(
       `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`. ` +
       'Syncing resumes once it is applied; if you resolve it differently, run `temps sandbox pull --mark-synced`.',
   }
+}
+
+/** Keep a copy of a patch that was not applied; `repeated` when the same copy was already there. */
+function keepPatch(file: string, saveTo?: string): { saved: string; repeated: boolean } {
+  const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)
+  const repeated =
+    existsSync(saved) && statSync(saved).size === statSync(file).size && fileDigest(saved) === fileDigest(file)
+  if (!repeated) {
+    mkdirSync(dirname(saved), { recursive: true, mode: 0o700 })
+    const tmp = `${saved}.${process.pid}.tmp`
+    copyFileSync(file, tmp)
+    // Owner only: a diff can hold private code or secrets.
+    chmodSync(tmp, 0o600)
+    renameSync(tmp, saved)
+  }
+  return { saved, repeated }
 }
 
 /** {@link applyPatchFile} for a patch already in memory. */

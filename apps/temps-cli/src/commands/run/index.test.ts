@@ -99,7 +99,7 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
   }
   if (req.method === 'GET' && req.url === '/v1/sandboxes/sbx_new') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
+    res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: sandboxCwd } }))
     return
   }
   if (req.method === 'POST' && /^\/v1\/sandboxes\/sbx_new\/(fs\/write|stop)$/.test(req.url ?? '')) {
@@ -115,13 +115,13 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
   if (req.method === 'POST' && req.url === '/v1/sandboxes' && createDelayMs > 0) {
     setTimeout(() => {
       res.writeHead(201, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
+      res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: sandboxCwd } }))
     }, createDelayMs)
     return
   }
   if (req.method === 'POST' && req.url === '/v1/sandboxes') {
     res.writeHead(201, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
+    res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: sandboxCwd } }))
     return
   }
   res.writeHead(500)
@@ -135,6 +135,8 @@ let writeBodies: string[] = []
 let envFrames: string[] = []
 /** The tab opens, its command fails before the start marker (say a missing agent) and exits 127. */
 let tabFailsBeforeStart = false
+/** The work directory the server reports. */
+let sandboxCwd = '/home/temps/workspace'
 /** The agent prints this many bytes and exits 7. */
 let agentPrints = 0
 const wss = new WebSocketServer({ noServer: true })
@@ -189,6 +191,7 @@ beforeEach(() => {
   launchThenDrop = false
   tabFailsBeforeStart = false
   agentPrints = 0
+  sandboxCwd = '/home/temps/workspace'
   creationHangs = false
   writeBodies = []
   envFrames = []
@@ -962,3 +965,141 @@ test('an explicit sandbox not seeded from this checkout starts in its own direct
   const linked = await resolveSandbox(api, ws, { sandbox: 'sbx_new' })
   expect(linked.unseeded).toBe(false)
 })
+
+/** Run `fn` against the fake server, as `temps run` finds it in the environment. */
+async function withServer<T>(fn: (apiUrl: string) => Promise<T>): Promise<T> {
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  const apiUrl = `${api.baseUrl}/api`
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    return await fn(apiUrl)
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+}
+
+test("--sandbox naming this directory's own sandbox still syncs back; one it replaced or a stranger does not", async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  await withServer(async (apiUrl) => {
+    const ws = identifyWorkspace(repo, apiUrl)
+    const rec = { root: ws.root, branch: 'main', apiUrl, createdAt: '' }
+    writeState({ [ws.key]: { ...rec, sandboxId: 'sbx_new' } })
+    launchThenDrop = true
+    const own = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo, sandbox: 'sbx_new' }))
+    expect(own.stderr).not.toContain('stay in the sandbox')
+    expect(execScripts.some((sc) => sc.includes('refs/temps-run/baseline'))).toBe(true)
+
+    const others: Array<[Parameters<typeof writeState>[0], string]> = [
+      [{ [ws.key]: { ...rec, sandboxId: 'sbx_newer', previous: ['sbx_new'] } }, 'was replaced'],
+      [{}, 'does not belong to this checkout'],
+    ]
+    for (const [state, says] of others) {
+      writeState(state)
+      execScripts.length = 0
+      const other = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo, sandbox: 'sbx_new' }))
+      expect(other.stderr).toContain(says)
+      expect(other.stderr).toContain('stay in the sandbox')
+      expect(execScripts.some((sc) => sc.includes('refs/temps-run/baseline'))).toBe(false)
+
+      // Asked to sync, it says it cannot instead of never syncing.
+      calls.length = 0
+      const refused = await quietly(() =>
+        runAction('sh', ['-c', 'true'], { workspace: repo, sandbox: 'sbx_new', syncEvery: '5' }),
+      )
+      expect(refused.error?.message).toContain('--sync-every cannot be used here')
+      expect(refused.error?.message).toContain(says)
+      expect(calls.filter((c) => !c.startsWith('GET '))).toEqual([])
+    }
+  })
+})
+
+test('outside git a run says its changes stay in the sandbox, and --sync-every is refused before anything is created', async () => {
+  const dir = join(home, 'plain')
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'a.txt'), 'one\n')
+  await withServer(async () => {
+    const refused = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: dir, syncEvery: '5' }))
+    expect(refused.error?.message).toContain('--sync-every needs a git checkout')
+    expect(calls).toEqual([])
+
+    launchThenDrop = true
+    const ran = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: dir }))
+    expect(ran.stderr).toContain("the agent's changes are not applied here; they stay in sbx_new under /home/temps/workspace")
+    expect(ran.stderr).toContain('git init')
+  })
+})
+
+test('--sync-every with --no-upload is refused before a sandbox is created', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  await withServer(async () => {
+    const r = await quietly(() => runAction('sh', [], { workspace: repo, upload: false, syncEvery: '5' }))
+    expect(r.error?.message).toContain('--no-upload')
+    expect(createBodies).toEqual([])
+  })
+})
+
+test('a VM sandbox is seeded, run and synced in the work directory its server reports', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  sandboxCwd = '/workspace'
+  launchThenDrop = true
+  await withServer(async () => {
+    await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo }))
+  })
+  const commands = [...execScripts, ...writeBodies.map((b) => Buffer.from((JSON.parse(b) as { contents_b64?: string }).contents_b64 ?? '', 'base64').toString())]
+  expect(commands.some((c) => c.includes("tar -xzPf - -C '/workspace'"))).toBe(true)
+  expect(commands.some((c) => c.includes("cd '/workspace' || exit 127"))).toBe(true)
+  expect(commands.some((c) => c.includes('/home/temps/workspace'))).toBe(false)
+})
+
+test('a reader that closes the output loses only the output: the run ends normally and still syncs', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const ws = identifyWorkspace(repo, `${api.baseUrl}/api`)
+  writeState({
+    [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl: `${api.baseUrl}/api`, createdAt: '' },
+  })
+  agentPrints = 4 * 1024 * 1024
+  const entry = join(home, 'entry.ts')
+  writeFileSync(
+    entry,
+    `import { runAction } from ${JSON.stringify(join(import.meta.dir, 'index.ts'))}\nawait runAction('sh', [], {})\n`,
+  )
+  // As shipped: the CLI is bundled for, and runs on, Node.
+  const built = await Bun.build({ entrypoints: [entry], target: 'node', format: 'esm', outdir: join(home, 'dist') })
+  expect(built.success).toBe(true)
+  const run = async (closeStderr: boolean) => {
+    execScripts.length = 0
+    const child = spawn('node', [join(home, 'dist', 'entry.js')], {
+      cwd: repo,
+      env: { ...process.env, HOME: home, TEMPS_API_URL: `${api.baseUrl}/api`, TEMPS_TOKEN: api.apiKey },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+    child.stdout.destroy()
+    if (closeStderr) child.stderr.destroy()
+    const code = await new Promise<number | string | null>((r) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        r('hung')
+      }, 15_000)
+      child.on('exit', (c) => {
+        clearTimeout(timer)
+        r(c)
+      })
+    })
+    return { code, stderr, synced: execScripts.some((sc) => sc.includes('refs/temps-run/baseline')) }
+  }
+  const out = await run(false)
+  expect(out.stderr).toContain('the reader of the output closed it (EPIPE)')
+  expect(out).toMatchObject({ code: 7, synced: true })
+  expect(await run(true)).toMatchObject({ code: 7, synced: true })
+}, 40_000)

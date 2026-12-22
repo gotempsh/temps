@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   closeSync,
+  cpSync,
   openSync,
   writeSync,
   existsSync,
@@ -1708,6 +1709,73 @@ describe('syncOnce', () => {
     writeFileSync(join(t.root, 'r.txt'), 'same\n'.repeat(18))
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'r.txt'), 'utf8')).toBe('same\n'.repeat(18))
+  })
+
+  test('a submodule the agent moved is reported and not recorded as synced until the checkout has it', async () => {
+    const t = setup()
+    const g = (dir: string, ...args: string[]) =>
+      execFileSync('git', ['-C', dir, '-c', 'user.email=d@example.test', '-c', 'user.name=D', ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+    // The same submodule, on the same commit, on both sides.
+    const lib = join(t.root, 'lib')
+    execFileSync('git', ['init', '-q', '-b', 'main', lib])
+    g(lib, 'commit', '-q', '--allow-empty', '-m', 'one')
+    cpSync(lib, join(t.box, 'lib'), { recursive: true })
+    g(t.root, 'add', 'lib')
+    expect(sh(t.box, baselineScript(t.box)).code).toBe(0)
+    const baseline = g(t.box, 'rev-parse', 'refs/temps-run/baseline')
+
+    // The agent commits in it, and edits a file next to it.
+    g(join(t.box, 'lib'), 'commit', '-q', '--allow-empty', '-m', 'two')
+    writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('submodule')
+    expect(t.logs.join('\n')).toContain('"lib"')
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(g(t.box, 'rev-parse', 'refs/temps-run/baseline')).toBe(baseline)
+    expect(existsSync(applyingFiles(t.pendingFile).tree)).toBe(false)
+
+    // Bringing over the rest by hand is not enough while the commit is missing.
+    writeFileSync(join(t.root, 'a.txt'), 'agent\n')
+    expect(await t.sync()).toBe(false)
+    expect(g(t.box, 'rev-parse', 'refs/temps-run/baseline')).toBe(baseline)
+    g(lib, 'fetch', '-q', join(t.box, 'lib'), 'main')
+    g(lib, 'reset', '-q', '--hard', 'FETCH_HEAD')
+    expect(await t.sync()).toBe(true)
+    expect(g(t.box, 'rev-parse', 'refs/temps-run/baseline')).not.toBe(baseline)
+    // Back to normal: later edits sync.
+    writeFileSync(join(t.box, 'a.txt'), 'agent again\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('agent again\n')
+  })
+
+  test('a repository the agent cloned into the workspace, or a submodule it removed, is not lost silently', async () => {
+    const t = setup()
+    const clone = join(t.box, 'vendor', 'tool')
+    execFileSync('git', ['init', '-q', clone])
+    execFileSync('git', ['-C', clone, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'x'])
+    writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('"vendor/tool"')
+    expect(existsSync(join(t.root, 'vendor'))).toBe(false)
+    // Ignored in the sandbox, as the message advises: the rest syncs.
+    writeFileSync(join(t.box, '.gitignore'), 'node_modules/\nvendor/\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('agent\n')
+
+    // Recorded as a submodule on both sides, then removed by the agent.
+    for (const dir of [t.root, t.box]) {
+      cpSync(clone, join(dir, 'sub'), { recursive: true })
+      execFileSync('git', ['-C', dir, 'add', 'sub'], { stdio: 'ignore' })
+    }
+    expect(sh(t.box, baselineScript(t.box)).code).toBe(0)
+    rmSync(join(t.box, 'sub'), { recursive: true })
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.at(-1)).toContain('"sub"')
+    rmSync(join(t.root, 'sub'), { recursive: true })
+    expect(await t.sync()).toBe(true)
   })
 
   test('a truncated piece is refused and nothing is applied', async () => {

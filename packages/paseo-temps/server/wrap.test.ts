@@ -29,16 +29,29 @@ describe('wantsSandbox', () => {
   })
 })
 
-test('launchWrap names the workspace and ends with --', () => {
-  expect(launchWrap('/usr/local/bin/temps', '/work/repo')).toEqual([
-    '/usr/local/bin/temps',
-    'run',
-    '--workspace',
-    '/work/repo',
-    '--sync-every',
-    '5',
-    '--',
-  ])
+test('launchWrap names the workspace, syncs a git checkout and ends with --', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+  dirs.push(repo)
+  // A worktree has a `.git` file; an agent may work in a subdirectory.
+  writeFileSync(join(repo, '.git'), 'gitdir: /elsewhere\n')
+  mkdirSync(join(repo, 'packages', 'app'), { recursive: true })
+  for (const cwd of [repo, join(repo, 'packages', 'app')]) {
+    expect(launchWrap('/usr/local/bin/temps', cwd)).toEqual([
+      '/usr/local/bin/temps',
+      'run',
+      '--workspace',
+      cwd,
+      '--sync-every',
+      '5',
+      '--',
+    ])
+  }
+})
+
+test('launchWrap does not ask for syncing outside git, which the CLI would refuse', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+  dirs.push(dir)
+  expect(launchWrap('/usr/local/bin/temps', dir)).toEqual(['/usr/local/bin/temps', 'run', '--workspace', dir, '--'])
 })
 
 describe('findTemps', () => {

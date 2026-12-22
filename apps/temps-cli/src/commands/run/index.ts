@@ -34,7 +34,7 @@ import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './ag
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
 import { PathRewriter, sameInJsonString } from './path-map.js'
 import { PIPE_HELPER, pipeHelperFile } from './pipe.js'
-import { outputLimits, runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
+import { outputLimits, runAgentSession, type SessionResult, STOP_GRACE_MS, surviveClosedReaders } from './session.js'
 import { applyingFiles, conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
   advanceScript,
@@ -258,7 +258,23 @@ export async function resolveSandbox(
     // other (one made with --no-upload, someone else's) starts in its own
     // working directory.
     const mirrors = ws.isGit && explicitSandboxMismatch(readState(), opts.sandbox, ws) === null
-    return { sbx, managed: false, unseeded: !mirrors }
+    // Named explicitly or not, this directory's own sandbox syncs back.
+    const managed = mirrors && linkedTo(ws, sbx.id)
+    if (!managed) {
+      const why = mirrors
+        ? `sandbox ${sbx.id} was replaced as this directory's sandbox`
+        : `sandbox ${sbx.id} does not belong to this checkout`
+      if (opts.syncEvery !== undefined) {
+        throw new Error(`--sync-every cannot be used here: ${why}, so its changes are not applied automatically.`)
+      }
+      if (opts.pull !== false) {
+        log(
+          `temps run: ${why}; the agent's changes stay in the sandbox` +
+            (mirrors ? `. Apply them with \`temps sandbox pull --sandbox ${sbx.id}\`.` : '.'),
+        )
+      }
+    }
+    return { sbx, managed, unseeded: !mirrors }
   }
   // One setup per workspace at a time: a second `temps run` started while
   // the first is still uploading waits for it and reuses its sandbox.
@@ -466,6 +482,11 @@ async function createAndSeed(
   opts: RunOptions,
   setup: SetupProgress,
 ): Promise<{ sbx: SandboxInfo; managed: boolean; unseeded?: boolean }> {
+  if (opts.upload === false && opts.syncEvery !== undefined) {
+    throw new Error(
+      '--sync-every cannot be used with --no-upload: a new sandbox without this checkout has nothing to sync back to it.',
+    )
+  }
   log(`temps run: creating a sandbox for ${ws.root}${ws.branch ? ` (${ws.branch})` : ''}…`)
   const body: Record<string, unknown> = { lifecycle: 'workspace', name: sandboxName(ws) }
   if (opts.image) body.image = opts.image
@@ -720,6 +741,7 @@ export function parseSyncEvery(raw: string | undefined): number {
 }
 
 export async function runAction(agent: string, args: string[], opts: RunOptions): Promise<void> {
+  surviveClosedReaders()
   const a = await api()
   // A launcher may start us from its own directory and name the workspace
   // explicitly (Paseo's daemon starts Codex's app-server that way).
@@ -733,6 +755,12 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // Checked before anything is created: a bad option must not leave a
   // sandbox behind or replace this directory's link.
   const syncSecs = parseSyncEvery(opts.syncEvery)
+  if (syncSecs > 0 && !ws.isGit) {
+    throw new Error(
+      `--sync-every needs a git checkout, and ${ws.root} is not in one: changes come back as git patches. ` +
+        'Run `git init` there first, or leave out --sync-every (the changes then stay in the sandbox).',
+    )
+  }
   const plaintext = plaintextCredentialProblem(a.baseUrl, Object.keys(env))
   if (plaintext && !opts.allowPlaintext) throw new Error(plaintext)
   // Sent with the variables and checked by the command before the agent
@@ -742,6 +770,13 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const sessionToken = Object.keys(env).length > 0 ? randomBytes(12).toString('hex') : undefined
   if (sessionToken) env[SESSION_TOKEN_VAR] = sessionToken
   const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
+  if (!ws.isGit && managed && opts.pull !== false) {
+    log(
+      `temps run: ${ws.root} is not in a git checkout, so the agent's changes are not applied here; they stay in ` +
+        `${sbx.id} under ${sbx.cwd}. Copy a file out with \`temps sandbox fs read ${sbx.id} --path <file>\`, or run ` +
+        '`git init` here before the next run to have changes come back.',
+    )
+  }
   const tab = opts.tab ?? newTabId()
   // This invocation's own name for its pid file: a stop (even one sent
   // before the command has written its pid) can only reach the process
@@ -890,6 +925,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
 }
 
 export async function pullAction(opts: { sandbox?: string; markSynced?: boolean }): Promise<void> {
+  surviveClosedReaders()
   const a = await api()
   const ws = identifyWorkspace(process.cwd(), a.baseUrl)
   if (!ws.isGit) throw new Error('temps sandbox pull needs a git checkout')

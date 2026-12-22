@@ -105,6 +105,8 @@ writeFileSync(helper, PIPE_HELPER)
 /** The same helper with a 1-second cut-off. */
 const quickHelper = join(dir, 'pipe-quick.pl')
 writeFileSync(quickHelper, pipeHelper(1))
+const patientHelper = join(dir, 'pipe-patient.pl')
+writeFileSync(patientHelper, pipeHelper(5))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
 interface Run {
@@ -239,19 +241,22 @@ describe.skipIf(!hasPerl)('pipe helper', () => {
   })
 
   test('time blocked on a slow reader does not count toward the cut-off', async () => {
-    // A 1-second cap, and a reader that stops for longer than that while
-    // output the program wrote is still on its way.
+    // A reader that stops, at the first byte, for longer than the whole cap.
+    // The output is small so that, apart from that stop, relaying it fits in
+    // the cap on a busy machine too, but larger than the pipes in between can
+    // hold, so the helper has to block on the reader.
+    const size = 1024 * 1024
     const r = await runHelper(
-      ['sh', '-c', '(sleep 0.3; head -c 4194304 /dev/zero | tr "\\0" x) & exit 0'],
+      ['sh', '-c', `(head -c ${size} /dev/zero | tr "\\0" x) & exit 0`],
       [],
-      20_000,
-      { afterBytes: 1024 * 1024, ms: 2500 },
-      quickHelper,
+      30_000,
+      { afterBytes: 1, ms: 6000 },
+      patientHelper,
     )
-    expect(r.stdout.length).toBe(4194304)
+    expect(r.stdout.length).toBe(size)
     expect(r.stderr.toString()).not.toContain('cut off')
     expect(r.exit).toBe('0')
-  })
+  }, 40_000)
 
   test('a process left writing after the program exits is still cut off', async () => {
     const r = await runHelper(['sh', '-c', '(while :; do echo tick; sleep 0.1; done) & exit 0'], [], 20_000, undefined, quickHelper)

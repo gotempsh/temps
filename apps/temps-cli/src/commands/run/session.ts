@@ -235,8 +235,16 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         onTaken()
       }, outputLimits.abandonMs)
     }
-    const stdout = new LocalOutput(process.stdout, onTaken)
-    const stderr = new LocalOutput(process.stderr, onTaken)
+    // A reader that closed its end (`| head`, a launcher that went away)
+    // costs only the output: the agent's work still reaches its final sync.
+    const onClosed = (err: Error) =>
+      opts.log(
+        `temps run: the reader of the output closed it (${(err as NodeJS.ErrnoException).code ?? err.message}); ` +
+          'dropping the rest. The agent carries on.',
+      )
+    surviveClosedReaders()
+    const stdout = new LocalOutput(process.stdout, onTaken, onClosed)
+    const stderr = new LocalOutput(process.stderr, onTaken, onClosed)
     const write = (output: LocalOutput, map: StreamRewriter | undefined, buf: Buffer) => {
       const out = map ? map.push(buf) : buf
       if (out.length === 0) return
@@ -658,6 +666,23 @@ export const outputLimits = {
   abandonMs: 5 * 60_000,
 }
 
+const surviving = new WeakSet<NodeJS.WriteStream>()
+
+/**
+ * Keep a local reader closing stdout or stderr from ending the process:
+ * without a listener the stream's error (EPIPE) is thrown as an uncaught
+ * exception, in the middle of a run or of a sync. For the rest of the
+ * process, since syncing still logs after the session is over; writes report
+ * their own failure through their callback.
+ */
+export function surviveClosedReaders(): void {
+  for (const stream of [process.stdout, process.stderr]) {
+    if (surviving.has(stream)) continue
+    surviving.add(stream)
+    stream.on('error', () => undefined)
+  }
+}
+
 /**
  * A local output stream and how much written to it its reader has not
  * taken. Counted with write callbacks: under Bun a stream's
@@ -666,21 +691,26 @@ export const outputLimits = {
  */
 class LocalOutput {
   pending = 0
-  /** Its reader was given up on: nothing more is written, so it sees a clean cut. */
+  /** Its reader was given up on, or closed its end: nothing more is written, so it sees a clean cut. */
   abandoned = false
   private readonly waiting = new Set<() => void>()
 
   constructor(
     private readonly stream: NodeJS.WriteStream,
     private readonly onTaken: () => void,
+    private readonly onClosed: (err: Error) => void,
   ) {}
 
   write(buf: Buffer): void {
     if (this.abandoned) return
     this.pending += buf.length
-    // Also called when the write fails (the reader closed the pipe).
-    this.stream.write(buf, () => {
+    this.stream.write(buf, (err?: Error | null) => {
       this.pending -= buf.length
+      // The reader closed its end: nothing written from here on can arrive.
+      if (err && !this.abandoned) {
+        this.abandoned = true
+        this.onClosed(err)
+      }
       this.onTaken()
       for (const taken of [...this.waiting]) taken()
     })
