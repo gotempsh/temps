@@ -7,7 +7,7 @@ use crate::routing::{
     CreateNotificationRoute, NotificationRoute, NotificationRouteCoverage, NotificationRouteError,
     NotificationRoutePage, NotificationRouteProject, NotificationRouteTestResult,
     NotificationRoutingService, RouteQuery, RouteTestDelivery, RouteTestDeliveryStatus,
-    UpdateNotificationRoute,
+    RouteVisibility, UpdateNotificationRoute,
 };
 use crate::services::{
     NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
@@ -36,7 +36,7 @@ use utoipa::OpenApi;
 mod route_access;
 use route_access::{
     authorize_provider_change, authorize_requested_projects, authorize_route,
-    authorize_route_projects, route_visibility,
+    authorize_route_projects,
 };
 
 #[derive(Clone)]
@@ -942,6 +942,10 @@ pub const NOTIFICATION_PROVIDER_TYPE_MISMATCH_PROBLEM_TYPE: &str =
 /// Problem type of a provider delete that would leave routes with no provider.
 pub const NOTIFICATION_PROVIDER_IN_USE_PROBLEM_TYPE: &str =
     "https://temps.sh/probs/notification-provider-in-use";
+/// Problem type of a provider change refused because its routes forward other
+/// projects than the ones the caller's access was checked for.
+pub const NOTIFICATION_PROVIDER_PROJECTS_CHANGED_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/notification-provider-projects-changed";
 /// Problem type of a provider config or name refused before it is stored.
 pub const INVALID_NOTIFICATION_PROVIDER_PROBLEM_TYPE: &str =
     "https://temps.sh/probs/invalid-notification-provider";
@@ -965,6 +969,15 @@ fn invalid_provider_config(error: &NotificationProviderConfigError) -> Problem {
         .build()
 }
 
+fn provider_projects_changed(error: &NotificationError, provider_id: i32) -> Problem {
+    ErrorBuilder::new(StatusCode::CONFLICT)
+        .type_(NOTIFICATION_PROVIDER_PROJECTS_CHANGED_PROBLEM_TYPE)
+        .title("Notification Provider Routes Changed")
+        .detail(error.to_string())
+        .value("provider_id", provider_id)
+        .build()
+}
+
 fn notification_provider_write_problem(error: &NotificationError, title: &'static str) -> Problem {
     if let NotificationError::ConfigMerge(validation_error) = error {
         return ErrorBuilder::new(StatusCode::BAD_REQUEST)
@@ -984,6 +997,9 @@ fn notification_provider_write_problem(error: &NotificationError, title: &'stati
     }
     if let NotificationError::ProviderNotFound { provider_id } = error {
         return provider_not_found(*provider_id);
+    }
+    if let NotificationError::ProviderProjectsChanged { provider_id } = error {
+        return provider_projects_changed(error, *provider_id);
     }
     if let NotificationError::InvalidProviderConfig(config_error) = error {
         return invalid_provider_config(config_error);
@@ -1026,6 +1042,7 @@ fn notification_provider_create_problem(
         (status = 400, description = "Invalid minimum severity or masked provider configuration"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
+        (status = 409, description = "The provider's routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1044,8 +1061,9 @@ async fn update_notification_provider(
     Json(request): Json<UpdateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1055,7 +1073,7 @@ async fn update_notification_provider(
     info!("Updating notification provider {}", id);
     match app_state
         .notification_service
-        .update_provider(id, request.into())
+        .update_provider_authorized(id, request.into(), &approval)
         .await
     {
         Ok(Some(provider)) => {
@@ -1110,7 +1128,7 @@ async fn update_notification_provider(
         (status = 204, description = "Successfully deleted provider"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "A route lists only this provider; deleting it would leave the route with none"),
+        (status = 409, description = "A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1128,8 +1146,9 @@ async fn delete_notification_provider(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1137,7 +1156,11 @@ async fn delete_notification_provider(
     )
     .await?;
     info!("Deleting notification provider {}", id);
-    match app_state.notification_service.delete_provider(id).await {
+    match app_state
+        .notification_service
+        .delete_provider_authorized(id, &approval)
+        .await
+    {
         Ok(true) => {
             let audit = NotificationProviderAudit {
                 context: make_audit_context(&auth, &metadata),
@@ -1159,6 +1182,9 @@ async fn delete_notification_provider(
                 .detail(e.to_string())
                 .value("provider_id", id)
                 .build())
+        }
+        Err(e @ NotificationError::ProviderProjectsChanged { .. }) => {
+            Err(provider_projects_changed(&e, id))
         }
         Err(e) => {
             error!("Failed to delete notification provider {}: {}", id, e);
@@ -1396,7 +1422,7 @@ async fn create_notification_email_provider(
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1415,8 +1441,9 @@ async fn update_slack_provider(
     Json(request): Json<UpdateSlackProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1431,7 +1458,7 @@ async fn update_slack_provider(
     };
     match app_state
         .notification_service
-        .update_provider_of_type(id, "slack", update_request.into())
+        .update_provider_of_type(id, "slack", update_request.into(), &approval)
         .await
     {
         Ok(Some(provider)) => {
@@ -1488,7 +1515,7 @@ async fn update_slack_provider(
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1507,8 +1534,9 @@ async fn update_notification_email_provider(
     Json(request): Json<UpdateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1523,7 +1551,7 @@ async fn update_notification_email_provider(
     };
     match app_state
         .notification_service
-        .update_provider_of_type(id, "email", update_request.into())
+        .update_provider_of_type(id, "email", update_request.into(), &approval)
         .await
     {
         Ok(Some(provider)) => {
@@ -1664,7 +1692,7 @@ async fn create_webhook_provider(
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1683,8 +1711,9 @@ async fn update_webhook_provider(
     Json(request): Json<UpdateWebhookProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1702,7 +1731,7 @@ async fn update_webhook_provider(
     };
     match app_state
         .notification_service
-        .update_provider_of_type(id, "webhook", update_request.into())
+        .update_provider_of_type(id, "webhook", update_request.into(), &approval)
         .await
     {
         Ok(Some(provider)) => {
@@ -1844,7 +1873,7 @@ async fn create_cloudflare_provider(
         (status = 400, description = "Invalid minimum severity or provider configuration"),
         (status = 403, description = "Your access is limited to some projects, and a route using the provider forwards a project you cannot access, or every project"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1863,8 +1892,9 @@ async fn update_cloudflare_provider(
     Json(request): Json<UpdateCloudflareProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -1879,7 +1909,7 @@ async fn update_cloudflare_provider(
     };
     match app_state
         .notification_service
-        .update_provider_of_type(id, "cloudflare", update_request.into())
+        .update_provider_of_type(id, "cloudflare", update_request.into(), &approval)
         .await
     {
         Ok(Some(provider)) => {
@@ -2005,7 +2035,7 @@ async fn create_telegram_provider(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Provider not found"),
-        (status = 409, description = "The provider is of another type; nothing was changed"),
+        (status = 409, description = "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2024,8 +2054,9 @@ async fn update_telegram_provider(
     Json(request): Json<UpdateTelegramProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
-    // A provider's destination is where every route using it delivers.
-    authorize_provider_change(
+    // A provider's destination is where every route using it delivers. The
+    // service refuses (409) if a route gained another project after this check.
+    let approval = authorize_provider_change(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
@@ -2040,7 +2071,7 @@ async fn update_telegram_provider(
     };
     let provider = app_state
         .notification_service
-        .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into())
+        .update_provider_of_type(id, TELEGRAM_PROVIDER_TYPE, update_request.into(), &approval)
         .await
         .map_err(|e| {
             error!(
@@ -2611,17 +2642,14 @@ async fn list_notification_routes(
 ) -> Result<Json<NotificationRoutePage>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
     let (page, page_size) = pagination.normalize();
-    let visibility = route_visibility(
+    let routes = route_access::list_routes(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
+        page,
+        page_size,
     )
     .await?;
-    let routes = app_state
-        .notification_routing_service
-        .list_visible(page, page_size, &visibility)
-        .await
-        .map_err(notification_route_problem)?;
     auth.record_delegated_listing(
         routes
             .items
@@ -2649,17 +2677,13 @@ async fn get_notification_route(
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
-    let visibility = route_visibility(
+    let route = route_access::read_route(
         &auth,
         &app_state.project_access_checker,
         &app_state.notification_routing_service,
+        id,
     )
     .await?;
-    let route = app_state
-        .notification_routing_service
-        .get_visible(id, &visibility)
-        .await
-        .map_err(notification_route_problem)?;
     auth.record_delegated_listing(route.projects.iter().map(|row| row.project_id));
     Ok(Json(route))
 }
@@ -2944,14 +2968,9 @@ async fn get_notification_delivery_coverage(
     if query.without_environment {
         route_query = route_query.without_environment();
     }
-    // A route counts through the projects the caller can access, even when it
-    // also forwards others: those are neither matched nor named.
-    let visibility = route_visibility(
-        &auth,
-        &app_state.project_access_checker,
-        &app_state.notification_routing_service,
-    )
-    .await?;
+    // A route counts through the project asked about, authorized above, even
+    // when it also forwards others: those are neither matched nor named.
+    let visibility = RouteVisibility::Only(query.project_id.into_iter().collect());
     let coverage = app_state
         .notification_routing_service
         .coverage_visible(severity, &route_query, &visibility)
@@ -3102,6 +3121,8 @@ pub fn configure_routes() -> Router<Arc<NotificationState>> {
 
 #[cfg(test)]
 mod tests {
+    mod project_access;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

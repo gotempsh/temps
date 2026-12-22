@@ -1357,6 +1357,22 @@ async fn route_reads_hide_projects_the_caller_cannot_see() {
         "{refused:?}"
     );
 
+    // Naming the hidden projects selects the same routes as the visible ones.
+    let page = service
+        .read_page(1, 20, &RouteListFilter::Hiding(vec![other]))
+        .await
+        .expect("routes list");
+    assert_eq!(page.project_ids(), vec![own.min(other), own.max(other)]);
+    let page = page.show(&visibility);
+    assert_eq!(page.total, 3);
+    let ids: Vec<i32> = page.items.iter().map(|route| route.id).collect();
+    assert_eq!(ids, vec![everything.id, mixed.id, mine.id]);
+    let page = service
+        .read_page(1, 20, &RouteListFilter::Hiding(Vec::new()))
+        .await
+        .expect("routes list");
+    assert_eq!(page.show(&RouteVisibility::All).total, 4);
+
     // Seeing no project at all still shows the routes no project limits.
     let page = service
         .list_visible(1, 20, &RouteVisibility::Only(HashSet::new()))
@@ -1372,12 +1388,20 @@ async fn route_reads_hide_projects_the_caller_cannot_see() {
         .expect("routes list");
     assert_eq!(page.total, 4);
     assert!(page.items.iter().all(|route| !route.has_hidden_projects));
-    let mut referenced = service
-        .referenced_project_ids()
-        .await
-        .expect("projects list");
-    referenced.sort_unstable();
-    assert_eq!(referenced, vec![own.min(other), own.max(other)]);
+    // Referenced projects come in id order, in batches.
+    let (first, second) = (own.min(other), own.max(other));
+    for (after, limit, expected) in [
+        (None, 10, vec![first, second]),
+        (None, 1, vec![first]),
+        (Some(first), 1, vec![second]),
+        (Some(second), 1, vec![]),
+    ] {
+        let referenced = service
+            .referenced_project_ids_after(after, limit)
+            .await
+            .expect("projects list");
+        assert_eq!(referenced, expected, "after {after:?}, limit {limit}");
+    }
 
     test_db.cleanup().await;
 }
@@ -1976,6 +2000,315 @@ async fn an_older_binary_never_delivers_through_a_filtered_route() {
         .await
         .expect("coverage should resolve");
     assert!(!elsewhere.route_ids.contains(&by_project.id));
+
+    test_db.cleanup().await;
+}
+
+/// A provider created by a caller confined to some projects starts with a
+/// route for those projects. An older binary ignores the filter, so it must
+/// find that route disabled; the starting route of a provider created by a
+/// caller confined to nothing stays enabled for both.
+#[tokio::test]
+async fn an_older_binary_never_delivers_through_a_scoped_providers_starting_route() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let (own, _) = insert_project(db, "scoped-rollback-own").await;
+    let (other, _) = insert_project(db, "scoped-rollback-other").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+    let providers = crate::services::NotificationService::new(
+        test_db.connection_arc(),
+        Arc::new(temps_core::EncryptionService::new_from_password(
+            "scoped-provider-rollback",
+        )),
+    );
+    let mut created = Vec::new();
+    for (name, scope) in [
+        ("member-hook", CatchAllScope::Projects(vec![own])),
+        ("admin-hook", CatchAllScope::Global),
+    ] {
+        let (provider, route_created) = providers
+            .add_provider_scoped(
+                name.to_string(),
+                "webhook".to_string(),
+                serde_json::json!({"url": format!("https://hooks.example.com/{name}")}),
+                true,
+                &scope,
+            )
+            .await
+            .expect("provider should create");
+        assert!(route_created, "{name}");
+        let routes = service
+            .routes_using_provider(provider.id)
+            .await
+            .expect("routes load");
+        assert_eq!(routes.len(), 1, "{name}");
+        created.push((provider.id, routes[0].route_id));
+    }
+    let [(scoped_provider, scoped_route), (_, global_route)] = created[..] else {
+        panic!("two providers were created");
+    };
+
+    assert_eq!(
+        stored_enabled_columns(db, scoped_route).await,
+        (false, true)
+    );
+    assert_eq!(
+        stored_enabled_columns(db, global_route).await,
+        (true, false)
+    );
+    let older = routes_an_older_binary_delivers_through(db).await;
+    assert!(
+        !older.contains(&scoped_route),
+        "an older binary would send every project's notifications: {older:?}"
+    );
+    assert!(older.contains(&global_route), "{older:?}");
+
+    // This binary shows it enabled and delivers its project, and no other.
+    assert!(service.get(scoped_route).await.expect("route").enabled);
+    for (project_id, reaches_scoped) in [(own, true), (other, false)] {
+        let reached = service
+            .coverage(
+                NotificationSeverity::Error,
+                &RouteQuery::partial(Some(project_id), None, None),
+            )
+            .await
+            .expect("coverage should resolve")
+            .route_ids;
+        assert_eq!(
+            reached.contains(&scoped_route),
+            reaches_scoped,
+            "{reached:?}"
+        );
+        assert!(reached.contains(&global_route), "{reached:?}");
+    }
+
+    // Renaming the provider renames the route without re-enabling it there.
+    providers
+        .update_provider(
+            scoped_provider,
+            crate::services::UpdateProviderRequest {
+                name: Some("renamed-hook".to_string()),
+                config: None,
+                enabled: None,
+            },
+        )
+        .await
+        .expect("rename")
+        .expect("the provider exists");
+    assert_eq!(
+        stored_enabled_columns(db, scoped_route).await,
+        (false, true)
+    );
+
+    test_db.cleanup().await;
+}
+
+/// Two providers and one route of `own` that delivers to the first, for the
+/// tests that change a provider and a route at once.
+async fn provider_change_fixture(
+    test_db: &TestDatabase,
+    slug: &str,
+) -> (
+    Arc<crate::services::NotificationService>,
+    [i32; 2],
+    [i32; 2],
+    i32,
+) {
+    let db = test_db.db.as_ref();
+    let (own, _) = insert_project(db, &format!("{slug}-own")).await;
+    let (other, _) = insert_project(db, &format!("{slug}-other")).await;
+    let providers = Arc::new(crate::services::NotificationService::new(
+        test_db.connection_arc(),
+        Arc::new(temps_core::EncryptionService::new_from_password(slug)),
+    ));
+    let mut ids = [0; 2];
+    for (index, id) in ids.iter_mut().enumerate() {
+        *id = providers
+            .add_provider_scoped(
+                format!("{slug}-{index}"),
+                "webhook".to_string(),
+                serde_json::json!({"url": "https://hooks.example.com/before"}),
+                true,
+                &CatchAllScope::Projects(Vec::new()),
+            )
+            .await
+            .expect("provider should create")
+            .0
+            .id;
+    }
+    let route = NotificationRoutingService::new(test_db.connection_arc())
+        .create(CreateNotificationRoute {
+            name: format!("{slug} route"),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![ids[0]],
+            projects: vec![row(own, None)],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create");
+    (providers, ids, [own, other], route.id)
+}
+
+/// The approved projects are compared under locks: a provider save or delete
+/// that meets a route save still in progress, whether it adds a project to a
+/// route of the provider or gives the provider another route, waits for it
+/// and then refuses, instead of missing what is not committed yet.
+#[tokio::test]
+async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
+    use crate::error::NotificationError;
+    use crate::services::{ProviderChangeApproval, UpdateProviderRequest};
+
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let (providers, [provider, spare], [own, other], route) =
+        provider_change_fixture(&test_db, "pending-route").await;
+    let approval = ProviderChangeApproval::Projects(vec![own]);
+    let foreign_route = NotificationRoutingService::new(test_db.connection_arc())
+        .create(CreateNotificationRoute {
+            name: "of the other project".to_string(),
+            enabled: true,
+            min_severity: "debug".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![spare],
+            projects: vec![row(other, None)],
+            ..Default::default()
+        })
+        .await
+        .expect("route should create")
+        .id;
+
+    let gains_a_project = format!(
+        "UPDATE notification_routes SET updated_at = NOW() WHERE id = {route}; \
+         INSERT INTO notification_route_projects (route_id, project_id) VALUES ({route}, {other})"
+    );
+    let gains_a_route = format!(
+        "INSERT INTO notification_route_providers (route_id, provider_id, created_at) \
+         VALUES ({foreign_route}, {provider}, NOW())"
+    );
+    let undo = format!(
+        "DELETE FROM notification_route_projects WHERE route_id = {route} AND project_id = {other}; \
+         DELETE FROM notification_route_providers \
+         WHERE route_id = {foreign_route} AND provider_id = {provider}"
+    );
+    for route_save in [&gains_a_project, &gains_a_route] {
+        for delete in [false, true] {
+            let pending = db.begin().await.expect("begin the route save");
+            pending
+                .execute_unprepared(route_save)
+                .await
+                .expect("the route save writes");
+            let (service, approval) = (providers.clone(), approval.clone());
+            let change = tokio::spawn(async move {
+                if delete {
+                    service
+                        .delete_provider_authorized(provider, &approval)
+                        .await
+                        .map(|_| ())
+                } else {
+                    let update = UpdateProviderRequest {
+                        name: None,
+                        config: None,
+                        enabled: Some(false),
+                    };
+                    service
+                        .update_provider_authorized(provider, update, &approval)
+                        .await
+                        .map(|_| ())
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                !change.is_finished(),
+                "the change must wait for the route save (delete: {delete}): {route_save}"
+            );
+            pending.commit().await.expect("commit the route save");
+            let refused = change.await.expect("the change ends");
+            assert!(
+                matches!(refused, Err(NotificationError::ProviderProjectsChanged { provider_id }) if provider_id == provider),
+                "delete: {delete}, {route_save}: {refused:?}"
+            );
+            let kept = providers
+                .get_provider(provider)
+                .await
+                .expect("provider loads")
+                .expect("the provider survives");
+            assert!(kept.enabled, "a refused change writes nothing");
+            db.execute_unprepared(&undo).await.expect("undo");
+        }
+    }
+
+    // With the projects it was approved for, the change goes through.
+    let saved = providers
+        .update_provider_authorized(
+            provider,
+            UpdateProviderRequest {
+                name: None,
+                config: None,
+                enabled: Some(false),
+            },
+            &approval,
+        )
+        .await
+        .expect("an approved change saves")
+        .expect("the provider exists");
+    assert!(!saved.enabled);
+    let neighbour = providers
+        .get_provider(spare)
+        .await
+        .expect("provider loads")
+        .expect("the other provider exists");
+    assert!(
+        neighbour.enabled,
+        "the other project's provider is untouched"
+    );
+
+    test_db.cleanup().await;
+}
+
+/// A provider change locks the provider, then its routes. A route save must
+/// take them in the same order: one that held its route while waiting for the
+/// provider would deadlock with it.
+#[tokio::test]
+async fn a_route_save_waits_for_its_provider_without_holding_the_route() {
+    let mut test_db = routing_test_database_or_skip!();
+    let db = test_db.db.as_ref();
+    let (_, [provider, spare], _, route) = provider_change_fixture(&test_db, "lock-order").await;
+    let service = NotificationRoutingService::new(test_db.connection_arc());
+
+    let provider_change = db.begin().await.expect("begin the provider change");
+    provider_change
+        .execute_unprepared(&format!(
+            "SELECT id FROM notification_providers WHERE id = {provider} FOR UPDATE"
+        ))
+        .await
+        .expect("lock the provider");
+    let save = tokio::spawn(async move {
+        service
+            .update(
+                route,
+                UpdateNotificationRoute {
+                    provider_ids: Some(vec![provider, spare]),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!save.is_finished(), "the route save waits for the provider");
+    provider_change
+        .execute_unprepared(&format!(
+            "SELECT id FROM notification_routes WHERE id = {route} FOR UPDATE NOWAIT"
+        ))
+        .await
+        .expect("the waiting route save must not hold its route");
+    provider_change.commit().await.expect("commit");
+    let saved = save
+        .await
+        .expect("the save ends")
+        .expect("the route saves once the provider is free");
+    assert_eq!(saved.provider_ids, vec![provider, spare]);
 
     test_db.cleanup().await;
 }

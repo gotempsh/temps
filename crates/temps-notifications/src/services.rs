@@ -2355,6 +2355,19 @@ pub struct NotificationService {
     routing_service: NotificationRoutingService,
 }
 
+/// Whose notifications a provider change may act on, as the caller's access
+/// was checked before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderChangeApproval {
+    /// The caller may act on every project.
+    EveryProject,
+    /// The caller was checked for exactly these projects. The change is
+    /// refused ([`NotificationError::ProviderProjectsChanged`]) when a route
+    /// it acts on forwards any other, or every project, by the time it is
+    /// written.
+    Projects(Vec<i32>),
+}
+
 impl NotificationService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -3264,27 +3277,68 @@ impl NotificationService {
         Ok((provider, route_created))
     }
 
+    /// Updates the provider, whatever projects its routes forward.
     pub async fn update_provider(
         &self,
         provider_id: i32,
         update: UpdateProviderRequest,
     ) -> Result<Option<notification_providers::Model>> {
-        self.update_provider_checked(provider_id, None, update)
+        self.update_provider_authorized(provider_id, update, &ProviderChangeApproval::EveryProject)
             .await
     }
 
-    /// [`Self::update_provider`] for a type-specific endpoint: refuses, before
-    /// writing anything, a provider whose stored type is not `expected_type`.
-    /// The provider type never changes after creation, so the check made on
-    /// the row loaded here holds for the write that follows.
+    /// Updates the provider only if its routes still forward no project
+    /// beyond `approval`, compared under the locks the update holds.
+    pub async fn update_provider_authorized(
+        &self,
+        provider_id: i32,
+        update: UpdateProviderRequest,
+        approval: &ProviderChangeApproval,
+    ) -> Result<Option<notification_providers::Model>> {
+        self.update_provider_checked(provider_id, None, update, approval)
+            .await
+    }
+
+    /// [`Self::update_provider_authorized`] for a type-specific endpoint:
+    /// refuses, before writing anything, a provider whose stored type is not
+    /// `expected_type`. The provider type never changes after creation, so the
+    /// check made on the row loaded here holds for the write that follows.
     pub async fn update_provider_of_type(
         &self,
         provider_id: i32,
         expected_type: &'static str,
         update: UpdateProviderRequest,
+        approval: &ProviderChangeApproval,
     ) -> Result<Option<notification_providers::Model>> {
-        self.update_provider_checked(provider_id, Some(expected_type), update)
+        self.update_provider_checked(provider_id, Some(expected_type), update, approval)
             .await
+    }
+
+    /// Refuses a provider change whose routes now forward a project outside
+    /// `approval`. The provider's row must be locked `FOR UPDATE`; this locks
+    /// the routes, so neither can change before the write commits.
+    async fn ensure_provider_projects_approved<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        provider_id: i32,
+        approval: &ProviderChangeApproval,
+    ) -> Result<()> {
+        let ProviderChangeApproval::Projects(approved) = approval else {
+            return Ok(());
+        };
+        let routes =
+            NotificationRoutingService::lock_routes_using_provider(db, provider_id).await?;
+        let approved_only = routes.iter().all(|route| {
+            route.project_filter
+                && route
+                    .project_ids
+                    .iter()
+                    .all(|project_id| approved.contains(project_id))
+        });
+        if approved_only {
+            Ok(())
+        } else {
+            Err(NotificationError::ProviderProjectsChanged { provider_id })
+        }
     }
 
     async fn update_provider_checked(
@@ -3292,6 +3346,7 @@ impl NotificationService {
         provider_id: i32,
         expected_type: Option<&'static str>,
         update: UpdateProviderRequest,
+        approval: &ProviderChangeApproval,
     ) -> Result<Option<notification_providers::Model>> {
         // First check if the provider exists
         let provider = notification_providers::Entity::find_by_id(provider_id)
@@ -3368,6 +3423,22 @@ impl NotificationService {
                         "start the update",
                     ))?;
 
+            if matches!(approval, ProviderChangeApproval::Projects(_)) {
+                let locked = notification_providers::Entity::find_by_id(provider_id)
+                    .lock_exclusive()
+                    .one(&transaction)
+                    .await
+                    .map_err(NotificationError::provider_database(
+                        provider_id,
+                        "lock the configuration",
+                    ))?;
+                if locked.is_none() {
+                    return Ok(None);
+                }
+                Self::ensure_provider_projects_approved(&transaction, provider_id, approval)
+                    .await?;
+            }
+
             // Update the provider in the database
             let updated_provider = active_model.update(&transaction).await.map_err(
                 NotificationError::provider_database(provider_id, "save the update"),
@@ -3425,6 +3496,17 @@ impl NotificationService {
     /// insert needs the row) and then fails on the deleted provider instead of
     /// slipping in between.
     pub async fn delete_provider(&self, provider_id: i32) -> Result<bool> {
+        self.delete_provider_authorized(provider_id, &ProviderChangeApproval::EveryProject)
+            .await
+    }
+
+    /// [`Self::delete_provider`] only if its routes still forward no project
+    /// beyond `approval`, compared under the locks the delete holds.
+    pub async fn delete_provider_authorized(
+        &self,
+        provider_id: i32,
+        approval: &ProviderChangeApproval,
+    ) -> Result<bool> {
         let transaction = self
             .db
             .begin()
@@ -3445,6 +3527,8 @@ impl NotificationService {
         let Some(provider) = provider else {
             return Ok(false);
         };
+
+        Self::ensure_provider_projects_approved(&transaction, provider_id, approval).await?;
 
         let stranded = Self::routes_only_served_by(&transaction, provider_id).await?;
         if !stranded.is_empty() {

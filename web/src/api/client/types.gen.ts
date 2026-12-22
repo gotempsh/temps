@@ -81647,7 +81647,7 @@ export type UpdateCloudflareProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81718,7 +81718,7 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81789,7 +81789,7 @@ export type UpdateSlackProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81872,7 +81872,7 @@ export type UpdateTelegramProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81943,7 +81943,7 @@ export type UpdateWebhookProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81983,7 +81983,7 @@ export type DeleteNotificationProviderErrors = {
      */
     404: unknown;
     /**
-     * A route lists only this provider; deleting it would leave the route with none
+     * A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -82058,6 +82058,10 @@ export type UpdateNotificationProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * The provider's routes forward other projects than when the request was authorized; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

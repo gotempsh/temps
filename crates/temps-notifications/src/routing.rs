@@ -3,7 +3,7 @@
 
 use crate::types::{Notification, NotificationSeverity, NotificationSource};
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -61,7 +61,8 @@ pub enum CatchAllScope {
     Projects(Vec<i32>),
 }
 
-/// A route that delivers to a provider, with the projects it forwards.
+/// A route a change to a provider acts on (one delivering to it, or the route
+/// it was created with), with the projects it forwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRouteScope {
     pub route_id: i32,
@@ -89,6 +90,141 @@ pub enum RouteVisibility {
     /// one project) is not shown; one forwarding some of them is shown
     /// without the others, marked [`NotificationRoute::has_hidden_projects`].
     Only(HashSet<i32>),
+}
+
+/// Which routes a list reads and counts, decided in the query. It selects
+/// routes only: which projects of them are shown is decided by the
+/// [`RouteVisibility`] given to [`ReadRoutePage::show`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteListFilter {
+    /// Every route.
+    All,
+    /// Routes forwarding one of these projects, or no project.
+    Only(Vec<i32>),
+    /// Routes forwarding a project that is not one of these, or no project.
+    Hiding(Vec<i32>),
+}
+
+impl RouteListFilter {
+    /// The condition a `notification_route_projects` row meets when the list
+    /// shows it; `None` when every row is shown. The ids are bound as one
+    /// array, so their number is not limited by the bind parameters.
+    fn shown_project(&self) -> Option<sea_orm::sea_query::SimpleExpr> {
+        match self {
+            Self::All => None,
+            Self::Only(project_ids) => Some(Expr::cust_with_values(
+                "notification_route_projects.project_id = ANY($1)",
+                [project_ids.clone()],
+            )),
+            Self::Hiding(project_ids) => Some(Expr::cust_with_values(
+                "notification_route_projects.project_id <> ALL($1)",
+                [project_ids.clone()],
+            )),
+        }
+    }
+}
+
+impl From<&RouteVisibility> for RouteListFilter {
+    fn from(visibility: &RouteVisibility) -> Self {
+        match visibility {
+            RouteVisibility::All => Self::All,
+            RouteVisibility::Only(visible) => Self::Only(visible.iter().copied().collect()),
+        }
+    }
+}
+
+/// Routes as stored, before they are cut to what the caller may see. The
+/// contents are reachable only through `show`, which takes that decision;
+/// [`Self::project_ids`] names the projects it has to be made for, so access
+/// is checked for the routes read and no others.
+#[derive(Debug)]
+struct ReadRoutes {
+    routes: Vec<notification_routes::Model>,
+    provider_ids: HashMap<i32, Vec<i32>>,
+    projects: HashMap<i32, Vec<NotificationRouteProject>>,
+}
+
+impl ReadRoutes {
+    fn project_ids(&self) -> Vec<i32> {
+        let mut project_ids: Vec<i32> = self
+            .projects
+            .values()
+            .flatten()
+            .map(|row| row.project_id)
+            .collect();
+        project_ids.sort_unstable();
+        project_ids.dedup();
+        project_ids
+    }
+
+    fn show(mut self, visibility: &RouteVisibility) -> Vec<NotificationRoute> {
+        self.routes
+            .into_iter()
+            .filter_map(|route| {
+                NotificationRoutingService::map_route(
+                    route,
+                    &mut self.provider_ids,
+                    &mut self.projects,
+                    visibility,
+                )
+            })
+            .collect()
+    }
+}
+
+/// One page of routes read, not yet cut to what the caller may see.
+#[derive(Debug)]
+pub struct ReadRoutePage {
+    routes: ReadRoutes,
+    total: u64,
+    page: u64,
+    page_size: u64,
+}
+
+impl ReadRoutePage {
+    /// The projects the routes of this page forward.
+    pub fn project_ids(&self) -> Vec<i32> {
+        self.routes.project_ids()
+    }
+
+    /// The page as `visibility` shows it: a route forwarding only projects
+    /// it does not show is left out.
+    pub fn show(self, visibility: &RouteVisibility) -> NotificationRoutePage {
+        NotificationRoutePage {
+            items: self.routes.show(visibility),
+            total: self.total,
+            page: self.page,
+            page_size: self.page_size,
+        }
+    }
+}
+
+/// One route read, not yet cut to what the caller may see.
+#[derive(Debug)]
+pub struct ReadRoute {
+    route_id: i32,
+    routes: ReadRoutes,
+}
+
+impl ReadRoute {
+    /// The projects the route forwards.
+    pub fn project_ids(&self) -> Vec<i32> {
+        self.routes.project_ids()
+    }
+
+    /// The route as `visibility` shows it; not found when it forwards only
+    /// projects the caller cannot see.
+    pub fn show(
+        self,
+        visibility: &RouteVisibility,
+    ) -> Result<NotificationRoute, NotificationRouteError> {
+        self.routes
+            .show(visibility)
+            .pop()
+            .ok_or(NotificationRouteError::RouteNotFound {
+                route_id: self.route_id,
+            })
+    }
 }
 
 impl RouteVisibility {
@@ -485,10 +621,12 @@ impl NotificationRoutingService {
                     .collect()
             }
         };
+        let (enabled, filtered_enabled) = Self::stored_enabled(true, !projects.is_empty());
         let now = Utc::now();
         let route = notification_routes::ActiveModel {
             name: Set(Self::catch_all_route_name(provider_id, provider_name)),
-            enabled: Set(true),
+            enabled: Set(enabled),
+            filtered_enabled: Set(filtered_enabled),
             project_filter: Set(!projects.is_empty()),
             min_severity: Set(NotificationSeverity::Debug.as_str().to_string()),
             max_severity: Set(NotificationSeverity::Emergency.as_str().to_string()),
@@ -835,33 +973,50 @@ impl NotificationRoutingService {
         Ok(())
     }
 
-    async fn validate_providers<C>(
+    /// Locks the ones of `provider_ids` that exist against a change or a
+    /// delete, and returns them.
+    ///
+    /// Every write that touches both kinds of row locks providers before
+    /// routes, each in id order. A provider save locks the provider, then the
+    /// routes using it; a route save that locked its route first would hold
+    /// what the provider save waits for while waiting for the provider.
+    async fn lock_providers<C>(
         db: &C,
         provider_ids: &[i32],
         route_id: Option<i32>,
-    ) -> Result<(), NotificationRouteError>
+    ) -> Result<HashSet<i32>, NotificationRouteError>
     where
         C: sea_orm::ConnectionTrait,
     {
-        let found = notification_providers::Entity::find()
+        Ok(notification_providers::Entity::find()
             .filter(notification_providers::Column::Id.is_in(provider_ids.iter().copied()))
+            .order_by_asc(notification_providers::Column::Id)
+            .lock(LockType::KeyShare)
             .all(db)
             .await
             .map_err(|source| NotificationRouteError::Database {
                 route_id,
                 operation: "validate providers for",
                 source,
-            })?;
-        let found_ids: HashSet<i32> = found.into_iter().map(|provider| provider.id).collect();
-        if let Some(provider_id) = provider_ids
+            })?
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect())
+    }
+
+    fn require_providers(
+        provider_ids: &[i32],
+        found: &HashSet<i32>,
+    ) -> Result<(), NotificationRouteError> {
+        match provider_ids
             .iter()
-            .find(|provider_id| !found_ids.contains(provider_id))
+            .find(|provider_id| !found.contains(provider_id))
         {
-            return Err(NotificationRouteError::ProviderNotFound {
+            Some(provider_id) => Err(NotificationRouteError::ProviderNotFound {
                 provider_id: *provider_id,
-            });
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn load_provider_ids<C>(
@@ -936,14 +1091,24 @@ impl NotificationRoutingService {
             .await
     }
 
-    /// Every project some route forwards, so a caller's access to them can
-    /// be decided before [`Self::list_visible`] or [`Self::get_visible`].
-    pub async fn referenced_project_ids(&self) -> Result<Vec<i32>, NotificationRouteError> {
-        notification_route_projects::Entity::find()
+    /// Up to `limit` projects some route forwards, in id order, starting
+    /// after `after`. For a project access checker that cannot name the
+    /// projects a user must not see, so each one is asked about in batches.
+    pub async fn referenced_project_ids_after(
+        &self,
+        after: Option<i32>,
+        limit: u64,
+    ) -> Result<Vec<i32>, NotificationRouteError> {
+        let mut query = notification_route_projects::Entity::find()
             .select_only()
             .column(notification_route_projects::Column::ProjectId)
             .distinct()
             .order_by_asc(notification_route_projects::Column::ProjectId)
+            .limit(limit);
+        if let Some(after) = after {
+            query = query.filter(notification_route_projects::Column::ProjectId.gt(after));
+        }
+        query
             .into_tuple::<i32>()
             .all(self.db.as_ref())
             .await
@@ -972,16 +1137,52 @@ impl NotificationRoutingService {
             })
     }
 
-    /// The routes that deliver to `provider_id`, with the projects each
-    /// forwards: whose notifications a change to the provider redirects.
+    /// The routes a change to `provider_id` acts on, with the projects each
+    /// forwards: whose notifications it redirects, silences or, for the route
+    /// the provider was created with, renames or deletes.
     pub async fn routes_using_provider(
         &self,
         provider_id: i32,
     ) -> Result<Vec<ProviderRouteScope>, NotificationRouteError> {
         let snapshot = self.read_snapshot(None).await?;
-        let route_ids: Vec<i32> = notification_route_providers::Entity::find()
+        let scopes = Self::provider_route_scopes(&snapshot, provider_id, false).await?;
+        snapshot
+            .commit()
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "finish loading the routes of a provider for",
+                source,
+            })?;
+        Ok(scopes)
+    }
+
+    /// [`Self::routes_using_provider`] inside the transaction that changes the
+    /// provider, locking the routes so they forward the projects returned
+    /// until it ends. The caller must hold the provider's row lock: assigning
+    /// a route to the provider needs that row, so no route can start using it
+    /// in the meantime either.
+    pub(crate) async fn lock_routes_using_provider<C>(
+        db: &C,
+        provider_id: i32,
+    ) -> Result<Vec<ProviderRouteScope>, NotificationRouteError>
+    where
+        C: sea_orm::ConnectionTrait,
+    {
+        Self::provider_route_scopes(db, provider_id, true).await
+    }
+
+    async fn provider_route_scopes<C>(
+        db: &C,
+        provider_id: i32,
+        lock: bool,
+    ) -> Result<Vec<ProviderRouteScope>, NotificationRouteError>
+    where
+        C: sea_orm::ConnectionTrait,
+    {
+        let assigned: Vec<i32> = notification_route_providers::Entity::find()
             .filter(notification_route_providers::Column::ProviderId.eq(provider_id))
-            .all(&snapshot)
+            .all(db)
             .await
             .map_err(|source| NotificationRouteError::Database {
                 route_id: None,
@@ -991,29 +1192,29 @@ impl NotificationRoutingService {
             .into_iter()
             .map(|assignment| assignment.route_id)
             .collect();
-        let routes = if route_ids.is_empty() {
-            Vec::new()
-        } else {
-            notification_routes::Entity::find()
-                .filter(notification_routes::Column::Id.is_in(route_ids.iter().copied()))
-                .order_by_asc(notification_routes::Column::Id)
-                .all(&snapshot)
-                .await
-                .map_err(|source| NotificationRouteError::Database {
-                    route_id: None,
-                    operation: "load the routes of a provider for",
-                    source,
-                })?
-        };
-        let mut projects = Self::load_projects(&snapshot, &route_ids, None).await?;
-        snapshot
-            .commit()
+        // The route the provider was created with is renamed and deleted with
+        // it, even when it delivers somewhere else by now.
+        let mut query = notification_routes::Entity::find()
+            .filter(
+                sea_orm::Condition::any()
+                    .add(notification_routes::Column::CatchAllProviderId.eq(provider_id))
+                    .add(notification_routes::Column::Id.is_in(assigned)),
+            )
+            .order_by_asc(notification_routes::Column::Id);
+        if lock {
+            query = query.lock_exclusive();
+        }
+        let routes = query
+            .all(db)
             .await
             .map_err(|source| NotificationRouteError::Database {
                 route_id: None,
-                operation: "finish loading the routes of a provider for",
+                operation: "load the routes of a provider for",
                 source,
             })?;
+        // Read after the locks: a route save waited for has committed by now.
+        let route_ids: Vec<i32> = routes.iter().map(|route| route.id).collect();
+        let mut projects = Self::load_projects(db, &route_ids, None).await?;
         Ok(routes
             .into_iter()
             .map(|route| {
@@ -1062,12 +1263,27 @@ impl NotificationRoutingService {
         page_size: u64,
         visibility: &RouteVisibility,
     ) -> Result<NotificationRoutePage, NotificationRouteError> {
+        Ok(self
+            .read_page(page, page_size, &visibility.into())
+            .await?
+            .show(visibility))
+    }
+
+    /// One page of the routes `filter` selects, for a caller whose access to
+    /// the projects of that page is decided next. The transaction has ended
+    /// when this returns, so that decision holds no database connection.
+    pub async fn read_page(
+        &self,
+        page: u64,
+        page_size: u64,
+        filter: &RouteListFilter,
+    ) -> Result<ReadRoutePage, NotificationRouteError> {
         let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let snapshot = self.read_snapshot(None).await?;
         let mut query =
             notification_routes::Entity::find().order_by_asc(notification_routes::Column::Name);
-        if let RouteVisibility::Only(visible) = visibility {
+        if let Some(shown_project) = filter.shown_project() {
             // Shown: no project filter, a filter whose projects were all
             // deleted (it forwards nothing), or at least one visible project.
             // Only rows that still match something count, as when the
@@ -1083,9 +1299,7 @@ impl NotificationRoutingService {
                 .from(notification_route_projects::Entity)
                 .and_where(Expr::cust(LIVE_ROUTE_PROJECT))
                 .and_where(Expr::cust(LIVE_ROUTE_ENVIRONMENT))
-                .and_where(
-                    notification_route_projects::Column::ProjectId.is_in(visible.iter().copied()),
-                )
+                .and_where(shown_project)
                 .to_owned();
             query = query.filter(
                 sea_orm::Condition::any()
@@ -1113,8 +1327,8 @@ impl NotificationRoutingService {
                 source,
             })?;
         let route_ids: Vec<i32> = routes.iter().map(|route| route.id).collect();
-        let mut provider_ids = Self::load_provider_ids(&snapshot, &route_ids, None).await?;
-        let mut projects = Self::load_projects(&snapshot, &route_ids, None).await?;
+        let provider_ids = Self::load_provider_ids(&snapshot, &route_ids, None).await?;
+        let projects = Self::load_projects(&snapshot, &route_ids, None).await?;
         snapshot
             .commit()
             .await
@@ -1123,13 +1337,12 @@ impl NotificationRoutingService {
                 operation: "finish listing",
                 source,
             })?;
-        Ok(NotificationRoutePage {
-            items: routes
-                .into_iter()
-                .filter_map(|route| {
-                    Self::map_route(route, &mut provider_ids, &mut projects, visibility)
-                })
-                .collect(),
+        Ok(ReadRoutePage {
+            routes: ReadRoutes {
+                routes,
+                provider_ids,
+                projects,
+            },
             total,
             page,
             page_size,
@@ -1148,6 +1361,12 @@ impl NotificationRoutingService {
         route_id: i32,
         visibility: &RouteVisibility,
     ) -> Result<NotificationRoute, NotificationRouteError> {
+        self.read_route(route_id).await?.show(visibility)
+    }
+
+    /// The route, for a caller whose access to its projects is decided next;
+    /// see [`Self::read_page`].
+    pub async fn read_route(&self, route_id: i32) -> Result<ReadRoute, NotificationRouteError> {
         let snapshot = self.read_snapshot(Some(route_id)).await?;
         let route = notification_routes::Entity::find_by_id(route_id)
             .one(&snapshot)
@@ -1158,9 +1377,8 @@ impl NotificationRoutingService {
                 source,
             })?
             .ok_or(NotificationRouteError::RouteNotFound { route_id })?;
-        let mut provider_ids =
-            Self::load_provider_ids(&snapshot, &[route_id], Some(route_id)).await?;
-        let mut projects = Self::load_projects(&snapshot, &[route_id], Some(route_id)).await?;
+        let provider_ids = Self::load_provider_ids(&snapshot, &[route_id], Some(route_id)).await?;
+        let projects = Self::load_projects(&snapshot, &[route_id], Some(route_id)).await?;
         snapshot
             .commit()
             .await
@@ -1169,8 +1387,14 @@ impl NotificationRoutingService {
                 operation: "finish loading",
                 source,
             })?;
-        Self::map_route(route, &mut provider_ids, &mut projects, visibility)
-            .ok_or(NotificationRouteError::RouteNotFound { route_id })
+        Ok(ReadRoute {
+            route_id,
+            routes: ReadRoutes {
+                routes: vec![route],
+                provider_ids,
+                projects,
+            },
+        })
     }
 
     pub async fn create(
@@ -1193,7 +1417,8 @@ impl NotificationRoutingService {
                     operation: "begin creating",
                     source,
                 })?;
-        Self::validate_providers(&transaction, &provider_ids, None).await?;
+        let found_providers = Self::lock_providers(&transaction, &provider_ids, None).await?;
+        Self::require_providers(&provider_ids, &found_providers)?;
         Self::validate_projects(&transaction, &normalized_projects.requested(), None).await?;
         let projects = normalized_projects.kept;
         let (enabled, filtered_enabled) =
@@ -1352,6 +1577,14 @@ impl NotificationRoutingService {
                     operation: "begin updating",
                     source,
                 })?;
+        // Before the route, as `lock_providers` requires; a missing one is
+        // reported below, after the checks on the route itself.
+        let found_providers = match provider_ids.as_deref() {
+            Some(provider_ids) => {
+                Self::lock_providers(&transaction, provider_ids, Some(route_id)).await?
+            }
+            None => HashSet::new(),
+        };
         // Locked: `enabled`, `filtered_enabled` and the filters are written
         // from this read, so a concurrent save must not change them between
         // the read and the write (a rename would re-enable a route another
@@ -1372,7 +1605,7 @@ impl NotificationRoutingService {
             max_severity.as_deref().unwrap_or(&route.max_severity),
         )?;
         if let Some(ref provider_ids) = provider_ids {
-            Self::validate_providers(&transaction, provider_ids, Some(route_id)).await?;
+            Self::require_providers(provider_ids, &found_providers)?;
         }
         if let Some(ref normalized) = normalized_projects {
             Self::validate_projects(&transaction, &normalized.requested(), Some(route_id)).await?;

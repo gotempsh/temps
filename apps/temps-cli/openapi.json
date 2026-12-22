@@ -157800,7 +157800,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -157907,7 +157907,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -158014,7 +158014,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -158130,7 +158130,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -158238,7 +158238,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "The provider is of another type; nothing was changed"
+            "description": "The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -158282,7 +158282,7 @@
             "description": "Provider not found"
           },
           "409": {
-            "description": "A route lists only this provider; deleting it would leave the route with none"
+            "description": "A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized"
           },
           "500": {
             "description": "Internal server error"
@@ -158385,6 +158385,9 @@
           },
           "404": {
             "description": "Provider not found"
+          },
+          "409": {
+            "description": "The provider's routes forward other projects than when the request was authorized; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -158637,7 +158640,7 @@
             }
           },
           {
-            "description": "Project the notification would be about. Absent: routes filtered by\nproject count as covering it.",
+            "description": "Project the notification would be about. Absent: the notification\ncarries no project (an alarm of a database linked to none), so routes\nfiltered by project do not cover it.",
             "in": "query",
             "name": "project_id",
             "required": false,
@@ -158663,7 +158666,7 @@
             }
           },
           {
-            "description": "The notification is known to carry no environment (metric alerts\nnever do), so routes narrowed to an environment do not cover it.\nCannot be combined with `environment_id`.",
+            "description": "The notification is known to carry no environment (a metric rule\nsaved without one, a platform alarm), so routes narrowed to an\nenvironment do not cover it. Cannot be combined with `environment_id`.",
             "in": "query",
             "name": "without_environment",
             "required": false,

@@ -14,9 +14,10 @@
 
 use super::notification_route_problem;
 use crate::routing::{
-    CatchAllScope, NotificationRoute, NotificationRouteError, NotificationRouteProject,
-    NotificationRoutingService, RouteVisibility,
+    CatchAllScope, NotificationRoute, NotificationRouteError, NotificationRoutePage,
+    NotificationRouteProject, NotificationRoutingService, RouteListFilter, RouteVisibility,
 };
+use crate::services::ProviderChangeApproval;
 use axum::http::StatusCode;
 use std::sync::Arc;
 use temps_authz::{project_access_guard, project_scope_guard, AuthContext, Permission};
@@ -28,6 +29,10 @@ use tracing::error;
 type Checker = Option<Arc<dyn ProjectAccessChecker>>;
 
 const PROJECT_ACCESS_DENIED: &str = "https://temps.sh/probs/project-access-denied";
+
+/// How many projects are asked about at once when a project access checker
+/// cannot name the ones it hides.
+const ACCESS_CHECK_BATCH: u64 = 500;
 
 /// What confines a caller to some projects; `None` from [`restriction`] when
 /// nothing does.
@@ -78,18 +83,84 @@ impl Restriction {
             let access = checker
                 .user_can_access_projects(*user_id, &project_ids)
                 .await
-                .map_err(|error| {
-                    error!(user_id, error = %error, "Could not check project access for notification routes; denying");
-                    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .type_(super::NOTIFICATION_ROUTE_PROBLEM_TYPE)
-                        .title("Notification route access check failed")
-                        .detail("Could not check which projects' notifications you can access")
-                        .build()
-                })?;
+                .map_err(|error| access_check_failed(*user_id, error.as_ref()))?;
             project_ids.retain(|project_id| access.get(project_id).copied().unwrap_or(false));
         }
         Ok(project_ids)
     }
+
+    /// The projects a credential or a plugin's grant names, when one does;
+    /// team membership may narrow them further.
+    fn named_projects(&self) -> Option<Vec<i32>> {
+        match (self.credential_project, &self.granted) {
+            (Some(own), Some(granted)) => {
+                Some(granted.iter().copied().filter(|id| *id == own).collect())
+            }
+            (Some(own), None) => Some(vec![own]),
+            (None, Some(granted)) => Some(granted.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// The routes a list counts and pages through for this caller. It only
+    /// selects them: the caller's access to the projects of the page read is
+    /// checked by [`Self::visible`] before any is shown.
+    async fn list_filter(
+        &self,
+        routing: &NotificationRoutingService,
+    ) -> Result<RouteListFilter, Problem> {
+        if let Some(named) = self.named_projects() {
+            return Ok(RouteListFilter::Only(self.accessible(named).await?));
+        }
+        let Some((checker, user_id)) = &self.membership else {
+            return Ok(RouteListFilter::All);
+        };
+        let hidden = checker
+            .hidden_project_ids(*user_id)
+            .await
+            .map_err(|error| access_check_failed(*user_id, error.as_ref()))?;
+        if let Some(hidden) = hidden {
+            return Ok(RouteListFilter::Hiding(hidden));
+        }
+        // A checker that decides single projects but cannot name the hidden
+        // ones: counting every route would tell the caller how many exist.
+        let mut hidden = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = routing
+                .referenced_project_ids_after(after, ACCESS_CHECK_BATCH)
+                .await
+                .map_err(notification_route_problem)?;
+            let Some(last) = batch.last().copied() else {
+                break;
+            };
+            after = Some(last);
+            let accessible = self.accessible(batch.clone()).await?;
+            hidden.extend(
+                batch
+                    .into_iter()
+                    .filter(|project_id| accessible.binary_search(project_id).is_err()),
+            );
+        }
+        Ok(RouteListFilter::Hiding(hidden))
+    }
+
+    /// The ones of `project_ids` a route read may show this caller.
+    async fn visible(&self, project_ids: Vec<i32>) -> Result<RouteVisibility, Problem> {
+        Ok(RouteVisibility::Only(
+            self.accessible(project_ids).await?.into_iter().collect(),
+        ))
+    }
+}
+
+/// The refusal when a caller's project access could not be checked.
+fn access_check_failed(user_id: i32, error: &(dyn std::error::Error + Send + Sync)) -> Problem {
+    error!(user_id, error = %error, "Could not check project access for notification routes; denying");
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .type_(super::NOTIFICATION_ROUTE_PROBLEM_TYPE)
+        .title("Notification route access check failed")
+        .detail("Could not check which projects' notifications you can access")
+        .build()
 }
 
 /// Refuses a route project filter, or a coverage question, about a project
@@ -139,21 +210,49 @@ pub(super) async fn authorize_requested_projects(
     authorize_route_projects(auth, checker, requested.iter().map(|row| row.project_id)).await
 }
 
-/// The projects a route read may show this caller.
-pub(super) async fn route_visibility(
+/// One page of the routes this caller may see. Access is checked for the
+/// projects of the routes on the page, not for every project some route of
+/// the instance forwards.
+pub(super) async fn list_routes(
     auth: &AuthContext,
     checker: &Checker,
     routing: &NotificationRoutingService,
-) -> Result<RouteVisibility, Problem> {
+    page: u64,
+    page_size: u64,
+) -> Result<NotificationRoutePage, Problem> {
     let Some(restriction) = restriction(auth, checker) else {
-        return Ok(RouteVisibility::All);
+        return routing
+            .list(page, page_size)
+            .await
+            .map_err(notification_route_problem);
     };
-    let referenced = routing
-        .referenced_project_ids()
+    let filter = restriction.list_filter(routing).await?;
+    let read = routing
+        .read_page(page, page_size, &filter)
         .await
         .map_err(notification_route_problem)?;
-    let visible = restriction.accessible(referenced).await?;
-    Ok(RouteVisibility::Only(visible.into_iter().collect()))
+    let visibility = restriction.visible(read.project_ids()).await?;
+    Ok(read.show(&visibility))
+}
+
+/// Route `route_id` as this caller may see it, checking access to the
+/// projects of that route only; not found when it forwards only projects
+/// they cannot see.
+pub(super) async fn read_route(
+    auth: &AuthContext,
+    checker: &Checker,
+    routing: &NotificationRoutingService,
+    route_id: i32,
+) -> Result<NotificationRoute, Problem> {
+    let read = routing
+        .read_route(route_id)
+        .await
+        .map_err(notification_route_problem)?;
+    let visibility = match restriction(auth, checker) {
+        Some(restriction) => restriction.visible(read.project_ids()).await?,
+        None => RouteVisibility::All,
+    };
+    read.show(&visibility).map_err(notification_route_problem)
 }
 
 /// The projects a route forwards now.
@@ -201,15 +300,19 @@ pub(super) async fn authorize_route(
 /// Authorizes changing or deleting provider `provider_id` (its destination,
 /// its name, whether it is enabled): that changes where every route using it
 /// delivers, so a confined caller needs access to every project those routes
-/// forward, and none of them may forward every project.
+/// forward, and none of them may forward every project. The same holds for the
+/// route the provider was created with, which is renamed and deleted with it.
+///
+/// Returns what was approved, which the service compares with the routes again
+/// under its locks: one can gain a project between this check and the write.
 pub(super) async fn authorize_provider_change(
     auth: &AuthContext,
     checker: &Checker,
     routing: &NotificationRoutingService,
     provider_id: i32,
-) -> Result<(), Problem> {
+) -> Result<ProviderChangeApproval, Problem> {
     let Some(restriction) = restriction(auth, checker) else {
-        return Ok(());
+        return Ok(ProviderChangeApproval::EveryProject);
     };
     let routes = routing
         .routes_using_provider(provider_id)
@@ -238,7 +341,7 @@ pub(super) async fn authorize_provider_change(
             ))
             .build());
     }
-    Ok(())
+    Ok(ProviderChangeApproval::Projects(accessible))
 }
 
 /// What the route created with a caller's new provider forwards: every

@@ -80815,7 +80815,7 @@ export type UpdateCloudflareProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80886,7 +80886,7 @@ export type UpdateNotificationEmailProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -80957,7 +80957,7 @@ export type UpdateSlackProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81040,7 +81040,7 @@ export type UpdateTelegramProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81111,7 +81111,7 @@ export type UpdateWebhookProviderErrors = {
      */
     404: unknown;
     /**
-     * The provider is of another type; nothing was changed
+     * The provider is of another type, or its routes forward other projects than when the request was authorized; nothing was changed
      */
     409: unknown;
     /**
@@ -81151,7 +81151,7 @@ export type DeleteNotificationProviderErrors = {
      */
     404: unknown;
     /**
-     * A route lists only this provider; deleting it would leave the route with none
+     * A route lists only this provider and deleting it would leave the route with none, or the provider's routes forward other projects than when the request was authorized
      */
     409: unknown;
     /**
@@ -81226,6 +81226,10 @@ export type UpdateNotificationProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * The provider's routes forward other projects than when the request was authorized; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -81396,8 +81400,9 @@ export type GetNotificationDeliveryCoverageData = {
          */
         severity: string;
         /**
-         * Project the notification would be about. Absent: routes filtered by
-         * project count as covering it.
+         * Project the notification would be about. Absent: the notification
+         * carries no project (an alarm of a database linked to none), so routes
+         * filtered by project do not cover it.
          */
         project_id?: number | null;
         /**
@@ -81407,9 +81412,9 @@ export type GetNotificationDeliveryCoverageData = {
          */
         environment_id?: number | null;
         /**
-         * The notification is known to carry no environment (metric alerts
-         * never do), so routes narrowed to an environment do not cover it.
-         * Cannot be combined with `environment_id`.
+         * The notification is known to carry no environment (a metric rule
+         * saved without one, a platform alarm), so routes narrowed to an
+         * environment do not cover it. Cannot be combined with `environment_id`.
          */
         without_environment?: boolean;
         /**
