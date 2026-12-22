@@ -7,11 +7,13 @@ import {
   getEffectivePolicy as getEffectivePolicyOperation,
   getEnvironmentNetworkPolicy as getEnvironmentNetworkPolicyOperation,
   getNetworkPolicySettings as getNetworkPolicySettingsOperation,
+  getProjectIsolation as getProjectIsolationOperation,
   getRule,
   listNodeModes,
   listRules,
   setNodeMode,
   setProfile,
+  setProjectIsolation as setProjectIsolationOperation,
   updateNetworkPolicySettings as updateNetworkPolicySettingsOperation,
 } from '@/api/client'
 import type {
@@ -24,7 +26,9 @@ import type {
   NetworkPolicySettingsResponse,
   NodeNetworkPolicyModeListResponse,
   NodeNetworkPolicyModeResponse,
+  NodeProjectIsolationResponse,
   ProfileResponse,
+  ProjectIsolationResponse,
   SetProfileRequest as SetProfileBody,
   ProfileChangeResponse,
 } from '@/api/client'
@@ -110,6 +114,12 @@ export type NetworkPolicySettings = NetworkPolicySettingsResponse
 /** The egress profiles a new environment can start with. */
 export type DefaultEnvironmentEgress = 'open' | 'restricted'
 
+/** Whether workloads of different projects are kept apart, and where. */
+export type ProjectIsolation = ProjectIsolationResponse
+/** One node's confirmed state. */
+export type ProjectIsolationNode = NodeProjectIsolationResponse
+export type ProjectIsolationMode = 'off' | 'observe' | 'enforce'
+
 /** Omit a direction for the kind's default. */
 export type SetProfileRequest = SetProfileBody & {
   egress?: Profile
@@ -133,6 +143,7 @@ export const networkPolicyKeys = {
     ['network-policy', 'subject', kind, id] as const,
   nodes: ['network-policy', 'nodes'] as const,
   settings: ['network-policy', 'settings'] as const,
+  projectIsolation: ['network-policy', 'project-isolation'] as const,
   environment: (projectId: number, environmentId: number) =>
     ['network-policy', 'environment', projectId, environmentId] as const,
 }
@@ -236,6 +247,21 @@ export async function updateNetworkPolicySettings(
 ): Promise<NetworkPolicySettings> {
   const { data } = await updateNetworkPolicySettingsOperation({
     body: { default_environment_egress: defaultEnvironmentEgress },
+    throwOnError: true,
+  })
+  return data
+}
+
+export async function getProjectIsolation(): Promise<ProjectIsolation> {
+  const { data } = await getProjectIsolationOperation({ throwOnError: true })
+  return data
+}
+
+export async function setProjectIsolation(
+  mode: ProjectIsolationMode
+): Promise<ProjectIsolation> {
+  const { data } = await setProjectIsolationOperation({
+    body: { mode },
     throwOnError: true,
   })
   return data
@@ -635,4 +661,33 @@ export function profileUpdate(
 
 export function isProfile(value: string): value is Profile {
   return value === 'open' || value === 'restricted' || value === 'none'
+}
+
+/** How often the card re-reads while a node has yet to confirm its rules. */
+const PENDING_REFRESH_MS = 5_000
+/** How often it re-reads otherwise, while the setting is on. */
+const REFRESH_MS = 30_000
+
+export function projectIsolationRefreshInterval(
+  isolation: ProjectIsolation | undefined
+): number | false {
+  if (!isolation || isolation.mode === 'off') return false
+  return isolation.nodes.some((node) => node.state === 'pending')
+    ? PENDING_REFRESH_MS
+    : REFRESH_MS
+}
+
+/** What turning enforcement on would cut, as far as anyone has looked. */
+export function enforceConsequence(
+  isolation: ProjectIsolation | undefined
+): string {
+  if (!isolation || isolation.mode === 'off') {
+    return 'Nothing has been observed yet, so what this would cut is unknown. Observe first to list the traffic between projects.'
+  }
+  const count = isolation.flows.length
+  if (count > 0) {
+    return `${count} ${count === 1 ? 'connection' : 'connections'} between projects seen in the last hour will be blocked, unless a rule allows them.`
+  }
+  const looking = isolation.nodes.filter((n) => n.state === 'observing').length
+  return `No traffic between projects was seen in the last hour, on ${looking} of ${isolation.nodes.length} nodes observing. Traffic that is rarer than that would be blocked too.`
 }

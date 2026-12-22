@@ -28402,6 +28402,39 @@ export type NodePlacementReference = {
     target_nodes: Array<number>;
 };
 
+/**
+ * One node on project isolation.
+ */
+export type NodeProjectIsolationResponse = {
+    name: string;
+    /**
+     * 0 is the control plane.
+     */
+    node_id: number;
+    /**
+     * The node's network policy mode, the ceiling of what it does: `off`,
+     * `shadow` (at most observes) or `enforce`.
+     */
+    node_mode: string;
+    /**
+     * Why the node does less than the setting asks for.
+     */
+    reason?: string | null;
+    /**
+     * `enforcing` and `observing` only while the node's last report says it
+     * found the rules in its kernel. Otherwise `off`, `pending` (not
+     * confirmed yet), `failed`, `unsupported` (a macOS worker, an older
+     * agent) or `unreachable`.
+     */
+    state: string;
+    /**
+     * Containers on the same networks that belong to no project (helpers,
+     * backups, anything Temps did not start). They still reach, and are
+     * reached by, every workload there.
+     */
+    unattributed_containers: number;
+};
+
 export type NodeRecommendationDto = {
     node_id: number;
     node_name: string;
@@ -33711,6 +33744,62 @@ export type ProjectIpAccessResponse = {
      * refusing Temps' own uptime monitor.
      */
     warnings?: Array<string>;
+};
+
+/**
+ * Traffic from a workload to one it shares no project with.
+ */
+export type ProjectIsolationFlow = {
+    from: ProjectIsolationWorkload;
+    port: number;
+    /**
+     * `tcp` or `udp`.
+     */
+    protocol: string;
+    to: ProjectIsolationWorkload;
+};
+
+/**
+ * Whether workloads of different projects can reach each other.
+ */
+export type ProjectIsolationResponse = {
+    /**
+     * The mode is `enforce` and every node that runs workloads confirmed
+     * that it refuses traffic between projects.
+     */
+    configured: boolean;
+    /**
+     * Traffic between projects in the last hour, at most 100 entries: what
+     * `enforce` would refuse, or refuses. An allow rule between the two
+     * workloads lets it through.
+     */
+    flows: Array<ProjectIsolationFlow>;
+    /**
+     * What the nodes are asked to do about traffic between projects: `off`,
+     * `observe` (list it) or `enforce` (refuse it).
+     */
+    mode: string;
+    nodes: Array<NodeProjectIsolationResponse>;
+    /**
+     * Why projects are not isolated; absent when `configured`.
+     */
+    reason?: string | null;
+    /**
+     * The console path where this is set; absent when `configured`.
+     */
+    setup_path?: string | null;
+};
+
+/**
+ * One end of a flow between projects.
+ */
+export type ProjectIsolationWorkload = {
+    id: number;
+    /**
+     * `deployment` (an environment), `service` or `sandbox`.
+     */
+    kind: string;
+    name: string;
 };
 
 export type ProjectLimitOverride = {
@@ -41853,6 +41942,13 @@ export type SetProjectIpAccessRequest = {
      * listed clients; `deny` blocks listed clients.
      */
     mode: IpAccessMode;
+};
+
+export type SetProjectIsolationRequest = {
+    /**
+     * `off`, `observe` or `enforce`.
+     */
+    mode: string;
 };
 
 /**
@@ -79791,6 +79887,76 @@ export type SetNodeModeResponses = {
 };
 
 export type SetNodeModeResponse = SetNodeModeResponses[keyof SetNodeModeResponses];
+
+export type GetProjectIsolationData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/network-policy/project-isolation';
+};
+
+export type GetProjectIsolationErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetProjectIsolationError = GetProjectIsolationErrors[keyof GetProjectIsolationErrors];
+
+export type GetProjectIsolationResponses = {
+    /**
+     * The setting, each node's state and recent traffic between projects
+     */
+    200: ProjectIsolationResponse;
+};
+
+export type GetProjectIsolationResponse = GetProjectIsolationResponses[keyof GetProjectIsolationResponses];
+
+export type SetProjectIsolationData = {
+    body: SetProjectIsolationRequest;
+    path?: never;
+    query?: never;
+    url: '/network-policy/project-isolation';
+};
+
+export type SetProjectIsolationErrors = {
+    /**
+     * Not `off`, `observe` or `enforce`
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type SetProjectIsolationError = SetProjectIsolationErrors[keyof SetProjectIsolationErrors];
+
+export type SetProjectIsolationResponses = {
+    /**
+     * The setting now in effect; nodes take it up on their next pass
+     */
+    200: ProjectIsolationResponse;
+};
+
+export type SetProjectIsolationResponse = SetProjectIsolationResponses[keyof SetProjectIsolationResponses];
 
 export type ListRulesData = {
     body?: never;

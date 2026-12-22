@@ -31,6 +31,7 @@ import {
 } from '@temps-sdk/ui'
 import { CreateRuleDialog } from '@/components/network-policy/CreateRuleDialog'
 import { DefaultEnvironmentEgress } from '@/components/network-policy/DefaultEnvironmentEgress'
+import { ProjectIsolation } from '@/components/network-policy/ProjectIsolation'
 import { SubjectPolicyPanel } from '@/components/network-policy/SubjectPolicyPanel'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -94,9 +95,8 @@ function NodeModesSummary() {
       </h2>
       <p className="text-sm text-muted-foreground">
         Rules take effect only on nodes in Enforce mode. Shadow computes and
-        logs the policy without applying it. Only the control plane can run
-        either today: no enforcer runs on worker nodes yet. Change a node&apos;s
-        mode on its page.
+        logs the policy without applying it. Change a node&apos;s mode on its
+        page.
       </p>
       {query.isPending ? (
         <Skeleton className="h-6 w-2/3" />
@@ -429,6 +429,7 @@ export function NetworkPolicyPage() {
         actions={canEdit ? addRuleButton : undefined}
       />
       <NodeModesSummary />
+      <ProjectIsolation canEdit={canEdit} />
       <DefaultEnvironmentEgress canEdit={canEdit} />
       <RuleFilters
         draftKind={draftKind}

@@ -53,7 +53,3 @@ reason = "needs the integration_kernel feature and privileged Linux networking; 
 [[binary]]
 id = "temps-workload-netpol::docker_vm_e2e"
 reason = "changes host firewall rules (nftables) as root; CI runs tests as an unprivileged user"
-
-[[binary]]
-id = "temps-workload-netpol::segmentation_kernel"
-reason = "runs in network-kernel-tests.yml, as root in network namespaces of its own"

@@ -60220,6 +60220,51 @@
         ],
         "type": "object"
       },
+      "NodeProjectIsolationResponse": {
+        "description": "One node on project isolation.",
+        "properties": {
+          "name": {
+            "example": "worker-1",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "0 is the control plane.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "node_mode": {
+            "description": "The node's network policy mode, the ceiling of what it does: `off`,\n`shadow` (at most observes) or `enforce`.",
+            "example": "enforce",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the node does less than the setting asks for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`enforcing` and `observing` only while the node's last report says it\nfound the rules in its kernel. Otherwise `off`, `pending` (not\nconfirmed yet), `failed`, `unsupported` (a macOS worker, an older\nagent) or `unreachable`.",
+            "example": "enforcing",
+            "type": "string"
+          },
+          "unattributed_containers": {
+            "description": "Containers on the same networks that belong to no project (helpers,\nbackups, anything Temps did not start). They still reach, and are\nreached by, every workload there.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "name",
+          "node_mode",
+          "state",
+          "unattributed_containers"
+        ],
+        "type": "object"
+      },
       "NodeRecommendationDto": {
         "properties": {
           "node_id": {
@@ -70137,6 +70182,108 @@
           "mode",
           "cidrs",
           "max_cidrs"
+        ],
+        "type": "object"
+      },
+      "ProjectIsolationFlow": {
+        "description": "Traffic from a workload to one it shares no project with.",
+        "properties": {
+          "from": {
+            "$ref": "#/components/schemas/ProjectIsolationWorkload"
+          },
+          "port": {
+            "example": 5432,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol": {
+            "description": "`tcp` or `udp`.",
+            "example": "tcp",
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/components/schemas/ProjectIsolationWorkload"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "protocol",
+          "port"
+        ],
+        "type": "object"
+      },
+      "ProjectIsolationResponse": {
+        "description": "Whether workloads of different projects can reach each other.",
+        "properties": {
+          "configured": {
+            "description": "The mode is `enforce` and every node that runs workloads confirmed\nthat it refuses traffic between projects.",
+            "type": "boolean"
+          },
+          "flows": {
+            "description": "Traffic between projects in the last hour, at most 100 entries: what\n`enforce` would refuse, or refuses. An allow rule between the two\nworkloads lets it through.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectIsolationFlow"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "description": "What the nodes are asked to do about traffic between projects: `off`,\n`observe` (list it) or `enforce` (refuse it).",
+            "example": "observe",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NodeProjectIsolationResponse"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why projects are not isolated; absent when `configured`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "The console path where this is set; absent when `configured`.",
+            "example": "/settings/network-policy",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "configured",
+          "nodes",
+          "flows"
+        ],
+        "type": "object"
+      },
+      "ProjectIsolationWorkload": {
+        "description": "One end of a flow between projects.",
+        "properties": {
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "`deployment` (an environment), `service` or `sandbox`.",
+            "example": "deployment",
+            "type": "string"
+          },
+          "name": {
+            "example": "shop / production",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "name"
         ],
         "type": "object"
       },
@@ -87420,6 +87567,19 @@
         "required": [
           "mode",
           "cidrs"
+        ],
+        "type": "object"
+      },
+      "SetProjectIsolationRequest": {
+        "properties": {
+          "mode": {
+            "description": "`off`, `observe` or `enforce`.",
+            "example": "observe",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -155020,6 +155180,134 @@
               }
             },
             "description": "No such node"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Network Policy"
+        ]
+      }
+    },
+    "/network-policy/project-isolation": {
+      "get": {
+        "operationId": "get_project_isolation",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectIsolationResponse"
+                }
+              }
+            },
+            "description": "The setting, each node's state and recent traffic between projects"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "Network Policy"
+        ]
+      },
+      "put": {
+        "operationId": "set_project_isolation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectIsolationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectIsolationResponse"
+                }
+              }
+            },
+            "description": "The setting now in effect; nodes take it up on their next pass"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Not `off`, `observe` or `enforce`"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Instance administrators only"
           },
           "500": {
             "content": {

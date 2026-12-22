@@ -1125,6 +1125,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The egress profile new environments start with and whether every node
     // enforces it. SettingsRead; no credential.
     "get_network_policy_settings",
+    // Whether projects are kept apart, each node's state and which workloads
+    // reached each other: kinds, ids, names and ports, no credential.
+    // Instance readers only, like the rules.
+    "get_project_isolation",
     // Which projects may call a project's internal addresses (ADR 101):
     // project and environment ids, names and a description, no credential.
     // ProjectsRead on the project, narrowed to it.

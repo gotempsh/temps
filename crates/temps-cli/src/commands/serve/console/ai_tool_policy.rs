@@ -506,6 +506,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
+            // Turning it on can cut running workloads off from each other, and
+            // turning it off opens every project's network to the others.
+            "set_project_isolation",
             // Decides what every new environment may reach; widening it is
             // an operator decision, not something a prompt may make.
             "update_network_policy_settings",
