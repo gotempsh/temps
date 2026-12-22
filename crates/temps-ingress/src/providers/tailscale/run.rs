@@ -81,6 +81,14 @@ pub trait TailscaleOps: Send + Sync {
     async fn service_hosts(&self, name: &str) -> Result<Vec<ServiceHost>, String>;
     /// Every Serve entry naming `name`, on any node.
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String>;
+    /// Whether run `run_id` is the only one using worker `node_id`'s active
+    /// Serve entry for `address_id`, so releasing it takes the entry off.
+    async fn only_serve_reference(
+        &self,
+        run_id: i32,
+        node_id: i32,
+        address_id: &str,
+    ) -> Result<bool, String>;
     /// Whether worker `node_id` has an active Serve entry for `hostname`.
     async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String>;
     /// The workers with an active Serve entry for `hostname`, on any node,
@@ -1151,6 +1159,21 @@ impl ProviderRun for TailscaleRun<'_> {
     /// that worker's Serve entry.
     async fn serves_on(&self, node_id: i32, hostname: &str) -> Result<Option<bool>, String> {
         self.ops.node_serves(node_id, hostname).await.map(Some)
+    }
+
+    async fn last_to_use(&self, run_id: i32, resource: &RunResource) -> Result<bool, String> {
+        match resource {
+            RunResource::TailscaleServe {
+                node_id,
+                address_id,
+                ..
+            } => {
+                self.ops
+                    .only_serve_reference(run_id, *node_id, address_id)
+                    .await
+            }
+            _ => Ok(false),
+        }
     }
 
     /// ADR 065 D4: an address a Serve entry still serves for a later setup,

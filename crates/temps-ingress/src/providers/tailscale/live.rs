@@ -170,6 +170,17 @@ impl TailscaleOps for LiveOps {
             .map_err(text)
     }
 
+    async fn only_serve_reference(
+        &self,
+        run_id: i32,
+        node_id: i32,
+        address_id: &str,
+    ) -> Result<bool, String> {
+        serve_entries::only_reference(self.deps.db.as_ref(), run_id, node_id, address_id)
+            .await
+            .map_err(text)
+    }
+
     async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
         serve_entries::serves_on(self.deps.db.as_ref(), node_id, hostname)
             .await

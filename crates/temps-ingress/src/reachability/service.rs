@@ -3153,7 +3153,8 @@ impl ReachabilityService {
     /// Answer a conflict on `row` as it was read. The answer is written only
     /// while the run is still in the state and version it was read in, so of
     /// two answers to the same conflict only the first counts; the other is
-    /// refused and changes nothing.
+    /// refused and changes nothing. While a run or undo on the environment is
+    /// going, it is refused too.
     pub(crate) async fn decide_from(
         &self,
         project_id: i32,
@@ -3172,6 +3173,19 @@ impl ReachabilityService {
                 ))
             }
         };
+        // Held until the answer is saved: an undo that is already removing
+        // what the run made finishes and saves first, and one that starts
+        // later reads this answer. Without it an answer could be saved over
+        // a run whose address is being removed, for a resume to carry on.
+        let claim = EnvironmentClaim::take(&self.active, &self.probes, environment_id)?
+            .ok_or_else(|| {
+                ReachabilityError::Conflict(
+                    "Another run or undo on this environment is going, and this answer was not \
+                     saved. Wait for it to finish, then reload the run and answer again if it \
+                     still asks."
+                        .into(),
+                )
+            })?;
         let mut record = record_to_change(&row)?;
         let ops = self.ops(Some(project_id), Some(environment_id));
         decide(
@@ -3217,6 +3231,8 @@ impl ReachabilityService {
         }
         let saved =
             save_if_unchanged(self.deps.db.as_ref(), run_id, &read_state, read_at, active).await?;
+        // Undo, carried on below, takes it for itself.
+        drop(claim);
         info!(run_id, key = %request.key, decision = ?request.decision, "reachability conflict decided");
         let kept: Vec<UndoResult> = kept.into_iter().collect();
         if settled {
@@ -6303,6 +6319,94 @@ mod tests {
         assert_eq!(attempt.run.state, RunState::Recovering);
     }
 
+    /// An answer to a conflict never lands while undo is removing what the run
+    /// made: it is refused, undo saves what it did, and nothing is left for a
+    /// resume to carry on without the address.
+    #[tokio::test]
+    async fn an_answer_is_refused_while_undo_removes_the_address() {
+        let Some((test_db, mut service)) =
+            reachability_service("an_answer_is_refused_while_undo_removes_the_address").await
+        else {
+            return;
+        };
+        let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        service.before_undo_save = Some(pause.clone());
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "answer-during-undo").await;
+        let host = "myapp.example.com";
+        let made = seed_custom_domain(db, project_id, environment_id, host).await;
+        // The address is attached; its record changed before Temps wrote it.
+        let record = Intent::DnsRecord {
+            hostname: host.into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+        };
+        let conflict = JournalEntry {
+            state: JournalState::Conflict,
+            unwritten: true,
+            conflict: Some("A 198.51.100.7".into()),
+            ..JournalEntry::pending(record.key(0), record, Utc::now())
+        };
+        let key = conflict.key.clone();
+        let row = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Conflict,
+            &[
+                done_entry(
+                    Intent::CustomDomain {
+                        domain: host.into(),
+                        environment_id,
+                    },
+                    RunResource::CustomDomain {
+                        id: made.id,
+                        domain: host.into(),
+                    },
+                ),
+                conflict,
+            ],
+            None,
+        )
+        .await;
+
+        let (undone, answered) =
+            tokio::join!(service.undo(project_id, environment_id, row.id), async {
+                pause.0.notified().await;
+                assert!(!custom_domain_exists(db, made.id).await);
+                let answered = service
+                    .decide(
+                        project_id,
+                        environment_id,
+                        row.id,
+                        DecideRequest {
+                            key: key.clone(),
+                            decision: Decision::Overwrite,
+                        },
+                    )
+                    .await;
+                pause.1.notify_one();
+                answered
+            });
+        assert!(
+            matches!(&answered, Err(ReachabilityError::Conflict(why)) if why.contains("undo")),
+            "{answered:?}"
+        );
+        let attempt = undone.expect("the undo saved");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{:?}",
+            attempt.run.error
+        );
+        assert!(attempt.results.iter().any(|r| r.ok));
+        let saved = service
+            .find_run(project_id, environment_id, row.id)
+            .await
+            .expect("run");
+        assert_eq!(saved.state, RunState::Undone.as_str());
+    }
+
     /// The reconciler saves a recovery only over the version it read: an
     /// undo or decision saved meanwhile stays as it was saved.
     #[tokio::test]
@@ -7471,6 +7575,107 @@ mod tests {
             ..JournalEntry::pending(intent.key(0), intent, Utc::now())
         };
         (audience, conflict)
+    }
+
+    /// Two setups undone oldest first: the first left the address to the move
+    /// to worker B, so B's is the last entry serving it. Undoing the move
+    /// leaves B serving it and says why; once the address is removed, undo
+    /// again finishes.
+    #[tokio::test]
+    async fn undoing_a_move_after_its_first_setup_never_strands_the_address() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let Some((test_db, service)) =
+            reachability_service("undoing_a_move_after_its_first_setup").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "undo-last-move").await;
+        let a = seed_worker(db, "worker-a", "10.100.0.31").await;
+        let b = seed_worker(db, "worker-b", "10.100.0.32").await;
+        let host = "myapp.example.com";
+        let domain = seed_custom_domain(db, project_id, environment_id, host).await;
+        let address_id = format!("custom:{}", domain.id);
+        let on = |node: i32| AddressAudience {
+            audience: Audience::Private,
+            private_via: Some("tailscale_serve".into()),
+            private_node_id: Some(node),
+            ..AddressAudience::default()
+        };
+        let mut bound: project_custom_domains::ActiveModel = domain.clone().into();
+        bound.audience = Set(temps_entities::audience::PRIVATE.into());
+        bound.private_via = Set(Some("tailscale_serve".into()));
+        bound.private_node_id = Set(Some(b.id));
+        bound.update(db).await.expect("on B");
+        let mut entry: tailnet_serve_entries::ActiveModel =
+            seed_serve_entry(db, &address_id, host).await.into();
+        entry.node_id = Set(b.id);
+        // Its agent wrote nothing, so releasing it removes it at once.
+        entry.report = Set(Some(tailnet_serve_entries::REPORT_CONFLICT.into()));
+        let entry = entry.update(db).await.expect("B's entry");
+        let run = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[
+                done_entry(
+                    Intent::AddressAudience {
+                        hostname: host.into(),
+                        before: on(a.id),
+                        after: on(b.id),
+                    },
+                    RunResource::AddressAudience {
+                        hostname: host.into(),
+                        before: on(a.id),
+                        after: on(b.id),
+                    },
+                ),
+                serve_made_on(b.id, entry.id, &address_id, host),
+            ],
+            None,
+        )
+        .await;
+        seed_serve_ref(db, entry.id, run.id).await;
+        let active = || async {
+            tailnet_serve_entries::Entity::find_by_id(entry.id)
+                .one(db)
+                .await
+                .expect("read")
+                .is_some_and(|e| e.state == tailnet_serve_entries::STATE_ACTIVE)
+        };
+
+        for _ in 0..2 {
+            let attempt = service
+                .undo(project_id, environment_id, run.id)
+                .await
+                .expect("undo answers");
+            let error = attempt.run.error.expect("why it stopped");
+            assert!(error.contains("only worker serving"), "{error}");
+            assert!(active().await, "the last entry was taken off");
+        }
+        let now = project_custom_domains::Entity::find_by_id(domain.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("address");
+        assert_eq!(now.private_node_id, Some(b.id));
+
+        project_custom_domains::Entity::delete_by_id(domain.id)
+            .exec(db)
+            .await
+            .expect("remove the address");
+        let attempt = service
+            .undo(project_id, environment_id, run.id)
+            .await
+            .expect("undo");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{:?}",
+            attempt.run.error
+        );
+        assert!(!active().await);
     }
 
     /// A removal that failed, then was found already settled by a retry

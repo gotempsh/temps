@@ -341,6 +341,38 @@ pub async fn nodes_serving<C: ConnectionTrait>(
         .collect())
 }
 
+/// Whether run `run_id` is the only one using the active entry `node_id` has
+/// for `address_id`: releasing it takes the entry off the worker.
+pub async fn only_reference<C: ConnectionTrait>(
+    db: &C,
+    run_id: i32,
+    node_id: i32,
+    address_id: &str,
+) -> Result<bool, ServeEntryError> {
+    let wrap = |source: DbErr| ServeEntryError::Database {
+        operation: "reading the references of",
+        node_id,
+        address_id: address_id.to_string(),
+        source,
+    };
+    let Some(entry) = tailnet_serve_entries::Entity::find()
+        .filter(tailnet_serve_entries::Column::NodeId.eq(node_id))
+        .filter(tailnet_serve_entries::Column::AddressId.eq(address_id))
+        .filter(tailnet_serve_entries::Column::State.eq(tailnet_serve_entries::STATE_ACTIVE))
+        .one(db)
+        .await
+        .map_err(wrap)?
+    else {
+        return Ok(false);
+    };
+    let references = tailnet_serve_refs::Entity::find()
+        .filter(tailnet_serve_refs::Column::EntryId.eq(entry.id))
+        .all(db)
+        .await
+        .map_err(wrap)?;
+    Ok(!references.is_empty() && references.iter().all(|r| r.run_id == run_id))
+}
+
 /// Whether worker `node_id` has an active entry serving `hostname` (in any
 /// letter case), whoever references it: an address bound to that worker
 /// still answers there.
