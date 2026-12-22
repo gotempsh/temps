@@ -208,6 +208,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             upgrade_probe,
             startup_state,
             release_listeners: handoff_gates.stop.clone(),
+            drain: handoff_gates.drain.clone(),
         },
     )
     .await

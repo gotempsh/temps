@@ -33,13 +33,20 @@ test('editing keeps credentials absent and carries the saved version', () => {
   expect(defaults.credential).toBe('')
   expect(serviceBody(defaults, service.version)).toEqual({
     name: 'API',
-    policy: service.policy,
+    policy: { ...service.policy, log_path: false },
     enabled: true,
     max_ttl_seconds: 900,
     expected_version: 4,
     credential: undefined,
     clear_credential: false,
   })
+})
+test('path logging is off unless the saved service turned it on, and an edit keeps it', () => {
+  expect(serviceDefaults().logPath).toBe(false)
+  expect(serviceBody(serviceDefaults(service)).policy.log_path).toBe(false)
+  const logged = { ...service, policy: { ...service.policy, log_path: true } }
+  expect(serviceDefaults(logged).logPath).toBe(true)
+  expect(serviceBody(serviceDefaults(logged)).policy.log_path).toBe(true)
 })
 test('a credential can be replaced or cleared but never both', () => {
   const values = { ...serviceDefaults(service), credential: 'test-bearer' }

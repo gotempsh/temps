@@ -109,7 +109,10 @@ impl Permission {
             Permission::SecretsRead
             | Permission::WorkflowPayloadsRead
             | Permission::ImportsRead
-            | Permission::ImportsCreate => PluginReadAccess::Never("Secrets and plaintext values"),
+            | Permission::ImportsCreate
+            | Permission::VaultAgentSessionsWrite => {
+                PluginReadAccess::Never("Secrets and plaintext values")
+            }
             Permission::ApiKeysRead
             | Permission::ApiKeysWrite
             | Permission::ApiKeysDelete

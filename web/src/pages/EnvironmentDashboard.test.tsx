@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
@@ -66,4 +72,61 @@ test('the environment name is left to the project bar and "New environment" sits
   expect(row?.contains(create)).toBe(true)
   fireEvent.click(create)
   expect(creates).toBe(1)
+})
+
+test('a failed refresh says every tab shows the last copy loaded, and Retry reads again', async () => {
+  let reads = 0
+  apiClient.setConfig({
+    baseUrl: 'https://console.example.test/api',
+    fetch: Object.assign(
+      async (input: RequestInfo | URL) => {
+        const url = input instanceof Request ? input.url : String(input)
+        if (new URL(url).pathname.endsWith('/projects/17/environments/3')) {
+          reads += 1
+          return Response.json({ title: 'Unavailable' }, { status: 503 })
+        }
+        // Every other read of the page (containers, metrics) gets an empty list.
+        return Response.json([])
+      },
+      { preconnect: fetch.preconnect }
+    ),
+  })
+  const environment = {
+    id: 3,
+    name: 'staging',
+    slug: 'staging',
+    current_deployment_id: 41,
+  } as EnvironmentResponse
+  const query = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  const key = getEnvironmentOptions({
+    path: { project_id: 17, env_id: 3 },
+  }).queryKey
+  query.setQueryData(key, environment)
+  const view = render(
+    <QueryClientProvider client={query}>
+      <MemoryRouter initialEntries={['/?view=containers']}>
+        <EnvironmentDashboard
+          project={{ id: 17, slug: 'synthetic' } as ProjectResponse}
+          environmentId={3}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  // A rollout may have moved the deployment: the containers tab must not
+  // present the cached copy as current without saying so.
+  await act(async () => {
+    await query.refetchQueries({ queryKey: key })
+  })
+  await waitFor(() =>
+    expect(
+      view.getByText(/Couldn.t refresh this environment/).textContent
+    ).toContain('Showing the last copy loaded.')
+  )
+  expect(view.getByRole('tablist', { name: 'staging pages' })).toBeTruthy()
+
+  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(reads).toBe(2))
 })

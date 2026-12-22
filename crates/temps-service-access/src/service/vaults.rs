@@ -247,12 +247,19 @@ impl ServiceAccessService {
             // service cannot silently broaden or invalidate a saved bundle.
             // PostgreSQL checks the array subset in the database; only one
             // conflicting ID is read, regardless of the number of bundles.
+            // Until the foundation copy is complete a bundle's services come
+            // from its array, so a bundle not copied yet is still checked.
             use sea_orm::sea_query::Expr;
+            let outside = crate::foundation_copy::bundle_has_service_outside(
+                self.foundation_copied(&tx, project_id).await?,
+                "access_bundles",
+                "$1::text[]",
+            );
             let conflict = bundles::Entity::find()
                 .filter(bundles::Column::RetiredAt.is_null())
                 .filter(bundles::Column::VaultId.eq(&id))
                 .filter(Expr::cust_with_values(
-                    "NOT (service_ids <@ $1::text[])",
+                    outside,
                     [sea_orm::Value::from(request.service_ids.clone())],
                 ))
                 .select_only()
@@ -299,6 +306,7 @@ impl ServiceAccessService {
                     vault_id: Set(row.id.clone()),
                     project_id: Set(Some(project_id)),
                     sandbox_id: Set(None),
+                    access_consumer_id: Set(None),
                     created_at: Set(Utc::now()),
                     revoked_at: Set(None),
                 }
@@ -374,11 +382,22 @@ impl ServiceAccessService {
         self.lock_vault_management(&tx).await?;
         self.project(&tx, project_id).await?;
         let vault = self.vault(&tx, project_id, vault_id, true).await?;
-        if request
-            .service_ids
-            .iter()
-            .any(|id| !vault.service_ids.contains(id))
-        {
+        // Membership rows, read under the vault lock that serializes them;
+        // the vault's array until the foundation copy is complete, since a
+        // vault not copied yet has no rows.
+        let members: BTreeSet<String> = if self.foundation_copied(&tx, project_id).await? {
+            temps_entities::access_vault_services::Entity::find()
+                .filter(temps_entities::access_vault_services::Column::VaultId.eq(vault_id))
+                .all(&tx)
+                .await
+                .map_err(|e| AccessError::database("read vault services", project_id, e))?
+                .into_iter()
+                .map(|row| row.service_id)
+                .collect()
+        } else {
+            vault.service_ids.into_iter().collect()
+        };
+        if request.service_ids.iter().any(|id| !members.contains(id)) {
             return Err(invalid(
                 "service_ids",
                 "every service must belong to this vault",
@@ -513,6 +532,7 @@ mod database_tests {
                         methods: vec![AccessMethod::Get],
                         github_repository: None,
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,
@@ -537,6 +557,7 @@ mod database_tests {
                         methods: vec![AccessMethod::Get],
                         github_repository: None,
                         delivery: None,
+                        log_path: false,
                     },
                     max_ttl_seconds: 900,
                     enabled: true,

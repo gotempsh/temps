@@ -120,19 +120,68 @@ pub(super) fn tarball_extract_command(
     )
 }
 
-pub(super) fn clean_git_environment(auth_dir: &str, askpass_path: Option<&str>) -> String {
-    let mut environment = format!(
+pub(super) fn clean_git_environment(auth_dir: &str) -> String {
+    format!(
         "env -i PATH={} HOME={} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_COUNT=0 GIT_SSL_NO_VERIFY=false GIT_TERMINAL_PROMPT=0",
         shell_escape_service(SOURCE_IMPORT_SYSTEM_PATH),
         shell_escape_service(auth_dir),
-    );
-    if let Some(askpass_path) = askpass_path {
-        environment.push_str(&format!(
-            " GIT_ASKPASS={}",
-            shell_escape_service(askpass_path)
+    )
+}
+
+/// The `-c` options that make Git take a clone's credentials from the
+/// root-only files in `auth_dir`, and from nowhere else.
+///
+/// The empty `credential.helper=` drops any helper configured elsewhere, so
+/// nothing can store what Git was given. With credentials, one helper is
+/// added after it: `sh` reading `credential.sh`. Git hands the helper to a
+/// shell, so its path is quoted for that shell too. Git runs a `!` helper
+/// through the shell, so the script needs no execute permission, and the
+/// directory may sit on a `noexec` tmpfs, as Docker mounts `/run/secrets`.
+/// A `GIT_ASKPASS` program, by contrast, Git executes directly, which a
+/// `noexec` mount refuses.
+pub(super) fn git_credential_options(auth_dir: &str, with_credentials: bool) -> String {
+    let mut options = " -c credential.helper=".to_string();
+    if with_credentials {
+        options.push_str(&format!(
+            " -c {}",
+            shell_escape_service(&format!(
+                "credential.helper=!sh {}",
+                shell_escape_service(&git_credential_helper_path(auth_dir))
+            ))
         ));
     }
-    environment
+    options
+}
+
+/// Git's credential protocol is one `key=value` per line, so a value with a
+/// line break or NUL cannot reach Git intact through the helper. Refuse it
+/// before anything is written, without echoing the value.
+pub(super) fn validate_git_credential_values(
+    username: &str,
+    password: &str,
+) -> Result<(), SandboxError> {
+    let unrepresentable = |value: &str| value.contains(['\n', '\r', '\0']);
+    if unrepresentable(username) || unrepresentable(password) {
+        return Err(SandboxError::Validation {
+            message: "git credentials may not contain a line break or NUL character".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn git_credential_helper_path(auth_dir: &str) -> String {
+    format!("{auth_dir}/credential.sh")
+}
+
+/// The helper `git_credential_options` names: on `get` it answers the
+/// username and password files' contents, and it ignores `store` and
+/// `erase`, so Git keeps nothing. The paths must already be shell-escaped.
+pub(super) fn git_credential_helper_script(user_file: &str, password_file: &str) -> String {
+    format!(
+        "test \"$1\" = get || exit 0\n\
+         printf 'username=%s\\n' \"$(cat {user_file})\"\n\
+         printf 'password=%s\\n' \"$(cat {password_file})\"\n"
+    )
 }
 
 pub(super) fn git_source_network_options(
@@ -350,20 +399,25 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// and the path before that repository's `<owner>/<name>`, so a server
 /// mounted under a path keeps its prefix.
 ///
-/// When the directory holding that clone URL's repository ends with the
-/// owner `repository` names (`owner` may be a nested `group/subgroup`), the
-/// prefix is what precedes that owner, whatever the repository's own name:
-/// the connection's repository and its siblings under the same owner share
-/// one root, and a repository matched beneath it is always in that same
-/// directory. Otherwise the stored URL is read as `<prefix>/<owner>/<name>`
-/// with a single-segment owner.
+/// Such a server has no base URL to say where its repositories start, so
+/// which of the clone URL's segments are a mount path and which a (possibly
+/// nested) owner cannot be known: `/group/sub/api.git` may be `/group` +
+/// `sub/api` or a root-mounted `group/sub/api`, and a root derived for any
+/// other repository would be a guess. With a `repository`, a root is
+/// therefore derived only when it is the connection's own -- the clone URL's
+/// directory ends with its owner and its last segment is its name (without
+/// `.git`) -- so the only address matched beneath it is that clone URL
+/// itself, however it is split. Any other repository, a sibling in the same
+/// directory included, yields `None`: the project's grant never rests on a
+/// guess, and such a repository is cloned under the ordinary rules for a
+/// connection. A team that shares more of the server sets the provider's
+/// base URL.
 ///
 /// Without a `repository` (an explicit source, whose clone is checked only
 /// against the connection's origin) the origin is derived even when the
-/// clone URL has no `<owner>/<name>` to split, and the prefix is then empty.
-/// With one, a clone URL too short to hold a prefix, an owner and a name
-/// yields `None`, so no repository is matched by guessing a root.
-/// `None` when the connection stores no usable clone URL.
+/// clone URL has no `<owner>/<name>` to split, with the stored URL read as
+/// `<prefix>/<owner>/<name>` and a single-segment owner. `None` when the
+/// connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
     repository: Option<(&str, &str)>,
@@ -390,15 +444,16 @@ fn generic_repository_root(
             .map(|segment| format!("/{segment}"))
             .collect()
     };
-    // The directory the connection's repository sits in: every segment but
-    // the repository's own name.
-    let directory = segments
+    // The connection's own repository: its directory (every segment but the
+    // last) and its name (the last, without `.git`).
+    let (own_name, directory) = segments
         .split_last()
-        .map(|(_, directory)| joined(directory))
+        .map(|(last, directory)| (last.strip_suffix(".git").unwrap_or(last), joined(directory)))
         .unwrap_or_default();
     let owner_root = repository.and_then(|(owner, name)| {
         let owner = owner.trim_matches('/');
-        if owner.is_empty() || name.trim_matches('/').is_empty() {
+        let name = name.trim_matches('/');
+        if owner.is_empty() || name.is_empty() || name != own_name {
             return None;
         }
         directory.strip_suffix(&format!("/{owner}"))
@@ -410,7 +465,9 @@ fn generic_repository_root(
         .map(|prefix_len| joined(&segments[..prefix_len]));
     let prefix = match (owner_root, repository) {
         (Some(prefix), _) => prefix.to_string(),
-        (None, Some(_)) => single_owner_prefix?,
+        // Not the connection's own repository: where the server's
+        // repositories start cannot be known, so no root and no grant.
+        (None, Some(_)) => return None,
         // Only the origin is compared for an explicit source.
         (None, None) => single_owner_prefix.unwrap_or_default(),
     };
@@ -757,8 +814,8 @@ impl ProjectRepositoryGrant {
 /// username configured with a username-and-password credential when there
 /// is one, otherwise the username the provider type expects with a token
 /// (`oauth2` for GitLab, `x-token-auth` for Bitbucket, `x-access-token`
-/// otherwise). The token goes in the password slot and is injected via
-/// GIT_ASKPASS (never argv, never URL).
+/// otherwise). The token goes in the password slot and reaches Git through a
+/// credential helper reading root-only files (never argv, never URL).
 pub(super) fn connection_clone_credentials(
     provider_type: &str,
     basic_auth_username: Option<&str>,
@@ -1035,10 +1092,10 @@ impl SandboxService {
     /// Uses the provider's exec to keep the source-specific commands
     /// (`git`, `curl`, `tar`) out of the service crate.
     ///
-    /// For git sources, credentials are injected via `GIT_ASKPASS` + a
-    /// per-clone shim script rather than embedded in the URL or argv.
-    /// This keeps the token out of `.git/config`, `ps`, and the provider's
-    /// exec logs. The shim is shredded immediately after clone.
+    /// For git sources, credentials reach Git through a per-clone credential
+    /// helper reading root-only files, rather than embedded in the URL or
+    /// argv. This keeps the token out of `.git/config`, `ps`, and the
+    /// provider's exec logs. The files are shredded immediately after clone.
     ///
     /// `project_repository` is `Some` only for a source derived from
     /// `project_id`; it lets that project's connection authenticate the
@@ -1363,6 +1420,15 @@ impl SandboxService {
                         provider.id, connection_id, error
                     ),
                 })?;
+            // Deactivated meanwhile: nothing more is cloned through it.
+            if !current.is_active {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} is inactive",
+                        current.id, connection_id
+                    ),
+                });
+            }
             if current.auth_config != provider.auth_config
                 || !current.auth_method.eq_ignore_ascii_case("basic")
             {
@@ -1382,6 +1448,7 @@ impl SandboxService {
                 .map_err(|e| SandboxError::Validation {
                     message: format!("Git connection {} not available: {}", connection_id, e),
                 })?;
+            require_active_connection(&reread)?;
             if reread.credential_generation != connection.credential_generation {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
@@ -1397,8 +1464,8 @@ impl SandboxService {
     }
 
     /// Run the actual `git clone` inside the sandbox. Credentials (if any)
-    /// are injected via an ephemeral `GIT_ASKPASS` shim and exported env
-    /// vars. We never log `env_map` values and never embed the token in
+    /// arrive as exported env vars, are written to root-only files and are
+    /// read by an ephemeral credential helper (see `git_credential_options`). We never log `env_map` values and never embed the token in
     /// argv or the URL.
     #[allow(
         clippy::too_many_arguments,
@@ -1417,6 +1484,9 @@ impl SandboxService {
         strip_git_metadata: bool,
         network_pin: Option<&SourceNetworkPin>,
     ) -> Result<(), SandboxError> {
+        if let Some((username, password)) = &creds {
+            validate_git_credential_values(username, password)?;
+        }
         // Destination creation is deliberately performed as the sandbox user.
         // The privileged phase only opens and validates an already-existing
         // directory, so a malicious symlink cannot make root create paths
@@ -1431,22 +1501,23 @@ impl SandboxService {
             _ => "/run/secrets",
         };
         let auth_dir = format!("{private_root}/.temps-source-auth-{internal_id}");
-        let askpass_path = format!("{auth_dir}/askpass.sh");
-        let askpass_user_path = format!("{auth_dir}/username");
-        let askpass_password_path = format!("{auth_dir}/password");
+        let credential_helper_path = git_credential_helper_path(&auth_dir);
+        let credential_user_path = format!("{auth_dir}/username");
+        let credential_password_path = format!("{auth_dir}/password");
         let staging_dir = source_import_staging_dir(handle.backend, internal_id);
 
-        // Build the clone command. `-c credential.helper=` disables any
-        // host-level credential helper so the password lands only via
-        // the askpass shim and is never persisted to `.git/config`.
+        // Build the clone command. `git_credential_options` disables any
+        // host-level credential helper and, with credentials, adds the one
+        // that reads the root-only files, so the password is never persisted
+        // to `.git/config`.
         // Redirects are disabled for anonymous and authenticated clones. The
         // source host was DNS-validated before this point; following a new
         // location would otherwise bypass that decision.
         let git_network_config = git_source_network_options(handle.backend, network_pin);
-        let git_environment =
-            clean_git_environment(&auth_dir, creds.is_some().then_some(askpass_path.as_str()));
+        let git_environment = clean_git_environment(&auth_dir);
+        let git_credentials = git_credential_options(&auth_dir, creds.is_some());
         let mut clone_cmd = format!(
-            "{git_environment} git -c credential.helper= -c http.followRedirects=false{git_network_config}"
+            "{git_environment} git{git_credentials} -c http.followRedirects=false{git_network_config}"
         );
         clone_cmd.push_str(&format!(
             " clone --depth {} --filter=blob:limit=33554432",
@@ -1468,10 +1539,12 @@ impl SandboxService {
 
         // If revision didn't resolve to a branch/tag (e.g. raw SHA),
         // fall back to a post-clone checkout. Harmless when --branch
-        // already did the right thing.
+        // already did the right thing. The checkout gets the same
+        // credentials and network options as the fetch: in a partial clone
+        // it fetches the blobs the filter left out.
         let checkout_cmd = match revision {
             Some(r) if !r.is_empty() => format!(
-                " || ({git_environment} git -C {wd} -c credential.helper= -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd} checkout {rev})",
+                " || ({git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} fetch origin {rev} && {git_environment} git -C {wd}{git_credentials} -c http.followRedirects=false{git_network_config} checkout {rev})",
                 wd = shell_escape_service(&staging_dir),
                 rev = shell_escape_service(r),
             ),
@@ -1489,8 +1562,9 @@ impl SandboxService {
         let restore_target = source_target_restore_script();
 
         // Compose the shell script. When creds are present we write the
-        // root-only credential files plus an askpass shim. Git itself runs
-        // under `env -i`; the shim reads those files, so secrets enter neither
+        // root-only credential files plus a credential helper script. Git
+        // itself runs under `env -i`; the helper reads those files, so secrets
+        // enter neither
         // Git's argv nor its inherited environment. The script unsets the
         // variables once the files exist, so no later step of the import
         // (the quota monitor, `cp`) inherits them. We always shred/remove the
@@ -1502,21 +1576,21 @@ impl SandboxService {
                  {target_guard} {staging_prepare} {auth_prepare} \
                  trap 'find {auth_dir} -type f -exec shred -u {{}} \\; 2>/dev/null || true; find {auth_dir} -depth -delete 2>/dev/null || true; {restore_target}' EXIT; \
                  umask 077; printf '%s' \"$GIT_USER\" > {user_file}; printf '%s' \"$GIT_PASS\" > {password_file}; unset GIT_USER GIT_PASS; \
-                 cat > {ask} <<'TEMPS_ASKPASS_EOF'\n\
-#!/bin/sh\n\
-case \"$1\" in\n\
-  Username*) cat {user_file} ;;\n\
-  *)         cat {password_file} ;;\n\
-esac\n\
-TEMPS_ASKPASS_EOF\n\
-                 chmod 700 {ask}; \
+                 cat > {helper} <<'TEMPS_CREDENTIAL_EOF'\n\
+{helper_script}\
+TEMPS_CREDENTIAL_EOF\n\
+                 chmod 600 {helper}; \
                  {bounded_clone}{cleanup}{bounds}{aggregate_bounds}; {finalize}",
                 target_guard = target_guard,
                 staging_prepare = staging_prepare,
                 auth_prepare = auth_prepare,
-                ask = askpass_path,
-                user_file = shell_escape_service(&askpass_user_path),
-                password_file = shell_escape_service(&askpass_password_path),
+                helper = shell_escape_service(&credential_helper_path),
+                helper_script = git_credential_helper_script(
+                    &shell_escape_service(&credential_user_path),
+                    &shell_escape_service(&credential_password_path),
+                ),
+                user_file = shell_escape_service(&credential_user_path),
+                password_file = shell_escape_service(&credential_password_path),
                 auth_dir = shell_escape_service(&auth_dir),
                 restore_target = restore_target,
                 bounded_clone = bounded_clone,

@@ -30,7 +30,8 @@ describe('withoutRestrictedSettings', () => {
     const access = settingsNavigationGroups.find(
       (group) => group.label === 'Access'
     )
-    const only = [{ label: 'Access', items: [access!.items[4]] }]
+    const audit = access!.items.find((item) => item.url === AUDIT_LOGS_URL)
+    const only = [{ label: 'Access', items: [audit!] }]
     expect(only[0].items[0].url).toBe(AUDIT_LOGS_URL)
     expect(withoutRestrictedSettings(only, false)).toEqual([])
   })

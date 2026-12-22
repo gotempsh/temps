@@ -25,11 +25,13 @@ pub use error::{SchemaError, SchemaResult};
 pub use lock_capacity::{read_lock_capacity, LockCapacity, LockSlotsExhausted};
 pub use maintenance::{
     detach_telemetry_foreign_keys, reconcile_otel_trace_summaries,
-    remaining_telemetry_foreign_keys, run_access_foundation_backfill_until,
-    run_post_migration_backfill, run_post_migration_backfill_streaming, run_post_migration_indexes,
-    run_post_migration_indexes_streaming, run_vault_audit_backfill,
-    AccessFoundationBackfillSummary, MaintenanceProgress, TelemetryForeignKey,
-    VaultAuditBackfillSummary, DETACH_TELEMETRY_FOREIGN_KEYS_STEP,
+    remaining_telemetry_foreign_keys, run_access_consumer_backfill,
+    run_access_consumer_backfill_until, run_access_data_model_backfill_until,
+    run_access_foundation_backfill_until, run_post_migration_backfill,
+    run_post_migration_backfill_streaming, run_post_migration_indexes,
+    run_post_migration_indexes_streaming, run_vault_audit_backfill, AccessConsumerBackfillSummary,
+    AccessDataModelBackfillSummary, AccessFoundationBackfillSummary, MaintenanceProgress,
+    TelemetryForeignKey, VaultAuditBackfillSummary, DETACH_TELEMETRY_FOREIGN_KEYS_STEP,
 };
 pub use migrations::{
     defined_migration_count, ensure_no_unprotected_upgrade, establish_connection,
