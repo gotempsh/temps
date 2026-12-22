@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { getErrorMessage } from '@/utils/errorHandling'
+import { isApprovalRequired } from '@/lib/approvals'
 import { useJoinGroupAfterCreate } from '@/components/project-groups/useJoinGroupAfterCreate'
 
 const externalProjectSchema = z.object({
@@ -106,7 +107,7 @@ export function ExternalProjectConfigurator({
               </FormItem>
             )}
           />
-          {create.isError && (
+          {create.isError && !isApprovalRequired(create.error) && (
             <p role="alert" className="text-sm text-destructive">
               {getErrorMessage(
                 create.error,

@@ -51,6 +51,7 @@ import {
   type SecurityCheckStatusFilter,
 } from '@/lib/compose-security-filter'
 import { scrollToElementId } from '@/lib/scroll-to-element'
+import { isApprovalRequired } from '@/lib/approvals'
 
 export function ComposeSecuritySettings({
   projectId,
@@ -101,6 +102,9 @@ export function ComposeSecuritySettings({
         throwOnError: false,
         responseStyle: 'fields',
       })
+      // The app-wide handler announces a change held for a second person by
+      // the problem's own code and request id.
+      if (isApprovalRequired(result.error)) throw result.error
       if (!result.data) {
         throw Object.assign(
           new Error('Could not save Compose security settings'),
@@ -121,6 +125,7 @@ export function ComposeSecuritySettings({
       setPending(null)
       setAcknowledged(false)
       setLegacyAcknowledged(false)
+      if (isApprovalRequired(error)) return
       if ((error as { status?: number })?.status === 409) {
         toast.error(
           'Another administrator changed these settings. Review the refreshed policy and try again.'

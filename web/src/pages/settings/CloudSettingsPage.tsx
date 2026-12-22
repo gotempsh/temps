@@ -27,6 +27,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { isApprovalRequired } from '@/lib/approvals'
 import { getErrorMessage } from '@/utils/errorHandling'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -430,7 +431,8 @@ export function CloudSettingsPage() {
                 </p>
               </div>
 
-              {updateFeatures.isError ? (
+              {updateFeatures.isError &&
+              !isApprovalRequired(updateFeatures.error) ? (
                 <Alert variant="destructive">
                   <AlertCircle className="size-4" />
                   <AlertTitle>Could not update Cloud exports</AlertTitle>

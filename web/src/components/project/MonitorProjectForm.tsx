@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { isApprovalRequired } from '@/lib/approvals'
 
 export function MonitorProjectForm({ onCreated }: { onCreated?: () => void }) {
   const [name, setName] = useState('')
@@ -62,7 +63,7 @@ export function MonitorProjectForm({ onCreated }: { onCreated?: () => void }) {
         Next, choose an SDK or OpenTelemetry integration. You can add hosting to
         this project later and keep your collected data.
       </p>
-      {create.isError && (
+      {create.isError && !isApprovalRequired(create.error) && (
         <Alert variant="destructive">
           <AlertDescription>
             {create.error instanceof Error
