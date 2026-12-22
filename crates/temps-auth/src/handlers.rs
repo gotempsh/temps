@@ -3265,15 +3265,17 @@ mod tests {
             .into_connection();
         let db = Arc::new(db);
 
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "handler-regression-test",
+        ));
         Arc::new(AuthState::new(
-            db,
+            db.clone(),
             Arc::new(NoopAuditLogger),
-            Arc::new(temps_core::EncryptionService::new_from_password(
-                "handler-regression-test",
-            )),
+            encryption.clone(),
             Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
             Arc::new(NoopNotificationService),
             Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db, encryption),
         ))
     }
 
@@ -3281,15 +3283,18 @@ mod tests {
         db: DatabaseConnection,
         audit: Arc<dyn AuditLogger>,
     ) -> Arc<AuthState> {
+        let db = Arc::new(db);
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "handler-regression-test",
+        ));
         Arc::new(AuthState::new(
-            Arc::new(db),
+            db.clone(),
             audit,
-            Arc::new(temps_core::EncryptionService::new_from_password(
-                "handler-regression-test",
-            )),
+            encryption.clone(),
             Arc::new(temps_core::CookieCrypto::from_bytes(&[7; 32])),
             Arc::new(NoopNotificationService),
             Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            crate::http_test_support::oidc_service(db, encryption),
         ))
     }
 

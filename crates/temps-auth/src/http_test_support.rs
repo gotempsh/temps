@@ -36,7 +36,7 @@ impl temps_core::AuditLogger for NoopAudit {
     }
 }
 
-struct NoopNotifications;
+pub(crate) struct NoopNotifications;
 
 #[async_trait::async_trait]
 impl temps_core::notifications::NotificationService for NoopNotifications {
@@ -61,16 +61,26 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
 
 /// Auth state over `db` with no-op audit, notification and telemetry sinks.
 pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+        "auth-http-test",
+    ));
     Arc::new(AuthState::new(
-        db,
+        db.clone(),
         Arc::new(NoopAudit),
-        Arc::new(temps_core::EncryptionService::new_from_password(
-            "auth-http-test",
-        )),
+        encryption.clone(),
         Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
         Arc::new(NoopNotifications),
         Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        oidc_service(db, encryption),
     ))
+}
+
+pub(crate) fn oidc_service(
+    db: Arc<DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+) -> Arc<crate::oidc_service::OidcService> {
+    let users = Arc::new(crate::UserService::new(db.clone(), encryption.clone()));
+    Arc::new(crate::oidc_service::OidcService::new(db, encryption, users))
 }
 
 pub(crate) async fn insert_request_metadata(request: Request<Body>, next: Next) -> Response {

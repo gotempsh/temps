@@ -133,6 +133,7 @@ impl TempsPlugin for AuthPlugin {
                 cookie_crypto.clone(),
                 notification_service.clone(),
                 telemetry,
+                oidc_service,
             ));
             context.register_service(auth_state);
 
@@ -278,5 +279,34 @@ mod tests {
     async fn test_auth_plugin_default() {
         let auth_plugin = AuthPlugin;
         assert_eq!(auth_plugin.name(), "auth");
+    }
+
+    /// Temps Cloud ends sign-ins through the registered service, and the
+    /// sign-in routes have to notice: both must be the same instance.
+    #[tokio::test]
+    async fn the_sign_in_routes_use_the_registered_oidc_service() {
+        use crate::http_test_support::{NoopAudit, NoopNotifications};
+        let context = ServiceRegistrationContext::new();
+        context.register_service(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        ));
+        context.register_service(Arc::new(NoopAudit) as Arc<dyn temps_core::AuditLogger>);
+        context.register_service(Arc::new(temps_core::EncryptionService::new_from_password(
+            "auth-plugin-test",
+        )));
+        context.register_service(Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])));
+        context
+            .register_service(Arc::new(NoopNotifications)
+                as Arc<dyn temps_core::notifications::NotificationService>);
+
+        AuthPlugin::new()
+            .register_services(&context)
+            .await
+            .expect("registration must succeed");
+
+        assert!(Arc::ptr_eq(
+            &context.require_service::<crate::oidc_service::OidcService>(),
+            &context.require_service::<AuthState>().oidc_service,
+        ));
     }
 }
