@@ -189,7 +189,11 @@ impl CloudflareOps for LiveOps {
         access: &AccessBinding,
         host: &str,
     ) -> Result<bool, String> {
-        self.deps.access.app_signs_in(access, host).await
+        self.deps
+            .access
+            .app_signs_in(access, host)
+            .await
+            .map_err(text)
     }
 
     async fn access_app_in_use(&self, provider_id: i32, id: &str) -> Result<bool, String> {

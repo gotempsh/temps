@@ -429,10 +429,12 @@ pub fn covers(app: &AccessApp, host: &str) -> bool {
     coverage(app, host).is_some()
 }
 
-/// Whether `app` still issues the tokens `access` asks for in front of
-/// `host`.
-pub fn signs_in(app: &AccessApp, access: &AccessBinding, host: &str) -> bool {
-    app.aud == access.aud && covers(app, host)
+/// Whether the tokens `host` receives, with `apps` in the account, are the
+/// ones `access` asks for: from the app Cloudflare enforces there
+/// ([`covering`]), not from any app that covers it. `None` when none does.
+pub fn signs_in(apps: Vec<AccessApp>, access: &AccessBinding, host: &str) -> Option<bool> {
+    let enforced = covering(apps, host).into_iter().next()?;
+    Some(enforced.id == access.app_id && enforced.aud == access.aud)
 }
 
 /// How a `self_hosted` app's domains cover every path of `host`: the host
@@ -660,7 +662,15 @@ pub async fn get_app(
     if !answer.success {
         return Err(api_error(&format!("read Access application {id}"), &answer));
     }
-    Ok(answer.result.as_ref().and_then(parse_app))
+    // Only a 404 says it is gone: an answer without an app says nothing.
+    answer
+        .result
+        .as_ref()
+        .and_then(parse_app)
+        .map(Some)
+        .ok_or(format!(
+            "Cloudflare's answer for Access application {id} did not describe one."
+        ))
 }
 
 /// Why creating an app failed, and whether Cloudflare may have created it

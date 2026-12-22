@@ -4083,16 +4083,15 @@ pub async fn undo(
                 format!("Kept the certificate record for {domain}"),
                 why,
             ),
-            (
-                Some(why),
-                RunResource::AddressAudience {
-                    hostname, after, ..
-                },
-            ) if why == ACCESS_APP_GONE => UndoResult::kept(
-                resource.clone(),
-                format!("Left {hostname} {}", after.describe()),
-                why,
-            ),
+            (Some(why), RunResource::AddressAudience { hostname, .. })
+                if why == ACCESS_APP_GONE =>
+            {
+                UndoResult::kept(
+                    resource.clone(),
+                    format!("Left who {hostname} is for as it is"),
+                    why,
+                )
+            }
             (
                 Some(why),
                 RunResource::AddressAudience {
@@ -4978,9 +4977,8 @@ mod tests {
             host: &str,
         ) -> Result<bool, String> {
             self.result("access_app_signs_in")?;
-            Ok(self.access_apps.lock().expect("lock").iter().any(|app| {
-                app.id == access.app_id && super::super::access::signs_in(app, access, host)
-            }))
+            let apps = self.access_apps.lock().expect("lock").clone();
+            Ok(super::super::access::signs_in(apps, access, host).unwrap_or(false))
         }
         async fn access_app_in_use(&self, _provider_id: i32, _id: &str) -> Result<bool, String> {
             self.result("access_app_in_use")?;
@@ -5452,7 +5450,7 @@ mod tests {
                 assert!(
                     second.results[0]
                         .label
-                        .starts_with("Left myapp.example.com"),
+                        .starts_with("Left who myapp.example.com is for"),
                     "{second:?}"
                 );
                 assert_eq!(b[0].state, JournalState::Kept);

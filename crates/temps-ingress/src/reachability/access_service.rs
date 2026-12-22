@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    sea_query::{Expr, Query},
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use serde::{Deserialize, Serialize};
 use temps_core::EncryptionService;
@@ -50,6 +51,15 @@ pub enum AccessProviderError {
         run_list(.runs)
     )]
     NeededToUndo { provider_id: i32, runs: Vec<i32> },
+    #[error(
+        "Could not read who Cloudflare Access application {app_id} signs in with token \
+         {provider_id}: {reason}"
+    )]
+    Unreadable {
+        provider_id: i32,
+        app_id: String,
+        reason: String,
+    },
     #[error("Failed to {operation} the Cloudflare Access token {provider_id:?}: {reason}")]
     Encryption {
         operation: &'static str,
@@ -193,36 +203,72 @@ impl AccessProviderService {
         Ok(custom + environment)
     }
 
-    /// Whether the app `access` names still signs people in to `host`. Not
-    /// when it, or the token Temps reads it with, is gone: Temps checks what
-    /// the app issues with that token's team.
-    pub async fn app_signs_in(&self, access: &AccessBinding, host: &str) -> Result<bool, String> {
+    /// Whether the app `access` names is the one that signs people in to
+    /// `host`: not once a more specific one does, nor when it, or the token
+    /// Temps reads it with, is gone (Temps checks what the app issues with
+    /// that token's team).
+    pub async fn app_signs_in(
+        &self,
+        access: &AccessBinding,
+        host: &str,
+    ) -> Result<bool, AccessProviderError> {
         let credentials = match self.credentials(access.provider_id).await {
             Ok(credentials) => credentials,
             Err(AccessProviderError::NotFound { .. }) => return Ok(false),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error),
         };
-        let app = access::get_app(
-            &self.http,
-            &credentials.token,
-            &credentials.account_id,
-            &access.app_id,
-        )
-        .await?;
-        Ok(app.is_some_and(|app| access::signs_in(&app, access, host)))
+        let unreadable = |reason| AccessProviderError::Unreadable {
+            provider_id: access.provider_id,
+            app_id: access.app_id.clone(),
+            reason,
+        };
+        let (token, account) = (&credentials.token, &credentials.account_id);
+        let apps = access::list_apps(&self.http, token, account)
+            .await
+            .map_err(unreadable)?;
+        if let Some(signs_in) = access::signs_in(apps, access, host) {
+            return Ok(signs_in);
+        }
+        // No app listed covers the host. Settled only by the app itself, as
+        // the list skips what it cannot read.
+        let app = access::get_app(&self.http, token, account, &access.app_id)
+            .await
+            .map_err(unreadable)?;
+        Ok(app
+            .and_then(|app| access::signs_in(vec![app], access, host))
+            .unwrap_or(false))
     }
 
     /// Whether an address of any project or environment signs people in
-    /// through Access application `app_id` of `provider_id`'s account.
+    /// through Access application `app_id` of `provider_id`'s account,
+    /// whichever saved token of that account it is bound with.
     pub async fn app_in_use(
         &self,
         provider_id: i32,
         app_id: &str,
     ) -> Result<bool, AccessProviderError> {
+        use cloudflare_access_providers::Column;
         let find = || db("find the addresses that use an Access app");
+        let same_account = || {
+            Query::select()
+                .column(Column::Id)
+                .from(cloudflare_access_providers::Entity)
+                .and_where(
+                    Column::AccountId.in_subquery(
+                        Query::select()
+                            .column(Column::AccountId)
+                            .from(cloudflare_access_providers::Entity)
+                            .and_where(Column::Id.eq(provider_id))
+                            .to_owned(),
+                    ),
+                )
+                .to_owned()
+        };
         let custom = project_custom_domains::Entity::find()
-            .filter(project_custom_domains::Column::GateAccessProviderId.eq(provider_id))
             .filter(project_custom_domains::Column::GateAccessAppId.eq(app_id))
+            .filter(
+                project_custom_domains::Column::GateAccessProviderId.in_subquery(same_account()),
+            )
             .count(self.db.as_ref())
             .await
             .map_err(find())?;
@@ -230,8 +276,8 @@ impl AccessProviderService {
             return Ok(true);
         }
         let environment = environment_domains::Entity::find()
-            .filter(environment_domains::Column::GateAccessProviderId.eq(provider_id))
             .filter(environment_domains::Column::GateAccessAppId.eq(app_id))
+            .filter(environment_domains::Column::GateAccessProviderId.in_subquery(same_account()))
             .count(self.db.as_ref())
             .await
             .map_err(find())?;
@@ -569,12 +615,12 @@ mod tests {
         let gone = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([Vec::<cloudflare_access_providers::Model>::new()])
             .into_connection();
-        assert_eq!(
+        assert!(matches!(
             service(gone)
                 .app_signs_in(&access, "myapp.example.com")
                 .await,
             Ok(false)
-        );
+        ));
         let down = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_errors([sea_orm::DbErr::Custom("database is down".into())])
             .into_connection();
@@ -582,7 +628,119 @@ mod tests {
             .app_signs_in(&access, "myapp.example.com")
             .await
             .expect_err("unknown");
-        assert!(error.contains("database is down"), "{error}");
+        assert!(
+            matches!(error, AccessProviderError::Database { .. }),
+            "{error}"
+        );
+    }
+
+    /// Asked of the real client, against a stand-in for Cloudflare's API:
+    /// the app the address was bound to counts only while it is the one
+    /// Cloudflare enforces for the host, and only a 404 says it is gone.
+    #[tokio::test]
+    async fn an_access_app_signs_in_only_while_cloudflare_enforces_it() {
+        use axum::http::StatusCode;
+        use serde_json::{json, Value};
+        let app = |id: &str, domain: &str, aud: &str| json!({ "id": id, "name": id, "type": "self_hosted", "domain": domain, "aud": aud });
+        let wild = || app("wild", "*.example.com", "aud-w");
+        let exact = || app("exact", "myapp.example.com", "aud-e");
+        let missing = || (StatusCode::NOT_FOUND, Value::Null);
+        // What the account lists, what reading `wild` itself answers, and
+        // whether it signs people in; `None` when Temps cannot tell.
+        for (listed, itself, expected, why) in [
+            (vec![wild()], missing(), Some(true), "it covers the host"),
+            (
+                vec![app("other", "*.example.org", "aud-o"), wild()],
+                missing(),
+                Some(true),
+                "another host's app changes nothing",
+            ),
+            (
+                vec![wild(), exact()],
+                (StatusCode::OK, wild()),
+                Some(false),
+                "the exact app wins",
+            ),
+            (
+                vec![app("wild", "*.example.com", "aud-new")],
+                missing(),
+                Some(false),
+                "it issues other tokens",
+            ),
+            (vec![], missing(), Some(false), "it was deleted"),
+            (
+                vec![],
+                (StatusCode::OK, app("wild", "*.example.org", "aud-w")),
+                Some(false),
+                "it covers another host",
+            ),
+            (
+                vec![json!({ "id": "wild" })],
+                (StatusCode::OK, json!({ "id": "wild" })),
+                None,
+                "neither answer describes it",
+            ),
+            (
+                vec![],
+                (StatusCode::INTERNAL_SERVER_ERROR, Value::Null),
+                None,
+                "Cloudflare failed",
+            ),
+        ] {
+            let answer = |status: StatusCode, result: Value| {
+                let success = status.is_success();
+                (
+                    status,
+                    axum::Json(json!({ "success": success, "result": result })),
+                )
+            };
+            let list = answer(StatusCode::OK, Value::Array(listed));
+            let one = answer(itself.0, itself.1);
+            let router = axum::Router::new()
+                .route(
+                    "/accounts/a/access/apps",
+                    axum::routing::get(move || async move { list }),
+                )
+                .route(
+                    "/accounts/a/access/apps/wild",
+                    axum::routing::get(move || async move { one }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let api = format!("http://{}", listener.local_addr().expect("address"));
+            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+            let sealed = EncryptionService::new_from_password("access-test")
+                .encrypt_string("token")
+                .expect("sealed");
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![cloudflare_access_providers::Model {
+                    api_token_encrypted: sealed,
+                    ..token_row(4)
+                }]])
+                .into_connection();
+            let access = AccessBinding {
+                provider_id: 4,
+                app_id: "wild".into(),
+                aud: "aud-w".into(),
+            };
+            let said = crate::reachability::token_check::TEST_API
+                .scope(api, service(db).app_signs_in(&access, "myapp.example.com"))
+                .await;
+            server.abort();
+            match expected {
+                Some(expected) => assert_eq!(said.expect(why), expected, "{why}"),
+                None => assert!(
+                    matches!(
+                        &said,
+                        Err(AccessProviderError::Unreadable { provider_id: 4, app_id, .. })
+                            if app_id == "wild"
+                    ),
+                    "{why}: {said:?}"
+                ),
+            }
+        }
     }
 
     fn token_row(id: i32) -> cloudflare_access_providers::Model {

@@ -544,7 +544,8 @@ async fn resume_reachability_run(
         .run(project_id, environment_id, run_id)
         .await?;
     if let Some(kind) = PlanOptionKind::parse(&current.option) {
-        require_all(&auth, &permissions_for(kind), "Resuming this run")?;
+        let needed = resume_permissions(kind, &current.steps);
+        require_all(&auth, &needed, "Resuming this run")?;
     }
     let run = state
         .service
@@ -560,6 +561,19 @@ async fn resume_reachability_run(
     )
     .await;
     Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+/// What carrying a run of `kind` on needs, on top of `projects:write`: what
+/// applying it did, `dns_providers:write` included when it puts an Access app
+/// in front of the address (ADR 065 D9).
+fn resume_permissions(kind: PlanOptionKind, steps: &[RunStep]) -> Vec<Permission> {
+    let mut needed = permissions_for(kind);
+    if steps.iter().any(|step| step.kind == StepKind::AccessApp)
+        && !needed.contains(&Permission::DnsProvidersWrite)
+    {
+        needed.push(Permission::DnsProvidersWrite);
+    }
+    needed
 }
 
 /// Remove exactly what a run created, newest first.
@@ -883,6 +897,12 @@ fn undo_permissions(pending: &[RunResource]) -> Vec<Permission> {
             // Part of publishing through a tunnel (ADR 070), which applying
             // `existing_tunnel` needs settings:write for; undo needs the same.
             RunResource::EdgeRule { .. } => Permission::SettingsWrite,
+            // Putting the address back behind an Access app uses that app and
+            // the saved token, which applying needs dns_providers:write for
+            // (ADR 065 D9).
+            RunResource::AddressAudience { before, .. } if before.gate_access.is_some() => {
+                Permission::DnsProvidersWrite
+            }
             RunResource::CustomDomain { .. }
             | RunResource::AddressAudience { .. }
             | RunResource::HttpPolicy { .. }
@@ -1210,6 +1230,81 @@ mod tests {
         )
         .await
         .expect("confirmed");
+    }
+
+    fn behind_an_access_app() -> AddressAudience {
+        AddressAudience {
+            gate_access: Some(super::super::model::AccessBinding {
+                provider_id: 7,
+                app_id: "app-1".into(),
+                aud: "aud-1".into(),
+            }),
+            ..AddressAudience::signed_in(GateKind::CloudflareAccess, None)
+        }
+    }
+
+    /// Undoing a change that took an address out from behind an Access app
+    /// uses that app again: refused, whoever confirmed, without the
+    /// permission applying it needs. A Temps sign-in needs none of it.
+    #[tokio::test]
+    async fn restoring_an_access_sign_in_needs_the_permission_to_use_the_app() {
+        let restore = |before: AddressAudience| {
+            vec![
+                RunResource::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before,
+                    after: AddressAudience::public(),
+                },
+                http_policy(),
+            ]
+        };
+        let allowed = Fixed(temps_core::SensitiveActionDecision::Allow);
+        let as_role = |role| AuthContext::new_persisted_session(operator(), role, 9);
+        let member = as_role(temps_auth::permissions::Role::User);
+        let refused = require_undo_access(&allowed, &member, &restore(behind_an_access_app()))
+            .await
+            .expect_err("a project writer may not use the Access app");
+        assert_eq!(refused.status_code, StatusCode::FORBIDDEN);
+        require_undo_access(
+            &allowed,
+            &member,
+            &restore(AddressAudience::signed_in(GateKind::Temps, None)),
+        )
+        .await
+        .expect("a Temps sign-in");
+        require_undo_access(
+            &allowed,
+            &as_role(temps_auth::permissions::Role::Admin),
+            &restore(behind_an_access_app()),
+        )
+        .await
+        .expect("an admin");
+    }
+
+    /// Resuming a run that puts an Access app in front of an address creates
+    /// or uses the app, so it needs what applying it did.
+    #[test]
+    fn resuming_an_access_run_needs_the_permission_to_use_the_app() {
+        let steps = |kinds: &[StepKind]| -> Vec<RunStep> {
+            kinds
+                .iter()
+                .map(|kind| RunStep {
+                    kind: *kind,
+                    label: String::new(),
+                    status: RunStepStatus::Pending,
+                    detail: None,
+                })
+                .collect()
+        };
+        let kind = PlanOptionKind::ExistingTunnel;
+        assert_eq!(
+            resume_permissions(kind, &steps(&[StepKind::SetAudience])),
+            [Permission::SettingsWrite]
+        );
+        assert_eq!(
+            resume_permissions(kind, &steps(&[StepKind::AccessApp, StepKind::SetAudience])),
+            [Permission::SettingsWrite, Permission::DnsProvidersWrite]
+        );
     }
 
     fn edge_rule(purpose: EdgeRulePurpose) -> RunResource {

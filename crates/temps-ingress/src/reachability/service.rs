@@ -8183,11 +8183,11 @@ mod tests {
         };
         let db = test_db.db.as_ref();
         let (project_id, environment_id) = seed_environment(db, "access-in-use").await;
-        let provider = |name: &str| {
+        let provider = |name: &str, account: &str| {
             let now = Utc::now();
             temps_entities::cloudflare_access_providers::ActiveModel {
                 name: Set(name.into()),
-                account_id: Set(name.into()),
+                account_id: Set(account.into()),
                 team_domain: Set("team.cloudflareaccess.com".into()),
                 api_token_encrypted: Set("sealed".into()),
                 created_at: Set(now),
@@ -8195,8 +8195,10 @@ mod tests {
                 ..Default::default()
             }
         };
-        let one = provider("one").insert(db).await.expect("provider");
-        let two = provider("two").insert(db).await.expect("provider");
+        let one = provider("one", "a").insert(db).await.expect("provider");
+        let two = provider("two", "b").insert(db).await.expect("provider");
+        // Another token saved for the first one's account.
+        let again = provider("again", "a").insert(db).await.expect("provider");
         let in_use = |provider_id: i32, app: &'static str| {
             let access = service.deps.access.clone();
             async move { access.app_in_use(provider_id, app).await.expect("read") }
@@ -8217,6 +8219,8 @@ mod tests {
         assert!(in_use(one.id, "app-1").await);
         assert!(!in_use(one.id, "app-2").await);
         assert!(!in_use(two.id, "app-1").await);
+        assert!(in_use(again.id, "app-1").await, "the same account's app");
+        assert!(!in_use(again.id, "app-2").await);
         gate(None).update(db).await.expect("public again");
         assert!(!in_use(one.id, "app-1").await);
     }

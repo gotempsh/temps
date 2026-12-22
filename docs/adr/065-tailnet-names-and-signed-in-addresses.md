@@ -1292,8 +1292,9 @@ from their letter:
   a direct way in, answer with D9's sentence. Plans for an Access address
   offer only tunnel options.
 - **Creating or using an Access app needs `dns_providers:write`** on top of
-  the option's own permissions, as saving the token does; so does undoing a
-  run that created one.
+  the option's own permissions, as saving the token does; so does resuming a
+  run that puts one in front of an address, and undoing a run that created
+  one or that would put an address back behind one.
 - **ACME HTTP-01 is answered before the gate.** Let's Encrypt never signs
   in, so a signed-in host must still answer its challenge or it could
   never get or renew a certificate. The control-plane proxy answers a
