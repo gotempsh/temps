@@ -8,7 +8,10 @@
 //! and when the policy wants a second person it records the request with a
 //! description built here. Descriptions name things (a repository, a branch,
 //! which checks are turned off, how many variables); they never carry a
-//! variable's value or a credential.
+//! variable's value or a credential. A value that decides what runs and may
+//! hold a secret, such as a build command, is a sealed detail: it is stored
+//! encrypted and shown to a person who can decide the request, who also sees
+//! every field the request sets.
 
 use temps_auth::{ApprovalGate, ApprovalSubmission, AuthContext, Permission};
 use temps_core::problemdetails::Problem;
@@ -27,6 +30,44 @@ pub(super) struct GateCall<'a> {
     pub metadata: &'a RequestMetadata,
     pub approved: Option<&'a ApprovedChange>,
     pub held: ReplayableRequest,
+}
+
+/// Told to the approver when what they approve runs with the host's Docker
+/// socket (ADR-045).
+fn socket_warning(holds_docker_socket: bool) -> Option<ApprovalDetail> {
+    holds_docker_socket.then(|| {
+        ApprovalDetail::new(
+            "Host Docker access",
+            "This project's containers get the host's Docker socket: what they run is root on \
+             the server",
+        )
+    })
+}
+
+/// Whether the creation this request asks for gets the host's Docker
+/// socket, once the person asking is allowed to claim such a slug.
+///
+/// `false` when the gate lets the request through or it is the approved one
+/// being run: then the service checks its caller as it always did.
+pub(super) async fn preflight_creation(
+    call: &GateCall<'_>,
+    projects: &crate::services::ProjectService,
+    authorizer: &dyn temps_core::SensitiveActionAuthorizer,
+    name: &str,
+    expected_slug: Option<&str>,
+) -> Result<bool, Problem> {
+    if call.approved.is_some()
+        || call
+            .gate
+            .allows(call.auth, &SensitiveAction::CreateProject)
+            .await
+    {
+        return Ok(false);
+    }
+    let caller = crate::services::types::SlugClaimCaller::from_request(call.auth, authorizer);
+    Ok(projects
+        .preflight_new_project(name, expected_slug, &caller)
+        .await?)
 }
 
 fn optional(value: Option<&str>) -> &str {
@@ -121,6 +162,7 @@ pub(super) async fn compose_security_policy(
 pub(super) async fn create_project(
     call: GateCall<'_>,
     project: &CreateProjectRequest,
+    holds_docker_socket: bool,
 ) -> Result<(), Problem> {
     call.gate
         .require(
@@ -195,6 +237,7 @@ pub(super) async fn create_project(
                             .join(", "),
                     ));
                 }
+                details.extend(socket_warning(holds_docker_socket));
                 ApprovalSubmission {
                     project_id: None,
                     environment_id: None,
@@ -215,6 +258,7 @@ pub(super) async fn create_project(
 pub(super) async fn create_project_from_template(
     call: GateCall<'_>,
     request: &super::templates::CreateProjectFromTemplateRequest,
+    holds_docker_socket: bool,
 ) -> Result<(), Problem> {
     call.gate
         .require(
@@ -242,6 +286,7 @@ pub(super) async fn create_project_from_template(
                         format!("{} (values not shown)", request.environment_variables.len()),
                     ));
                 }
+                details.extend(socket_warning(holds_docker_socket));
                 ApprovalSubmission {
                     project_id: None,
                     environment_id: None,
@@ -306,6 +351,7 @@ impl From<&ProjectSource> for crate::services::CheckedSource {
             repo_owner: source.repo_owner.clone(),
             repo_name: source.repo_name.clone(),
             main_branch: source.branch.clone(),
+            build_state: None,
             held_state: None,
         }
     }
@@ -350,60 +396,81 @@ where
     }
     let CurrentProject {
         name: project_name,
+        slug: _,
         source: current,
         state,
+        build,
+        holds_docker_socket,
     } = load_current().await?;
     // A replayed approval also binds the write to the whole project it was
     // held against: the gate checks that state here, the write again under
     // its row lock.
     let checked = crate::services::CheckedSource {
         held_state: call.approved.is_some().then(|| state.clone()),
+        build_state: build.as_ref().map(|build| build.state.clone()),
         ..crate::services::CheckedSource::from(&current)
     };
     let wanted = wanted(&current);
-    if call.approved.is_none() && wanted == current {
+    // Only read for a project with a protected environment, which Temps can
+    // rebuild from the project's settings without anybody deploying.
+    let changed_build = build.map(|build| build.changed).unwrap_or_default();
+    if call.approved.is_none() && wanted == current && changed_build.is_empty() {
         return Ok(Some(checked));
     }
     call.gate
         .require(call.auth, call.metadata, call.approved, action, || {
+            let mut details = vec![
+                ApprovalDetail::new(
+                    "Source",
+                    format!(
+                        "{} (now {})",
+                        source_label(&wanted.source_type),
+                        source_label(&current.source_type)
+                    ),
+                ),
+                ApprovalDetail::new(
+                    "Repository",
+                    format!("{} (now {})", wanted.repository(), current.repository()),
+                ),
+                ApprovalDetail::new(
+                    "Branch",
+                    format!(
+                        "{} (now {})",
+                        optional(Some(wanted.branch.as_str())),
+                        optional(Some(current.branch.as_str()))
+                    ),
+                ),
+                // The connection decides which Git host and credentials
+                // fetch the code, so a change of it alone is a change of
+                // source the approver has to see.
+                ApprovalDetail::new(
+                    "Git connection",
+                    format!(
+                        "{} (now {})",
+                        connection(wanted.git_provider_connection_id),
+                        connection(current.git_provider_connection_id)
+                    ),
+                ),
+            ];
+            details.extend(changed_build.iter().map(|setting| {
+                let value = format!(
+                    "{} (now {})",
+                    optional(Some(setting.wanted.as_str())),
+                    optional(Some(setting.current.as_str()))
+                );
+                if setting.sealed {
+                    ApprovalDetail::sealed(setting.name.as_str(), value)
+                } else {
+                    ApprovalDetail::new(setting.name.as_str(), value)
+                }
+            }));
+            details.extend(socket_warning(holds_docker_socket));
             ApprovalSubmission {
                 project_id: Some(project_id),
                 environment_id: None,
                 required_permission: Permission::ProjectsWrite,
                 summary: format!("Changing the source of project '{project_name}'"),
-                details: vec![
-                    ApprovalDetail::new(
-                        "Source",
-                        format!(
-                            "{} (now {})",
-                            source_label(&wanted.source_type),
-                            source_label(&current.source_type)
-                        ),
-                    ),
-                    ApprovalDetail::new(
-                        "Repository",
-                        format!("{} (now {})", wanted.repository(), current.repository()),
-                    ),
-                    ApprovalDetail::new(
-                        "Branch",
-                        format!(
-                            "{} (now {})",
-                            optional(Some(wanted.branch.as_str())),
-                            optional(Some(current.branch.as_str()))
-                        ),
-                    ),
-                    // The connection decides which Git host and credentials
-                    // fetch the code, so a change of it alone is a change of
-                    // source the approver has to see.
-                    ApprovalDetail::new(
-                        "Git connection",
-                        format!(
-                            "{} (now {})",
-                            connection(wanted.git_provider_connection_id),
-                            connection(current.git_provider_connection_id)
-                        ),
-                    ),
-                ],
+                details,
                 // These requests write every setting they carry, so an
                 // approval only stands for the project as it was when the
                 // request was held.
@@ -421,8 +488,9 @@ where
 /// source changed in between (ADR-136 D5). That is a save naming a
 /// repository, a connection or a branch, which may be a change of source; a
 /// save setting the preview environments toggle, which decides what a branch
-/// push runs and so must apply to the source it was read with; and a
-/// replayed approval. With approvals off the gate answers before the project is
+/// push runs and so must apply to the source it was read with; one naming
+/// the root directory, the preset or its settings, which decide what the
+/// code builds into; and a replayed approval. With approvals off the gate answers before the project is
 /// read, so such a save behaves as it did before.
 pub(super) fn settings_save_checks_source(
     settings: &UpdateProjectSettingsRequest,
@@ -433,6 +501,9 @@ pub(super) fn settings_save_checks_source(
         || settings.repo_owner.is_some()
         || settings.repo_name.is_some()
         || settings.enable_preview_environments.is_some()
+        || settings.directory.is_some()
+        || settings.preset.is_some()
+        || settings.preset_config.is_some()
         || approved
 }
 
@@ -472,14 +543,15 @@ pub(super) fn settings_save_source(
 /// approved request runs; the approver is told so.
 pub(super) async fn deploy_to_protected_environment(
     call: GateCall<'_>,
-    project_id: i32,
-    project_name: &str,
+    project: &crate::services::types::Project,
+    holds_docker_socket: bool,
     environment: &temps_entities::environments::Model,
     payload: &super::types::TriggerPipelinePayload,
 ) -> Result<(), Problem> {
     if !environment.protected && call.approved.is_none() {
         return Ok(());
     }
+    let (project_id, project_name) = (project.id, project.name.as_str());
     call.gate
         .require(
             call.auth,
@@ -503,6 +575,33 @@ pub(super) async fn deploy_to_protected_environment(
                         "(latest on the branch when the approved request runs)".to_string()
                     }),
                 ));
+                let source = ProjectSource::of(project);
+                details.push(ApprovalDetail::new("Repository", source.repository()));
+                details.push(ApprovalDetail::new(
+                    "Root directory",
+                    optional(Some(project.directory.as_str())),
+                ));
+                details.push(ApprovalDetail::new(
+                    "Build preset",
+                    optional(project.preset.as_deref()),
+                ));
+                // The commands the build runs and the Compose file it
+                // starts are the project's, not the request's.
+                if let Some(config) = project
+                    .preset_config
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                {
+                    details.extend(config.iter().filter(|(_, value)| !value.is_null()).map(
+                        |(name, value)| {
+                            ApprovalDetail::sealed(
+                                name.as_str(),
+                                crate::services::shown_setting(Some(value)),
+                            )
+                        },
+                    ));
+                }
+                details.extend(socket_warning(holds_docker_socket));
                 ApprovalSubmission {
                     project_id: Some(project_id),
                     environment_id: Some(environment.id),
@@ -512,8 +611,9 @@ pub(super) async fn deploy_to_protected_environment(
                         environment.name
                     ),
                     details,
-                    // A deployment overwrites no settings.
-                    precondition: None,
+                    // The request names a ref; the project's settings say what
+                    // it is fetched from and how it is built.
+                    precondition: Some(deploy_state(project, environment)),
                     request: call.held,
                 }
             },
@@ -525,9 +625,35 @@ pub(super) async fn deploy_to_protected_environment(
 #[derive(Debug, Clone)]
 pub(super) struct CurrentProject {
     pub name: String,
+    pub slug: String,
     pub source: ProjectSource,
     /// [`project_state`] of the project when it was read.
     pub state: String,
+    /// What the request does to the build, for a project with a protected
+    /// environment.
+    pub build: Option<crate::services::BuildChange>,
+    /// Whether its containers get the host's Docker socket (ADR-045).
+    pub holds_docker_socket: bool,
+}
+
+/// What turns the ref a pipeline names into what runs: where it is fetched
+/// from, how it is built and the branch the environment follows. An approval
+/// of a deployment only stands for these as they were when it was asked for.
+fn deploy_state(
+    project: &crate::services::types::Project,
+    environment: &temps_entities::environments::Model,
+) -> String {
+    let source = ProjectSource::of(project);
+    temps_core::state_fingerprint(&(
+        source.source_type,
+        source.git_provider_connection_id,
+        &source.git_url,
+        &source.repo_owner,
+        &source.repo_name,
+        &source.branch,
+        crate::services::build_state(project),
+        &environment.branch,
+    ))
 }
 
 pub(super) use crate::services::project::project_state;
@@ -535,14 +661,34 @@ pub(super) use crate::services::project::project_state;
 pub(super) use crate::services::project::settings_state;
 
 /// The project's name, source and settings, for [`change_project_source`].
+///
+/// `requester` is who asks, unless this is the approved request being run:
+/// a project that holds the host's Docker socket takes a change of what it
+/// runs from an administrator only (ADR-045), and the write that checks it
+/// runs with the approver's authority. `build` is what the request says
+/// about the build.
 pub(super) async fn current_source(
     projects: &crate::services::ProjectService,
     project_id: i32,
+    requester: Option<&AuthContext>,
+    build: crate::services::BuildPatch,
 ) -> Result<CurrentProject, Problem> {
     let project = projects.get_project(project_id).await?;
+    if let Some(requester) = requester {
+        projects.guard_granted_project_write(
+            &project.slug,
+            "the source repository, branch, directory or build preset",
+            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                requester.is_instance_admin(),
+            ),
+        )?;
+    }
     Ok(CurrentProject {
         source: ProjectSource::of(&project),
         state: project_state(&project),
+        build: projects.protected_build_change(project_id, build).await?,
+        holds_docker_socket: projects.holds_docker_socket(&project.slug),
+        slug: project.slug,
         name: project.name,
     })
 }

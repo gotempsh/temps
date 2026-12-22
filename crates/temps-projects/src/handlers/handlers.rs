@@ -1200,17 +1200,22 @@ pub async fn create_project(
                 Use source_type 'docker_image' or 'static_files' for Git-less deployments.",
             ));
     }
-    super::approval_gates::create_project(
-        super::approval_gates::GateCall {
-            gate: &state.approval_gate,
-            auth: &auth,
-            metadata: &metadata,
-            approved: approved.as_deref(),
-            held,
-        },
-        &project,
+    let call = super::approval_gates::GateCall {
+        gate: &state.approval_gate,
+        auth: &auth,
+        metadata: &metadata,
+        approved: approved.as_deref(),
+        held,
+    };
+    let holds_docker_socket = super::approval_gates::preflight_creation(
+        &call,
+        &state.project_service,
+        state.sensitive_action_authorizer.as_ref(),
+        &project.name,
+        project.expected_slug.as_deref(),
     )
     .await?;
+    super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
@@ -1722,7 +1727,24 @@ pub async fn update_project(
             held,
         },
         id,
-        || super::approval_gates::current_source(&state.project_service, id),
+        || {
+            super::approval_gates::current_source(
+                &state.project_service,
+                id,
+                approved.is_none().then_some(&auth),
+                crate::services::BuildPatch {
+                    directory: Some(project.directory.clone()),
+                    preset: Some(project.preset.clone()),
+                    preset_config: project.preset_config.clone(),
+                    pull_only_root_directory: None,
+                    top_level: crate::services::TopLevelBuildSettings {
+                        build_command: project.build_command.clone(),
+                        install_command: project.install_command.clone(),
+                        output_dir: project.output_dir.clone(),
+                    },
+                },
+            )
+        },
         |current| super::approval_gates::ProjectSource {
             repo_owner: project
                 .repo_owner
@@ -1863,7 +1885,14 @@ pub async fn change_project_source(
             held,
         },
         id,
-        || super::approval_gates::current_source(&state.project_service, id),
+        || {
+            super::approval_gates::current_source(
+                &state.project_service,
+                id,
+                approved.is_none().then_some(&auth),
+                Default::default(),
+            )
+        },
         |current| super::approval_gates::ProjectSource {
             source_type: req.source_type,
             ..current.clone()
@@ -2303,6 +2332,46 @@ pub async fn delete_project(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// The project a settings save changes, for the approval gate. Reads the
+/// ADR-045 rules against the person asking while they are the caller: a slug
+/// that carries the host's Docker socket is claimed and given up by an
+/// administrator only.
+async fn settings_save_current(
+    state: &AppState,
+    project_id: i32,
+    requester: Option<&temps_auth::AuthContext>,
+    settings: &UpdateProjectSettingsRequest,
+) -> Result<super::approval_gates::CurrentProject, Problem> {
+    let mut current = super::approval_gates::current_source(
+        &state.project_service,
+        project_id,
+        requester,
+        crate::services::BuildPatch {
+            directory: settings.directory.clone(),
+            preset: settings.preset.clone(),
+            preset_config: settings.preset_config.clone(),
+            pull_only_root_directory: None,
+            top_level: Default::default(),
+        },
+    )
+    .await?;
+    if let (Some(requester), Some(new_slug)) = (requester, settings.slug.as_deref()) {
+        current.holds_docker_socket |= state
+            .project_service
+            .preflight_slug_change(
+                project_id,
+                &current.slug,
+                new_slug,
+                &crate::services::types::SlugClaimCaller::from_request(
+                    requester,
+                    state.sensitive_action_authorizer.as_ref(),
+                ),
+            )
+            .await?;
+    }
+    Ok(current)
+}
+
 /// Update project settings
 #[utoipa::path(
     post,
@@ -2354,7 +2423,14 @@ pub async fn update_project_settings(
                     held,
                 },
                 project_id,
-                || super::approval_gates::current_source(&state.project_service, project_id),
+                || {
+                    settings_save_current(
+                        &state,
+                        project_id,
+                        approved.is_none().then_some(&auth),
+                        &settings,
+                    )
+                },
                 |current| super::approval_gates::settings_save_source(&settings, current),
             )
             .await?
@@ -2567,7 +2643,20 @@ pub async fn update_git_settings(
             held,
         },
         project_id,
-        || super::approval_gates::current_source(&state.project_service, project_id),
+        || {
+            super::approval_gates::current_source(
+                &state.project_service,
+                project_id,
+                approved.is_none().then_some(&auth),
+                crate::services::BuildPatch {
+                    directory: Some(settings.directory.clone()),
+                    preset: settings.preset.clone(),
+                    preset_config: settings.preset_config.clone(),
+                    pull_only_root_directory: settings.pull_only_root_directory,
+                    top_level: Default::default(),
+                },
+            )
+        },
         |current| super::approval_gates::ProjectSource {
             // Saving Git settings makes the project a Git project.
             source_type: temps_entities::source_type::SourceType::Git,
@@ -3560,6 +3649,17 @@ pub async fn trigger_project_pipeline(
         .get_pipeline_environment(id, environment_id)
         .await?;
 
+    // ADR 045, asked of whoever makes the request: an approved one runs with
+    // the approver's authority, which `trigger_pipeline_as` checks below.
+    if approved.is_none() {
+        state.project_service.guard_granted_project_deploy(
+            &project.slug,
+            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                auth.is_instance_admin(),
+            ),
+        )?;
+    }
+
     // ADR-136: deploying to a protected environment waits for a second
     // person while approvals are on, before the audit event and the run.
     super::approval_gates::deploy_to_protected_environment(
@@ -3570,8 +3670,8 @@ pub async fn trigger_project_pipeline(
             approved: approved.as_deref(),
             held,
         },
-        project.id,
-        &project.name,
+        &project,
+        state.project_service.holds_docker_socket(&project.slug),
         &environment,
         &payload,
     )
@@ -3994,17 +4094,23 @@ pub async fn create_project_from_template(
     } else {
         Vec::new()
     };
-    super::approval_gates::create_project_from_template(
-        super::approval_gates::GateCall {
-            gate: &state.approval_gate,
-            auth: &auth,
-            metadata: &metadata,
-            approved: approved.as_deref(),
-            held,
-        },
-        &request,
+    let call = super::approval_gates::GateCall {
+        gate: &state.approval_gate,
+        auth: &auth,
+        metadata: &metadata,
+        approved: approved.as_deref(),
+        held,
+    };
+    let holds_docker_socket = super::approval_gates::preflight_creation(
+        &call,
+        &state.project_service,
+        state.sensitive_action_authorizer.as_ref(),
+        &request.project_name,
+        None,
     )
     .await?;
+    super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
+        .await?;
 
     // 1. Get the template
     let template = state

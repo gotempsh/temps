@@ -61,6 +61,7 @@ use super::{EnvVarService, EnvVarWithEnvironments};
 use crate::handlers::{UpdateDeploymentConfigRequest, UpdateServiceTemplateRuntimeRequest};
 use temps_core::docker_socket_grant::DeployCaller;
 
+mod build_change;
 mod create;
 mod creation_clearance;
 mod deletion;
@@ -82,6 +83,7 @@ mod variables;
 mod webhooks;
 
 use super::{compose_security, data_purge, types};
+pub use build_change::{shown_setting, BuildChange, BuildPatch, ChangedBuildSetting};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
 use git_settings::would_desync_git_url;
 pub use live_status::EnvironmentLiveStatus;
@@ -92,7 +94,7 @@ use presets::{
     resolve_preset_selection, validate_preset_config,
 };
 pub use presets::{fold_top_level_build_settings, TopLevelBuildSettings};
-pub use source_check::{project_state, settings_state, CheckedSource};
+pub use source_check::{build_state, project_state, settings_state, CheckedSource};
 use source_directory::{
     normalize_project_directory, normalized_stored_directory, pull_only_root_directory_value,
     SourceDirectoryTarget,
@@ -268,6 +270,20 @@ impl ProjectService {
             }
         }
     }
+}
+
+/// A service over `db`, for the handler tests, on a server that grants the
+/// host's Docker socket to the project slugs in `granted`.
+#[cfg(test)]
+pub(crate) async fn test_service(
+    db: Arc<temps_database::DbConnection>,
+    granted: Option<&str>,
+) -> ProjectService {
+    tests::create_test_services(db, Arc::new(tests::MockJobQueue::new()))
+        .await
+        .with_docker_socket_grant(temps_core::docker_socket_grant::DockerSocketGrant::parse(
+            granted,
+        ))
 }
 
 #[cfg(test)]

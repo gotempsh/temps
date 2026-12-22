@@ -27,6 +27,10 @@ pub struct CheckedSource {
     pub repo_owner: String,
     pub repo_name: String,
     pub main_branch: String,
+    /// [`build_state`] when the decision read it: a write that names the
+    /// build settings could otherwise put back the ones an approved change
+    /// just replaced.
+    pub build_state: Option<String>,
     /// For a replayed approval, the [`project_state`] it was held against.
     pub held_state: Option<String>,
 }
@@ -55,6 +59,18 @@ pub fn project_state(project: &Project) -> String {
     }
 }
 
+/// Fingerprint of how a project's code is turned into what runs: the root
+/// directory, the preset and its settings (build and install commands,
+/// Dockerfile, Compose file).
+pub fn build_state(project: &Project) -> String {
+    temps_core::state_fingerprint(&(
+        &project.directory,
+        &project.preset,
+        &project.preset_config,
+        project.pull_only_root_directory,
+    ))
+}
+
 /// [`project_state`] of a project's settings as JSON.
 pub fn settings_state(mut settings: serde_json::Value) -> String {
     if let Some(fields) = settings.as_object_mut() {
@@ -81,6 +97,7 @@ impl CheckedSource {
             repo_owner: project.repo_owner.clone().unwrap_or_default(),
             repo_name: project.repo_name.clone().unwrap_or_default(),
             main_branch: project.main_branch.clone(),
+            build_state: None,
             held_state: None,
         }
     }
@@ -93,6 +110,7 @@ impl CheckedSource {
             repo_owner: row.repo_owner.clone(),
             repo_name: row.repo_name.clone(),
             main_branch: row.main_branch.clone(),
+            build_state: None,
             held_state: None,
         }
     }
@@ -106,16 +124,20 @@ impl CheckedSource {
     ) -> Result<(), ProjectError> {
         let mut now = Self::of_row(locked);
         now.held_state = self.held_state.clone();
+        now.build_state = self.build_state.clone();
         let source_unchanged = &now == self;
+        let current = || super::ProjectService::map_db_project_to_project(locked.clone());
+        // Compared by every step: a save writes these in its last step only,
+        // so no step of the same save has changed them before.
+        let build_unchanged = self
+            .build_state
+            .as_ref()
+            .is_none_or(|checked| &build_state(&current()) == checked);
         let state_unchanged = match (&self.held_state, parts) {
-            (Some(held), SourceParts::All) => {
-                &project_state(&super::ProjectService::map_db_project_to_project(
-                    locked.clone(),
-                )) == held
-            }
+            (Some(held), SourceParts::All) => &project_state(&current()) == held,
             _ => true,
         };
-        if source_unchanged && state_unchanged {
+        if source_unchanged && build_unchanged && state_unchanged {
             Ok(())
         } else {
             Err(ProjectError::SourceChangedWhileSaving {
@@ -218,6 +240,26 @@ mod tests {
         assert!(checked
             .ensure_unchanged(&deployed, SourceParts::All)
             .is_ok());
+    }
+
+    #[test]
+    fn checked_build_settings_are_compared_by_every_step() {
+        let row = row();
+        let checked = CheckedSource {
+            build_state: Some(build_state(
+                &super::super::ProjectService::map_db_project_to_project(row.clone()),
+            )),
+            ..CheckedSource::of_row(&row)
+        };
+        for parts in [SourceParts::All, SourceParts::SourceOnly] {
+            assert!(checked.ensure_unchanged(&row, parts).is_ok());
+            let mut moved = row.clone();
+            moved.directory = "services/other".to_string();
+            assert!(checked.ensure_unchanged(&moved, parts).is_err());
+            let mut rebuilt = row.clone();
+            rebuilt.preset = temps_entities::preset::Preset::Static;
+            assert!(checked.ensure_unchanged(&rebuilt, parts).is_err());
+        }
     }
 
     #[test]
