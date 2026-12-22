@@ -352,8 +352,9 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
       } catch (error) {
         // A replacement that could not be adopted (its CA file was not
         // written) is ended now, or on exit if that fails: the retry renews
-        // the current session again, and the server ends only the session
-        // the renewed one replaced, never a sibling.
+        // the current session again. The server keeps one replacement per
+        // session, so the retry also ends a replacement whose response was
+        // lost, besides the session the renewed one replaced.
         if (next && next !== current) {
           const abandoned = next.session_id
           await api.end(abandoned).catch(() => {

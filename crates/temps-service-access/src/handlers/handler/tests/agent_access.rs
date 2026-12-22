@@ -207,6 +207,26 @@ async fn agent_errors_map_to_problem_details_without_storage_internals() {
                 session_id: "session_x".into(),
                 bundle_version: 1,
                 reason: crate::agent::error::NotServed::NoRoom,
+                cleanup: crate::agent::error::UnservedCleanup::Ended,
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            AgentAccessError::SessionNotServed {
+                session_id: "session_x".into(),
+                bundle_version: 1,
+                reason: crate::agent::error::NotServed::NoRoom,
+                cleanup: crate::agent::error::UnservedCleanup::Pending {
+                    expires_at: chrono::Utc::now(),
+                },
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            AgentAccessError::KeyNotCut {
+                vault_id: "vault_x".into(),
+                api_key_id: 5,
+                source: crate::agent::gateway::GatewayError::Timeout { seconds: 10 },
             },
             StatusCode::SERVICE_UNAVAILABLE,
         ),
@@ -335,7 +355,7 @@ async fn a_proxy_settings_save_is_audited_once_even_if_the_request_is_dropped() 
         "PATCH",
         "/vault-agent/proxy",
         r#"{"enabled":false,"port":7444}"#,
-        Some(admin),
+        Some(admin.clone()),
         state.clone(),
     )
     .await;
@@ -346,7 +366,40 @@ async fn a_proxy_settings_save_is_audited_once_even_if_the_request_is_dropped() 
         .lock()
         .unwrap()
         .iter()
-        .any(|line| line.contains("vault_agent_proxy:off:7444")));
+        .any(|line| line.contains("vault_agent_proxy:off:0.0.0.0:7444")));
+
+    // A bind address that is not an IP address is refused, and not audited.
+    let response = send(
+        "PATCH",
+        "/vault-agent/proxy",
+        r#"{"bind_address":"agents.example.test"}"#,
+        Some(admin.clone()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(problem(response).await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("bind_address"));
+    assert_eq!(audited(), 2);
+    // A chosen one is saved, applied and audited with it.
+    let response = send(
+        "PATCH",
+        "/vault-agent/proxy",
+        r#"{"bind_address":"127.0.0.1"}"#,
+        Some(admin),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(problem(response).await["bind_address"], "127.0.0.1");
+    assert!(audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("vault_agent_proxy:off:127.0.0.1:7444")));
 }
 
 /// Issue a key, turn the proxy on, then start and end a session with the
@@ -504,7 +557,9 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
     let response = send(
         "PATCH",
         "/vault-agent/proxy",
-        &format!(r#"{{"enabled":true,"port":{port},"public_host":"127.0.0.1"}}"#),
+        &format!(
+            r#"{{"enabled":true,"port":{port},"public_host":"127.0.0.1","bind_address":"127.0.0.1"}}"#
+        ),
         Some(admin.clone()),
         state.clone(),
     )
@@ -612,9 +667,39 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
     );
     busy.abort();
     let _ = busy.await;
+    // A revocation whose cut is unconfirmed answers 503 and is audited.
+    let busy = tokio::spawn({
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.reconcile().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let response = send(
+        "DELETE",
+        &format!("/access-vaults/{}/agent-keys/{key_id}", vault.id),
+        "",
+        Some(admin.clone()),
+        state.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unconfirmed = problem(response).await;
+    assert!(
+        unconfirmed["detail"]
+            .as_str()
+            .unwrap()
+            .contains("revoking it again confirms"),
+        "{unconfirmed}"
+    );
+    assert!(
+        audited("REVOKE_VAULT_AGENT_KEY", None),
+        "a revocation whose cut is unconfirmed is audited"
+    );
+    busy.abort();
+    let _ = busy.await;
     gateway.stall_reconciliation(false);
     gateway.set_apply_deadline(std::time::Duration::from_secs(10));
 
+    // Revoking again confirms the cut.
     let response = send(
         "DELETE",
         &format!("/access-vaults/{}/agent-keys/{key_id}", vault.id),

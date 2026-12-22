@@ -33,12 +33,28 @@ pub const AGENT_KEY_PREFIX: &str = "tkv_";
 /// The longest an agent key may live, counted from its creation.
 pub const AGENT_KEY_MAX_DAYS: i64 = 90;
 
+/// What [`AgentKeyChangeListener::agent_key_changed`] returns.
+pub type AgentKeyCutFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentKeyCutError>> + Send + 'a>>;
+
 /// Told when an agent key changed through the API keys endpoints (rotated,
 /// deactivated, deleted, its expiry moved). The database already ended or cut
-/// the key's sessions in the same transaction; this only asks whoever serves
-/// them (the agent proxy) to drop them now rather than at its next pass.
+/// the key's sessions in the same transaction; this asks whoever serves them
+/// (the agent proxy) to stop serving the ended ones now rather than at its
+/// next pass, and resolves once it has, or fails if it could not confirm
+/// that within its own bounded deadline.
 pub trait AgentKeyChangeListener: Send + Sync {
-    fn agent_key_changed(&self, api_key_id: i32);
+    fn agent_key_changed(&self, api_key_id: i32) -> AgentKeyCutFuture<'_>;
+}
+
+/// The agent proxy did not confirm that an agent key's ended sessions are
+/// cut. The key change itself is committed.
+#[derive(Debug, thiserror::Error)]
+#[error("The agent proxy has not confirmed that agent key {api_key_id}'s ended sessions are cut: {source}")]
+pub struct AgentKeyCutError {
+    pub api_key_id: i32,
+    #[source]
+    pub source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 /// A key's enabled and expiry state at the time of the response, computed by
@@ -161,6 +177,11 @@ pub struct CreateApiKeyResponse {
     /// Immutable optional deployment resource scope.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// Set only when rotating an agent key whose ended sessions the agent
+    /// proxy has not confirmed are cut. The rotation stands (this response
+    /// carries its new secret); this says when those sessions stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Counts over all of the caller's keys, not just the returned page. Every key
@@ -773,6 +794,7 @@ impl ApiKeyService {
             api_key, // Only returned on creation
             expires_at: api_key_model.expires_at,
             created_at: api_key_model.created_at,
+            warning: None,
         })
     }
 
@@ -1354,6 +1376,7 @@ impl ApiKeyService {
             api_key: new_secret, // Only returned on rotation
             expires_at: updated.expires_at,
             created_at: updated.created_at,
+            warning: None,
         })
     }
 

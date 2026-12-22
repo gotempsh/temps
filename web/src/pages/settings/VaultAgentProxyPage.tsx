@@ -34,6 +34,11 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { problemDetail } from '@/lib/api-problem'
 import { isForbiddenRead } from '@/lib/read-failure'
+import {
+  bindScope,
+  DEFAULT_BIND_ADDRESS,
+  isIpAddress,
+} from './vault-agent-proxy-address'
 
 /** The server's rule: a host name or IP address, nothing else. */
 const HOST_PATTERN = /^[A-Za-z0-9.\-:[\]]*$/
@@ -53,6 +58,10 @@ const formSchema = z.object({
       HOST_PATTERN,
       'Enter a host name or IP address, without a scheme, port or path'
     ),
+  bind_address: z
+    .string()
+    .trim()
+    .refine(isIpAddress, 'Enter an IP address of this server, without a port'),
 })
 
 type FormData = z.infer<typeof formSchema>
@@ -62,6 +71,7 @@ function toForm(status: AgentProxyStatus): FormData {
     enabled: status.enabled,
     port: status.port,
     public_host: status.public_host,
+    bind_address: status.bind_address,
   }
 }
 
@@ -149,7 +159,12 @@ export function VaultAgentProxyPage() {
     resolver: zodResolver(formSchema),
     defaultValues: status.data
       ? toForm(status.data)
-      : { enabled: false, port: 7443, public_host: '' },
+      : {
+          enabled: false,
+          port: 7443,
+          public_host: '',
+          bind_address: DEFAULT_BIND_ADDRESS,
+        },
   })
   const { isDirty } = form.formState
   useEffect(() => {
@@ -158,6 +173,7 @@ export function VaultAgentProxyPage() {
   }, [status.data, isDirty, form])
   const enabled = useWatch({ control: form.control, name: 'enabled' })
   const port = useWatch({ control: form.control, name: 'port' })
+  const bindAddress = useWatch({ control: form.control, name: 'bind_address' })
 
   const save = useMutation({
     mutationFn: (body: PatchAgentProxySettings) =>
@@ -223,10 +239,12 @@ export function VaultAgentProxyPage() {
                 Accept agent connections
               </Label>
               <p className="text-xs text-muted-foreground">
-                Opens TCP port {Number.isFinite(port) ? port : '—'} on every
-                network interface of this server. Allow it in your firewall. A
-                connection without a live session token is refused before
-                anything is forwarded.
+                Opens TCP port {Number.isFinite(port) ? port : '—'} on{' '}
+                {isIpAddress(bindAddress?.trim() ?? '')
+                  ? bindScope(bindAddress.trim())
+                  : 'the bind address below'}{' '}
+                of this server. Allow it in your firewall. A connection without
+                a live session token is refused before anything is forwarded.
               </p>
             </div>
             <Controller
@@ -286,6 +304,29 @@ export function VaultAgentProxyPage() {
               {errors.public_host && (
                 <p className="text-xs text-destructive">
                   {errors.public_host.message}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="grid gap-6 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="agent-proxy-bind">Bind address</Label>
+              <Input
+                id="agent-proxy-bind"
+                placeholder={DEFAULT_BIND_ADDRESS}
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={!!errors.bind_address}
+                {...form.register('bind_address')}
+              />
+              <p className="text-xs text-muted-foreground">
+                Default 0.0.0.0, every IPv4 interface. Use :: for every
+                interface, or one interface&apos;s address to keep the port off
+                the others.
+              </p>
+              {errors.bind_address && (
+                <p className="text-xs text-destructive">
+                  {errors.bind_address.message}
                 </p>
               )}
             </div>

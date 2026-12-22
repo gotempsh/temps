@@ -26,7 +26,9 @@
 //! The supervisor keeps the settings it was last given: while the proxy is
 //! off the gateway serves no session (open tunnels are cut), and a port
 //! that was taken (by the previous process during a self-update handoff,
-//! say) is bound again on the gateway's next reconciliation.
+//! say) is bound again on the gateway's next reconciliation, unless newer
+//! settings were applied meanwhile. It binds the configured address
+//! (`0.0.0.0`, every IPv4 interface, unless an administrator chose one).
 
 use std::collections::HashMap;
 use std::io;
@@ -67,9 +69,9 @@ pub enum ListenerError {
     Certificate(#[from] rcgen::Error),
     #[error("Cannot configure TLS for the agent proxy listener: {0}")]
     Tls(#[from] rustls::Error),
-    #[error("Cannot listen for agents on port {port}: {source}")]
+    #[error("Cannot listen for agents on {address} (port {}): {source}", address.port())]
     Bind {
-        port: u16,
+        address: SocketAddr,
         #[source]
         source: io::Error,
     },
@@ -111,20 +113,48 @@ impl ListenerIdentity {
     }
 }
 
-/// Runs the listener on the configured port, and moves or stops it when
+/// Runs the listener on the configured address, and moves or stops it when
 /// the settings change.
+///
+/// Every [`Self::apply`] advances a generation. A bind, from an apply or a
+/// [`Self::retry`], installs its listener only if its generation is still
+/// the desired one when the bind returns: a retry that overlapped a newer
+/// disable or move drops what it bound instead of reopening the port, and an
+/// install that replaces a running listener stops it first.
 #[derive(Default)]
 pub struct Supervisor {
-    running: std::sync::Mutex<Option<Running>>,
-    last: std::sync::Mutex<Option<ListenerState>>,
-    /// The settings last applied: whether agents are accepted, and where.
-    desired: std::sync::Mutex<Option<(bool, u16)>>,
+    inner: std::sync::Mutex<Inner>,
     refused: Arc<AtomicU64>,
     shed: Arc<AtomicU64>,
+    /// Tests: a bind waits for a permit here after it returns, before it
+    /// installs, as a slow one would.
+    #[cfg(test)]
+    bind_gate: std::sync::Mutex<Option<Arc<Semaphore>>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The settings last applied, and their generation.
+    desired: Option<Desired>,
+    /// Advances on every apply.
+    generation: u64,
+    running: Option<Running>,
+    last: Option<ListenerState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Desired {
+    enabled: bool,
+    address: SocketAddr,
+    generation: u64,
 }
 
 struct Running {
-    port: u16,
+    /// The address asked for; `bound` is what the socket got (port 0 asks
+    /// for any free port).
+    requested: SocketAddr,
+    bound: SocketAddr,
+    generation: u64,
     task: JoinHandle<()>,
 }
 
@@ -137,120 +167,199 @@ pub enum ListenerState {
 }
 
 impl Supervisor {
-    /// Listens on `port` when `enabled`, otherwise stops. A port already in
-    /// use is reported, and bound again by [`Self::retry`].
+    /// Listens on `address` when `enabled`, otherwise stops. A port already
+    /// in use is reported, and bound again by [`Self::retry`].
     pub async fn apply(
         &self,
         gateway: &Arc<AgentGateway>,
         enabled: bool,
-        port: u16,
+        address: SocketAddr,
     ) -> ListenerState {
-        if let Ok(mut desired) = self.desired.lock() {
-            *desired = Some((enabled, port));
-        }
-        let state = self.switch(gateway, enabled, port).await;
+        let Some(generation) = self.with_inner(|inner| {
+            inner.generation += 1;
+            inner.desired = Some(Desired {
+                enabled,
+                address,
+                generation: inner.generation,
+            });
+            inner.generation
+        }) else {
+            return ListenerState::Stopped;
+        };
+        let state = self.switch(gateway, generation).await;
         if let ListenerState::Failed { reason, .. } = &state {
             tracing::error!(
-                port,
+                %address,
                 reason,
                 "Vault agent proxy listener is not running; retrying every reconciliation"
             );
         }
-        self.record(&state);
         state
     }
 
-    /// Binds the port again if the last attempt found it taken.
+    /// Binds the address again if the last attempt found it taken.
     pub async fn retry(&self, gateway: &Arc<AgentGateway>) {
-        let desired = self.desired.lock().ok().and_then(|desired| *desired);
-        let Some((true, port)) = desired else {
+        let generation = self.with_inner(|inner| match (inner.desired, &inner.last) {
+            (Some(desired), Some(ListenerState::Failed { .. })) if desired.enabled => {
+                Some(desired.generation)
+            }
+            _ => None,
+        });
+        let Some(generation) = generation.flatten() else {
             return;
         };
-        if !matches!(self.state(), ListenerState::Failed { .. }) {
-            return;
-        }
-        let state = self.switch(gateway, true, port).await;
-        if let ListenerState::Failed { reason, .. } = &state {
+        if let ListenerState::Failed { port, reason } = self.switch(gateway, generation).await {
             tracing::debug!(port, reason, "Vault agent proxy port still unavailable");
         }
-        self.record(&state);
     }
 
     /// Whether agents are accepted: false once the proxy is turned off.
     /// Before any settings are applied nothing has been turned off.
     pub fn accepting(&self) -> bool {
-        self.desired
-            .lock()
-            .ok()
-            .and_then(|desired| *desired)
-            .is_none_or(|(enabled, _)| enabled)
+        self.with_inner(|inner| inner.desired.is_none_or(|desired| desired.enabled))
+            .unwrap_or(false)
     }
 
-    fn record(&self, state: &ListenerState) {
-        if let Ok(mut last) = self.last.lock() {
-            *last = Some(state.clone());
-        }
-    }
-
-    /// The outcome of the last [`Self::apply`]; `Stopped` before any.
+    /// The outcome of the last apply or retry still current; `Stopped`
+    /// before any.
     pub fn state(&self) -> ListenerState {
-        self.last
-            .lock()
-            .ok()
-            .and_then(|last| last.clone())
+        self.with_inner(|inner| inner.last.clone())
+            .flatten()
             .unwrap_or(ListenerState::Stopped)
     }
 
-    async fn switch(&self, gateway: &Arc<AgentGateway>, enabled: bool, port: u16) -> ListenerState {
-        let current = self
-            .running
-            .lock()
-            .ok()
-            .and_then(|running| running.as_ref().map(|r| r.port));
-        if enabled && current == Some(port) {
-            return ListenerState::Listening { port };
-        }
-        self.stop();
-        if !enabled {
-            return ListenerState::Stopped;
-        }
-        match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
-            Ok(listener) => {
-                let port = listener.local_addr().map_or(port, |addr| addr.port());
-                // Weak: the gateway owns this supervisor, and dropping it stops the port.
-                let task = tokio::spawn(serve(
-                    Arc::downgrade(gateway),
-                    listener,
-                    Arc::clone(&self.refused),
-                    Arc::clone(&self.shed),
-                ));
-                if let Ok(mut running) = self.running.lock() {
-                    *running = Some(Running { port, task });
+    fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
+        self.inner.lock().ok().map(|mut inner| f(&mut inner))
+    }
+
+    /// Makes the listener match the settings of `generation`, if they are
+    /// still the desired ones, and records the outcome. A newer generation
+    /// applied meanwhile wins: this one changes nothing and reports its state.
+    async fn switch(&self, gateway: &Arc<AgentGateway>, generation: u64) -> ListenerState {
+        // Decide under the lock, bind outside it, install under it again.
+        let decided = self.with_inner(|inner| {
+            let current = inner.last.clone().unwrap_or(ListenerState::Stopped);
+            let Some(desired) = inner.desired.filter(|d| d.generation == generation) else {
+                return Err(current);
+            };
+            if desired.enabled {
+                if let Some(running) = inner
+                    .running
+                    .as_ref()
+                    .filter(|r| r.requested == desired.address)
+                {
+                    let state = ListenerState::Listening {
+                        port: running.bound.port(),
+                    };
+                    inner.last = Some(state.clone());
+                    return Err(state);
                 }
-                tracing::info!(port, "Vault agent proxy listener accepting connections");
-                ListenerState::Listening { port }
             }
-            Err(source) => ListenerState::Failed {
-                port,
-                reason: ListenerError::Bind { port, source }.to_string(),
-            },
+            if let Some(running) = inner.running.take() {
+                running.task.abort();
+                tracing::info!(address = %running.bound, "Vault agent proxy listener stopped");
+            }
+            if !desired.enabled {
+                inner.last = Some(ListenerState::Stopped);
+                return Err(ListenerState::Stopped);
+            }
+            Ok(desired.address)
+        });
+        let address = match decided {
+            Some(Ok(address)) => address,
+            Some(Err(state)) => return state,
+            None => return ListenerState::Stopped,
+        };
+        let bound = TcpListener::bind(address).await;
+        #[cfg(test)]
+        self.wait_at_bind_gate().await;
+        let installed = self.with_inner(|inner| {
+            if inner.desired.map(|d| d.generation) != Some(generation) {
+                // Superseded while binding: dropping the listener closes the
+                // port, and the newer generation's outcome stands.
+                tracing::debug!(%address, "Vault agent proxy bind superseded by newer settings; closing it");
+                return inner.last.clone().unwrap_or(ListenerState::Stopped);
+            }
+            let state = match bound {
+                Ok(listener) => {
+                    let bound = listener.local_addr().unwrap_or(address);
+                    let port = bound.port();
+                    // Weak: the gateway owns this supervisor, and dropping it stops the port.
+                    let task = tokio::spawn(serve(
+                        Arc::downgrade(gateway),
+                        listener,
+                        Arc::clone(&self.refused),
+                        Arc::clone(&self.shed),
+                    ));
+                    let replaced = inner.running.replace(Running {
+                        requested: address,
+                        bound,
+                        generation,
+                        task,
+                    });
+                    // A bind of the same generation that installed first is
+                    // stopped, never left running untracked.
+                    if let Some(displaced) = replaced {
+                        displaced.task.abort();
+                    }
+                    tracing::info!(%address, port, "Vault agent proxy listener accepting connections");
+                    ListenerState::Listening { port }
+                }
+                Err(source) => match inner.running.as_ref().filter(|r| r.generation == generation) {
+                    // Another bind of this generation holds the address.
+                    Some(running) => ListenerState::Listening {
+                        port: running.bound.port(),
+                    },
+                    None => ListenerState::Failed {
+                        port: address.port(),
+                        reason: ListenerError::Bind {
+                            address,
+                            source,
+                        }
+                        .to_string(),
+                    },
+                },
+            };
+            inner.last = Some(state.clone());
+            state
+        });
+        installed.unwrap_or(ListenerState::Stopped)
+    }
+
+    #[cfg(test)]
+    async fn wait_at_bind_gate(&self) {
+        let gate = self.bind_gate.lock().ok().and_then(|gate| gate.clone());
+        if let Some(gate) = gate {
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    /// Makes every bind wait for a permit of `gate` before it installs.
+    #[cfg(test)]
+    pub(crate) fn gate_binds(&self, gate: Option<Arc<Semaphore>>) {
+        if let Ok(mut current) = self.bind_gate.lock() {
+            *current = gate;
         }
     }
 
     pub fn stop(&self) {
-        if let Ok(mut running) = self.running.lock() {
-            if let Some(running) = running.take() {
-                running.task.abort();
-                tracing::info!(port = running.port, "Vault agent proxy listener stopped");
-            }
+        let running = self.with_inner(|inner| inner.running.take()).flatten();
+        if let Some(running) = running {
+            running.task.abort();
+            tracing::info!(address = %running.bound, "Vault agent proxy listener stopped");
         }
     }
 
     pub fn listening_port(&self) -> Option<u16> {
-        self.running
-            .lock()
-            .ok()
-            .and_then(|running| running.as_ref().map(|r| r.port))
+        self.listening_address().map(|address| address.port())
+    }
+
+    /// The address the running listener is bound to.
+    pub fn listening_address(&self) -> Option<SocketAddr> {
+        self.with_inner(|inner| inner.running.as_ref().map(|r| r.bound))
+            .flatten()
     }
 
     /// Connections refused for want of a live session token, since start.

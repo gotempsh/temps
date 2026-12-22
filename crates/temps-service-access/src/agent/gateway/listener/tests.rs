@@ -10,6 +10,11 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "tvs_live-session-token";
 
+/// A loopback address, so tests never listen on the host's interfaces.
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
 fn gateway() -> Arc<AgentGateway> {
     let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
     Arc::new(
@@ -155,7 +160,7 @@ async fn send(port: u16, certificate_pem: &str, head: &str) -> String {
 #[tokio::test]
 async fn the_listener_refuses_connections_without_a_live_session_token() {
     let gateway = gateway();
-    let state = gateway.supervisor().apply(&gateway, true, 0).await;
+    let state = gateway.supervisor().apply(&gateway, true, local(0)).await;
     let ListenerState::Listening { port } = state else {
         panic!("listener did not start: {state:?}");
     };
@@ -186,7 +191,10 @@ async fn the_listener_refuses_connections_without_a_live_session_token() {
 
     // Turning the proxy off closes the port.
     assert_eq!(
-        gateway.supervisor().apply(&gateway, false, port).await,
+        gateway
+            .supervisor()
+            .apply(&gateway, false, local(port))
+            .await,
         ListenerState::Stopped
     );
     assert_eq!(gateway.supervisor().listening_port(), None);
@@ -194,10 +202,13 @@ async fn the_listener_refuses_connections_without_a_live_session_token() {
 
 #[tokio::test]
 async fn a_port_in_use_is_reported_and_bound_once_free() {
-    let taken = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+    let taken = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = taken.local_addr().unwrap().port();
     let gateway = gateway();
-    let state = gateway.supervisor().apply(&gateway, true, port).await;
+    let state = gateway
+        .supervisor()
+        .apply(&gateway, true, local(port))
+        .await;
     let ListenerState::Failed {
         port: failed,
         reason,
@@ -225,7 +236,10 @@ async fn a_port_in_use_is_reported_and_bound_once_free() {
     assert_eq!(gateway.supervisor().listening_port(), Some(port));
 
     // Turned off, nothing is retried.
-    gateway.supervisor().apply(&gateway, false, port).await;
+    gateway
+        .supervisor()
+        .apply(&gateway, false, local(port))
+        .await;
     gateway.supervisor().retry(&gateway).await;
     assert_eq!(gateway.supervisor().listening_port(), None);
     assert!(!gateway.supervisor().accepting());
@@ -236,7 +250,8 @@ async fn a_port_in_use_is_reported_and_bound_once_free() {
 #[tokio::test]
 async fn silent_connections_from_one_source_cannot_fill_the_listener() {
     let gateway = gateway();
-    let ListenerState::Listening { port } = gateway.supervisor().apply(&gateway, true, 0).await
+    let ListenerState::Listening { port } =
+        gateway.supervisor().apply(&gateway, true, local(0)).await
     else {
         panic!("listener did not start");
     };
@@ -279,4 +294,120 @@ fn a_source_refused_for_lack_of_places_is_not_remembered() {
     assert_eq!(peers.0.lock().unwrap().len(), 1);
     drop(held);
     assert!(peers.0.lock().unwrap().is_empty());
+}
+
+/// A free loopback port: bound once and released.
+/// `N` distinct loopback ports nothing listens on: all held at once while
+/// chosen, so two cannot be the same port.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let held: Vec<std::net::TcpListener> = (0..N)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    std::array::from_fn(|index| held[index].local_addr().unwrap().port())
+}
+
+/// Whether nothing listens on loopback `port` any more, waiting up to two
+/// seconds for an aborted listener task to drop its socket.
+async fn released(port: u16) -> bool {
+    for _ in 0..40 {
+        if std::net::TcpListener::bind(local(port)).is_ok() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A retry of a failed bind that is still binding when the proxy is turned
+/// off must not reopen the port once its bind returns.
+#[tokio::test]
+async fn a_bind_retry_overlapping_a_disable_does_not_reopen_the_port() {
+    let taken = TcpListener::bind(local(0)).await.unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let gateway = gateway();
+    let supervisor = gateway.supervisor();
+    assert!(matches!(
+        supervisor.apply(&gateway, true, local(port)).await,
+        ListenerState::Failed { .. }
+    ));
+    drop(taken);
+
+    // The reconciler's retry binds the now free port and is held there.
+    let gate = Arc::new(Semaphore::new(0));
+    supervisor.gate_binds(Some(Arc::clone(&gate)));
+    let retry = tokio::spawn({
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.supervisor().retry(&gateway).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Meanwhile an administrator turns the proxy off.
+    assert_eq!(
+        supervisor.apply(&gateway, false, local(port)).await,
+        ListenerState::Stopped
+    );
+    gate.add_permits(1);
+    retry.await.unwrap();
+
+    assert_eq!(supervisor.listening_port(), None);
+    assert_eq!(supervisor.state(), ListenerState::Stopped);
+    assert!(!supervisor.accepting());
+    assert!(released(port).await, "the retried bind closed its port");
+}
+
+/// Two binds in flight at once (a move applied while an earlier apply is
+/// still binding): the newer settings win, and the listener of the older
+/// one is not left running untracked on its port.
+#[tokio::test]
+async fn an_overlapping_bind_does_not_leave_the_displaced_listener_running() {
+    let gateway = gateway();
+    let supervisor = gateway.supervisor();
+    let gate = Arc::new(Semaphore::new(0));
+    supervisor.gate_binds(Some(Arc::clone(&gate)));
+    let [older, newer] = free_ports::<2>();
+    let apply = |port: u16| {
+        let gateway = Arc::clone(&gateway);
+        tokio::spawn(async move {
+            gateway
+                .supervisor()
+                .apply(&gateway, true, local(port))
+                .await
+        })
+    };
+    let first = apply(older);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = apply(newer);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The older bind returns first, then the newer one.
+    gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.add_permits(1);
+    first.await.unwrap();
+    assert_eq!(
+        second.await.unwrap(),
+        ListenerState::Listening { port: newer }
+    );
+
+    assert_eq!(supervisor.listening_port(), Some(newer));
+    assert_eq!(supervisor.state(), ListenerState::Listening { port: newer });
+    assert!(released(older).await, "the older listener closed its port");
+    // The tracked one is the one stopped by turning the proxy off.
+    supervisor.gate_binds(None);
+    supervisor.apply(&gateway, false, local(newer)).await;
+    assert!(released(newer).await);
+}
+
+/// The listener binds the configured address, not every interface.
+#[tokio::test]
+async fn the_listener_binds_the_configured_address() {
+    let gateway = gateway();
+    let supervisor = gateway.supervisor();
+    let state = supervisor.apply(&gateway, true, local(0)).await;
+    let ListenerState::Listening { port } = state else {
+        panic!("listener did not start: {state:?}");
+    };
+    assert_eq!(supervisor.listening_address(), Some(local(port)));
+    // Moving it to another address of the same port rebinds.
+    let any = SocketAddr::from(([0, 0, 0, 0], port));
+    supervisor.apply(&gateway, false, any).await;
+    assert_eq!(supervisor.listening_address(), None);
 }

@@ -21,17 +21,26 @@ pub enum AgentAccessError {
         "Agent key {api_key_id} was rotated after this request authenticated; use the new secret"
     )]
     KeyRotated { api_key_id: i32 },
-    #[error("Agent session {session_id} was not served by the agent proxy ({reason}), so it was ended; start a new session")]
+    #[error("Agent session {session_id} was not served by the agent proxy ({reason}), {cleanup}; start a new session")]
     SessionNotServed {
         session_id: String,
-        /// The bundle version the ended session was started at, for its audit.
+        /// The bundle version the session was started at, for its audit.
         bundle_version: i32,
         #[source]
         reason: NotServed,
+        /// Whether ending the unserved session committed.
+        cleanup: UnservedCleanup,
     },
     #[error("Agent session {session_id} has ended, but the agent proxy has not confirmed its connections are closed ({source}); end it again to confirm")]
     SessionNotCut {
         session_id: String,
+        #[source]
+        source: crate::agent::gateway::GatewayError,
+    },
+    #[error("Agent key {api_key_id} of vault {vault_id} is revoked, but the agent proxy has not confirmed its sessions are cut ({source}); they stop within 30 seconds at the latest, and revoking it again confirms")]
+    KeyNotCut {
+        vault_id: String,
+        api_key_id: i32,
         #[source]
         source: crate::agent::gateway::GatewayError,
     },
@@ -114,6 +123,31 @@ impl AgentAccessError {
         Self::Validation {
             field,
             reason: reason.into(),
+        }
+    }
+}
+
+/// What became of a session the agent proxy did not serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnservedCleanup {
+    /// Ended, with its grants.
+    Ended,
+    /// Ending it did not commit after retrying: it stays live, though no
+    /// caller holds its token, until it expires.
+    Pending {
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+impl std::fmt::Display for UnservedCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended => f.write_str("so it was ended"),
+            Self::Pending { expires_at } => write!(
+                f,
+                "and ending it is still pending: it stays live, unused, until it expires at {}",
+                expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
         }
     }
 }

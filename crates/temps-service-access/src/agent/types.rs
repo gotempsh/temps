@@ -165,6 +165,10 @@ impl std::fmt::Debug for AgentSessionResponse {
 pub struct AgentProxyStatus {
     pub enabled: bool,
     pub port: u16,
+    /// The local IP address the listener binds; `0.0.0.0` is every IPv4
+    /// interface.
+    #[schema(example = "0.0.0.0")]
+    pub bind_address: String,
     /// The host name configured for agents; empty uses the external URL's.
     pub public_host: String,
     /// The host agents are told to connect to, when one is known.
@@ -184,4 +188,8 @@ pub struct PatchAgentProxySettings {
     pub enabled: Option<bool>,
     pub port: Option<u16>,
     pub public_host: Option<String>,
+    /// An IP address of this server to listen on: `0.0.0.0` (every IPv4
+    /// interface), `::` (every interface) or one interface's address.
+    #[schema(example = "0.0.0.0")]
+    pub bind_address: Option<String>,
 }

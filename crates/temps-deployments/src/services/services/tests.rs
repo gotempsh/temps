@@ -107,6 +107,8 @@ fn unrelated_database_errors_are_not_treated_as_a_unique_violation() {
     )));
 }
 
+use temps_entities::deployment_jobs;
+use temps_entities::types::JobStatus;
 use temps_entities::{
     deployment_config::DeploymentConfig, deployments, env_vars, environments, preset::Preset,
     projects, upstream_config::UpstreamList,
@@ -3667,6 +3669,95 @@ async fn static_pre_completion_error_restores_previous_selected_release(
     Ok(())
 }
 
+/// The variables are recorded before anything is started: when they cannot be,
+/// a rollback and a promotion fail and leave the environment's current
+/// deployment alone, instead of running an app whose crons cannot authenticate.
+#[tokio::test]
+async fn a_reuse_whose_variables_cannot_be_recorded_starts_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, source) = setup_test_data(&db).await?;
+    let mut active_environment: environments::ActiveModel = environment.into();
+    active_environment.current_deployment_id = Set(Some(source.id));
+    let environment = active_environment.update(db.as_ref()).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    // Every write that records variables fails; the others still work.
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_job_config() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no room for variables'; END $$; \
+         CREATE TRIGGER refuse_job_config BEFORE UPDATE ON deployment_jobs FOR EACH ROW \
+         WHEN (NEW.job_config::text IS DISTINCT FROM OLD.job_config::text) \
+         EXECUTE FUNCTION refuse_job_config();",
+    )
+    .await?;
+
+    let rollback = service.rollback_to_deployment(project.id, source.id).await;
+    let promotion = service
+        .promote_deployment(project.id, source.id, environment.id)
+        .await;
+    for (action, outcome) in [("rollback", rollback), ("promotion", promotion)] {
+        let Err(error) = outcome else {
+            return Err(format!("the {action} went ahead without its variables").into());
+        };
+        assert!(
+            error.to_string().contains("Failed to record the variables"),
+            "{action}: {error}"
+        );
+    }
+
+    let attempts = deployments::Entity::find()
+        .filter(deployments::Column::Id.ne(source.id))
+        .all(db.as_ref())
+        .await?;
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        assert_eq!(attempt.state, "failed");
+        let containers = temps_entities::deployment_containers::Entity::find()
+            .filter(temps_entities::deployment_containers::Column::DeploymentId.eq(attempt.id))
+            .all(db.as_ref())
+            .await?;
+        assert!(containers.is_empty(), "nothing was started");
+
+        let jobs = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(attempt.id))
+            .order_by_asc(deployment_jobs::Column::ExecutionOrder)
+            .all(db.as_ref())
+            .await?;
+        assert_eq!(
+            jobs.iter()
+                .map(|job| (job.job_id.as_str(), job.status.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("deploy_container", JobStatus::Failure),
+                ("mark_deployment_complete", JobStatus::Cancelled),
+            ],
+            "no job is left for the console to wait for"
+        );
+        for job in jobs {
+            assert!(job.finished_at.is_some(), "{}", job.job_id);
+            assert!(job
+                .error_message
+                .is_some_and(|message| message.contains("Failed to record the variables")));
+        }
+    }
+    let environment = environments::Entity::find_by_id(environment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("the environment disappeared")?;
+    assert_eq!(environment.current_deployment_id, Some(source.id));
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuse_setup_failure_persists_terminal_deployment_state(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3701,6 +3792,120 @@ async fn reuse_setup_failure_persists_terminal_deployment_state(
             |reason| reason.contains("Failed to configure remote worker")
                 && reason.contains("worker registry pull failed")
         ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_reuse_closes_only_its_own_unfinished_jobs(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, neighbour) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+
+    let planned = [
+        JobStatus::Success,
+        JobStatus::Skipped,
+        JobStatus::Running,
+        JobStatus::Waiting,
+        JobStatus::Pending,
+    ];
+    let add_jobs = |deployment_id: i32| {
+        let db = db.clone();
+        let planned = planned.clone();
+        async move {
+            for (order, status) in (0_i32..).zip(planned) {
+                deployment_jobs::ActiveModel {
+                    deployment_id: Set(deployment_id),
+                    job_id: Set(format!("job-{order}")),
+                    job_type: Set("TestJob".to_string()),
+                    name: Set(format!("Job {order}")),
+                    status: Set(status),
+                    log_id: Set(format!("log-{deployment_id}-{order}")),
+                    execution_order: Set(Some(order)),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?;
+            }
+            Ok::<(), sea_orm::DbErr>(())
+        }
+    };
+    let statuses = |deployment_id: i32| {
+        let db = db.clone();
+        async move {
+            Ok::<Vec<JobStatus>, sea_orm::DbErr>(
+                deployment_jobs::Entity::find()
+                    .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+                    .order_by_asc(deployment_jobs::Column::ExecutionOrder)
+                    .all(db.as_ref())
+                    .await?
+                    .into_iter()
+                    .map(|job| job.status)
+                    .collect(),
+            )
+        }
+    };
+
+    add_jobs(neighbour.id).await?;
+    for (state, state_after, jobs_after) in [
+        (
+            "running",
+            "failed",
+            [
+                JobStatus::Success,
+                JobStatus::Skipped,
+                JobStatus::Failure,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+            ],
+        ),
+        (
+            "cancelled",
+            "cancelled",
+            [
+                JobStatus::Success,
+                JobStatus::Skipped,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+            ],
+        ),
+        ("completed", "completed", planned.clone()),
+    ] {
+        let attempt = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set(format!("attempt-{state}")),
+            state: Set(state.to_string()),
+            metadata: Set(Some(
+                temps_entities::deployments::DeploymentMetadata::default(),
+            )),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        add_jobs(attempt.id).await?;
+
+        service
+            .fail_reuse_deployment(attempt.id, "Rollback failed", "the worker went away")
+            .await;
+
+        let ended = deployments::Entity::find_by_id(attempt.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("the attempt disappeared")?;
+        assert_eq!(ended.state, state_after);
+        assert_eq!(statuses(attempt.id).await?, jobs_after, "{state}");
+    }
+    assert_eq!(statuses(neighbour.id).await?, planned);
     Ok(())
 }
 
