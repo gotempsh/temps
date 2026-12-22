@@ -2148,7 +2148,7 @@ WHERE d.id = a.deployment_id
 /// When no named environments match and preview environments are enabled,
 /// creates/finds a per-branch preview environment and returns it as the sole
 /// entry. Returns an empty Vec when there are no matches and preview
-/// environments are disabled, or when the branch's preview is protected.
+/// environments are disabled, or when every preview of the branch is protected.
 async fn find_environments_for_branch(
     db: Arc<DbConnection>,
     project: &temps_entities::projects::Model,
@@ -2211,9 +2211,9 @@ async fn find_environments_for_branch(
             .await
             .map_err(|e| format!("Database error finding preview environment: {}", e))?
         {
-            // Someone protected this branch's preview. It must not receive the
-            // push, and a second preview for the same branch would go around
-            // that choice, so nothing deploys.
+            // Every preview of this branch is protected, since an unprotected
+            // one sorts first. None may receive the push, and creating another
+            // would go around that choice, so nothing deploys.
             if existing_preview.protected {
                 warn!(
                     "Not deploying push to branch '{}' of project {} ({}): its preview environment '{}' (ID: {}) is protected",

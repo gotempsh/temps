@@ -105,7 +105,19 @@ mod tests {
     use chrono::Utc;
     use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
     use temps_entities::{preset::Preset, upstream_config::UpstreamList};
-    use temps_test_utils::TestDatabase;
+    use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+    /// A migrated database, or `None` when no container runtime can start one.
+    async fn database_or_skip() -> anyhow::Result<Option<TestDatabase>> {
+        match TestDatabase::with_migrations().await {
+            Ok(database) => Ok(Some(database)),
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping database test: {error}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 
     async fn insert_push_test_project(
         db: &DbConnection,
@@ -176,7 +188,9 @@ mod tests {
     #[tokio::test]
     async fn test_tag_push_skips_protected_and_preview_environments(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let test_db = TestDatabase::with_migrations().await?;
+        let Some(test_db) = database_or_skip().await? else {
+            return Ok(());
+        };
         let db = test_db.connection_arc();
         let project = insert_push_test_project(db.as_ref(), "tag-push").await?;
 
@@ -219,7 +233,9 @@ mod tests {
     #[tokio::test]
     async fn test_tag_push_without_eligible_environment_deploys_nothing(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let test_db = TestDatabase::with_migrations().await?;
+        let Some(test_db) = database_or_skip().await? else {
+            return Ok(());
+        };
         let db = test_db.connection_arc();
         let project = insert_push_test_project(db.as_ref(), "tag-push-none").await?;
         let tag_push = branchless_job(project.id, false);
@@ -241,7 +257,9 @@ mod tests {
     /// preview nor creates another one. Other branches keep their previews.
     #[tokio::test]
     async fn test_branch_push_skips_protected_preview() -> Result<(), Box<dyn std::error::Error>> {
-        let test_db = TestDatabase::with_migrations().await?;
+        let Some(test_db) = database_or_skip().await? else {
+            return Ok(());
+        };
         let db = test_db.connection_arc();
         let project = insert_push_test_project(db.as_ref(), "protected-preview").await?;
 
