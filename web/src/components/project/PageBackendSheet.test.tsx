@@ -52,7 +52,7 @@ describe('PageBackendContent', () => {
     const html = render({
       ...base,
       reason:
-        "The backend requests for /pricing could not be looked up: Temps Cloud serves this window and url.path and http.target are not in the project's Cloud attribute allowlist, so the path is not sent to Cloud.",
+        "The backend requests for /pricing could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there. Spans sent while request paths were not allowed don't carry them.",
       setup_path: 'settings/telemetry',
     })
     expect(html).toContain('could not be looked up')
@@ -67,7 +67,7 @@ describe('PageBackendContent', () => {
       ...base,
       configured: true,
       reason:
-        'Partial: these are the requests found by url.path. Requests recorded only with http.target were not looked up.',
+        "Partial: these are the requests found by url.path. http.target isn't in this project's Cloud attribute allowlist, so requests recorded only under it are not counted.",
       setup_path: 'settings/telemetry',
       requests: 4,
       p50_ms: 100,
