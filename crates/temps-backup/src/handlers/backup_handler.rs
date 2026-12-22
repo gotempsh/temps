@@ -2802,12 +2802,15 @@ async fn cancel_backup(
     .await?;
 
     let context = audit_context(&auth, &metadata);
-    // Read before anything changes, for the record of a run that is closed.
+    // Read before anything changes, for the record of a run that is closed. A
+    // run deleted with its schedule leaves its backups: they can be cancelled,
+    // and there is no run left to close.
     let schedule_run = match scoped_backup.backup.schedule_run_id {
-        Some(run_id) => Some((
-            run_id,
-            app_state.backup_service.schedule_id_for_run(run_id).await?,
-        )),
+        Some(run_id) => match app_state.backup_service.schedule_id_for_run(run_id).await {
+            Ok(schedule_id) => Some((run_id, schedule_id)),
+            Err(BackupError::NotFound { .. }) => None,
+            Err(error) => return Err(error.into()),
+        },
         None => None,
     };
     let cancelled = run_to_completion(format!("cancel backup {id}"), async move {

@@ -437,6 +437,39 @@ async fn a_run_closed_by_a_repeated_cancellation_is_recorded() {
     }
 }
 
+/// The run was deleted, with its schedule, after the backup was read: the
+/// backup still names it. It is cancelled, and the record names no run.
+#[tokio::test]
+async fn a_backup_whose_run_was_just_deleted_can_be_cancelled() {
+    use sea_orm::ConnectionTrait;
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let source = fx.source("deleted-run-target").await;
+    // Without the foreign key, a backup can name a run that is gone.
+    fx.db
+        .execute_unprepared(
+            "DO $$ DECLARE fk text; BEGIN
+                FOR fk IN SELECT conname FROM pg_constraint
+                    WHERE conrelid = 'backups'::regclass
+                      AND confrelid = 'schedule_runs'::regclass
+                LOOP EXECUTE format('ALTER TABLE backups DROP CONSTRAINT %I', fk); END LOOP;
+             END $$",
+        )
+        .await
+        .expect("the foreign key is dropped");
+    let backup = fx.backup(source.id, Some(4242), "running").await;
+
+    let uri = format!("/backups/{}/cancel", backup.id);
+    let (status, body) = fx.send("POST", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    let json = fx.only("BACKUP_CANCELLED");
+    assert_eq!(json["backup_id"], backup.id);
+    assert_eq!(json["schedule_run_id"], serde_json::Value::Null);
+    assert_eq!(json["run_closed"], false);
+}
+
 /// Runs without a database server: the delete succeeds although the record
 /// cannot be written.
 #[tokio::test]

@@ -1530,4 +1530,31 @@ mod tests {
             "the concurrent rotation's token survives"
         );
     }
+
+    /// Deleted between the read and the write that switches it: not a success.
+    #[tokio::test]
+    async fn activating_a_provider_deleted_in_the_meantime_is_not_found() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let mut provider = github_provider_fixture();
+        provider.is_active = false;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![provider], vec![], vec![]])
+            .into_connection();
+        let db = Arc::new(db);
+        let manager = GitProviderManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "git-provider-test",
+            )),
+            Arc::new(MockJobQueue),
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let error = manager.activate_provider(7).await.unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::ProviderNotFound(_)),
+            "{error:?}"
+        );
+    }
 }

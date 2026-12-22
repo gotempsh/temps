@@ -368,3 +368,86 @@ impl GitProviderManager {
         Ok(deleted)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::git_provider_manager::test_support::*;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, MockDatabase};
+    use temps_test_utils::TestDatabase;
+
+    fn manager(db: Arc<DatabaseConnection>) -> GitProviderManager {
+        GitProviderManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "git-connection-test",
+            )),
+            Arc::new(MockJobQueue),
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        )
+    }
+
+    /// The connection row and its repositories go together: when the
+    /// connection cannot be deleted, its repositories stay.
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_deleted_keeps_its_repositories() {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = database.connection_arc();
+        db.execute_unprepared(
+            "INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at)
+                VALUES (7101, 'Example GitLab', 'gitlab', 'pat', '{}', true, false, now(), now());
+             INSERT INTO git_provider_connections (id, provider_id, account_name, account_type, is_active, is_expired, created_at, updated_at)
+                VALUES (7201, 7101, 'example-account', 'User', true, false, now(), now());
+             INSERT INTO repositories (git_provider_connection_id, owner, name, full_name, private, fork, created_at, updated_at, pushed_at, size, stargazers_count, watchers_count, default_branch, open_issues_count, topics, repo_object)
+                VALUES (7201, 'example-account', 'site', 'example-account/site', false, false, now(), now(), now(), 0, 0, 0, 'main', 0, '[]', '{}');
+             CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'the connection cannot be deleted'; END $$;
+             CREATE TRIGGER refuse_delete BEFORE DELETE ON git_provider_connections
+                FOR EACH ROW EXECUTE FUNCTION refuse_delete();",
+        )
+        .await
+        .unwrap();
+
+        let error = manager(db.clone())
+            .delete_connection(7201)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::DatabaseError(_)),
+            "{error:?}"
+        );
+        let kept = repositories::Entity::find().count(db.as_ref()).await;
+        assert_eq!(kept.unwrap(), 1);
+    }
+
+    /// Deleted between the read and the write that switches it: not a success.
+    #[tokio::test]
+    async fn activating_a_connection_deleted_in_the_meantime_is_not_found() {
+        let mut connection = connection_fixture(11, Some(5));
+        connection.is_active = false;
+        // Read with its provider, then neither updated nor found again.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![connection]])
+            .append_query_results([vec![github_provider_fixture()]])
+            .append_query_results([Vec::<git_provider_connections::Model>::new(), vec![]])
+            .into_connection();
+        let error = manager(Arc::new(db))
+            .activate_connection(11)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::ConnectionNotFound(_)),
+            "{error:?}"
+        );
+    }
+}
