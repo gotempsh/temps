@@ -316,14 +316,14 @@ impl StoredControlPlane {
     fn audit(
         self,
         before: &Self,
-        succeeded: bool,
+        completed: bool,
     ) -> Option<audit::ControlPlaneNetworkConfiguredAudit> {
-        (succeeded || self != *before).then_some(audit::ControlPlaneNetworkConfiguredAudit {
+        (completed || self != *before).then_some(audit::ControlPlaneNetworkConfiguredAudit {
             actor: audit::SETUP_MULTI_NODE,
             underlay_address: self.underlay_address,
             compute_cidr: self.compute_cidr,
             wireguard_endpoint: self.wireguard_endpoint,
-            overlay_ready: self.overlay_ready,
+            completed,
         })
     }
 }
@@ -954,6 +954,14 @@ mod tests {
         })
         .await;
         assert_eq!(failed, Err("Docker is unavailable"));
+        // The running server finishes a newer setup: the overlay is ready, but
+        // this command did not make it so.
+        let superseded: Result<(), &str> = audited_control_plane_setup(db, async {
+            store(true, None).await;
+            Err("superseded")
+        })
+        .await;
+        assert_eq!(superseded, Err("superseded"));
         audited_control_plane_setup(db, async {
             store(true, Some("203.0.113.7:4000")).await;
             Ok::<_, ()>(())
@@ -962,15 +970,15 @@ mod tests {
         .unwrap();
 
         let rows = host_rows(db, "temps network setup-multi-node").await;
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        for ((operation, data), ready) in rows.iter().zip([false, true]) {
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for ((operation, data), completed) in rows.iter().zip([false, false, true]) {
             assert_eq!(operation, "CONTROL_PLANE_NETWORK_CONFIGURED");
             assert_eq!(data["underlay_address"], "10.201.0.1");
             assert_eq!(data["compute_cidr"], "10.200.0.0/24");
-            assert_eq!(data["overlay_ready"], ready);
+            assert_eq!(data["completed"], completed);
         }
         assert!(rows[0].1["wireguard_endpoint"].is_null());
-        assert_eq!(rows[1].1["wireguard_endpoint"], "203.0.113.7:4000");
+        assert_eq!(rows[2].1["wireguard_endpoint"], "203.0.113.7:4000");
     }
 
     #[test]

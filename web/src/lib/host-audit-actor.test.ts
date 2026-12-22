@@ -48,11 +48,11 @@ test('descriptions name the thing that changed and survive a bare payload', () =
       status: 'failed',
       backup_id: 'nightly',
     })
-  ).toBe('Failed to restore the control plane from backup "nightly"')
+  ).toBe('Failed to restore the control plane database from backup "nightly"')
   expect(
     describeHostOperation('CONTROL_PLANE_NETWORK_CONFIGURED', {
-      overlay_ready: false,
+      completed: false,
     })
-  ).toContain('setup did not finish')
+  ).toContain('did not finish')
   expect(describeHostOperation('LOGIN_SUCCESS')).toBeUndefined()
 })

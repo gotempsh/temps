@@ -5,7 +5,9 @@
 //! administrator, each with its audit record.
 
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use temps_core::EncryptionService;
 use temps_entities::{git_provider_connections, git_providers};
 use tracing::debug;
@@ -92,18 +94,20 @@ pub(super) async fn create_git_provider(
         provider
     };
 
-    // Check if connection for this username already exists
+    // Check if connection for this username already exists. Locked, so that of
+    // two setups at once only the one that changes the owner records it.
+    let txn = conn.begin().await?;
     let existing_connection = git_provider_connections::Entity::find()
         .filter(git_provider_connections::Column::ProviderId.eq(provider.id))
         .filter(git_provider_connections::Column::AccountName.eq(github_username))
-        .one(conn)
+        .lock_exclusive()
+        .one(&txn)
         .await?;
 
     let connection = if let Some(connection) = existing_connection {
         if connection.user_id != Some(admin_user_id) {
             let mut active: git_provider_connections::ActiveModel = connection.into();
             active.user_id = Set(Some(admin_user_id));
-            let txn = conn.begin().await?;
             let connection = active.update(&txn).await?;
             let audited = host_audit::insert(
                 &txn,
@@ -122,6 +126,7 @@ pub(super) async fn create_git_provider(
             );
             connection
         } else {
+            txn.commit().await?;
             debug!("GitHub connection for '{}' already exists", github_username);
             connection
         }
@@ -150,7 +155,6 @@ pub(super) async fn create_git_provider(
             ..Default::default()
         };
 
-        let txn = conn.begin().await?;
         let connection = new_connection.insert(&txn).await?;
         let audited = host_audit::insert(
             &txn,

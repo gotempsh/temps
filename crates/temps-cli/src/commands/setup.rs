@@ -2470,16 +2470,15 @@ impl SetupCommand {
                     },
                 ),
             );
-        let domain_service = DomainService::new(
+        let acme_audit = AcmeAudit::new(db.as_ref(), &wildcard_domain);
+        let domain_service = acme_audit.watch(DomainService::new(
             db.clone(),
             cert_provider,
             repository,
             encryption_service_arc,
-        );
+        ));
         print_substep(&format!("{} Services ready", "✓".bright_green()));
         println!();
-
-        let acme_audit = AcmeAudit::new(db.as_ref(), &wildcard_domain);
 
         // Step 3: Create or get existing domain
         print_step(3, 8, "Creating domain record");
@@ -3397,6 +3396,49 @@ mod tests {
             assert!(!text.contains("token-value"), "{text}");
             assert!(!text.contains(&dns.credentials), "{text}");
         }
+    }
+
+    /// Another setup makes the same change while this one waits.
+    #[tokio::test]
+    async fn an_owner_already_changed_meanwhile_is_not_recorded_again() {
+        use sea_orm::TransactionTrait;
+        use temps_entities::git_provider_connections;
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let encryption = std::sync::Arc::new(EncryptionService::new_from_password("test"));
+        UserService::new(test_db.db.clone(), encryption.clone())
+            .initialize_roles()
+            .await
+            .unwrap();
+        let mut owners = Vec::new();
+        for email in ["first@example.com", "second@example.com"] {
+            let AdminUserResult::Created(user, _) =
+                create_admin_user(db, email, "Admin", None).await.unwrap()
+            else {
+                panic!("expected a fresh administrator")
+            };
+            owners.push(user.id);
+        }
+        let setup = |owner| create_git_provider(db, &encryption, "git-token-value", "octo", owner);
+        let connection = setup(owners[0]).await.unwrap();
+
+        let other = db.begin().await.unwrap();
+        let mut changed: git_provider_connections::ActiveModel = connection.into();
+        changed.user_id = Set(Some(owners[1]));
+        changed.update(&other).await.unwrap();
+        let (connection, ()) = tokio::join!(setup(owners[1]), async {
+            crate::host_audit::tests::wait_for_lock_wait(db).await;
+            other.commit().await.unwrap();
+        });
+        assert_eq!(connection.unwrap().user_id, Some(owners[1]));
+        let rows = host_rows(db, "temps setup").await;
+        assert!(
+            rows.iter()
+                .all(|(operation, _)| operation != "GIT_CONNECTION_OWNER_CHANGED"),
+            "{rows:?}"
+        );
     }
 
     #[tokio::test]

@@ -390,7 +390,20 @@ pub struct DomainService {
     dns01_wiring: Option<dns01::Dns01Wiring>,
     /// Challenge requests for one domain take turns (see `challenge_locks`).
     challenge_locks: Arc<challenge_locks::ChallengeLocks>,
+    /// Told of each ACME write; set with [`Self::with_acme_write_observer`].
+    acme_write_observer: Option<AcmeWriteObserver>,
 }
+
+/// A change to a domain's certificate or orders that this service committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeWrite {
+    OrderPlaced,
+    OrderRemoved,
+    CertificateStored,
+}
+
+/// See [`DomainService::with_acme_write_observer`].
+pub type AcmeWriteObserver = Arc<dyn Fn(AcmeWrite) + Send + Sync>;
 
 /// How a challenge operation finds its `domains` row.
 #[derive(Debug, Clone, Copy)]
@@ -427,6 +440,21 @@ impl DomainService {
             dns01_propagation: Arc::new(dns01::PublicResolvers),
             dns01_wiring: None,
             challenge_locks: Arc::default(),
+            acme_write_observer: None,
+        }
+    }
+
+    /// Call `observer` after each write an order or challenge operation of
+    /// this service commits, also when the operation then fails. Unlike the
+    /// stored state, it never shows what another process did meanwhile.
+    pub fn with_acme_write_observer(mut self, observer: AcmeWriteObserver) -> Self {
+        self.acme_write_observer = Some(observer);
+        self
+    }
+
+    fn acme_written(&self, write: AcmeWrite) {
+        if let Some(observer) = &self.acme_write_observer {
+            observer(write);
         }
     }
 
@@ -936,6 +964,12 @@ impl DomainService {
                 let new_order_url = order.order_url.clone();
 
                 self.repository.save_acme_order(order).await?;
+                if existing_order
+                    .as_ref()
+                    .is_none_or(|old_order| old_order.order_url != new_order_url)
+                {
+                    self.acme_written(AcmeWrite::OrderPlaced);
+                }
 
                 if let Some(old_order) = &existing_order {
                     if old_order.order_url != new_order_url {
@@ -1045,6 +1079,7 @@ impl DomainService {
                         self.repository
                             .delete_acme_order(&old_order.order_url)
                             .await?;
+                        self.acme_written(AcmeWrite::OrderRemoved);
                     }
                 }
 
@@ -1077,6 +1112,7 @@ impl DomainService {
                         .await?;
                 }
                 txn.commit().await?;
+                self.acme_written(AcmeWrite::CertificateStored);
 
                 self.record_renewal_attempt(
                     domain_id,
@@ -1382,6 +1418,7 @@ impl DomainService {
                 let updated_domain = match saved {
                     Ok(updated) => {
                         txn.commit().await?;
+                        self.acme_written(AcmeWrite::CertificateStored);
                         updated
                     }
                     Err(e) => {
@@ -1697,6 +1734,7 @@ impl DomainService {
         // Clean up ACME order if exists
         if let Some(order) = self.repository.find_acme_order_by_domain(domain.id).await? {
             self.repository.delete_acme_order(&order.order_url).await?;
+            self.acme_written(AcmeWrite::OrderRemoved);
         }
 
         // Cancelling an in-flight renewal must NOT take down a domain that is still
@@ -7005,6 +7043,7 @@ mod tests {
             repository.clone(),
             encryption_service,
         );
+        let (service, writes) = observed(service);
         let row = service
             .create_domain("replaced-order.example.org", "http-01")
             .await
@@ -7032,5 +7071,83 @@ mod tests {
             replacement.is_some(),
             "the replacement order is left to be finalized"
         );
+        assert_eq!(
+            take_writes(&writes),
+            [AcmeWrite::OrderPlaced, AcmeWrite::CertificateStored],
+            "the order placed by someone else is not reported"
+        );
+
+        service
+            .cancel_order("replaced-order.example.org")
+            .await
+            .expect("cancel the replacement");
+        assert_eq!(take_writes(&writes), [AcmeWrite::OrderRemoved]);
+        service
+            .cancel_order("replaced-order.example.org")
+            .await
+            .expect("nothing left to cancel");
+        assert_eq!(take_writes(&writes), []);
+    }
+
+    type Writes = Arc<std::sync::Mutex<Vec<AcmeWrite>>>;
+
+    fn observed(service: DomainService) -> (DomainService, Writes) {
+        let writes = Writes::default();
+        let log = writes.clone();
+        let service = service
+            .with_acme_write_observer(Arc::new(move |write| log.lock().unwrap().push(write)));
+        (service, writes)
+    }
+
+    fn take_writes(writes: &Writes) -> Vec<AcmeWrite> {
+        std::mem::take(&mut *writes.lock().unwrap())
+    }
+
+    /// A finalize that fails reports nothing, whatever another process stored
+    /// for the same domain while the CA was answering.
+    #[tokio::test]
+    async fn a_failed_finalize_does_not_report_what_another_process_stored() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping ACME write test: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository: Arc<dyn CertificateRepository> =
+            Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                db.clone(),
+                encryption_service.clone(),
+            ));
+        let (service, writes) = observed(DomainService::new(
+            db.clone(),
+            Arc::new(ReplacedWhileFinalizingProvider {
+                db: db.clone(),
+                repository: repository.clone(),
+            }),
+            repository.clone(),
+            encryption_service,
+        ));
+        let row = service
+            .create_domain("imported.example.org", "http-01")
+            .await
+            .expect("create domain");
+
+        // No order of its own, and a certificate somebody else stored.
+        let mut imported: domains::ActiveModel = row.into();
+        imported.certificate = Set(Some("imported-elsewhere".to_string()));
+        imported.update(db.as_ref()).await.expect("import");
+        let result = service
+            .complete_challenge("imported.example.org", "ops@example.com")
+            .await;
+        assert!(result.is_err(), "there is no order to finalize: {result:?}");
+        assert_eq!(take_writes(&writes), []);
     }
 }

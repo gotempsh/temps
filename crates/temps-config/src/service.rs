@@ -2888,6 +2888,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(changed)
     }
 
+    /// Change the multi-node settings under the settings-row lock and return
+    /// them as saved. `update_fn` sees the stored values, so what it finds
+    /// changed is what this write changes.
+    pub async fn update_multi_node_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::MultiNodeSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::MultiNodeSettings),
+    {
+        self.update_settings_section("multi_node", update_fn).await
+    }
+
     /// Replace the platform Shield settings (ADR 066, I10) under the
     /// settings-row lock and return them as saved. Generic settings saves
     /// restore this section from the locked row, so this is its only write

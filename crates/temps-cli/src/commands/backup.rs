@@ -1417,19 +1417,13 @@ impl BackupCommand {
         // Whatever happened, the database doesn't stay in restoring mode: its
         // background jobs are stopped there.
         let ended = rt.block_on(Self::end_restoring_mode(database_url));
+        let outcome = Self::database_restore_outcome(restored, ended);
         rt.block_on(Self::record_control_plane_restore(
             database_url,
             restored_from,
-            restored.is_ok(),
+            outcome.is_ok(),
         ));
-        match (restored, ended) {
-            (Ok(()), Ok(())) => {}
-            (Ok(()), Err(error)) => return Err(error),
-            (Err(error), Ok(())) => return Err(error),
-            (Err(error), Err(ended_error)) => {
-                return Err(anyhow::anyhow!("{}. In addition, {}", error, ended_error));
-            }
-        }
+        outcome?;
 
         println!(
             "{}",
@@ -1438,15 +1432,30 @@ impl BackupCommand {
         Ok(())
     }
 
-    /// Record a replay that ran, whatever its outcome and that of the cleanup
-    /// after it: it replaces the database, audit log included, piece by piece,
-    /// so this is the first moment a record of it survives.
+    /// The database is restored once the backup is replayed and it left
+    /// restoring mode, where its background jobs are stopped.
+    fn database_restore_outcome(
+        replayed: anyhow::Result<()>,
+        ended: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        match (replayed, ended) {
+            (Err(error), Err(ended_error)) => {
+                Err(anyhow::anyhow!("{}. In addition, {}", error, ended_error))
+            }
+            (replayed, ended) => replayed.and(ended),
+        }
+    }
+
+    /// Record a restore that replayed a backup, whatever its outcome: a replay
+    /// replaces the database, audit log included, piece by piece, so this is
+    /// the first moment a record of it survives. It speaks for the database
+    /// only; services restored next have records of their own.
     async fn record_control_plane_restore(
         database_url: &str,
         mut restored_from: audit::ControlPlaneRestoreAudit,
-        replayed: bool,
+        completed: bool,
     ) {
-        restored_from.status = if replayed {
+        restored_from.status = if completed {
             audit::RestoreStatus::Completed
         } else {
             audit::RestoreStatus::Failed
@@ -2524,6 +2533,25 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn a_database_left_in_restoring_mode_is_not_restored() {
+        let outcome = |replayed: bool, ended: bool| {
+            let step = |ok: bool, error: &'static str| ok.then_some(()).ok_or(error);
+            BackupCommand::database_restore_outcome(
+                step(replayed, "replay failed").map_err(anyhow::Error::msg),
+                step(ended, "still restoring").map_err(anyhow::Error::msg),
+            )
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(outcome(true, true), Ok(()));
+        assert_eq!(outcome(true, false), Err("still restoring".to_string()));
+        assert_eq!(outcome(false, true), Err("replay failed".to_string()));
+        assert_eq!(
+            outcome(false, false),
+            Err("replay failed. In addition, still restoring".to_string())
+        );
     }
 
     #[tokio::test]

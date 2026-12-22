@@ -56,6 +56,25 @@ pub(crate) async fn drop_audit_table(db: &DatabaseConnection) {
         .unwrap();
 }
 
+/// Wait until another connection to this database waits for a row lock.
+pub(crate) async fn wait_for_lock_wait(db: &DatabaseConnection) {
+    for _ in 0..200 {
+        let waiting = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1",
+            ))
+            .await
+            .unwrap();
+        if waiting.is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("nothing waited for the lock");
+}
+
 fn settings_audit() -> SettingsUpdatedAudit {
     SettingsUpdatedAudit {
         actor: SERVE,

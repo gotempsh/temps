@@ -5,7 +5,9 @@
 //! `temps domain import` and `temps setup --wildcard-domain-cert`.
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use temps_core::host_actor::HostCommandActor;
 use temps_entities::domains;
 
@@ -38,8 +40,11 @@ pub(super) async fn store(
     } = certificate;
     let now = Utc::now();
     let txn = db.begin().await?;
+    // Locked, so of two imports at once the second sees, and records, the
+    // certificate of the first.
     let existing = domains::Entity::find()
         .filter(domains::Column::Domain.eq(domain))
+        .lock_exclusive()
         .one(&txn)
         .await?;
     let existed = existing.is_some();
@@ -101,7 +106,7 @@ pub(super) async fn store(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_audit::tests::{drop_audit_table, host_rows, test_db};
+    use crate::host_audit::tests::{drop_audit_table, host_rows, test_db, wait_for_lock_wait};
 
     fn certificate(domain: &str) -> ImportedCertificate<'_> {
         ImportedCertificate {
@@ -179,6 +184,44 @@ mod tests {
         let rows = host_rows(db, "temps domain import").await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1["replaced"], false);
+    }
+
+    /// Another import stores the first certificate while this one waits.
+    #[tokio::test]
+    async fn a_certificate_stored_meanwhile_is_recorded_as_replaced() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let pending = domains::ActiveModel {
+            domain: Set("busy.example.com".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let other = db.begin().await.unwrap();
+        let mut first: domains::ActiveModel = pending.into();
+        first.certificate = Set(Some("first-certificate".to_string()));
+        first.update(&other).await.unwrap();
+
+        let import = store(
+            db,
+            audit::DOMAIN_IMPORT,
+            certificate("busy.example.com"),
+            true,
+        );
+        let (imported, ()) = tokio::join!(import, async {
+            wait_for_lock_wait(db).await;
+            other.commit().await.unwrap();
+        });
+        imported.unwrap();
+        let rows = host_rows(db, "temps domain import").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].1["replaced"], true);
     }
 
     #[tokio::test]
