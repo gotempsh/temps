@@ -44,7 +44,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Callout, PageHeader, SettingsGroup } from '@temps-sdk/ds'
 import { RefreshCw } from 'lucide-react'
 import { useEffect } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
 
@@ -95,8 +95,11 @@ function PrivateServerSection({
       )
     },
   })
-  const enabled = form.watch('enabled')
-  const publicAddress = form.watch('publicAddress')
+  const enabled = useWatch({ control: form.control, name: 'enabled' })
+  const publicAddress = useWatch({
+    control: form.control,
+    name: 'publicAddress',
+  })
 
   return (
     <SettingsGroup
