@@ -112,7 +112,8 @@ The file is read once. A change takes effect at the next restart of that
 process. Temps never writes the file, and no API or remote CLI command edits
 it. A local `temps host-policy check [--host-policy <path>]` validates a file
 and prints the effective policy, so an operator can test a change before
-restarting.
+restarting. Who may own the file depends on the user a process runs as, so the
+check is run as the service's user and its output names the user it checked for.
 
 ### 3. Format
 

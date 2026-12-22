@@ -47,3 +47,4 @@ pub use policy::{
     ComposePins, HostCapability, HostPolicy, HostPolicySource, LocalHostPolicy, ALL_COMPOSE_CHECKS,
     HOST_POLICY_CHANGE_INSTRUCTIONS,
 };
+pub use trusted_path::trusted_owner;

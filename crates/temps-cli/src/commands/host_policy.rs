@@ -8,6 +8,8 @@
 //! and refuse to start on a file they cannot understand in full, so an
 //! operator needs a way to test an edit first. `temps host-policy check`
 //! applies exactly the rules startup does and prints the effective policy.
+//! One of them depends on who asks: a file may belong to root or to the user
+//! the process runs as. The report names that user.
 //!
 //! There is deliberately no command that edits the file, and none that talks
 //! to a server: the file is changed by someone with a shell on the machine.
@@ -16,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use temps_host_policy::{HostPolicy, HostPolicyError};
+use temps_host_policy::{HostPolicy, HostPolicyError, HostPolicySource};
 
 /// Check the host policy file, which lists what this machine refuses to do.
 #[derive(Args)]
@@ -29,7 +31,8 @@ pub struct HostPolicyCommand {
 pub enum HostPolicySubcommand {
     /// Validate a host policy file and print the effective policy. Exits
     /// non-zero, naming the cause, when `temps serve` or `temps agent` would
-    /// refuse to start on it.
+    /// refuse to start on it. Run it as the user the service runs as: the
+    /// file must belong to that user or to root.
     Check(HostPolicyCheckCommand),
 }
 
@@ -56,7 +59,17 @@ impl HostPolicyCommand {
 /// What `temps host-policy check` prints for the file at `explicit` (or the
 /// default path), or the error startup would stop on.
 fn check_report(explicit: Option<&Path>) -> Result<String, HostPolicyError> {
-    Ok(HostPolicy::load(explicit)?.render())
+    let policy = HostPolicy::load(explicit)?;
+    let mut report = policy.render();
+    if let (HostPolicySource::File(_), Some(user)) =
+        (policy.source(), temps_host_policy::trusted_owner())
+    {
+        report.push_str(&format!(
+            "\nThe file's owner was checked for user id {user}. A service that runs as another \
+             user accepts only its own files and root's: run this command as that user.\n"
+        ));
+    }
+    Ok(report)
 }
 
 /// Load this process's host policy at startup and log what it will refuse.
@@ -116,6 +129,14 @@ mod tests {
         assert!(report.contains(&path.display().to_string()), "{report}");
         assert!(report.contains("privileged"), "{report}");
         assert!(report.contains("docker_socket"), "{report}");
+        // Ownership is judged for whoever runs the check, so it says for whom.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let me = std::fs::metadata(&path).unwrap().uid();
+            assert!(report.contains(&format!("user id {me}")), "{report}");
+            assert!(report.contains("run this command as that user"), "{report}");
+        }
     }
 
     #[test]

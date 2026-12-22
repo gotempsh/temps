@@ -27,6 +27,15 @@ pub(crate) fn ensure_trusted(_path: &Path) -> Result<(), HostPolicyError> {
     Ok(())
 }
 
+/// The user, besides root, whose files this process accepts. `None` where
+/// owners are not checked.
+pub fn trusted_owner() -> Option<u32> {
+    #[cfg(unix)]
+    return Some(rustix::process::geteuid().as_raw());
+    #[cfg(not(unix))]
+    return None;
+}
+
 /// [`ensure_trusted`] for a process that runs as `user`.
 #[cfg(unix)]
 fn ensure_trusted_for(path: &Path, user: u32) -> Result<(), HostPolicyError> {

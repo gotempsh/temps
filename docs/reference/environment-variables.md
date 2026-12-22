@@ -82,7 +82,7 @@ compose_exceptions = [
 | No file at the default path | No restrictions, as on every install without one. |
 | `--host-policy` names a missing file, the file is unreadable, not valid TOML, has no `version` or a newer one, an unknown key, an unknown or not-yet-enforced capability, an unknown Compose check, or lacks `[deny]` or one of its two lists | The process refuses to start and names the cause. An empty list (`[]`) denies nothing in that group. |
 | The file is writable by group or others; or it, a directory or a link on the way to it belongs to neither root nor the user the process runs as; or such a directory is writable by group or others and not sticky | The process refuses to start and names the cause. |
-| Checking an edit first | `temps host-policy check [--host-policy <path>]` applies the same rules and prints the effective policy. |
+| Checking an edit first | `temps host-policy check [--host-policy <path>]` applies the same rules and prints the effective policy. Run it as the user the service runs as: the file must belong to that user or to root, and the output names the user it checked for. |
 | Equivalents | A pinned Compose check also holds the other ways to write the same thing: `bind_mounts` covers a named volume of type `none`, for example. [ADR-135 §3](../adr/135-host-policy-file.md) has the table. |
 | Per host | Each worker reads its own file. A check a worker pins stays enforced there even if the control plane sends an exception for it. |
 
