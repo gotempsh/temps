@@ -110,8 +110,11 @@ fn outcome_from_owner(
 ) -> Option<(LoginPreviewOutcome, Vec<String>)> {
     match owner {
         None => Some((LoginPreviewOutcome::New, Vec::new())),
+        // The deployment looks inside a database it may adopt even when the
+        // login owns it: work done as the administrator in the meantime left
+        // objects to transfer.
         Some(owner) if Some(owner) == project_role => {
-            Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
+            (!may_adopt).then(|| (LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         }
         Some(owner) if owner == administrator && may_adopt => None,
         Some(owner) if owner == administrator => Some((
@@ -127,9 +130,17 @@ fn outcome_from_owner(
     }
 }
 
-fn outcome_from_objects(objects: &DatabasePreview) -> (LoginPreviewOutcome, Vec<String>) {
+fn outcome_from_objects(
+    objects: &DatabasePreview,
+    already_owned: bool,
+) -> (LoginPreviewOutcome, Vec<String>) {
     if objects.blocked == 0 {
-        return (LoginPreviewOutcome::Ready, Vec::new());
+        let outcome = if already_owned && objects.transferable == 0 {
+            LoginPreviewOutcome::AlreadyScoped
+        } else {
+            LoginPreviewOutcome::Ready
+        };
+        return (outcome, Vec::new());
     }
     let mut reasons: Vec<_> = objects
         .blocked_objects
@@ -335,7 +346,8 @@ impl ExternalServiceManager {
                     .await;
                 match objects {
                     Ok(objects) => {
-                        let (outcome, reasons) = outcome_from_objects(&objects);
+                        let already_owned = owner.is_some() && owner == project_role;
+                        let (outcome, reasons) = outcome_from_objects(&objects, already_owned);
                         let mut preview = preview.with(outcome, reasons);
                         preview.objects = objects.transferable;
                         preview.administrator_extensions = objects.administrator_extensions;
@@ -480,9 +492,33 @@ mod tests {
             Some((LoginPreviewOutcome::New, Vec::new()))
         );
         assert_eq!(
-            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE), true),
+            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE), false),
             Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         );
+    }
+
+    /// Switched back to the administrator and on again: what the app created
+    /// in between still changes owner.
+    #[test]
+    fn an_owned_database_the_deployment_looks_into_is_decided_by_its_objects() {
+        assert_eq!(
+            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE), true),
+            None
+        );
+        let outcome = |transferable, blocked| {
+            outcome_from_objects(
+                &DatabasePreview {
+                    transferable,
+                    blocked,
+                    ..Default::default()
+                },
+                true,
+            )
+            .0
+        };
+        assert_eq!(outcome(0, 0), LoginPreviewOutcome::AlreadyScoped);
+        assert_eq!(outcome(2, 0), LoginPreviewOutcome::Ready);
+        assert_eq!(outcome(0, 1), LoginPreviewOutcome::Blocked);
     }
 
     #[test]
@@ -492,10 +528,13 @@ mod tests {
             None
         );
         assert_eq!(
-            outcome_from_objects(&DatabasePreview {
-                transferable: 12,
-                ..Default::default()
-            }),
+            outcome_from_objects(
+                &DatabasePreview {
+                    transferable: 12,
+                    ..Default::default()
+                },
+                false,
+            ),
             (LoginPreviewOutcome::Ready, Vec::new())
         );
     }
@@ -540,12 +579,15 @@ mod tests {
 
     #[test]
     fn objects_temps_cannot_transfer_block_the_switch_and_are_counted() {
-        let (outcome, reasons) = outcome_from_objects(&DatabasePreview {
-            transferable: 3,
-            blocked: 4,
-            blocked_objects: vec!["event trigger audit".into()],
-            administrator_extensions: Vec::new(),
-        });
+        let (outcome, reasons) = outcome_from_objects(
+            &DatabasePreview {
+                transferable: 3,
+                blocked: 4,
+                blocked_objects: vec!["event trigger audit".into()],
+                administrator_extensions: Vec::new(),
+            },
+            false,
+        );
         assert_eq!(outcome, LoginPreviewOutcome::Blocked);
         assert_eq!(
             reasons,
