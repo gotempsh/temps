@@ -725,23 +725,31 @@ async fn issuing_runtime_credentials_is_audited_by_variable_name() {
 }
 
 /// The sandbox moves to another project after the caller was authorized for the
-/// first: nothing is issued, joined or recorded.
+/// first: nothing is issued, joined or recorded. It is seen when the service
+/// reads the sandbox, or only once its lock is held.
 #[tokio::test]
 async fn runtime_credentials_are_not_issued_for_a_project_that_was_not_authorized() {
-    let authorized = sandbox_row();
-    let mut moved = authorized.clone();
-    moved.project_id = Some(PROJECT + 1);
-    let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![authorized], vec![moved]])
-            .into_connection(),
-    );
-    let (service, networks) = service_with(db);
-    let audit = Arc::new(RecordingAudit::default());
-    let response = request_runtime_environment(Arc::new(service), audit.clone()).await;
-    assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
-    assert!(networks.lock().expect("network log").is_empty());
-    assert!(audit.records.lock().expect("audit log").is_empty());
+    for reads_before_the_move in [1, 3] {
+        let mut moved = sandbox_row();
+        moved.project_id = Some(PROJECT + 1);
+        let mut reads = vec![vec![sandbox_row()]; reads_before_the_move];
+        reads.push(vec![moved]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(reads)
+                .into_connection(),
+        );
+        let (service, networks) = service_with(db);
+        let audit = Arc::new(RecordingAudit::default());
+        let response = request_runtime_environment(Arc::new(service), audit.clone()).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::CONFLICT,
+            "moved after {reads_before_the_move} read(s)"
+        );
+        assert!(networks.lock().expect("network log").is_empty());
+        assert!(audit.records.lock().expect("audit log").is_empty());
+    }
 }
 
 #[test]

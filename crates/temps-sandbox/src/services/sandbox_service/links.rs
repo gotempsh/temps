@@ -47,7 +47,7 @@ impl SandboxService {
         // the same behavior as application workspaces, including services
         // linked after the sandbox itself was created.
         let containers = self
-            .synchronize_data_network(user_id, sandbox_public_id, &[project_id])
+            .synchronize_attached_project_network(user_id, sandbox_public_id, project_id)
             .await?;
         let environment = self
             .attached_environment(project_id)
