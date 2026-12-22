@@ -1075,10 +1075,12 @@ impl DomainService {
                 // cleanup receipt stays for the handler's cleanup (as after a
                 // normal verification); one without a receipt is just removed.
                 if let Some(old_order) = &existing_order {
-                    if cleanup_receipt_of(old_order).is_none() {
-                        self.repository
+                    if cleanup_receipt_of(old_order).is_none()
+                        && self
+                            .repository
                             .delete_acme_order(&old_order.order_url)
-                            .await?;
+                            .await?
+                    {
                         self.acme_written(AcmeWrite::OrderRemoved);
                     }
                 }
@@ -1733,8 +1735,9 @@ impl DomainService {
 
         // Clean up ACME order if exists
         if let Some(order) = self.repository.find_acme_order_by_domain(domain.id).await? {
-            self.repository.delete_acme_order(&order.order_url).await?;
-            self.acme_written(AcmeWrite::OrderRemoved);
+            if self.repository.delete_acme_order(&order.order_url).await? {
+                self.acme_written(AcmeWrite::OrderRemoved);
+            }
         }
 
         // Cancelling an in-flight renewal must NOT take down a domain that is still
@@ -7087,6 +7090,47 @@ mod tests {
             .await
             .expect("nothing left to cancel");
         assert_eq!(take_writes(&writes), []);
+
+        // Someone else removes the order between this cancel's read of it and
+        // its delete.
+        service
+            .request_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("another order");
+        take_writes(&writes);
+        let other = db.begin().await.expect("transaction");
+        temps_entities::acme_orders::Entity::delete_many()
+            .filter(temps_entities::acme_orders::Column::DomainId.eq(row.id))
+            .exec(&other)
+            .await
+            .expect("remove the order elsewhere");
+        let (cancelled, ()) =
+            tokio::join!(service.cancel_order("replaced-order.example.org"), async {
+                wait_for_lock_wait(db.as_ref()).await;
+                other.commit().await.expect("commit");
+            });
+        cancelled.expect("the order is gone either way");
+        assert_eq!(take_writes(&writes), [], "removed by someone else");
+    }
+
+    /// Wait until another connection to this database waits for a row lock.
+    async fn wait_for_lock_wait(db: &DatabaseConnection) {
+        use sea_orm::ConnectionTrait;
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' LIMIT 1",
+                ))
+                .await
+                .expect("read activity");
+            if waiting.is_some() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("nothing waited for the lock");
     }
 
     type Writes = Arc<std::sync::Mutex<Vec<AcmeWrite>>>;

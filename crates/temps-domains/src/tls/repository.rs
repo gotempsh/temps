@@ -121,7 +121,9 @@ pub trait CertificateRepository: Send + Sync {
         expected: Option<&serde_json::Value>,
         authorizations: Option<serde_json::Value>,
     ) -> Result<ConditionalOrderWrite, RepositoryError>;
-    async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError>;
+    /// Delete the order at `order_url`. Returns whether there was one to
+    /// delete: another process can have removed it first.
+    async fn delete_acme_order(&self, order_url: &str) -> Result<bool, RepositoryError>;
     /// Delete the order at `order_url` only while its authorizations still
     /// equal `expected`; see [`Self::update_acme_order_authorizations`].
     async fn delete_acme_order_if_unchanged(
@@ -967,15 +969,15 @@ impl CertificateRepository for DefaultCertificateRepository {
             .await
     }
 
-    async fn delete_acme_order(&self, order_url: &str) -> Result<(), RepositoryError> {
+    async fn delete_acme_order(&self, order_url: &str) -> Result<bool, RepositoryError> {
         use temps_entities::acme_orders;
 
-        acme_orders::Entity::delete_many()
+        let deleted = acme_orders::Entity::delete_many()
             .filter(acme_orders::Column::OrderUrl.eq(order_url))
             .exec(self.db.as_ref())
             .await?;
 
-        Ok(())
+        Ok(deleted.rows_affected > 0)
     }
 
     async fn delete_acme_order_if_unchanged(
@@ -1273,8 +1275,8 @@ pub mod test_utils {
             Ok(ConditionalOrderWrite::Applied)
         }
 
-        async fn delete_acme_order(&self, _order_url: &str) -> Result<(), RepositoryError> {
-            Ok(())
+        async fn delete_acme_order(&self, _order_url: &str) -> Result<bool, RepositoryError> {
+            Ok(true)
         }
 
         async fn delete_acme_order_if_unchanged(

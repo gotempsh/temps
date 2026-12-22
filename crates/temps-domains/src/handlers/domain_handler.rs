@@ -154,7 +154,8 @@ where
         expected: Option<&serde_json::Value>,
     ) -> Result<(), ReceiptWriteError> {
         let Some(expected) = expected else {
-            return Ok(self.delete_acme_order(&order.order_url).await?);
+            self.delete_acme_order(&order.order_url).await?;
+            return Ok(());
         };
         match self
             .delete_acme_order_if_unchanged(&order.order_url, expected)
