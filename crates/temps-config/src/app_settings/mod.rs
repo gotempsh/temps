@@ -15,6 +15,7 @@ mod error_ingest;
 mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
+mod session_lifetime;
 #[cfg(test)]
 mod tests;
 mod unrouted_hosts;
@@ -32,6 +33,10 @@ pub use otel_backup::{
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
+};
+use session_lifetime::default_session_lifetime_hours;
+pub use session_lifetime::{
+    DEFAULT_SESSION_LIFETIME_HOURS, SESSION_LIFETIME_HOURS_MAX, SESSION_LIFETIME_HOURS_MIN,
 };
 pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
@@ -191,6 +196,12 @@ pub struct AppSettings {
     /// `PATCH /blob/settings`; the generic settings update preserves the
     /// stored value.
     pub blob: BlobSettings,
+
+    /// The agent proxy listener (ADR-132). Owned by
+    /// `PATCH /vault-agent/proxy-settings`; the generic settings update
+    /// preserves the stored value.
+    #[serde(default)]
+    pub vault_agent_proxy: VaultAgentProxySettings,
 
     /// Instance-wide defaults for the Docker healthcheck of managed service
     /// containers. Owned by `PUT /external-services/healthcheck-defaults`,
@@ -1897,6 +1908,60 @@ pub struct BlobSettings {
     pub container_name: String,
 }
 
+/// The listener that lets an outside agent's `temps vault run` reach the
+/// credential proxy (ADR-132). Off until an administrator turns it on, since
+/// it is a public port.
+///
+/// A row-stored setting, not an environment variable: it changes at runtime
+/// through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+/// the listener; the generic settings update preserves the stored value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct VaultAgentProxySettings {
+    /// Whether the listener accepts connections.
+    #[schema(example = true)]
+    pub enabled: bool,
+    /// TCP port the listener binds.
+    #[schema(example = 7443)]
+    pub port: u16,
+    /// Host name agents connect to. Empty means the host of the external URL.
+    #[schema(example = "temps.example.com")]
+    pub public_host: String,
+    /// The local IP address the listener binds: `0.0.0.0` (the default,
+    /// every IPv4 interface), `::` (every interface), or one address of this
+    /// server, such as a private or VPN interface's. A stored value that is
+    /// not an IP address does not parse, so the section falls back to its
+    /// default (off) rather than opening a port somewhere unintended.
+    #[schema(value_type = String, example = "0.0.0.0")]
+    pub bind_address: std::net::IpAddr,
+}
+
+/// The listener's port when an administrator has not chosen one.
+pub const DEFAULT_VAULT_AGENT_PROXY_PORT: u16 = 7443;
+
+/// The listener's address when an administrator has not chosen one: every
+/// IPv4 interface, as before the setting existed.
+pub const DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+impl VaultAgentProxySettings {
+    /// The socket address the listener binds.
+    pub fn listen_address(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_address, self.port)
+    }
+}
+
+impl Default for VaultAgentProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_VAULT_AGENT_PROXY_PORT,
+            public_host: String::new(),
+            bind_address: DEFAULT_VAULT_AGENT_PROXY_BIND_ADDRESS,
+        }
+    }
+}
+
 /// Instance-wide defaults for the Docker healthcheck every managed database
 /// and storage container is created with. `None` inherits Temps' built-in
 /// value for the engine; a service can override each value again. Bounds and
@@ -2598,41 +2663,6 @@ impl Default for MonitoringSettings {
 }
 
 const DEFAULT_LOCAL_DOMAIN: &str = "localho.st";
-/// Console session lifetime when none is configured: 7 days.
-pub const DEFAULT_SESSION_LIFETIME_HOURS: u32 = 168;
-/// Shortest configurable console session: one hour.
-pub const SESSION_LIFETIME_HOURS_MIN: u32 = 1;
-/// Longest configurable console session: 90 days.
-pub const SESSION_LIFETIME_HOURS_MAX: u32 = 90 * 24;
-
-fn default_session_lifetime_hours() -> u32 {
-    DEFAULT_SESSION_LIFETIME_HOURS
-}
-
-impl AppSettings {
-    /// [`AppSettings::session_lifetime_hours`] within its allowed range, so a
-    /// hand-edited row cannot issue sessions that never expire or expire at
-    /// once.
-    pub fn effective_session_lifetime_hours(&self) -> u32 {
-        self.session_lifetime_hours
-            .clamp(SESSION_LIFETIME_HOURS_MIN, SESSION_LIFETIME_HOURS_MAX)
-    }
-
-    /// Refuse a session lifetime outside its allowed range, naming it.
-    pub fn validate_session_lifetime(&self) -> Result<(), String> {
-        if (SESSION_LIFETIME_HOURS_MIN..=SESSION_LIFETIME_HOURS_MAX)
-            .contains(&self.session_lifetime_hours)
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "session_lifetime_hours must be between {SESSION_LIFETIME_HOURS_MIN} and \
-                 {SESSION_LIFETIME_HOURS_MAX}; got {}",
-                self.session_lifetime_hours
-            ))
-        }
-    }
-}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -2669,6 +2699,7 @@ impl Default for AppSettings {
             kv: KvSettings::default(),
             blob: BlobSettings::default(),
             managed_service_healthchecks: ManagedServiceHealthcheckSettings::default(),
+            vault_agent_proxy: VaultAgentProxySettings::default(),
             // New installations opt in: stable environment URLs not covered by
             // a wildcard certificate are ordered over HTTP-01 without any setup
             // step. It still does nothing until a public zone can be derived and
@@ -2976,21 +3007,19 @@ impl AppSettings {
                     serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
-            // The session lifetime bounds every session issued from here on:
-            // reading the 7-day default over an unrelated bad section would
-            // hand out sessions far longer than an administrator's limit. A
-            // value that is itself unreadable reads as the shortest lifetime.
-            let session_lifetime_hours = match value.get("session_lifetime_hours") {
-                None | Some(serde_json::Value::Null) => default_session_lifetime_hours(),
-                Some(hours) => hours
-                    .as_u64()
-                    .and_then(|hours| u32::try_from(hours).ok())
-                    .unwrap_or(SESSION_LIFETIME_HOURS_MIN),
-            };
+            let session_lifetime_hours = session_lifetime::stored_hours(&value);
             // Nor may an unrelated bad section switch off the admin MFA rule.
             let require_mfa_for_admins = value
                 .get("require_mfa_for_admins")
                 .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default();
+            // An unrelated bad section must not reopen or move a public
+            // listener an administrator configured.
+            let vault_agent_proxy = value
+                .get("vault_agent_proxy")
+                .and_then(|section| {
+                    serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
+                })
                 .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
@@ -3002,6 +3031,7 @@ impl AppSettings {
                 shield,
                 managed_service_healthchecks,
                 preview_gateway,
+                vault_agent_proxy,
                 ..Self::default()
             }
         })

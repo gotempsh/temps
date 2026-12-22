@@ -263,11 +263,11 @@ Sessions commands
 
 **Subcommands:**
 
-- `revoke` - Sign a user out everywhere: end every console session they have (admin only; their password, second factor, roles and API keys are kept)
+- `revoke` - Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
 
 #### `users sessions revoke`
 
-Sign a user out everywhere: end every console session they have (admin only; their password, second factor, roles and API keys are kept)
+Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
@@ -286,15 +286,15 @@ Sso link commands
 
 **Subcommands:**
 
-- `reset` - Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+- `reset` - Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
 
 #### `users sso-link reset`
 
-Unlink the identities a user signs in with through single sign-on and end their sessions, so their next sign-in links an identity again (admin only). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
-**Usage:** `users sso-link reset <user-id> [options]`
+**Usage:** `users sso-link reset <user-id> <provider-id> [options]`
 
 **Options:**
 
@@ -310,8 +310,8 @@ Role requests commands
 **Subcommands:**
 
 - `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
-- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it
-- `dismiss` - Dismiss a user's pending role request; they keep the role they hold
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+- `dismiss` - Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
 
 #### `users role-requests list`
 
@@ -327,11 +327,11 @@ List privileged roles single sign-on asked for and is holding for an administrat
 
 #### `users role-requests confirm`
 
-Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
-**Usage:** `users role-requests confirm <user-id> [options]`
+**Usage:** `users role-requests confirm <user-id> <request-id> [options]`
 
 **Options:**
 
@@ -342,9 +342,9 @@ Grant the privileged role a user's single sign-on asked for. It replaces the use
 
 #### `users role-requests dismiss`
 
-Dismiss a user's pending role request; they keep the role they hold
+Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
 
-**Usage:** `users role-requests dismiss <user-id> [options]`
+**Usage:** `users role-requests dismiss <user-id> <request-id> [options]`
 
 **Options:**
 

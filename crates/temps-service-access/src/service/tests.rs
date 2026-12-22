@@ -50,6 +50,7 @@ fn policy() -> SandboxAccessPolicy {
         path_prefixes: vec!["/v1".into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 fn row() -> services::Model {
@@ -74,7 +75,7 @@ fn grant() -> grants::Model {
         id: "grant_test".into(),
         project_id: Some(7),
         service_id: "svc_test".into(),
-        sandbox_id: 42,
+        sandbox_id: Some(42),
         service_version: 1,
         policy_snapshot: serde_json::to_value(policy()).unwrap(),
         created_by: Some(1),

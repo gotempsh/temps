@@ -40,7 +40,7 @@ use std::time::SystemTime;
 
 use crate::actor::{verify_plugin_actor_token, ActorPrincipal};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -50,8 +50,8 @@ use temps_auth::UserService;
 use temps_core::problemdetails::PermissionDenialMarker;
 use temps_core::CookieCrypto;
 use temps_plugin_protocol::channel::{
-    ApiCall, ApiCallResult, CallBody, ChannelError, ChannelErrorCode, JsonBody, MultipartPart,
-    PartContent, VerifiedPluginApiCaller, MAX_CALL_BODY_BYTES,
+    ApiCall, ApiCallResult, CallBody, ChannelError, ChannelErrorCode, HttpMethod, JsonBody,
+    MultipartPart, PartContent, VerifiedPluginApiCaller, MAX_CALL_BODY_BYTES,
 };
 use tower::ServiceExt;
 use tracing::{debug, warn};
@@ -426,7 +426,15 @@ impl RouterHostApi {
         // acts for it. Over HTTP the authentication middleware checks the
         // path; it does not for a context injected here, so it is checked
         // before the router is asked.
-        let outside_key_scope = temps_auth::enforce_api_key_path(&auth, &call.path).err();
+        let method = match call.method {
+            HttpMethod::Get => Method::GET,
+            HttpMethod::Post => Method::POST,
+            HttpMethod::Put => Method::PUT,
+            HttpMethod::Patch => Method::PATCH,
+            HttpMethod::Delete => Method::DELETE,
+        };
+        let outside_key_scope =
+            temps_auth::enforce_api_key_request(&auth, &method, &call.path).err();
         let (auth, delegation) = match grant {
             None => (auth, None),
             Some(grant) => {
@@ -671,6 +679,7 @@ mod tests {
         temps_entities::api_keys::Model {
             project_id: None,
             environment_id: None,
+            bundle_id: None,
             id: 9,
             name: "restricted-plugin-key".to_string(),
             key_hash: "hash".to_string(),
