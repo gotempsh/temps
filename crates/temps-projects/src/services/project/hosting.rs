@@ -55,24 +55,6 @@ impl ProjectService {
         }
     }
 
-    /// Authorize source changes using the slug protected by this transaction.
-    /// Each independently committed settings write must take this lock itself.
-    pub(super) async fn lock_project_for_source_write(
-        &self,
-        txn: &DatabaseTransaction,
-        project_id: i32,
-        field: &str,
-        caller: DeployCaller,
-    ) -> Result<projects::Model, ProjectError> {
-        let project = projects::Entity::find_by_id(project_id)
-            .lock_exclusive()
-            .one(txn)
-            .await?
-            .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
-        self.guard_granted_project_write(&project.slug, field, caller)?;
-        Ok(project)
-    }
-
     /// Change a project's source type to a Git-less type (docker_image /
     /// static_files / manual). Switching TO Git is rejected here because that
     /// needs repo + provider-connection config — it goes through
@@ -151,11 +133,7 @@ impl ProjectService {
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
         self.guard_granted_project_write(&locked_project.slug, "the source type", caller)?;
-        super::source_check::ensure_source_unchanged(
-            checked_source,
-            &locked_project,
-            super::source_check::SourceParts::All,
-        )?;
+        super::source_check::ensure_source_unchanged(checked_source, &locked_project)?;
         let enable_hosting = locked_project.source_type == SourceType::External;
         let updated = active_project.update(&txn).await?;
         if enable_hosting {

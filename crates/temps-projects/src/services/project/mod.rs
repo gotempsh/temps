@@ -21,8 +21,8 @@
 //! - `hosting`: source type and hosting toggles
 //! - `deletion`: project deletion and its delivery-binding guard
 //! - `delivery`: CDN delivery provider selection
-//! - `webhooks`: provider webhook install/remove (GitLab, Bitbucket, Gitea,
-//!   GitHub, generic)
+//! - `webhooks`: keeps the webhooks at the Git providers (GitHub, GitLab,
+//!   Gitea, Bitbucket) in agreement with the projects that use them
 //! - `variables`: environment-variable passthroughs to [`EnvVarService`]
 //! - `pipeline`: manual pipeline triggers
 
@@ -98,7 +98,7 @@ use source_directory::{
     SourceDirectoryTarget,
 };
 pub use templates::{TemplateGithubResponse, TemplateResponse};
-use webhooks::repository_target_changed;
+use webhooks::{RepositoryTarget, RepositoryWebhooks, WebhookChange};
 
 // Placeholder functions - these should be implemented properly or imported from other services
 
@@ -179,6 +179,7 @@ pub struct ProjectService {
     env_var_service: Arc<EnvVarService>,
     environment_service: Arc<temps_environments::EnvironmentService>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    webhooks: Arc<RepositoryWebhooks>,
     /// This control plane's own host Docker socket grant (ADR 045).
     ///
     /// Snapshotted from the process-wide grant at construction rather than
@@ -205,6 +206,13 @@ impl ProjectService {
     ) -> Self {
         let env_var_service = Arc::new(EnvVarService::new(db.clone(), encryption_service.clone()));
 
+        let webhooks = Arc::new(RepositoryWebhooks::new(
+            db.clone(),
+            config_service.clone(),
+            git_provider_manager.clone(),
+            encryption_service.clone(),
+        ));
+
         ProjectService {
             db: db.clone(),
             queue_service,
@@ -214,6 +222,7 @@ impl ProjectService {
             env_var_service,
             environment_service,
             encryption_service,
+            webhooks,
             docker_socket_grant: temps_core::docker_socket_grant::process_grant().clone(),
             environment_addresses: std::sync::OnceLock::new(),
         }

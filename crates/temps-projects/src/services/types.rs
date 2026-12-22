@@ -571,13 +571,35 @@ pub enum ProjectError {
     #[error("A project with slug '{slug}' was created concurrently. Please retry.")]
     SlugConflict { slug: String },
 
-    /// ADR-136: the source changed between the request's approval check and
-    /// its write.
+    /// The project changed between the read a request was checked against
+    /// (ADR-136) or computed from and its write.
     #[error(
-        "The source of project {project_id} changed after this request was checked, so the request \
-         was refused without changing the source. Reload the project and try again"
+        "Project {project_id} changed after this request was checked, so the request was refused \
+         and nothing was saved. Reload the project and try again"
     )]
     SourceChangedWhileSaving { project_id: i32 },
+
+    /// The webhook created for this save was given up before the save
+    /// committed, so the save was rolled back instead of recording a webhook
+    /// that is being removed.
+    #[error(
+        "Saving project {project_id} took so long that the webhook registered for it \
+         (registration {registration_id}) was given up. Nothing was saved; try again"
+    )]
+    WebhookNoLongerStaged {
+        project_id: i32,
+        registration_id: i64,
+    },
+
+    #[error(
+        "{provider} identified the webhook of project {project_id} as '{hook_id}', which Temps \
+         cannot store. Nothing was saved"
+    )]
+    WebhookIdUnusable {
+        project_id: i32,
+        provider: &'static str,
+        hook_id: String,
+    },
 
     /// Another active project already uses this display name. Names are what
     /// the console, CLI and notifications show, so two projects called the
@@ -685,13 +707,8 @@ pub enum ProjectError {
     /// The proxy route-reload signal could not be published, so the write that
     /// changed the public ports was rolled back.
     ///
-    /// `rolled_back_scope` describes *what* was rolled back, because it differs
-    /// by caller and an operator debugging this alone cannot see which path they
-    /// hit. `update_git_settings` performs all of its writes in the one
-    /// transaction, so nothing survives. `update_project_settings` is a chain of
-    /// independent commits and only its final transaction rolls back — earlier
-    /// steps in the same request may already be persisted. Claiming "nothing was
-    /// saved" there would be false.
+    /// `rolled_back_scope` describes *what* was rolled back, so an operator
+    /// debugging this alone does not have to know which path they hit.
     #[error(
         "Project {project_id}'s proxy routes could not be signalled for reload. \
          {rolled_back_scope} Retry once the database is reachable."

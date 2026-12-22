@@ -10,8 +10,8 @@
 //! source an approved change just replaced, or an approved change landing
 //! over a newer one. Each source write compares the locked row with this
 //! and refuses on a difference. An approved request also carries the whole
-//! project state it was held against, and a write made in one transaction
-//! compares that too, so it never lands over a newer edit of any setting.
+//! project state it was held against, which is compared too, so it never
+//! lands over a newer edit of any setting.
 
 use temps_entities::projects;
 use temps_entities::source_type::SourceType;
@@ -27,19 +27,9 @@ pub struct CheckedSource {
     pub repo_owner: String,
     pub repo_name: String,
     pub main_branch: String,
-    /// For a replayed approval, the [`project_state`] it was held against.
+    /// The [`project_state`] to compare as well: the one a replayed approval
+    /// was held against, or the one a full rewrite was computed from.
     pub held_state: Option<String>,
-}
-
-/// Which parts of the project a comparison covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceParts {
-    /// The source, and the held state when there is one: for a write made
-    /// in one transaction, or the first read of one made in several.
-    All,
-    /// The source alone, for a later step of a save made in several
-    /// transactions, whose own earlier steps have changed other settings.
-    SourceOnly,
 }
 
 /// Fingerprint of a project's settings: what the source-changing requests
@@ -97,24 +87,25 @@ impl CheckedSource {
         }
     }
 
-    /// Refuse when the locked row's source differs from this one, or, for
-    /// [`SourceParts::All`], its state differs from the held one.
-    pub(super) fn ensure_unchanged(
-        &self,
-        locked: &projects::Model,
-        parts: SourceParts,
-    ) -> Result<(), ProjectError> {
+    /// The source and every other setting of `row`, for a write computed from
+    /// that row.
+    pub(super) fn with_settings_of(row: &projects::Model) -> Self {
+        Self {
+            held_state: Some(row_state(row)),
+            ..Self::of_row(row)
+        }
+    }
+
+    /// Refuse when the locked row's source differs from this one, or its
+    /// state from the held one.
+    pub(super) fn ensure_unchanged(&self, locked: &projects::Model) -> Result<(), ProjectError> {
         let mut now = Self::of_row(locked);
         now.held_state = self.held_state.clone();
         let source_unchanged = &now == self;
-        let state_unchanged = match (&self.held_state, parts) {
-            (Some(held), SourceParts::All) => {
-                &project_state(&super::ProjectService::map_db_project_to_project(
-                    locked.clone(),
-                )) == held
-            }
-            _ => true,
-        };
+        let state_unchanged = self
+            .held_state
+            .as_ref()
+            .is_none_or(|held| &row_state(locked) == held);
         if source_unchanged && state_unchanged {
             Ok(())
         } else {
@@ -125,13 +116,19 @@ impl CheckedSource {
     }
 }
 
+/// [`project_state`] of a project's row.
+pub(super) fn row_state(row: &projects::Model) -> String {
+    project_state(&super::ProjectService::map_db_project_to_project(
+        row.clone(),
+    ))
+}
+
 /// [`CheckedSource::ensure_unchanged`] when the caller checked a source.
 pub(super) fn ensure_source_unchanged(
     checked: Option<&CheckedSource>,
     locked: &projects::Model,
-    parts: SourceParts,
 ) -> Result<(), ProjectError> {
-    checked.map_or(Ok(()), |checked| checked.ensure_unchanged(locked, parts))
+    checked.map_or(Ok(()), |checked| checked.ensure_unchanged(locked))
 }
 
 #[cfg(test)]
@@ -157,7 +154,7 @@ mod tests {
             git_url: None,
             ..CheckedSource::of_row(&row())
         };
-        assert!(checked.ensure_unchanged(&row(), SourceParts::All).is_ok());
+        assert!(checked.ensure_unchanged(&row()).is_ok());
     }
 
     #[test]
@@ -179,7 +176,7 @@ mod tests {
             change(&mut locked);
             assert!(
                 matches!(
-                    checked.ensure_unchanged(&locked, SourceParts::All),
+                    checked.ensure_unchanged(&locked),
                     Err(ProjectError::SourceChangedWhileSaving { project_id: 5 })
                 ),
                 "{part}"
@@ -188,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_state_is_compared_by_a_whole_write_only() {
+    fn a_held_state_is_compared_too() {
         // One row: the fixture stamps the time it was built.
         let row = row();
         let held = project_state(&super::super::ProjectService::map_db_project_to_project(
@@ -198,32 +195,25 @@ mod tests {
             held_state: Some(held),
             ..CheckedSource::of_row(&row)
         };
-        assert!(checked.ensure_unchanged(&row, SourceParts::All).is_ok());
+        assert!(checked.ensure_unchanged(&row).is_ok());
         // A newer edit of a setting outside the source.
         let mut edited = row.clone();
         edited.directory = "services/api".to_string();
         assert!(matches!(
-            checked.ensure_unchanged(&edited, SourceParts::All),
+            checked.ensure_unchanged(&edited),
             Err(ProjectError::SourceChangedWhileSaving { project_id: 5 })
         ));
-        // A later step of a save made in several transactions compares the
-        // source only: the save's own earlier steps changed other settings.
-        assert!(checked
-            .ensure_unchanged(&edited, SourceParts::SourceOnly)
-            .is_ok());
         // Bookkeeping never makes it stale.
         let mut deployed = row.clone();
         deployed.updated_at += chrono::Duration::hours(1);
         deployed.github_webhook_id = Some(77);
-        assert!(checked
-            .ensure_unchanged(&deployed, SourceParts::All)
-            .is_ok());
+        assert!(checked.ensure_unchanged(&deployed).is_ok());
     }
 
     #[test]
     fn nothing_checked_compares_nothing() {
         let mut locked = row();
         locked.main_branch = "release".to_string();
-        assert!(ensure_source_unchanged(None, &locked, SourceParts::All).is_ok());
+        assert!(ensure_source_unchanged(None, &locked).is_ok());
     }
 }

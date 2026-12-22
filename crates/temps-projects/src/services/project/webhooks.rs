@@ -1,17 +1,40 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Git provider webhook lifecycle shared by every provider, plus the
-//! generic webhook token.
+//! The webhook a Git provider calls when a project's repository changes.
+//!
+//! A webhook lives at the provider and the project that uses it in the
+//! database, so no single step can change both. The two are kept in
+//! agreement by order, with a row of `git_webhook_registrations` for every
+//! webhook that exists or may exist:
+//!
+//! 1. Before the project's transaction, the new webhook is recorded as
+//!    `staged` and then created at the provider ([`changes`]). No provider is
+//!    ever called with a transaction open.
+//! 2. The transaction that saves the project makes the new webhook `active`
+//!    and marks the ones it replaces `removing`, together with the project's
+//!    own columns. It commits all of that or none.
+//! 3. Once the outcome is known, the webhooks nobody uses are deleted at the
+//!    provider ([`removal`]): the replaced ones after a commit, the staged one
+//!    after a failure. A deletion that fails stays recorded and is retried in
+//!    the background; administrators are told when it keeps failing.
+//!
+//! A process that stops between two steps leaves a `staged` or `removing` row
+//! behind, which the background worker finishes.
 
 use super::*;
+use temps_core::notifications::NotificationService;
 
-mod bitbucket;
-mod gitea;
-mod github;
-mod gitlab;
+mod changes;
+#[cfg(test)]
+mod lifecycle_tests;
+mod providers;
+mod registrations;
+mod reinstall;
+mod removal;
 
-pub(super) use github::repository_target_changed;
+pub(super) use changes::{RepositoryTarget, WebhookChange};
+pub(super) use registrations::Registration;
 
 /// Resolve the git webhook delivery base from the settings row:
 /// `public_ingress_url` when set, `external_url` otherwise, and the local
@@ -22,7 +45,32 @@ fn git_webhook_base_url(settings: Option<&temps_config::AppSettings>) -> String 
         .unwrap_or_else(|| "http://localhost:8080".to_string())
 }
 
-impl ProjectService {
+/// Registers and removes the repository webhooks of projects.
+pub(crate) struct RepositoryWebhooks {
+    db: Arc<temps_database::DbConnection>,
+    config_service: Arc<temps_config::ConfigService>,
+    git_provider_manager: Arc<temps_git::GitProviderManager>,
+    encryption_service: Arc<temps_core::EncryptionService>,
+    /// Late-bound: the plugin that provides it may register after this one.
+    notifications: std::sync::OnceLock<Arc<dyn NotificationService>>,
+}
+
+impl RepositoryWebhooks {
+    pub(super) fn new(
+        db: Arc<temps_database::DbConnection>,
+        config_service: Arc<temps_config::ConfigService>,
+        git_provider_manager: Arc<temps_git::GitProviderManager>,
+        encryption_service: Arc<temps_core::EncryptionService>,
+    ) -> Self {
+        Self {
+            db,
+            config_service,
+            git_provider_manager,
+            encryption_service,
+            notifications: std::sync::OnceLock::new(),
+        }
+    }
+
     /// Base URL a git provider is told to deliver webhooks to, with no
     /// trailing slash.
     ///
@@ -33,61 +81,6 @@ impl ProjectService {
     async fn git_webhook_base_url(&self) -> String {
         let settings = self.config_service.get_settings().await.ok();
         git_webhook_base_url(settings.as_ref())
-    }
-
-    // ── Generic webhook token install ────────────────────────────────────────────
-    //
-    // BLOCKER 2 fix: the Generic provider has no REST API to auto-register a
-    // hook.  We generate a token and store it encrypted.  The webhook URL
-    // (`{public ingress URL}/api/webhook/git/generic/events/{token}`) is surfaced to
-    // the operator for manual configuration.
-    //
-    // Returns `Ok(Some(encrypted_token))` for Generic connections,
-    // `Ok(None)` for non-Generic connections, `Err` on failure.
-
-    /// Generate and store a generic webhook delivery token for `project_id`.
-    ///
-    /// Returns `Ok(Some(encrypted_token))` when `connection_id` is a Generic
-    /// provider; `Ok(None)` when it's any other provider type (caller skips).
-    pub(super) async fn install_generic_webhook_token(
-        &self,
-        project_id: i32,
-        connection_id: i32,
-    ) -> Result<Option<String>, String> {
-        use temps_entities::{git_provider_connections, git_providers};
-        use temps_git::services::generic_provider::generate_generic_webhook_token;
-
-        let connection = git_provider_connections::Entity::find_by_id(connection_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| format!("DB error fetching connection {connection_id}: {e}"))?
-            .ok_or_else(|| format!("Connection {connection_id} not found"))?;
-
-        let provider = git_providers::Entity::find_by_id(connection.provider_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| format!("DB error fetching provider {}: {e}", connection.provider_id))?
-            .ok_or_else(|| format!("Provider {} not found", connection.provider_id))?;
-
-        if provider.provider_type != "generic" {
-            // Not a Generic connection — nothing to do.
-            return Ok(None);
-        }
-
-        let token = generate_generic_webhook_token()
-            .map_err(|error| format!("Failed to generate Generic webhook token: {error}"))?;
-
-        let encrypted_token = self
-            .encryption_service
-            .encrypt_string(&token)
-            .map_err(|e| format!("Failed to encrypt Generic webhook token: {e}"))?;
-
-        info!(
-            "Generated and encrypted Generic webhook token for project {} (conn {})",
-            project_id, connection_id
-        );
-
-        Ok(Some(encrypted_token))
     }
 }
 

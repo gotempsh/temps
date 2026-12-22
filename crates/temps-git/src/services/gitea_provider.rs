@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService,
-    GitProviderTag, GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User,
-    WebhookConfig,
+    send_webhook_creation, too_many_webhooks, webhook_rejected, AuthMethod, Branch, BranchList,
+    Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag, GitProviderType,
+    PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig, MAX_WEBHOOK_PAGES,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -352,6 +352,14 @@ struct GiteaCommitCommitter {
 #[derive(Deserialize)]
 struct GiteaHookResponse {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct GiteaListedHook {
+    id: i64,
+    /// Gitea answers the webhook's settings as a string map.
+    #[serde(default)]
+    config: std::collections::HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -1179,23 +1187,75 @@ impl GitProviderService for GiteaProvider {
             active: true,
         };
 
-        let response = self
-            .send_with_retry(|| client.post(&url).headers(headers.clone()).json(&request))
-            .await?;
+        let response = send_webhook_creation(
+            client.post(&url).headers(headers).json(&request),
+            owner,
+            repo,
+        )
+        .await?;
 
         if !response.status().is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(GitProviderError::ApiError(format!(
-                "Failed to create Gitea webhook for {}/{}: {}",
-                owner, repo, text
-            )));
+            return Err(webhook_rejected(owner, repo, response.status()));
         }
 
         let hook: GiteaHookResponse = response.json().await.map_err(|e| {
-            GitProviderError::ApiError(format!("Failed to parse webhook response: {}", e))
+            GitProviderError::ApiError(format!(
+                "Failed to parse webhook response: {}",
+                e.without_url()
+            ))
         })?;
 
         Ok(hook.id.to_string())
+    }
+
+    async fn find_webhooks(
+        &self,
+        access_token: &str,
+        owner: &str,
+        repo: &str,
+        url_marker: &str,
+    ) -> Result<Vec<String>, GitProviderError> {
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
+        let mut found = Vec::new();
+        for page in 1..=MAX_WEBHOOK_PAGES {
+            let url = format!(
+                "{}/repos/{}/{}/hooks?limit=50&page={}",
+                self.api_base(),
+                owner,
+                repo,
+                page
+            );
+            let response = self
+                .send_with_retry(|| client.get(&url).headers(headers.clone()))
+                .await?;
+            if !response.status().is_success() {
+                return Err(GitProviderError::ApiError(format!(
+                    "Failed to list the webhooks of {}/{}: HTTP {}",
+                    owner,
+                    repo,
+                    response.status()
+                )));
+            }
+            let hooks: Vec<GiteaListedHook> = response
+                .json()
+                .await
+                .map_err(|e| GitProviderError::ApiError(e.without_url().to_string()))?;
+            if hooks.is_empty() {
+                return Ok(found);
+            }
+            found.extend(
+                hooks
+                    .into_iter()
+                    .filter(|hook| {
+                        hook.config
+                            .get("url")
+                            .is_some_and(|url| url.contains(url_marker))
+                    })
+                    .map(|hook| hook.id.to_string()),
+            );
+        }
+        Err(too_many_webhooks(owner, repo))
     }
 
     async fn delete_webhook(
@@ -1225,10 +1285,13 @@ impl GitProviderService for GiteaProvider {
         }
 
         if !response.status().is_success() {
-            let text = response.text().await.unwrap_or_default();
+            // The reply can echo the webhook back, so only its status is kept.
             return Err(GitProviderError::ApiError(format!(
-                "Failed to delete Gitea webhook {} for {}/{}: {}",
-                webhook_id, owner, repo, text
+                "Failed to delete Gitea webhook {} for {}/{}: HTTP {}",
+                webhook_id,
+                owner,
+                repo,
+                response.status()
             )));
         }
 

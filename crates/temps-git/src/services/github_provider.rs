@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    oauth_token_expiry, AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError,
-    GitProviderService, GitProviderTag, GitProviderType, PullRequest, RefreshedOAuthToken,
-    RepoDirEntry, Repository, ScopedTokenGrant, ScopedTokenOp, User, WebhookConfig,
+    oauth_token_expiry, send_webhook_creation, too_many_webhooks, webhook_rejected, AuthMethod,
+    Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
+    GitProviderType, PullRequest, RefreshedOAuthToken, RepoDirEntry, Repository, ScopedTokenGrant,
+    ScopedTokenOp, User, WebhookConfig, MAX_WEBHOOK_PAGES,
 };
 use super::github::create_github_app_jwt;
 use async_trait::async_trait;
@@ -441,6 +442,18 @@ struct InstallationRepositoriesResponse {
 #[derive(Deserialize)]
 struct HookResponse {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct ListedHook {
+    id: i64,
+    #[serde(default)]
+    config: ListedHookConfig,
+}
+
+#[derive(Deserialize, Default)]
+struct ListedHookConfig {
+    url: Option<String>,
 }
 
 pub struct GitHubProvider {
@@ -1896,11 +1909,18 @@ impl GitProviderService for GitHubProvider {
             active: true,
         };
 
-        let response = self
-            .send_with_retry(|| client.post(&url).headers(headers.clone()).json(&request))
-            .await?;
+        let response = send_webhook_creation(
+            client.post(&url).headers(headers).json(&request),
+            owner,
+            repo,
+        )
+        .await?;
 
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
+            if !matches!(status.as_u16(), 401 | 403 | 429) {
+                return Err(webhook_rejected(owner, repo, status));
+            }
             return Err(github_response_error(
                 response,
                 format!("create a webhook for {owner}/{repo}"),
@@ -1915,6 +1935,55 @@ impl GitProviderService for GitHubProvider {
             .map_err(|e| GitProviderError::ApiError(e.to_string()))?;
 
         Ok(hook.id.to_string())
+    }
+
+    async fn find_webhooks(
+        &self,
+        access_token: &str,
+        owner: &str,
+        repo: &str,
+        url_marker: &str,
+    ) -> Result<Vec<String>, GitProviderError> {
+        validate_github_repository_path(owner, repo)?;
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
+        let mut found = Vec::new();
+        for page in 1..=MAX_WEBHOOK_PAGES {
+            let url = format!(
+                "{}/repos/{}/{}/hooks?per_page=100&page={}",
+                self.api_url, owner, repo, page
+            );
+            let response = self
+                .send_with_retry(|| client.get(&url).headers(headers.clone()))
+                .await?;
+            if !response.status().is_success() {
+                return Err(github_response_error(
+                    response,
+                    format!("list the webhooks of {owner}/{repo}"),
+                    "Webhooks: read (or classic PAT repo scope) and access to the target repository",
+                )
+                .await);
+            }
+            let hooks: Vec<ListedHook> = response
+                .json()
+                .await
+                .map_err(|e| GitProviderError::ApiError(e.without_url().to_string()))?;
+            if hooks.is_empty() {
+                return Ok(found);
+            }
+            found.extend(
+                hooks
+                    .into_iter()
+                    .filter(|hook| {
+                        hook.config
+                            .url
+                            .as_deref()
+                            .is_some_and(|url| url.contains(url_marker))
+                    })
+                    .map(|hook| hook.id.to_string()),
+            );
+        }
+        Err(too_many_webhooks(owner, repo))
     }
 
     async fn delete_webhook(
@@ -1938,7 +2007,18 @@ impl GitProviderService for GitHubProvider {
             .send_with_retry(|| client.delete(&url).headers(headers.clone()))
             .await?;
 
-        if !response.status().is_success() {
+        // 404: already gone, as for the other providers.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let status = response.status();
+        if !status.is_success() {
+            if !matches!(status.as_u16(), 401 | 403 | 429) {
+                // The reply can echo the webhook back, so only its status is kept.
+                return Err(GitProviderError::ApiError(format!(
+                    "Failed to delete GitHub webhook {webhook_id} for {owner}/{repo}: HTTP {status}"
+                )));
+            }
             return Err(github_response_error(
                 response,
                 format!("delete webhook {webhook_id} from {owner}/{repo}"),
@@ -1948,67 +2028,6 @@ impl GitProviderService for GitHubProvider {
         }
 
         Ok(())
-    }
-
-    async fn update_webhook(
-        &self,
-        access_token: &str,
-        owner: &str,
-        repo: &str,
-        webhook_id: &str,
-        config: WebhookConfig,
-    ) -> Result<bool, GitProviderError> {
-        validate_github_repository_path(owner, repo)?;
-        validate_github_webhook_id(owner, repo, webhook_id)?;
-        let client = self.get_client()?;
-        let headers = self.get_headers(access_token)?;
-
-        let url = format!(
-            "{}/repos/{}/{}/hooks/{}",
-            self.api_url, owner, repo, webhook_id
-        );
-
-        #[derive(Serialize)]
-        struct UpdateHookRequest {
-            config: HookConfig,
-            events: Vec<String>,
-            active: bool,
-        }
-
-        #[derive(Serialize)]
-        struct HookConfig {
-            url: String,
-            content_type: String,
-            secret: Option<String>,
-        }
-
-        let request = UpdateHookRequest {
-            config: HookConfig {
-                url: config.url,
-                content_type: "json".to_string(),
-                secret: config.secret,
-            },
-            events: config.events,
-            active: true,
-        };
-
-        let response = self
-            .send_with_retry(|| client.patch(&url).headers(headers.clone()).json(&request))
-            .await?;
-
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !response.status().is_success() {
-            return Err(github_response_error(
-                response,
-                format!("update webhook {webhook_id} on {owner}/{repo}"),
-                "Webhooks: write (or classic PAT repo scope) and access to the target repository",
-            )
-            .await);
-        }
-
-        Ok(true)
     }
 
     async fn verify_webhook_signature(
@@ -3603,126 +3622,6 @@ mod tag_pagination_tests {
         assert!(error.to_string().contains("page 2"));
         first_page.assert_async().await;
         failing_page.assert_async().await;
-    }
-
-    fn push_webhook_config(secret: &str) -> WebhookConfig {
-        WebhookConfig {
-            url: "https://temps.example.com/api/webhook/git/github/repo-events?project_id=7"
-                .to_string(),
-            secret: Some(secret.to_string()),
-            events: vec!["push".to_string()],
-        }
-    }
-
-    #[tokio::test]
-    async fn updating_a_webhook_replaces_its_config_in_place() {
-        install_test_crypto_provider();
-        let mut server = mockito::Server::new_async().await;
-        let patch = server
-            .mock("PATCH", "/repos/temps/example/hooks/42")
-            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
-                "config": {
-                    "url": "https://temps.example.com/api/webhook/git/github/repo-events?project_id=7",
-                    "content_type": "json",
-                    "secret": "new-secret"
-                },
-                "events": ["push"],
-                "active": true
-            })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"id":42}"#)
-            .create_async()
-            .await;
-
-        let updated = provider(server.url())
-            .update_webhook(
-                "test-token",
-                "temps",
-                "example",
-                "42",
-                push_webhook_config("new-secret"),
-            )
-            .await
-            .expect("a 200 must update the webhook");
-
-        assert!(updated);
-        patch.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn updating_a_deleted_webhook_reports_it_missing() {
-        install_test_crypto_provider();
-        let mut server = mockito::Server::new_async().await;
-        let patch = server
-            .mock("PATCH", "/repos/temps/example/hooks/42")
-            .with_status(404)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"Not Found"}"#)
-            .create_async()
-            .await;
-
-        let updated = provider(server.url())
-            .update_webhook(
-                "test-token",
-                "temps",
-                "example",
-                "42",
-                push_webhook_config("new-secret"),
-            )
-            .await
-            .expect("a 404 means the hook is gone, not a failure");
-
-        assert!(!updated);
-        patch.assert_async().await;
-    }
-
-    #[tokio::test]
-    async fn updating_a_webhook_surfaces_other_github_failures() {
-        install_test_crypto_provider();
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("PATCH", "/repos/temps/example/hooks/42")
-            .with_status(403)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"message":"Must have admin rights to Repository."}"#)
-            .create_async()
-            .await;
-
-        let error = provider(server.url())
-            .update_webhook(
-                "test-token",
-                "temps",
-                "example",
-                "42",
-                push_webhook_config("new-secret"),
-            )
-            .await
-            .expect_err("a 403 must fail");
-
-        assert!(
-            matches!(error, GitProviderError::PermissionDenied { .. }),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn updating_a_webhook_rejects_a_non_numeric_id_before_calling_github() {
-        let error = provider("http://127.0.0.1:9".to_string())
-            .update_webhook(
-                "test-token",
-                "temps",
-                "example",
-                "42/../../keys",
-                push_webhook_config("new-secret"),
-            )
-            .await
-            .expect_err("a non-numeric hook ID must be rejected");
-
-        assert!(
-            matches!(error, GitProviderError::InvalidConfiguration(_)),
-            "unexpected error: {error:?}"
-        );
     }
 }
 

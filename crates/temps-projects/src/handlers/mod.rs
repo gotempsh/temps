@@ -9,6 +9,7 @@ mod handlers;
 pub mod ingest_setup;
 pub mod operations;
 mod preset_configs;
+mod save_task;
 pub mod templates;
 mod types;
 

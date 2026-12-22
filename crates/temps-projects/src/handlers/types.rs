@@ -1514,6 +1514,18 @@ impl From<ProjectError> for Problem {
                     .with_value("error_code", "PROJECT_SOURCE_CHANGED")
             }
 
+            err @ ProjectError::WebhookNoLongerStaged { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Project Save Took Too Long")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::WebhookIdUnusable { .. } => {
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("Unusable Webhook ID")
+                    .with_detail(err.to_string())
+            }
+
             ProjectError::SlugConflict { slug } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Slug Conflict")
                 .with_detail(format!(

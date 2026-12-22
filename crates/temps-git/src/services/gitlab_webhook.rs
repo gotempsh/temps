@@ -39,6 +39,44 @@ pub enum GitLabWebhookError {
 
     #[error("GitLab webhook HTTP client for {base_url} is unavailable: {reason}")]
     HttpClientUnavailable { base_url: String, reason: String },
+
+    #[error("GitLab project {project_path} has too many webhooks to look one up by its URL")]
+    TooManyWebhooks { project_path: String },
+}
+
+impl GitLabWebhookError {
+    /// Whether a webhook registration that failed with this error may still
+    /// have created the webhook: it was sent and never answered, or GitLab
+    /// failed while handling it.
+    pub fn webhook_may_exist(&self) -> bool {
+        match self {
+            Self::ApiError { status, .. } => *status >= 500,
+            Self::Http(_) => true,
+            Self::InsufficientPermissions { .. }
+            | Self::ConnectionNotFound { .. }
+            | Self::Json(_)
+            | Self::HttpClientUnavailable { .. }
+            | Self::TooManyWebhooks { .. } => false,
+        }
+    }
+
+    /// The error without GitLab's reply, which can echo a webhook's URL or
+    /// signing token back.
+    pub fn without_reply(&self) -> String {
+        match self {
+            Self::ApiError {
+                project_path,
+                status,
+                ..
+            } => format!("GitLab answered HTTP {status} for project {project_path}"),
+            Self::Http(_)
+            | Self::InsufficientPermissions { .. }
+            | Self::ConnectionNotFound { .. }
+            | Self::Json(_)
+            | Self::HttpClientUnavailable { .. }
+            | Self::TooManyWebhooks { .. } => self.to_string(),
+        }
+    }
 }
 
 // ── API response shapes ──────────────────────────────────────────────────────
@@ -46,6 +84,12 @@ pub enum GitLabWebhookError {
 #[derive(Deserialize)]
 struct HookCreatedResponse {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct ListedHook {
+    id: i64,
+    url: Option<String>,
 }
 
 /// Minimal project info from `GET /projects/:id`
@@ -282,6 +326,56 @@ impl GitLabWebhookClient {
             created.id, owner, repo
         );
         Ok(created.id)
+    }
+
+    /// IDs of the project's webhooks whose URL contains `url_marker`, for one
+    /// whose creation was never answered.
+    pub async fn find_webhooks(
+        &self,
+        owner: &str,
+        repo: &str,
+        url_marker: &str,
+    ) -> Result<Vec<i64>, GitLabWebhookError> {
+        let encoded = Self::encoded_path(owner, repo);
+        let (header_name, header_value) = self.auth_header();
+        let mut found = Vec::new();
+        for page in 1..=super::git_provider::MAX_WEBHOOK_PAGES {
+            let url = format!(
+                "{}/api/v4/projects/{}/hooks?per_page=100&page={}",
+                self.base_url, encoded, page
+            );
+            let response = self
+                .http()?
+                .get(&url)
+                .header(header_name, &header_value)
+                .send()
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(GitLabWebhookError::ApiError {
+                    project_path: format!("{owner}/{repo}"),
+                    status: status.as_u16(),
+                    body: String::new(),
+                });
+            }
+            let hooks: Vec<ListedHook> = response.json().await?;
+            if hooks.is_empty() {
+                return Ok(found);
+            }
+            found.extend(
+                hooks
+                    .into_iter()
+                    .filter(|hook| {
+                        hook.url
+                            .as_deref()
+                            .is_some_and(|url| url.contains(url_marker))
+                    })
+                    .map(|hook| hook.id),
+            );
+        }
+        Err(GitLabWebhookError::TooManyWebhooks {
+            project_path: format!("{owner}/{repo}"),
+        })
     }
 
     /// `DELETE /projects/:id/hooks/:hook_id` — idempotent on 404.

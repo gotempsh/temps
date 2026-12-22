@@ -394,126 +394,81 @@ fn decrypt_with_test_key(encrypted: &str) -> String {
     .unwrap()
 }
 
-/// Reinstalling gives the project's existing hook a new secret in place:
-/// GitHub refuses a second hook with the same URL and events, so it must
-/// not register another one.
+/// Reinstalling registers a webhook with a new secret and only then removes
+/// the one the project had, whether or not GitHub still has it.
 #[tokio::test]
-async fn reinstall_github_webhook_updates_the_existing_hook_in_place() {
+async fn reinstall_github_webhook_replaces_the_existing_hook() {
     let test_db = TestDatabase::with_migrations().await.unwrap();
     let db = test_db.db.clone();
     let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
     let mut server = mockito::Server::new_async().await;
     let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
-    let project = insert_project_with_github_hook(
-        db.as_ref(),
-        "reinstall-update",
-        connection_id,
-        11,
-        test_db_encrypt("old-secret"),
-    )
-    .await;
-    let (update, captured) = mock_github_hook_request(
-        &mut server,
-        "PATCH",
-        "/repos/example-owner/example-repository/hooks/11",
-        200,
-        11,
-    )
-    .await;
-    let forbidden = forbid_github_hook_calls(&mut server, &["POST", "DELETE"]).await;
+    for (slug, old_hook, new_hook, removal_status) in [
+        ("reinstall-replace", 11, 21, 204),
+        ("reinstall-gone", 12, 22, 404),
+    ] {
+        let project = insert_project_with_github_hook(
+            db.as_ref(),
+            slug,
+            connection_id,
+            old_hook,
+            test_db_encrypt("old-secret"),
+        )
+        .await;
+        let (create, captured) =
+            mock_github_hook_creation(&mut server, "example-repository", new_hook).await;
+        let (removal, _) = mock_github_hook_request(
+            &mut server,
+            "DELETE",
+            &format!("/repos/example-owner/example-repository/hooks/{old_hook}"),
+            removal_status,
+            old_hook,
+        )
+        .await;
 
-    let hook_id = service.reinstall_github_webhook(project.id).await.unwrap();
+        let hook_id = service.reinstall_github_webhook(project.id).await.unwrap();
 
-    assert_eq!(hook_id, 11);
-    update.assert_async().await;
-    for mock in forbidden {
-        mock.assert_async().await;
-    }
-    let request = captured.lock().unwrap().clone().expect("hook update body");
-    assert_eq!(
-        request["events"],
-        serde_json::json!(["push", "pull_request"])
-    );
-    assert_eq!(request["active"], serde_json::json!(true));
-    assert!(
-        request["config"]["url"]
-            .as_str()
+        assert_eq!(hook_id, new_hook);
+        create.assert_async().await;
+        create.remove_async().await;
+        removal.assert_async().await;
+        let request = captured
+            .lock()
             .unwrap()
-            .ends_with(&format!(
-                "/api/webhook/git/github/repo-events?project_id={}",
-                project.id
-            )),
-        "{request}"
-    );
-    let stored = projects::Entity::find_by_id(project.id)
-        .one(db.as_ref())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.github_webhook_id, Some(11));
-    let stored_secret =
-        decrypt_with_test_key(stored.github_webhook_signing_token.as_deref().unwrap());
-    assert_eq!(
-        request["config"]["secret"],
-        serde_json::json!(stored_secret)
-    );
-    assert_eq!(stored_secret.len(), 64);
-    assert_ne!(stored_secret, "old-secret");
+            .clone()
+            .expect("hook creation body");
+        assert_eq!(
+            request["events"],
+            serde_json::json!(["push", "pull_request"])
+        );
+        assert_eq!(request["active"], serde_json::json!(true));
+        assert_is_github_webhook_url(&request["config"]["url"], project.id);
+        let stored = projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.github_webhook_id, Some(new_hook));
+        let stored_secret =
+            decrypt_with_test_key(stored.github_webhook_signing_token.as_deref().unwrap());
+        assert_eq!(
+            request["config"]["secret"],
+            serde_json::json!(stored_secret)
+        );
+        assert_eq!(stored_secret.len(), 64);
+        assert_ne!(stored_secret, "old-secret");
+    }
 }
 
-/// When the stored hook was deleted on GitHub, reinstalling registers a
-/// new one and stores its ID and secret.
-#[tokio::test]
-async fn reinstall_github_webhook_registers_a_new_hook_when_the_old_one_is_gone() {
-    let test_db = TestDatabase::with_migrations().await.unwrap();
-    let db = test_db.db.clone();
-    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
-    let mut server = mockito::Server::new_async().await;
-    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
-    let project = insert_project_with_github_hook(
-        db.as_ref(),
-        "reinstall-recreate",
-        connection_id,
-        11,
-        test_db_encrypt("old-secret"),
-    )
-    .await;
-    let (update, _) = mock_github_hook_request(
-        &mut server,
-        "PATCH",
-        "/repos/example-owner/example-repository/hooks/11",
-        404,
-        11,
-    )
-    .await;
-    let (create, captured) = mock_github_hook_creation(&mut server, "example-repository", 22).await;
-    let forbidden = forbid_github_hook_calls(&mut server, &["DELETE"]).await;
-
-    let hook_id = service.reinstall_github_webhook(project.id).await.unwrap();
-
-    assert_eq!(hook_id, 22);
-    update.assert_async().await;
-    create.assert_async().await;
-    for mock in forbidden {
-        mock.assert_async().await;
-    }
-    let request = captured
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("hook creation body");
-    let stored = projects::Entity::find_by_id(project.id)
-        .one(db.as_ref())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.github_webhook_id, Some(22));
-    assert_eq!(
-        request["config"]["secret"],
-        serde_json::json!(decrypt_with_test_key(
-            stored.github_webhook_signing_token.as_deref().unwrap()
+/// The delivery URL names the project and carries a value of its own.
+fn assert_is_github_webhook_url(url: &serde_json::Value, project_id: i32) {
+    let url = url.as_str().unwrap();
+    let (_, registration) = url
+        .split_once(&format!(
+            "/api/webhook/git/github/repo-events?project_id={project_id}&registration="
         ))
-    );
+        .unwrap_or_else(|| panic!("{url}"));
+    assert_eq!(registration.len(), 32, "{url}");
 }
 
 /// A reinstall GitHub refuses leaves the project's existing hook in place
@@ -535,13 +490,13 @@ async fn failed_github_webhook_reinstall_keeps_the_existing_hook() {
     )
     .await;
     server
-        .mock("PATCH", "/repos/example-owner/example-repository/hooks/11")
+        .mock("POST", "/repos/example-owner/example-repository/hooks")
         .with_status(403)
         .with_header("content-type", "application/json")
         .with_body(r#"{"message":"Must have admin rights to Repository."}"#)
         .create_async()
         .await;
-    let forbidden = forbid_github_hook_calls(&mut server, &["POST", "DELETE"]).await;
+    let forbidden = forbid_github_hook_calls(&mut server, &["PATCH", "DELETE"]).await;
 
     let result = service.reinstall_github_webhook(project.id).await;
 
@@ -658,53 +613,41 @@ async fn a_github_webhook_that_cannot_be_removed_does_not_block_the_project_dele
         .is_none());
 }
 
-/// A settings save can clear a project's connection and keep its hook ID.
-/// That hook is still on the repository, so the delete must still see it (and
-/// warn that it needs removing by hand) rather than treat it as absent.
+/// A hook that no connection can delete any more, because the project has none
+/// or it now is a GitHub App, is still on the repository: the delete keeps
+/// its record, saying why, rather than treat it as absent.
 #[tokio::test]
-async fn a_stored_github_webhook_without_a_connection_is_still_reported_on_delete() {
+async fn a_github_webhook_nothing_can_remove_stays_recorded_after_the_project_delete() {
+    use temps_entities::git_webhook_registrations as registrations;
     let test_db = TestDatabase::with_migrations().await.unwrap();
     let db = test_db.db.clone();
     let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
-    let project = insert_reinstall_test_project(db.as_ref(), "hook-without-connection", None).await;
-    let mut active: projects::ActiveModel = project.into();
-    active.github_webhook_id = Set(Some(11));
-    let project = active.update(db.as_ref()).await.unwrap();
+    let app = insert_github_connection(db.as_ref(), "github_app").await;
+    for (slug, connection_id) in [("hook-no-connection", None), ("hook-app", Some(app))] {
+        let project = insert_reinstall_test_project(db.as_ref(), slug, connection_id).await;
+        let mut active: projects::ActiveModel = project.into();
+        active.github_webhook_id = Set(Some(11));
+        let project = active.update(db.as_ref()).await.unwrap();
 
-    let hook = service
-        .registered_github_webhook(project.id)
-        .await
-        .unwrap()
-        .expect("the stored hook is kept without a connection");
+        service
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
 
-    assert_eq!(hook.hook_id, 11);
-    assert_eq!(hook.connection_id, None);
-    service
-        .delete_project(project.id, &project.name)
-        .await
-        .unwrap();
-}
-
-/// A connection that is no longer a PAT/OAuth GitHub connection sends no
-/// delete, and says so, so the caller does not report the hook as removed.
-#[tokio::test]
-async fn a_github_app_connection_reports_the_webhook_as_not_removed() {
-    let test_db = TestDatabase::with_migrations().await.unwrap();
-    let db = test_db.db.clone();
-    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
-    let connection_id = insert_github_connection(db.as_ref(), "github_app").await;
-
-    let removed = service
-        .delete_github_webhook_for_connection(
-            connection_id,
-            "example-owner",
-            "example-repository",
-            11,
-        )
-        .await
-        .unwrap();
-
-    assert!(!removed);
+        let recorded = registrations::Entity::find()
+            .filter(registrations::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1, "{slug}");
+        assert_eq!(recorded[0].hook_id.as_deref(), Some("11"), "{slug}");
+        assert_eq!(
+            recorded[0].state,
+            registrations::WebhookState::Abandoned,
+            "{slug}"
+        );
+        assert!(recorded[0].last_error.is_some(), "{slug}");
+    }
 }
 
 /// A Git settings save resends the connection ID with every edit. Only a
@@ -824,16 +767,7 @@ async fn creating_a_project_on_a_github_pat_connection_installs_its_webhook() {
         .unwrap()
         .clone()
         .expect("hook creation body");
-    assert!(
-        request["config"]["url"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!(
-                "/api/webhook/git/github/repo-events?project_id={}",
-                project.id
-            )),
-        "{request}"
-    );
+    assert_is_github_webhook_url(&request["config"]["url"], project.id);
     assert_eq!(
         request["config"]["secret"],
         serde_json::json!(decrypt_with_test_key(
@@ -3775,8 +3709,7 @@ async fn update_project_settings_refuses_a_non_admin_repo_change_on_a_granted_pr
         ProjectError::DockerSocketWriteRequiresAdmin { ref slug, .. } if slug == "node-daemon"
     ));
 
-    // Nothing was written: the guard runs before the first of this
-    // endpoint's several independent writes.
+    // Nothing was written: the guard runs before the save.
     let reloaded = projects::Entity::find_by_id(project.id)
         .one(db.as_ref())
         .await
@@ -5900,7 +5833,7 @@ async fn legacy_duplicate_names_allow_unrelated_updates_and_unchanged_settings()
     };
     assert_eq!(
         service
-            .persist_named_project(update, false, None)
+            .persist_named_project(update, false, None, WebhookChange::keep())
             .await
             .unwrap()
             .directory,
@@ -5955,8 +5888,8 @@ async fn concurrent_project_renames_keep_names_unique() {
     a.name = Set("Shared".to_string());
     b.name = Set("shared".to_string());
     let (a, b) = tokio::join!(
-        service.persist_named_project(a, false, None),
-        service.persist_named_project(b, false, None)
+        service.persist_named_project(a, false, None, WebhookChange::keep()),
+        service.persist_named_project(b, false, None, WebhookChange::keep())
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(
@@ -10329,8 +10262,8 @@ async fn a_settings_save_refused_in_its_source_step_leaves_preview_environments_
         .unwrap();
     assert!(!stored.enable_preview_environments);
     assert_eq!(stored.repo_owner, "owner");
-    // A setting outside the source still saves on its own.
-    assert_eq!(stored.image_retention_hours, Some(48));
+    // Nor is a setting outside the source: the save is one transaction.
+    assert_eq!(stored.image_retention_hours, None);
 }
 
 #[tokio::test]
@@ -10419,6 +10352,5 @@ async fn a_missing_connection_refuses_the_settings_save_before_any_write() {
         .await
         .unwrap()
         .unwrap();
-    // The preview setting, an independent write, was not committed first.
     assert!(!stored.enable_preview_environments);
 }

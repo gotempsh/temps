@@ -225,6 +225,7 @@ impl From<GitProviderManagerError> for Problem {
                 | GitProviderError::CommitNotFound { .. }
                 | GitProviderError::BranchLookupUnavailable { .. }
                 | GitProviderError::FileNotFound { .. }
+                | GitProviderError::WebhookRejected { .. }
                 | GitProviderError::NotImplemented
                 | GitProviderError::InvalidConfiguration(_)
                 | GitProviderError::RateLimitExceeded
@@ -433,6 +434,10 @@ impl From<GitProviderError> for Problem {
                     .with_value("branch", branch.clone())
                     .with_value("listed_branches", listed)
             }
+            GitProviderError::WebhookRejected { .. } => problem_new(StatusCode::BAD_GATEWAY)
+                .with_type("https://docs.temps.sh/errors/webhook_rejected")
+                .with_title("Webhook Refused")
+                .with_detail(error.to_string()),
             GitProviderError::NotImplemented => problem_new(StatusCode::NOT_IMPLEMENTED)
                 .with_type("https://docs.temps.sh/errors/not_implemented")
                 .with_title("Not Implemented")

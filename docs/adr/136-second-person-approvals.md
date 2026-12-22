@@ -170,18 +170,18 @@ of a project's source against the source the gate read (`409
 PROJECT_SOURCE_CHANGED`). This covers a save that needed no approval against
 what it read as well as an approved one: neither can write over a change
 committed in between. A replayed approval of a project's source carries the
-whole project state it was held against, and a write made in one transaction
-(the Git settings, the source type, a full project update) compares that
-state too, so an approved change never lands over a newer edit of any
-setting. A project settings save commits its parts in separate transactions:
-it compares the source and the held state on its first read, before any part
-commits, and its source parts again under their locks. The preview
+whole project state it was held against, and the write compares that state
+too, so an approved change never lands over a newer edit of any setting. A
+project settings save is one transaction: a refused save leaves none of its
+settings changed. The webhook a save needs at the Git provider is created
+before that transaction, because no provider is called with one open, and is
+removed again when the save is refused; the one it replaces is removed only
+after the commit. A replayed approval runs the same save. The preview
 environments toggle decides what a branch push runs, so a save that sets it
-reads the source through the gate as a save naming a repository does. It is
-saved in the same transaction as the source when the save writes the source,
-and is compared with the source read under its own lock when it does not; a
-refused source write leaves it unsaved. With approvals off the gate answers
-before reading the project, and the save compares nothing, as before. The
+reads the source through the gate as a save naming a repository does, and the
+write compares the source under its lock. With approvals off the gate answers
+before reading the project; a save that writes the source then compares it
+with its own first read, because its checks and its webhook were made for it. The
 toggle's own value, like the other fields, is not gated and stays
 last-writer-wins.
 

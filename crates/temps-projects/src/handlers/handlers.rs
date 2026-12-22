@@ -1768,55 +1768,60 @@ pub async fn update_project(
         template_slug: None,              // Template provenance is immutable,
         hosting: Default::default(),
     };
-    let updated_project = state
-        .project_service
-        .update_project_with_build_settings_checked(
-            id,
-            project_req,
-            crate::services::TopLevelBuildSettings {
-                build_command: project.build_command.clone(),
-                install_command: project.install_command.clone(),
-                output_dir: project.output_dir.clone(),
-            },
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
-            checked_source.as_ref(),
-        )
-        .await?;
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
+    let saved = super::save_task::run_save(id, async move {
+        let updated_project = state
+            .project_service
+            .update_project_with_build_settings_checked(
+                id,
+                project_req,
+                crate::services::TopLevelBuildSettings {
+                    build_command: project.build_command.clone(),
+                    install_command: project.install_command.clone(),
+                    output_dir: project.output_dir.clone(),
+                },
+                temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                    auth.is_instance_admin(),
+                ),
+                checked_source.as_ref(),
+            )
+            .await?;
+        // Create audit event
+        let audit_context = AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        };
 
-    let updated_fields = ProjectUpdatedFields {
-        name: Some(project.name),
-        repo_name: project.repo_name,
-        repo_owner: project.repo_owner,
-        directory: Some(project.directory),
-        main_branch: Some(project.main_branch),
-        preset: Some(project.preset),
-        automatic_deploy: project.automatic_deploy,
-        compose_configuration_updated: None,
-        hosting: None,
-    };
+        let updated_fields = ProjectUpdatedFields {
+            name: Some(project.name),
+            repo_name: project.repo_name,
+            repo_owner: project.repo_owner,
+            directory: Some(project.directory),
+            main_branch: Some(project.main_branch),
+            preset: Some(project.preset),
+            automatic_deploy: project.automatic_deploy,
+            compose_configuration_updated: None,
+            hosting: None,
+        };
 
-    let audit_event = ProjectUpdatedAudit {
-        context: audit_context,
-        project_id: updated_project.id,
-        project_name: updated_project.name.clone(),
-        project_slug: updated_project.slug.clone(),
-        updated_fields,
-    };
+        let audit_event = ProjectUpdatedAudit {
+            context: audit_context,
+            project_id: updated_project.id,
+            project_name: updated_project.name.clone(),
+            project_slug: updated_project.slug.clone(),
+            updated_fields,
+        };
 
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
+        if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+            error!("Failed to create audit log: {:?}", e);
+            // Continue with the operation even if audit logging fails
+        }
 
-    Ok(Json(ProjectResponse::map_from_project(updated_project)).into_response())
+        Ok(ProjectResponse::map_from_project(updated_project))
+    })
+    .await?;
+
+    Ok(Json(saved).into_response())
 }
 
 /// Change a project's source type to a Git-less type (docker_image /
@@ -2362,100 +2367,105 @@ pub async fn update_project_settings(
             None
         };
 
-    // Capture the pre-update state only when a field that audits its previous
-    // value is actually changing, so an unrelated settings save (attack mode,
-    // preview envs, ...) doesn't pay for an extra read. The rename's previous
-    // value deliberately does *not* come from here — the service reports it
-    // from under the row lock, where it cannot race a concurrent rename.
-    let previous_image_retention_hours = if settings.image_retention_hours.is_some() {
-        match state.project_service.get_project(project_id).await {
-            Ok(project) => project.image_retention_hours,
-            Err(e) => {
-                // A failed read and a genuinely-unset prior value both end up
-                // `None` in the audit record below — that's an accepted gap
-                // in what the double-Option type can express, but a *silent*
-                // one would let a transient DB error read back as "there was
-                // no prior retention window" during an incident review. Log
-                // it so the ambiguity is at least visible operationally.
-                warn!(
-                    error = %e,
-                    project_id,
-                    "Could not read prior image_retention_hours before update; \
-                     audit log will record it as unset rather than unknown"
-                );
-                None
+    let saved = super::save_task::run_save(project_id, async move {
+        // Capture the pre-update state only when a field that audits its previous
+        // value is actually changing, so an unrelated settings save (attack mode,
+        // preview envs, ...) doesn't pay for an extra read. The rename's previous
+        // value deliberately does *not* come from here — the service reports it
+        // from under the row lock, where it cannot race a concurrent rename.
+        let previous_image_retention_hours = if settings.image_retention_hours.is_some() {
+            match state.project_service.get_project(project_id).await {
+                Ok(project) => project.image_retention_hours,
+                Err(e) => {
+                    // A failed read and a genuinely-unset prior value both end up
+                    // `None` in the audit record below — that's an accepted gap
+                    // in what the double-Option type can express, but a *silent*
+                    // one would let a transient DB error read back as "there was
+                    // no prior retention window" during an incident review. Log
+                    // it so the ambiguity is at least visible operationally.
+                    warn!(
+                        error = %e,
+                        project_id,
+                        "Could not read prior image_retention_hours before update; \
+                         audit log will record it as unset rather than unknown"
+                    );
+                    None
+                }
             }
+        } else {
+            None
+        };
+
+        let update = state
+            .project_service
+            .update_project_settings_as(
+                project_id,
+                crate::services::types::UpdateProjectSettingsParams {
+                    checked_source,
+                    ..settings.clone().into()
+                },
+                // ADR 045: renaming onto or off a granted slug is admin-only and
+                // step-up verified. Every other settings change, including on an
+                // already-granted project, is neither.
+                &crate::services::types::SlugClaimCaller::from_request(
+                    &auth,
+                    state.sensitive_action_authorizer.as_ref(),
+                ),
+            )
+            .await
+            .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), Some(project_id)))
+            .map_err(Problem::from)?;
+
+        // Create audit event
+        let audit_context = AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        };
+
+        // The service reports the rename it actually performed, under the row lock
+        // that carried the write. Deriving this here from a pre-read instead would
+        // race a concurrent rename and could pair one request's stale "before" with
+        // another's persisted "after" — a transition that never happened. `name`
+        // and `previous_name` are therefore set together or not at all.
+        let updated_settings = ProjectSettingsUpdatedFields {
+            cpu_request: None,
+            cpu_limit: None,
+            memory_request: None,
+            memory_limit: None,
+            performance_metrics_enabled: None,
+            name: update.rename.as_ref().map(|rename| rename.to.clone()),
+            previous_name: update.rename.map(|rename| rename.from),
+            slug: settings.slug,
+            compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
+            image_retention_hours: settings.image_retention_hours,
+            previous_image_retention_hours,
+            log_ingest_lines_per_sec: settings.log_ingest_lines_per_sec,
+            log_ingest_kib_per_sec: settings.log_ingest_kib_per_sec,
+            serves_own_temps_api: settings.serves_own_temps_api,
+            shield_mode: (settings.shield_mode.is_some() || settings.attack_mode.is_some())
+                .then(|| temps_shield::ShieldMode::parse(&update.project.shield_mode))
+                .flatten(),
+        };
+
+        let audit_event = ProjectSettingsUpdatedAudit {
+            context: audit_context,
+            project_id: update.project.id,
+            project_name: update.project.name.clone(),
+            project_slug: update.project.slug.clone(),
+            updated_settings,
+        };
+
+        if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+            error!("Failed to create audit log: {:?}", e);
+            // Continue with the operation even if audit logging fails
         }
-    } else {
-        None
-    };
 
-    let update = state
-        .project_service
-        .update_project_settings_as(
-            project_id,
-            crate::services::types::UpdateProjectSettingsParams {
-                checked_source,
-                ..settings.clone().into()
-            },
-            // ADR 045: renaming onto or off a granted slug is admin-only and
-            // step-up verified. Every other settings change, including on an
-            // already-granted project, is neither.
-            &crate::services::types::SlugClaimCaller::from_request(
-                &auth,
-                state.sensitive_action_authorizer.as_ref(),
-            ),
-        )
-        .await
-        .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), Some(project_id)))
-        .map_err(Problem::from)?;
+        Ok(ProjectResponse::map_from_project(update.project))
+    })
+    .await?;
 
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
-
-    // The service reports the rename it actually performed, under the row lock
-    // that carried the write. Deriving this here from a pre-read instead would
-    // race a concurrent rename and could pair one request's stale "before" with
-    // another's persisted "after" — a transition that never happened. `name`
-    // and `previous_name` are therefore set together or not at all.
-    let updated_settings = ProjectSettingsUpdatedFields {
-        cpu_request: None,
-        cpu_limit: None,
-        memory_request: None,
-        memory_limit: None,
-        performance_metrics_enabled: None,
-        name: update.rename.as_ref().map(|rename| rename.to.clone()),
-        previous_name: update.rename.map(|rename| rename.from),
-        slug: settings.slug,
-        compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
-        image_retention_hours: settings.image_retention_hours,
-        previous_image_retention_hours,
-        log_ingest_lines_per_sec: settings.log_ingest_lines_per_sec,
-        log_ingest_kib_per_sec: settings.log_ingest_kib_per_sec,
-        serves_own_temps_api: settings.serves_own_temps_api,
-        shield_mode: (settings.shield_mode.is_some() || settings.attack_mode.is_some())
-            .then(|| temps_shield::ShieldMode::parse(&update.project.shield_mode))
-            .flatten(),
-    };
-
-    let audit_event = ProjectSettingsUpdatedAudit {
-        context: audit_context,
-        project_id: update.project.id,
-        project_name: update.project.name.clone(),
-        project_slug: update.project.slug.clone(),
-        updated_settings,
-    };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
-
-    Ok(Json(ProjectResponse::map_from_project(update.project)))
+    Ok(Json(saved))
 }
 
 /// Update automatic deployment setting for a project
@@ -2593,67 +2603,72 @@ pub async fn update_git_settings(
         project_id, settings.main_branch, settings.repo_owner, settings.repo_name
     );
 
-    let updated_project = state
-        .project_service
-        .update_git_settings_checked(
-            project_id,
-            settings.git_provider_connection_id,
-            settings.main_branch.clone(),
-            settings.repo_owner.clone(),
-            settings.repo_name.clone(),
-            settings.preset.clone(),
-            settings.directory.clone(),
-            settings.preset_config.clone(),
-            settings.git_url.clone(),
-            settings.is_public_repo,
-            settings.pull_only_root_directory,
-            // ADR 045: repointing a declared project's repository and pushing
-            // runs the caller's source as host root, without any HTTP deploy
-            // request for the deploy guard to refuse.
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
-            checked_source.as_ref(),
-        )
-        .await
-        .map_err(|e| {
-            error!("Error updating git settings: {:?}", e);
-            Problem::from(e)
-        })?;
+    let saved = super::save_task::run_save(project_id, async move {
+        let updated_project = state
+            .project_service
+            .update_git_settings_checked(
+                project_id,
+                settings.git_provider_connection_id,
+                settings.main_branch.clone(),
+                settings.repo_owner.clone(),
+                settings.repo_name.clone(),
+                settings.preset.clone(),
+                settings.directory.clone(),
+                settings.preset_config.clone(),
+                settings.git_url.clone(),
+                settings.is_public_repo,
+                settings.pull_only_root_directory,
+                // ADR 045: repointing a declared project's repository and pushing
+                // runs the caller's source as host root, without any HTTP deploy
+                // request for the deploy guard to refuse.
+                temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                    auth.is_instance_admin(),
+                ),
+                checked_source.as_ref(),
+            )
+            .await
+            .map_err(|e| {
+                error!("Error updating git settings: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
+        // Create audit event
+        let audit_context = AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        };
 
-    let updated_fields = ProjectUpdatedFields {
-        name: None,
-        repo_name: Some(settings.repo_name),
-        repo_owner: Some(settings.repo_owner),
-        directory: Some(settings.directory),
-        main_branch: Some(settings.main_branch),
-        preset: settings.preset,
-        automatic_deploy: None,
-        compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
-        hosting: None,
-    };
+        let updated_fields = ProjectUpdatedFields {
+            name: None,
+            repo_name: Some(settings.repo_name),
+            repo_owner: Some(settings.repo_owner),
+            directory: Some(settings.directory),
+            main_branch: Some(settings.main_branch),
+            preset: settings.preset,
+            automatic_deploy: None,
+            compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
+            hosting: None,
+        };
 
-    let audit_event = ProjectUpdatedAudit {
-        context: audit_context,
-        project_id: updated_project.id,
-        project_name: updated_project.name.clone(),
-        project_slug: updated_project.slug.clone(),
-        updated_fields,
-    };
+        let audit_event = ProjectUpdatedAudit {
+            context: audit_context,
+            project_id: updated_project.id,
+            project_name: updated_project.name.clone(),
+            project_slug: updated_project.slug.clone(),
+            updated_fields,
+        };
 
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
+        if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+            error!("Failed to create audit log: {:?}", e);
+            // Continue with the operation even if audit logging fails
+        }
 
-    Ok(Json(ProjectResponse::map_from_project(updated_project)))
+        Ok(ProjectResponse::map_from_project(updated_project))
+    })
+    .await?;
+
+    Ok(Json(saved))
 }
 
 /// Updating connected-repository settings makes Temps use installation-wide

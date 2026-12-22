@@ -200,18 +200,13 @@ impl ProjectService {
             }
         }
 
-        // Read the repository webhook this project registered on GitHub
-        // while its row still exists, and remove the hook only once the rows
-        // are gone: a delete that fails or is contended leaves the project in
-        // place, and it must keep receiving pushes.
-        let github_hook = self.registered_github_webhook(project_id).await?;
-
-        self.delete_project_rows(project_id, project_name).await?;
-
-        if let Some(hook) = github_hook {
-            self.remove_github_webhook_of_deleted_project(project_id, hook)
-                .await;
-        }
+        // The project's webhooks are marked for removal with its rows and only
+        // deleted at the provider once those are gone: a delete that fails or
+        // is contended leaves the project in place, and it must keep receiving
+        // pushes. One the provider refuses to delete never fails the project's
+        // delete (#2465); it is retried in the background.
+        let retired_webhooks = self.delete_project_rows(project_id, project_name).await?;
+        self.webhooks.remove_now(retired_webhooks).await;
 
         // Emit ProjectDeleted job for async cleanup (e.g. status monitors)
         let project_deleted_job = Job::ProjectDeleted(ProjectDeletedJob {
@@ -234,69 +229,6 @@ impl ProjectService {
         Ok(())
     }
 
-    /// The GitHub repository webhook stored on `project_id`'s row, if it
-    /// registered one. The hook ID was stored by this project's own
-    /// registration, so it identifies this project's hook and no other, even
-    /// when several projects deploy from the same repository.
-    pub(super) async fn registered_github_webhook(
-        &self,
-        project_id: i32,
-    ) -> Result<Option<RegisteredGithubWebhook>, ProjectError> {
-        let project = projects::Entity::find_by_id(project_id)
-            .one(self.db.as_ref())
-            .await?;
-        Ok(project.and_then(|project| {
-            // A stored hook is kept even without a connection: a settings
-            // save can clear the connection and leave the hook ID, and that
-            // hook still needs removing by hand.
-            project
-                .github_webhook_id
-                .map(|hook_id| RegisteredGithubWebhook {
-                    connection_id: project.git_provider_connection_id,
-                    owner: project.repo_owner,
-                    repo: project.repo_name,
-                    hook_id,
-                })
-        }))
-    }
-
-    /// Remove the repository webhook of a project that was just deleted.
-    /// Best-effort: the project is already gone, so a hook GitHub refuses to
-    /// delete is logged with what to remove by hand rather than failing the
-    /// delete (#2465).
-    async fn remove_github_webhook_of_deleted_project(
-        &self,
-        project_id: i32,
-        hook: RegisteredGithubWebhook,
-    ) {
-        let outcome = match hook.connection_id {
-            Some(connection_id) => {
-                self.delete_github_webhook_for_connection(
-                    connection_id,
-                    &hook.owner,
-                    &hook.repo,
-                    hook.hook_id,
-                )
-                .await
-            }
-            None => Err("the project has no Git connection to remove it with".to_string()),
-        };
-        match outcome {
-            Ok(true) => info!(
-                "Removed GitHub repository webhook {} of deleted project {} from {}/{}",
-                hook.hook_id, project_id, hook.owner, hook.repo
-            ),
-            Ok(false) => warn!(
-                "Project {} was deleted, but its GitHub repository webhook {} on {}/{} was not removed because its connection is no longer a GitHub personal access token or OAuth connection; delete it in the repository's webhook settings",
-                project_id, hook.hook_id, hook.owner, hook.repo
-            ),
-            Err(error) => warn!(
-                "Project {} was deleted, but its GitHub repository webhook {} on {}/{} could not be removed and must be deleted in the repository's webhook settings: {}",
-                project_id, hook.hook_id, hook.owner, hook.repo, error
-            ),
-        }
-    }
-
     /// Delete the project row in one transaction, retried when it meets a
     /// deadlock or a serialization failure.
     ///
@@ -313,12 +245,13 @@ impl ProjectService {
     /// The high-volume telemetry tables hold no foreign key to the project,
     /// so they are not part of this statement: their rows are purged in the
     /// background, from the purge row committed in the same transaction, so
-    /// the project can't disappear without one.
+    /// the project can't disappear without one. The webhooks to remove at the
+    /// Git provider are recorded in that transaction too, and returned.
     async fn delete_project_rows(
         &self,
         project_id: i32,
         project_name: &str,
-    ) -> Result<(), ProjectError> {
+    ) -> Result<Vec<webhooks::Registration>, ProjectError> {
         let retry = temps_core::retry::RetryConfig::new(DELETE_ATTEMPTS)
             .with_base_delay(std::time::Duration::from_millis(200))
             .with_max_delay(std::time::Duration::from_secs(2));
@@ -329,6 +262,7 @@ impl ProjectService {
                     attempts += 1;
                     async move {
                         let txn = self.db.begin().await?;
+                        let webhooks = self.webhooks.retire_for_deletion(&txn, project_id).await?;
                         let deleted = temps_entities::projects::Entity::delete_by_id(project_id)
                             .exec(&txn)
                             .await?;
@@ -340,7 +274,8 @@ impl ProjectService {
                             )
                             .await?;
                         }
-                        txn.commit().await
+                        txn.commit().await?;
+                        Ok(webhooks)
                     }
                 },
                 is_transaction_conflict,
@@ -358,14 +293,6 @@ impl ProjectService {
                 }
             })
     }
-}
-
-/// A GitHub repository webhook a project registered, as stored on its row.
-pub(super) struct RegisteredGithubWebhook {
-    pub(super) connection_id: Option<i32>,
-    pub(super) owner: String,
-    pub(super) repo: String,
-    pub(super) hook_id: i64,
 }
 
 /// Attempts at the final row delete before giving up with

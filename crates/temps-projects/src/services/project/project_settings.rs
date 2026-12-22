@@ -30,6 +30,231 @@ pub(crate) fn refuse_storage_aliases_on_update(
     })
 }
 
+/// What a settings save changed.
+struct SavedSettings {
+    project: projects::Model,
+    rename: Option<ProjectRename>,
+    ports_changed: bool,
+}
+
+/// Whether the request sets the project's source or how it is built.
+fn writes_source(params: &UpdateProjectSettingsParams) -> bool {
+    params.git_provider_connection_id.is_some()
+        || params.main_branch.is_some()
+        || params.repo_owner.is_some()
+        || params.repo_name.is_some()
+        || params.directory.is_some()
+        || params.preset.is_some()
+        || params.preset_config.is_some()
+}
+
+fn environment_subdomain(project_slug: &str, env: &environments::Model) -> String {
+    format!("{}-{}", project_slug, env.slug).to_ascii_lowercase()
+}
+
+/// Refuse values no project can have, and bring the name and slug into the
+/// form they are stored in.
+fn validate_settings(
+    project_id: i32,
+    params: &mut UpdateProjectSettingsParams,
+) -> Result<(), ProjectError> {
+    // Mirrors DeploymentConfig::validate so the project-level defaults are
+    // never out of range.
+    if let Some(idle) = params.preview_envs_idle_timeout_seconds {
+        if !(60..=86400).contains(&idle) {
+            return Err(ProjectError::InvalidInput(format!(
+                "preview_envs_idle_timeout_seconds {} is not in valid range (60-86400)",
+                idle
+            )));
+        }
+    }
+    if let Some(wake) = params.preview_envs_wake_timeout_seconds {
+        if !(5..=120).contains(&wake) {
+            return Err(ProjectError::InvalidInput(format!(
+                "preview_envs_wake_timeout_seconds {} is not in valid range (5-120)",
+                wake
+            )));
+        }
+    }
+    if let Some(Some(hours)) = params.image_retention_hours {
+        if !(1..=8760).contains(&hours) {
+            return Err(ProjectError::InvalidInput(format!(
+                "image_retention_hours {} is not in valid range (1-8760)",
+                hours
+            )));
+        }
+    }
+    temps_config::ContainerLogSettings::validate_ingest_override(
+        params.log_ingest_lines_per_sec.flatten(),
+        params.log_ingest_kib_per_sec.flatten(),
+    )
+    .map_err(|reason| ProjectError::InvalidInput(format!("Project {}: {}", project_id, reason)))?;
+    if let Some(name) = &params.name {
+        params.name = Some(validate_project_name(name)?);
+    }
+    if let Some(slug) = &params.slug {
+        let slug = slugify(slug);
+        if slug.is_empty() || slug.len() > 63 {
+            return Err(ProjectError::InvalidInput(
+                "Project slug must contain 1-63 lowercase DNS-safe characters".to_string(),
+            ));
+        }
+        params.slug = Some(slug);
+    }
+    Ok(())
+}
+
+/// The write that applies `params` to `project`. Only what `params` names is
+/// set; what merges with a stored value merges with `project`'s.
+fn settings_write(
+    project: projects::Model,
+    params: &UpdateProjectSettingsParams,
+) -> Result<projects::ActiveModel, ProjectError> {
+    // `repo_owner`/`repo_name` and `git_url` are read by different
+    // code paths — branch resolution uses the former, the clone uses
+    // the latter — and this endpoint only writes the former. Changing
+    // the repo identity here therefore used to leave a stale clone
+    // URL behind, and the next deploy resolved a commit from one repo
+    // and cloned another:
+    //
+    //   Starting repository download for owner/new-repo
+    //   Checking out ref: <commit that only exists in new-repo>
+    //   Cloning public repository from: .../old-repo.git
+    //
+    // The project could not be recovered through the API. Reject the
+    // change when it would actually desync — the git URL is owned by
+    // `POST /projects/{id}/git`, which validates it.
+    let desync = would_desync_git_url(
+        &project.git_url,
+        (&project.repo_owner, &project.repo_name),
+        (params.repo_owner.as_deref(), params.repo_name.as_deref()),
+    );
+    if let Some((old, new)) = desync {
+        return Err(ProjectError::InvalidInput(format!(
+            "Changing the repository to '{new}' would leave the clone URL pointing at \
+             '{old}'. Update both together with POST /projects/{}/git, which \
+             sets git_url alongside the owner and name.",
+            project.id
+        )));
+    }
+
+    let existing_preset_config = project.preset_config.clone();
+    // ADR 066: the Shield mode and the attack-mode column it replaces
+    // are written together for one release (`project_shield_write`).
+    let shield = temps_environments::project_shield_write(
+        params.shield_mode,
+        params.attack_mode,
+        temps_shield::ShieldMode::effective(None, &project.shield_mode, None, project.attack_mode),
+    );
+    let mut write: projects::ActiveModel = project.into();
+
+    if let Some(name) = &params.name {
+        write.name = Set(name.clone());
+    }
+    if let Some(slug) = &params.slug {
+        write.slug = Set(slug.clone());
+    }
+    if let Some((mode, attack)) = shield {
+        write.shield_mode = Set(mode.as_str().to_string());
+        write.attack_mode = Set(attack);
+    }
+
+    // The source. The preview toggle decides what code a branch push runs.
+    if let Some(connection_id) = params.git_provider_connection_id {
+        write.git_provider_connection_id = Set((connection_id > 0).then_some(connection_id));
+    }
+    if let Some(enable_preview) = params.enable_preview_environments {
+        write.enable_preview_environments = Set(enable_preview);
+    }
+    if let Some(branch) = &params.main_branch {
+        write.main_branch = Set(branch.clone());
+    }
+    if let Some(owner) = &params.repo_owner {
+        write.repo_owner = Set(owner.clone());
+    }
+    if let Some(name) = &params.repo_name {
+        write.repo_name = Set(name.clone());
+    }
+    if let Some(directory) = &params.directory {
+        write.directory = Set(normalize_project_directory(directory)?);
+    }
+    // A config submitted with a new preset is parsed against that new preset.
+    if let Some(preset) = &params.preset {
+        let resolved = resolve_preset_selection(
+            preset,
+            params.preset_config.as_ref(),
+            existing_preset_config.as_ref(),
+        )?;
+        apply_resolved_preset(&mut write, resolved)?;
+    } else if let Some(config_value) = &params.preset_config {
+        let parsed = temps_entities::preset::PresetConfig::parse_for_preset(
+            write.preset.as_ref(),
+            config_value,
+        )
+        .map_err(|error| ProjectError::InvalidInput(format!("Invalid preset config: {}", error)))?;
+        let merged =
+            merge_preset_config(existing_preset_config.as_ref(), parsed, config_value, true);
+        let merged = validate_preset_config(*write.preset.as_ref(), merged, Some(config_value))?;
+        let resolved = temps_presets::StoredPreset {
+            preset: *write.preset.as_ref(),
+            config: Some(merged),
+        };
+        apply_resolved_preset(&mut write, resolved)?;
+    }
+
+    // AI feature toggles (ADR-021 / ADR-023): tri-state opt-ins
+    // (Some(true) = on), stored as nullable columns.
+    if let Some(enabled) = params.ai_alert_summaries_enabled {
+        write.ai_alert_summaries_enabled = Set(Some(enabled));
+    }
+    if let Some(enabled) = params.ai_api_traffic_summary_enabled {
+        write.ai_api_traffic_summary_enabled = Set(Some(enabled));
+    }
+    // Opt-in for native error-tracking source context (non-null bool).
+    if let Some(enabled) = params.error_source_context_enabled {
+        write.error_source_context_enabled = Set(enabled);
+    }
+    // Opt-in for Trivy vulnerability scanning (non-null bool, default false).
+    if let Some(enabled) = params.vulnerability_scanning_enabled {
+        write.vulnerability_scanning_enabled = Set(enabled);
+    }
+    // Auto-capture source root (nullable). Empty string clears it back
+    // to the build-context default.
+    if let Some(root) = &params.error_source_root {
+        write.error_source_root = Set((!root.trim().is_empty()).then(|| root.clone()));
+    }
+    // ADR-027 Phase 3 opt-out.
+    if let Some(sharing) = params.cross_project_trace_sharing {
+        write.cross_project_trace_sharing = Set(sharing);
+    }
+    // Whether the project's own app answers `/api/_temps` and `/api/otel`.
+    // The proxy reads it from the route table, which the projects route
+    // trigger reloads when this column changes.
+    if let Some(serves) = params.serves_own_temps_api {
+        write.serves_own_temps_api = Set(serves);
+    }
+
+    if let Some(on_demand) = params.preview_envs_on_demand {
+        write.preview_envs_on_demand = Set(on_demand);
+    }
+    if let Some(idle) = params.preview_envs_idle_timeout_seconds {
+        write.preview_envs_idle_timeout_seconds = Set(idle);
+    }
+    if let Some(wake) = params.preview_envs_wake_timeout_seconds {
+        write.preview_envs_wake_timeout_seconds = Set(wake);
+    }
+    if let Some(hours) = params.image_retention_hours {
+        write.image_retention_hours = Set(hours);
+    }
+    if let Some(lines) = params.log_ingest_lines_per_sec {
+        write.log_ingest_lines_per_sec = Set(lines);
+    }
+    if let Some(kib) = params.log_ingest_kib_per_sec {
+        write.log_ingest_kib_per_sec = Set(kib);
+    }
+    Ok(write)
+}
+
 impl ProjectService {
     pub async fn compose_security_policy(
         &self,
@@ -147,6 +372,12 @@ impl ProjectService {
             caller,
         )?;
 
+        // Every field is rewritten from this request and, where it names none,
+        // from the row just read. The write is refused unless that row is
+        // still the one stored, so it cannot undo another save.
+        super::source_check::ensure_source_unchanged(checked_source, &project)?;
+        let read_project = super::CheckedSource::with_settings_of(&project);
+
         let normalized_directory = normalize_project_directory(&request.directory)?;
         let mut request = request;
         // Omitted means unchanged. Storing the literal "unknown" here used to
@@ -202,17 +433,31 @@ impl ProjectService {
         }
 
         // Update the project
-        let mut active_project: projects::ActiveModel = project.into();
+        let mut active_project: projects::ActiveModel = project.clone().into();
         active_project.name = Set(name);
-        active_project.repo_name = Set(repo_name);
-        active_project.repo_owner = Set(repo_owner);
+        active_project.repo_name = Set(repo_name.clone());
+        active_project.repo_owner = Set(repo_owner.clone());
         active_project.directory = Set(normalized_directory);
         active_project.main_branch = Set(request.main_branch);
         apply_resolved_preset(&mut active_project, resolved)?;
         active_project.updated_at = Set(chrono::Utc::now());
 
+        // Last, once nothing but the save itself can fail.
+        let webhook = self
+            .webhooks
+            .prepare(
+                &project,
+                RepositoryTarget {
+                    connection_id: project.git_provider_connection_id,
+                    owner: &repo_owner,
+                    name: &repo_name,
+                },
+                false,
+            )
+            .await?;
+
         let project_found = self
-            .persist_named_project(active_project, false, checked_source)
+            .persist_named_project(active_project, false, Some(&read_project), webhook)
             .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after
@@ -253,191 +498,82 @@ impl ProjectService {
     /// Only the *claim* is gated (ADR 045): a project whose slug already
     /// matches the host grant keeps working through every update that does not
     /// change it, whoever sends them.
+    ///
+    /// Everything the request sets is saved in one transaction, or nothing
+    /// is. What needs the network (the repository's root directory, the
+    /// project's webhook) happens before it opens.
     pub async fn update_project_settings_as(
         &self,
         project_id: i32,
-        params: UpdateProjectSettingsParams,
+        mut params: UpdateProjectSettingsParams,
         caller: &SlugClaimCaller<'_>,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
-        let UpdateProjectSettingsParams {
-            name: new_name,
-            slug: new_slug,
-            git_provider_connection_id,
-            main_branch,
-            repo_owner,
-            repo_name,
-            preset,
-            directory,
-            attack_mode,
-            shield_mode,
-            enable_preview_environments,
-            preview_envs_on_demand,
-            preview_envs_idle_timeout_seconds,
-            preview_envs_wake_timeout_seconds,
-            preset_config,
-            ai_alert_summaries_enabled,
-            cross_project_trace_sharing,
-            serves_own_temps_api,
-            error_source_context_enabled,
-            vulnerability_scanning_enabled,
-            error_source_root,
-            ai_api_traffic_summary_enabled,
-            image_retention_hours,
-            log_ingest_lines_per_sec,
-            log_ingest_kib_per_sec,
-            checked_source,
-        } = params;
-
-        // Validate preview env on-demand timeouts before touching the DB.
-        // Mirrors DeploymentConfig::validate so the project-level defaults are
-        // never out of range.
-        if let Some(idle) = preview_envs_idle_timeout_seconds {
-            if !(60..=86400).contains(&idle) {
-                return Err(ProjectError::InvalidInput(format!(
-                    "preview_envs_idle_timeout_seconds {} is not in valid range (60-86400)",
-                    idle
-                )));
-            }
-        }
-        if let Some(wake) = preview_envs_wake_timeout_seconds {
-            if !(5..=120).contains(&wake) {
-                return Err(ProjectError::InvalidInput(format!(
-                    "preview_envs_wake_timeout_seconds {} is not in valid range (5-120)",
-                    wake
-                )));
-            }
-        }
-        if let Some(Some(hours)) = image_retention_hours {
-            if !(1..=8760).contains(&hours) {
-                return Err(ProjectError::InvalidInput(format!(
-                    "image_retention_hours {} is not in valid range (1-8760)",
-                    hours
-                )));
-            }
-        }
-        temps_config::ContainerLogSettings::validate_ingest_override(
-            log_ingest_lines_per_sec.flatten(),
-            log_ingest_kib_per_sec.flatten(),
-        )
-        .map_err(|reason| {
-            ProjectError::InvalidInput(format!("Project {}: {}", project_id, reason))
-        })?;
-        // Normalize the display name up-front with the other validations so an
-        // unusable name is rejected before anything is written, then persist it
-        // only at the end (see below) — a rename must not survive a request that
-        // goes on to fail on a conflicting slug or a git desync.
-        let new_name = match new_name {
-            Some(raw) => Some(validate_project_name(&raw)?),
-            None => None,
-        };
+        validate_settings(project_id, &mut params)?;
 
         // Get the current project
-        let mut project = projects::Entity::find_by_id(project_id)
+        let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
             .await?
             .ok_or(ProjectError::NotFound(format!(
                 "Project {} not found",
                 project_id
             )))?;
-        // ADR-136: a save checked against another project is refused before
-        // any of its several writes; each step that writes the source compares
-        // it again under that step's row lock.
-        super::source_check::ensure_source_unchanged(
-            checked_source.as_ref(),
-            &project,
-            super::source_check::SourceParts::All,
-        )?;
-        // A connection this request names must exist and be active before any
-        // of its independent writes commits; the source step checks it again
-        // on its own transaction.
-        if let Some(connection_id) = git_provider_connection_id {
+        // ADR-136: refused before any provider call when already stale;
+        // compared again under the row lock, which is what makes it hold.
+        super::source_check::ensure_source_unchanged(params.checked_source.as_ref(), &project)?;
+        if let Some(connection_id) = params.git_provider_connection_id {
             Self::connection_to_set(self.db.as_ref(), connection_id).await?;
         }
-        if project.project_type == ProjectType::Service
-            && (git_provider_connection_id.is_some()
-                || main_branch.is_some()
-                || repo_owner.is_some()
-                || repo_name.is_some()
-                || preset.is_some()
-                || directory.is_some()
-                || preset_config.is_some())
-        {
+        if project.project_type == ProjectType::Service && writes_source(&params) {
             return Err(ProjectError::InvalidInput(
                 "Service source and runtime fields must be changed through the service controls"
                     .to_string(),
             ));
         }
-        // ADR 045, before any of this request's several independent writes
-        // commit: on a project this control plane declares, the source
-        // definition *is* what runs as host root. Repointing the repository,
-        // branch, subdirectory or build preset and then pushing produces a
-        // deployment from a git webhook — which carries no authenticated
-        // principal, so there is nothing for the deploy guard to check and no
-        // HTTP deploy request is ever made. Gating the source here is what
-        // closes that two-step path, at the same choke point the slug claim
-        // and release are already gated. `git_provider_connection_id` belongs
-        // in this list too: `DownloadRepoJob` resolves the clone host from the
-        // connection, not from a stored URL, so repointing the connection
-        // alone -- without touching owner/name/branch -- is the same
-        // escalation through a field this list previously missed.
-        // `enable_preview_environments` belongs here for the same reason:
-        // once on, any push to a branch no environment already tracks gets a
-        // preview environment auto-created and deployed
-        // (`find_environments_for_branch`) as `DeployCaller::Platform`, which
-        // neither the deploy gate nor the exec gate refuses -- so flipping
-        // this one boolean turns "push a branch" into the same host-root
-        // execution path a repository repoint gives, without needing the
-        // project's primary source touched at all.
-        if git_provider_connection_id.is_some()
-            || main_branch.is_some()
-            || repo_owner.is_some()
-            || repo_name.is_some()
-            || directory.is_some()
-            || preset.is_some()
-            || preset_config.is_some()
-            || enable_preview_environments.is_some()
-        {
-            self.guard_granted_project_write(
-                &project.slug,
-                "the source repository, connection, branch, directory, build preset or preview \
-                 environments",
-                DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
-            )?;
-        }
-        // Refuse a rename onto another project's name before any of this
-        // request's independent writes commit.
-        if let Some(name_value) = new_name.as_deref() {
+        self.guard_settings_source(&project, &params, caller)?;
+        // Refuse a rename onto another project's name before the network calls.
+        if let Some(name_value) = params.name.as_deref() {
             if name_value.to_lowercase() != project.name.to_lowercase() {
                 self.ensure_project_name_available(name_value, Some(project_id))
                     .await?;
             }
         }
+        self.guard_slug_change(&project, &params, caller).await?;
+        // The same write the transaction makes, from the row just read: what
+        // it refuses is refused before a webhook is created for it.
+        settings_write(project.clone(), &params)?;
         // Same for a root directory the repository does not have (issue
         // #1350): checked against the source this request would leave the
-        // project with, before any write, and outside every transaction so a
-        // provider round-trip never holds a row lock.
+        // project with, outside every transaction so a provider round-trip
+        // never holds a row lock.
+        let target_connection = match params.git_provider_connection_id {
+            Some(id) if id > 0 => Some(id),
+            Some(_) => None,
+            None => project.git_provider_connection_id,
+        };
+        let target_owner = params.repo_owner.as_deref().unwrap_or(&project.repo_owner);
+        let target_name = params.repo_name.as_deref().unwrap_or(&project.repo_name);
         if project.source_type == temps_entities::source_type::SourceType::Git
-            && (git_provider_connection_id.is_some()
-                || main_branch.is_some()
-                || repo_owner.is_some()
-                || repo_name.is_some()
-                || directory.is_some())
+            && (params.git_provider_connection_id.is_some()
+                || params.main_branch.is_some()
+                || params.repo_owner.is_some()
+                || params.repo_name.is_some()
+                || params.directory.is_some())
         {
-            let normalized_directory = match directory.as_deref() {
+            let normalized_directory = match params.directory.as_deref() {
                 Some(requested) => normalize_project_directory(requested)?,
                 None => normalized_stored_directory(&project.directory),
             };
             let target = SourceDirectoryTarget {
-                connection_id: match git_provider_connection_id {
-                    Some(id) if id > 0 => Some(id),
-                    Some(_) => None,
-                    None => project.git_provider_connection_id,
-                },
+                connection_id: target_connection,
                 is_public_repo: project.is_public_repo,
                 git_url: project.git_url.as_deref(),
-                repo_owner: repo_owner.as_deref().unwrap_or(&project.repo_owner),
-                repo_name: repo_name.as_deref().unwrap_or(&project.repo_name),
-                branch: main_branch.as_deref().unwrap_or(&project.main_branch),
+                repo_owner: target_owner,
+                repo_name: target_name,
+                branch: params
+                    .main_branch
+                    .as_deref()
+                    .unwrap_or(&project.main_branch),
                 directory: &normalized_directory,
             };
             if target.differs_from(&project) {
@@ -445,625 +581,297 @@ impl ProjectService {
                     .await?;
             }
         }
-        // Update the slug if provided
-        if let Some(slug_value) = new_slug {
-            let slug_value = slugify(&slug_value);
-            if slug_value.is_empty() || slug_value.len() > 63 {
-                return Err(ProjectError::InvalidInput(
-                    "Project slug must contain 1-63 lowercase DNS-safe characters".to_string(),
-                ));
-            }
-            // ADR 045: a slug change that touches a granted slug in either
-            // direction is admin-only. Renaming *onto* one is a claim on host
-            // root; renaming *away* from one revokes an infrastructure
-            // service's access and frees the slug for the next project — so
-            // guarding only the claim would leave "rename it away, then create
-            // your own" open. Re-sending the current slug unchanged is neither,
-            // and an ungranted slug is untouched by both: an existing project
-            // must keep working through ordinary settings saves.
-            if slug_value != project.slug {
-                self.guard_reserved_slug(
-                    &slug_value,
-                    caller,
-                    Some(project_id),
-                    ReservedSlugChange::Claim,
-                )
-                .await?;
-                self.guard_reserved_slug(
-                    &project.slug,
-                    caller,
-                    Some(project_id),
-                    ReservedSlugChange::Release,
-                )
-                .await?;
-            }
-            let txn = self.db.begin().await?;
-            project = projects::Entity::find_by_id(project_id)
-                .lock_exclusive()
-                .one(&txn)
-                .await?
-                .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
-            // An administrator may have moved this project onto a granted slug
-            // since the initial read. Authorize the actual transition under lock.
-            if slug_value != project.slug {
-                self.guard_reserved_slug(
-                    &slug_value,
-                    caller,
-                    Some(project_id),
-                    ReservedSlugChange::Claim,
-                )
-                .await?;
-                self.guard_reserved_slug(
-                    &project.slug,
-                    caller,
-                    Some(project_id),
-                    ReservedSlugChange::Release,
-                )
-                .await?;
-            }
-            if git_provider_connection_id.is_some()
-                || main_branch.is_some()
-                || repo_owner.is_some()
-                || repo_name.is_some()
-                || directory.is_some()
-                || preset.is_some()
-                || preset_config.is_some()
-                || enable_preview_environments.is_some()
-            {
-                self.guard_granted_project_write(
-                    &project.slug,
-                    "the source repository, connection, branch, directory, build preset or preview environments",
-                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
-                )?;
-            }
-            txn.execute(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Postgres,
-                "SELECT pg_advisory_xact_lock(hashtext('project-slug:' || $1))",
-                [slug_value.clone().into()],
-            ))
-            .await?;
-            // Check if the slug is already taken by another project
-            let existing = projects::Entity::find()
-                .filter(projects::Column::Slug.eq(&slug_value))
-                .filter(projects::Column::Id.ne(project_id))
-                .one(&txn)
-                .await?;
 
-            if existing.is_some() {
-                return Err(ProjectError::SlugAlreadyExists(format!(
-                    "Slug '{}' is already taken",
-                    slug_value
-                )));
-            }
-
-            let old_slug = project.slug.clone();
-            if old_slug != slug_value {
-                let envs = temps_entities::environments::Entity::find()
-                    .filter(temps_entities::environments::Column::ProjectId.eq(project_id))
-                    .all(&txn)
-                    .await?;
-                let project_environment_ids = envs.iter().map(|env| env.id).collect::<Vec<_>>();
-                let mut target_subdomains = HashSet::new();
-
-                // Acquire claims in deterministic order to avoid deadlocks when
-                // concurrent project renames touch multiple hostnames.
-                let mut active_claims = envs
-                    .iter()
-                    .filter(|env| env.deleted_at.is_none())
-                    .map(|env| {
-                        (
-                            format!("{}-{}", slug_value, env.slug).to_ascii_lowercase(),
-                            env.id,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                active_claims.sort_unstable();
-                for (new_subdomain, _) in &active_claims {
-                    if !target_subdomains.insert(new_subdomain.clone()) {
-                        return Err(ProjectError::InvalidInput(format!(
-                            "Project slug '{}' would create duplicate environment subdomain '{}'",
-                            slug_value, new_subdomain
-                        )));
-                    }
-                    if temps_entities::environments::claim_subdomain(
-                        &txn,
-                        new_subdomain,
-                        &project_environment_ids,
-                    )
-                    .await?
-                    .is_some()
-                    {
-                        return Err(ProjectError::InvalidInput(format!(
-                            "Project slug '{}' would use an environment subdomain that is already in use",
-                            slug_value
-                        )));
-                    }
-                }
-
-                project.slug = slug_value.clone();
-                let mut active_project: projects::ActiveModel = project.clone().into();
-                active_project.slug = Set(slug_value.clone());
-                active_project.update(&txn).await?;
-
-                for env in envs {
-                    let previous_subdomain = env.subdomain.clone();
-                    let new_subdomain = format!("{}-{}", slug_value, env.slug).to_ascii_lowercase();
-
-                    // Keep the environment and its auto-managed domain row in
-                    // the same transaction as the project rename.
-                    let mut active_env: temps_entities::environments::ActiveModel = env.into();
-                    active_env.subdomain = Set(new_subdomain.clone());
-                    let updated_env = active_env.update(&txn).await?;
-
-                    self.environment_service
-                        .reconcile_managed_domain(
-                            &txn,
-                            &updated_env,
-                            project.source_type,
-                            Some(&previous_subdomain),
-                        )
-                        .await
-                        .map_err(|error| ProjectError::DatabaseError {
-                            reason: format!("Could not reconcile managed domain for environment {} while renaming project {project_id}: {error}", updated_env.id),
-                        })?;
-                }
-
-                txn.commit().await?;
-            } else {
-                txn.rollback().await?;
-            }
+        // A save that sets the source was checked, and its webhook created,
+        // for the source just read, so it holds only while that is the one
+        // stored. Any other save merges into the row as it finds it.
+        if params.checked_source.is_none() && writes_source(&params) {
+            params.checked_source = Some(super::CheckedSource::of_row(&project));
         }
-
-        // Git-related fields and the preset are written together in one
-        // transaction below; the Git connection joins them when this request
-        // sets both, so a source change is all or nothing (ADR-136: a write
-        // refused for a stale source leaves none of its source parts saved).
-        let needs_git_update = main_branch.is_some()
-            || repo_owner.is_some()
-            || repo_name.is_some()
-            || preset.is_some()
-            || preset_config.is_some()
-            || directory.is_some();
-        // The preview toggle decides what code a branch push runs, so it is
-        // saved with the source when this request writes the source: a source
-        // write refused as stale then leaves it unsaved too (ADR-136).
-        let writes_source = needs_git_update || git_provider_connection_id.is_some();
-
-        // Update git_provider_connection_id if provided and nothing else of
-        // the source is.
-        if let Some(connection_id) = git_provider_connection_id.filter(|_| !needs_git_update) {
-            let txn = self.db.begin().await?;
-            let project = self
-                .lock_project_for_source_write(
-                    &txn,
-                    project_id,
-                    "the Git provider connection",
-                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
-                )
-                .await?;
-            super::source_check::ensure_source_unchanged(
-                checked_source.as_ref(),
+        let webhook = self
+            .webhooks
+            .prepare(
                 &project,
-                super::source_check::SourceParts::SourceOnly,
-            )?;
-
-            let connection = Self::connection_to_set(&txn, connection_id).await?;
-            let mut active_project: projects::ActiveModel = project.into();
-            active_project.git_provider_connection_id = Set(connection);
-            if let Some(enable_preview) = enable_preview_environments {
-                active_project.enable_preview_environments = Set(enable_preview);
-            }
-            active_project.update(&txn).await?;
-            txn.commit().await?;
-        }
-
-        // ADR 066: the Shield mode and the attack-mode column it replaces
-        // are written together for one release (`project_shield_write`).
-        if shield_mode.is_some() || attack_mode.is_some() {
-            // Reload project to ensure we have the latest state
-            let project = projects::Entity::find_by_id(project_id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-            let current = temps_shield::ShieldMode::effective(
-                None,
-                &project.shield_mode,
-                None,
-                project.attack_mode,
-            );
-            if let Some((mode, attack)) =
-                temps_environments::project_shield_write(shield_mode, attack_mode, current)
-            {
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.shield_mode = Set(mode.as_str().to_string());
-                active_project.attack_mode = Set(attack);
-                active_project.update(self.db.as_ref()).await?;
-            }
-        }
-
-        // Update AI feature toggles if provided (ADR-021 / ADR-023). These are
-        // tri-state opt-ins (Some(true) = on), stored as nullable columns.
-        if ai_alert_summaries_enabled.is_some()
-            || error_source_context_enabled.is_some()
-            || vulnerability_scanning_enabled.is_some()
-            || error_source_root.is_some()
-            || ai_api_traffic_summary_enabled.is_some()
-        {
-            let project = projects::Entity::find_by_id(project_id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-            let mut active_project: projects::ActiveModel = project.into();
-            if let Some(v) = ai_alert_summaries_enabled {
-                active_project.ai_alert_summaries_enabled = Set(Some(v));
-            }
-            if let Some(v) = ai_api_traffic_summary_enabled {
-                active_project.ai_api_traffic_summary_enabled = Set(Some(v));
-            }
-            // Opt-in for native error-tracking source context (non-null bool).
-            if let Some(v) = error_source_context_enabled {
-                active_project.error_source_context_enabled = Set(v);
-            }
-            // Opt-in for Trivy vulnerability scanning (non-null bool, default false).
-            if let Some(v) = vulnerability_scanning_enabled {
-                active_project.vulnerability_scanning_enabled = Set(v);
-            }
-            // Auto-capture source root (nullable). Empty string clears it back
-            // to the build-context default.
-            if let Some(v) = error_source_root {
-                active_project.error_source_root =
-                    Set(if v.trim().is_empty() { None } else { Some(v) });
-            }
-            active_project.update(self.db.as_ref()).await?;
-        }
-
-        // Update cross_project_trace_sharing if provided (ADR-027 Phase 3 opt-out).
-        if let Some(sharing) = cross_project_trace_sharing {
-            let project = projects::Entity::find_by_id(project_id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-            let mut active_project: projects::ActiveModel = project.into();
-            active_project.cross_project_trace_sharing = Set(sharing);
-            active_project.update(self.db.as_ref()).await?;
-        }
-
-        // Whether the project's own app answers `/api/_temps` and `/api/otel`.
-        // The proxy reads it from the route table, which the projects route
-        // trigger reloads when this column changes.
-        if let Some(serves) = serves_own_temps_api {
-            let project = projects::Entity::find_by_id(project_id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-            let mut active_project: projects::ActiveModel = project.into();
-            active_project.serves_own_temps_api = Set(serves);
-            active_project.update(self.db.as_ref()).await?;
-        }
-
-        // Update preview environment settings and image retention if any are provided
-        let needs_project_row_update = (enable_preview_environments.is_some() && !writes_source)
-            || preview_envs_on_demand.is_some()
-            || preview_envs_idle_timeout_seconds.is_some()
-            || preview_envs_wake_timeout_seconds.is_some()
-            || image_retention_hours.is_some()
-            || log_ingest_lines_per_sec.is_some()
-            || log_ingest_kib_per_sec.is_some();
-
-        if needs_project_row_update {
-            let txn = self.db.begin().await?;
-            let project = projects::Entity::find_by_id(project_id)
-                .lock_exclusive()
-                .one(&txn)
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-
-            // Saved here only when no source step of this request runs; it is
-            // then compared against the checked source under this row lock.
-            let preview_toggle = enable_preview_environments.filter(|_| !writes_source);
-            if preview_toggle.is_some() {
-                self.guard_granted_project_write(
-                    &project.slug,
-                    "preview environments",
-                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
-                )?;
-                super::source_check::ensure_source_unchanged(
-                    checked_source.as_ref(),
-                    &project,
-                    super::source_check::SourceParts::SourceOnly,
-                )?;
-            }
-
-            let mut active_project: projects::ActiveModel = project.into();
-
-            if let Some(enable_preview) = preview_toggle {
-                active_project.enable_preview_environments = Set(enable_preview);
-            }
-            if let Some(on_demand) = preview_envs_on_demand {
-                active_project.preview_envs_on_demand = Set(on_demand);
-            }
-            if let Some(idle) = preview_envs_idle_timeout_seconds {
-                active_project.preview_envs_idle_timeout_seconds = Set(idle);
-            }
-            if let Some(wake) = preview_envs_wake_timeout_seconds {
-                active_project.preview_envs_wake_timeout_seconds = Set(wake);
-            }
-            if let Some(hours) = image_retention_hours {
-                active_project.image_retention_hours = Set(hours);
-            }
-            if let Some(lines) = log_ingest_lines_per_sec {
-                active_project.log_ingest_lines_per_sec = Set(lines);
-            }
-            if let Some(kib) = log_ingest_kib_per_sec {
-                active_project.log_ingest_kib_per_sec = Set(kib);
-            }
-
-            active_project.update(&txn).await?;
-            txn.commit().await?;
-        }
-
-        // Update git-related fields and preset configuration atomically so a
-        // config submitted with a new preset is parsed against that new preset.
-        if needs_git_update {
-            let txn = self.db.begin().await?;
-            let project = self
-                .lock_project_for_source_write(
-                    &txn,
-                    project_id,
-                    "the source repository, branch, directory or build preset",
-                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
-                )
-                .await?;
-            super::source_check::ensure_source_unchanged(
-                checked_source.as_ref(),
-                &project,
-                super::source_check::SourceParts::SourceOnly,
-            )?;
-            let connection = match git_provider_connection_id {
-                Some(connection_id) => Some(Self::connection_to_set(&txn, connection_id).await?),
-                None => None,
-            };
-            let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
-
-            // `repo_owner`/`repo_name` and `git_url` are read by different
-            // code paths — branch resolution uses the former, the clone uses
-            // the latter — and this endpoint only writes the former. Changing
-            // the repo identity here therefore used to leave a stale clone
-            // URL behind, and the next deploy resolved a commit from one repo
-            // and cloned another:
-            //
-            //   Starting repository download for owner/new-repo
-            //   Checking out ref: <commit that only exists in new-repo>
-            //   Cloning public repository from: .../old-repo.git
-            //
-            // The project could not be recovered through the API. Reject the
-            // change when it would actually desync — the git URL is owned by
-            // `POST /projects/{id}/git`, which validates it.
-            let desync = would_desync_git_url(
-                &project.git_url,
-                (&project.repo_owner, &project.repo_name),
-                (repo_owner.as_deref(), repo_name.as_deref()),
-            );
-            if let Some((old, new)) = desync {
-                return Err(ProjectError::InvalidInput(format!(
-                    "Changing the repository to '{new}' would leave the clone URL pointing at \
-                     '{old}'. Update both together with POST /projects/{project_id}/git, which \
-                     sets git_url alongside the owner and name."
-                )));
-            }
-
-            let existing_preset_config = project.preset_config.clone();
-            let previous_branch = project.main_branch.clone();
-            let mut active_project: projects::ActiveModel = project.into();
-
-            if let Some(connection) = connection {
-                active_project.git_provider_connection_id = Set(connection);
-            }
-            if let Some(enable_preview) = enable_preview_environments {
-                active_project.enable_preview_environments = Set(enable_preview);
-            }
-            if let Some(branch) = main_branch {
-                active_project.main_branch = Set(branch);
-            }
-            if let Some(owner) = repo_owner {
-                active_project.repo_owner = Set(owner);
-            }
-            if let Some(name) = repo_name {
-                active_project.repo_name = Set(name);
-            }
-            if let Some(preset_value) = preset {
-                let resolved = resolve_preset_selection(
-                    preset_value.as_str(),
-                    preset_config.as_ref(),
-                    existing_preset_config.as_ref(),
-                )?;
-                apply_resolved_preset(&mut active_project, resolved)?;
-            } else if let Some(config_value) = preset_config.as_ref() {
-                let parsed = temps_entities::preset::PresetConfig::parse_for_preset(
-                    active_project.preset.as_ref(),
-                    config_value,
-                )
-                .map_err(|error| {
-                    ProjectError::InvalidInput(format!("Invalid preset config: {}", error))
-                })?;
-                let merged = merge_preset_config(
-                    existing_preset_config.as_ref(),
-                    parsed,
-                    config_value,
-                    true,
-                );
-                let merged = validate_preset_config(
-                    *active_project.preset.as_ref(),
-                    merged,
-                    Some(config_value),
-                )?;
-                let resolved = temps_presets::StoredPreset {
-                    preset: *active_project.preset.as_ref(),
-                    config: Some(merged.clone()),
-                };
-                if active_project.project_type.as_ref() != &ProjectType::Service {
-                    active_project.project_type = Set(project_type_for_resolved_preset(&resolved)?);
-                }
-                active_project.preset_config = Set(Some(merged));
-            }
-            if let Some(dir) = directory {
-                active_project.directory = Set(normalize_project_directory(&dir)?);
-            }
-            // Carry the write and the route-reload signal on one transaction.
-            // If the signal cannot be published, returning an error while the
-            // rename and the preset/directory changes stayed persisted would
-            // leave the caller unable to tell what actually happened — and on a
-            // port removal, leave a withdrawn route reachable. Dropping the
-            // transaction on the error path rolls all of it back together.
-            // Fold the rename into this same write so a name change submitted
-            // alongside git settings commits atomically with them. The write
-            // itself rides `active_project` below rather than a separate update.
-            let mut rename = None;
-            if let Some(ref name_value) = new_name {
-                rename = match self.locked_rename(&txn, project_id, name_value).await {
-                    Ok(rename) => rename,
-                    Err(error) => {
-                        txn.rollback().await?;
-                        return Err(error);
-                    }
-                };
-                active_project.name = Set(name_value.clone());
-            }
-
-            let updated_project = active_project.update(&txn).await?;
-            production_branch::follow_project_branch(
-                &txn,
-                project_id,
-                &previous_branch,
-                &updated_project.main_branch,
+                RepositoryTarget {
+                    connection_id: target_connection,
+                    owner: target_owner,
+                    name: target_name,
+                },
+                false,
             )
             .await?;
-            let ports_changed = initial_public_ports
-                != compose_public_ports(updated_project.preset_config.as_ref());
-            if ports_changed {
-                // Only this transaction rolls back. Earlier steps of this same
-                // request (slug, attack mode, AI toggles, preview timeouts) were
-                // committed independently and survive, so do not tell the
-                // operator the whole request was discarded.
-                self.publish_route_reload(
-                    &txn,
-                    project_id,
-                    "The git settings, preset, directory and name portion of this update was \
-                     rolled back; other settings sent in the same request (slug, attack mode, \
-                     AI toggles, preview timeouts) commit independently and may already be \
-                     saved.",
-                )
-                .await?;
-            }
-            txn.commit().await?;
-            if ports_changed {
-                self.enqueue_route_reload(project_id).await;
-            }
-            // Notify before the provider lookup: past the commit, every await
-            // is a point the task can be cancelled at, and losing the response
-            // is recoverable where losing the notification is not.
-            let project_updated_job = Job::ProjectUpdated(ProjectUpdatedJob {
-                project_id: updated_project.id,
-                project_name: updated_project.name.clone(),
-            });
+        let saved = self
+            .save_project_settings(project_id, &params, caller, &webhook)
+            .await;
+        let SavedSettings {
+            project,
+            rename,
+            ports_changed,
+        } = self.webhooks.finish(project_id, webhook, saved).await?;
 
-            if let Err(e) = self.queue_service.send(project_updated_job).await {
-                warn!(
-                    "Failed to emit ProjectUpdated job for project {}: {}",
-                    updated_project.id, e
-                );
-            }
-
-            return Ok(ProjectSettingsUpdate {
-                project: self.map_written_project(updated_project).await,
-                rename,
-            });
+        if ports_changed {
+            self.enqueue_route_reload(project_id).await;
         }
-
-        // Persist the rename last, once every other fallible step has
-        // succeeded, so a failed request never leaves a renamed project behind.
-        //
-        // Note the guarantee is one-directional and this endpoint is *not*
-        // all-or-nothing: everything above committed independently, so a failure
-        // in this block still leaves those earlier steps persisted. Ordering the
-        // rename last only ensures it is never the survivor of someone else's
-        // failure. Making the whole endpoint atomic belongs with the parked
-        // optimistic-concurrency work, not here.
-        // The locked read, the write, and the read-back of the final state all
-        // ride one transaction: committing before the read-back would let a
-        // failure there report an error over an already-persisted rename, and
-        // reading back outside the lock would let a concurrent rename supply
-        // the "after" half of a transition whose "before" half came from here.
-        let mut rename = None;
-        let final_project = if let Some(name_value) = new_name {
-            let txn = self.db.begin().await?;
-            rename = match self.locked_rename(&txn, project_id, &name_value).await {
-                Ok(rename) => rename,
-                Err(error) => {
-                    txn.rollback().await?;
-                    return Err(error);
-                }
-            };
-            if rename.is_some() {
-                let mut active_project = projects::ActiveModel {
-                    id: Set(project_id),
-                    ..Default::default()
-                };
-                active_project.name = Set(name_value);
-                active_project.update(&txn).await?;
-            }
-
-            let final_project = projects::Entity::find_by_id(project_id)
-                .one(&txn)
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?;
-            txn.commit().await?;
-            final_project
-        } else {
-            // No mutation to lose here, so a plain read is enough.
-            projects::Entity::find_by_id(project_id)
-                .one(self.db.as_ref())
-                .await?
-                .ok_or(ProjectError::NotFound(format!(
-                    "Project {} not found",
-                    project_id
-                )))?
-        };
-
         let project_updated_job = Job::ProjectUpdated(ProjectUpdatedJob {
-            project_id: final_project.id,
-            project_name: final_project.name.clone(),
+            project_id: project.id,
+            project_name: project.name.clone(),
         });
-
         if let Err(e) = self.queue_service.send(project_updated_job).await {
             warn!(
                 "Failed to emit ProjectUpdated job for project {}: {}",
-                final_project.id, e
+                project.id, e
             );
         }
 
         Ok(ProjectSettingsUpdate {
-            project: self.map_written_project(final_project).await,
+            project: self.map_written_project(project).await,
             rename,
         })
+    }
+
+    /// ADR 045: on a project this control plane declares, the source
+    /// definition *is* what runs as host root. Repointing the repository,
+    /// branch, subdirectory or build preset and then pushing produces a
+    /// deployment from a git webhook — which carries no authenticated
+    /// principal, so there is nothing for the deploy guard to check and no
+    /// HTTP deploy request is ever made. Gating the source here is what
+    /// closes that two-step path, at the same choke point the slug claim
+    /// and release are already gated. `git_provider_connection_id` belongs
+    /// in this list too: `DownloadRepoJob` resolves the clone host from the
+    /// connection, not from a stored URL, so repointing the connection
+    /// alone -- without touching owner/name/branch -- is the same
+    /// escalation through a field this list previously missed.
+    /// `enable_preview_environments` belongs here for the same reason:
+    /// once on, any push to a branch no environment already tracks gets a
+    /// preview environment auto-created and deployed
+    /// (`find_environments_for_branch`) as `DeployCaller::Platform`, which
+    /// neither the deploy gate nor the exec gate refuses -- so flipping
+    /// this one boolean turns "push a branch" into the same host-root
+    /// execution path a repository repoint gives, without needing the
+    /// project's primary source touched at all.
+    fn guard_settings_source(
+        &self,
+        project: &projects::Model,
+        params: &UpdateProjectSettingsParams,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<(), ProjectError> {
+        if !writes_source(params) && params.enable_preview_environments.is_none() {
+            return Ok(());
+        }
+        self.guard_granted_project_write(
+            &project.slug,
+            "the source repository, connection, branch, directory, build preset or preview \
+             environments",
+            DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
+        )
+    }
+
+    /// ADR 045: a slug change that touches a granted slug in either
+    /// direction is admin-only. Renaming *onto* one is a claim on host
+    /// root; renaming *away* from one revokes an infrastructure
+    /// service's access and frees the slug for the next project — so
+    /// guarding only the claim would leave "rename it away, then create
+    /// your own" open. Re-sending the current slug unchanged is neither,
+    /// and an ungranted slug is untouched by both: an existing project
+    /// must keep working through ordinary settings saves.
+    async fn guard_slug_change(
+        &self,
+        project: &projects::Model,
+        params: &UpdateProjectSettingsParams,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<(), ProjectError> {
+        let Some(slug) = params.slug.as_deref().filter(|slug| *slug != project.slug) else {
+            return Ok(());
+        };
+        self.guard_reserved_slug(slug, caller, Some(project.id), ReservedSlugChange::Claim)
+            .await?;
+        self.guard_reserved_slug(
+            &project.slug,
+            caller,
+            Some(project.id),
+            ReservedSlugChange::Release,
+        )
+        .await
+    }
+
+    /// Save everything `params` sets, and the webhook change that goes with
+    /// it, in one transaction. Returns the webhooks to remove at the provider
+    /// now that it has committed.
+    async fn save_project_settings(
+        &self,
+        project_id: i32,
+        params: &UpdateProjectSettingsParams,
+        caller: &SlugClaimCaller<'_>,
+        webhook: &WebhookChange,
+    ) -> Result<(SavedSettings, Vec<webhooks::Registration>), ProjectError> {
+        let txn = self.db.begin().await?;
+        let project = projects::Entity::find_by_id(project_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
+        super::source_check::ensure_source_unchanged(params.checked_source.as_ref(), &project)?;
+        // An administrator may have moved this project onto a granted slug
+        // since the initial read. Authorize the actual change under lock.
+        self.guard_slug_change(&project, params, caller).await?;
+        self.guard_settings_source(&project, params, caller)?;
+        if let Some(connection_id) = params.git_provider_connection_id {
+            Self::connection_to_set(&txn, connection_id).await?;
+        }
+        // The rename is decided from the locked row, so what it reports is
+        // the change this transaction made.
+        let rename = match params.name.as_deref() {
+            Some(name) => self.locked_rename(&txn, project_id, name).await?,
+            None => None,
+        };
+        let new_slug = params.slug.as_deref().filter(|slug| *slug != project.slug);
+        let moved_environments = match new_slug {
+            Some(slug) => Self::claim_project_slug(&txn, project_id, slug).await?,
+            None => Vec::new(),
+        };
+
+        let mut active_project = settings_write(project.clone(), params)?;
+        let retired_webhooks = self
+            .webhooks
+            .apply(&txn, &project, &mut active_project, webhook)
+            .await?;
+        let updated_project = if active_project.is_changed() {
+            active_project
+                .update(&txn)
+                .await
+                .map_err(|error| match new_slug {
+                    Some(slug) if super::types::is_unique_violation(&error) => {
+                        ProjectError::SlugConflict {
+                            slug: slug.to_string(),
+                        }
+                    }
+                    _ => ProjectError::from(error),
+                })?
+        } else {
+            project.clone()
+        };
+        if new_slug.is_some() {
+            self.move_environments_to_slug(&txn, &updated_project, moved_environments)
+                .await?;
+        }
+        production_branch::follow_project_branch(
+            &txn,
+            project_id,
+            &project.main_branch,
+            &updated_project.main_branch,
+        )
+        .await?;
+        let ports_changed = compose_public_ports(project.preset_config.as_ref())
+            != compose_public_ports(updated_project.preset_config.as_ref());
+        if ports_changed {
+            // On the transaction, so a signal that cannot be published leaves
+            // nothing saved instead of a withdrawn route reachable.
+            self.publish_route_reload(&txn, project_id, "Nothing was saved.")
+                .await?;
+        }
+        txn.commit().await?;
+        Ok((
+            SavedSettings {
+                project: updated_project,
+                rename,
+                ports_changed,
+            },
+            retired_webhooks,
+        ))
+    }
+
+    /// Reserve `slug` and the hostnames the project's environments get with
+    /// it, and return those environments as they are now.
+    async fn claim_project_slug(
+        txn: &DatabaseTransaction,
+        project_id: i32,
+        slug: &str,
+    ) -> Result<Vec<environments::Model>, ProjectError> {
+        txn.execute(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtext('project-slug:' || $1))",
+            [slug.into()],
+        ))
+        .await?;
+        // Check if the slug is already taken by another project
+        let existing = projects::Entity::find()
+            .filter(projects::Column::Slug.eq(slug))
+            .filter(projects::Column::Id.ne(project_id))
+            .one(txn)
+            .await?;
+        if existing.is_some() {
+            return Err(ProjectError::SlugAlreadyExists(format!(
+                "Slug '{slug}' is already taken"
+            )));
+        }
+
+        let envs = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .all(txn)
+            .await?;
+        let project_environment_ids = envs.iter().map(|env| env.id).collect::<Vec<_>>();
+        let mut target_subdomains = HashSet::new();
+
+        // Acquire claims in deterministic order to avoid deadlocks when
+        // concurrent project renames touch multiple hostnames.
+        let mut active_claims = envs
+            .iter()
+            .filter(|env| env.deleted_at.is_none())
+            .map(|env| environment_subdomain(slug, env))
+            .collect::<Vec<_>>();
+        active_claims.sort_unstable();
+        for new_subdomain in &active_claims {
+            if !target_subdomains.insert(new_subdomain.clone()) {
+                return Err(ProjectError::InvalidInput(format!(
+                    "Project slug '{slug}' would create duplicate environment subdomain \
+                     '{new_subdomain}'"
+                )));
+            }
+            if environments::claim_subdomain(txn, new_subdomain, &project_environment_ids)
+                .await?
+                .is_some()
+            {
+                return Err(ProjectError::InvalidInput(format!(
+                    "Project slug '{slug}' would use an environment subdomain that is already in \
+                     use"
+                )));
+            }
+        }
+        Ok(envs)
+    }
+
+    /// Give `envs` the hostnames of the project's new slug, with their
+    /// auto-managed domain rows, on the transaction that renames the project.
+    async fn move_environments_to_slug(
+        &self,
+        txn: &DatabaseTransaction,
+        project: &projects::Model,
+        envs: Vec<environments::Model>,
+    ) -> Result<(), ProjectError> {
+        for env in envs {
+            let previous_subdomain = env.subdomain.clone();
+            let new_subdomain = environment_subdomain(&project.slug, &env);
+            let mut active_env: environments::ActiveModel = env.into();
+            active_env.subdomain = Set(new_subdomain);
+            let updated_env = active_env.update(txn).await?;
+
+            self.environment_service
+                .reconcile_managed_domain(
+                    txn,
+                    &updated_env,
+                    project.source_type,
+                    Some(&previous_subdomain),
+                )
+                .await
+                .map_err(|error| ProjectError::DatabaseError {
+                    reason: format!(
+                        "Could not reconcile managed domain for environment {} while renaming \
+                         project {}: {error}",
+                        updated_env.id, project.id
+                    ),
+                })?;
+        }
+        Ok(())
     }
 
     pub async fn update_automatic_deploy(

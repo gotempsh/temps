@@ -73,6 +73,12 @@ pub enum GitProviderError {
         git_ref: String,
     },
 
+    /// The provider answered a webhook registration with a refusal, so it
+    /// created nothing. Any other failure of that call leaves it open whether
+    /// the webhook exists (see [`Self::webhook_may_exist`]).
+    #[error("The Git provider refused to register a webhook on '{repository}' (HTTP {status})")]
+    WebhookRejected { repository: String, status: u16 },
+
     #[error("Not implemented for this provider")]
     NotImplemented,
 
@@ -91,6 +97,81 @@ pub enum GitProviderError {
 
     #[error("Other error: {0}")]
     Other(String),
+}
+
+impl GitProviderError {
+    /// Whether a webhook registration that failed with this error may still
+    /// have created the webhook: the request was sent and never answered, or
+    /// the provider failed while handling it. `false` only when it certainly
+    /// was not created.
+    pub fn webhook_may_exist(&self) -> bool {
+        match self {
+            Self::ApiError(_) | Self::Other(_) => true,
+            Self::DatabaseError(_)
+            | Self::ProviderNotFound(_)
+            | Self::ConnectionNotFound(_)
+            | Self::AuthenticationFailed(_)
+            | Self::RefreshTokenRejected { .. }
+            | Self::PermissionDenied { .. }
+            | Self::CommitNotFound { .. }
+            | Self::RepositoryAlreadyExists { .. }
+            | Self::BranchLookupUnavailable { .. }
+            | Self::FileNotFound { .. }
+            | Self::WebhookRejected { .. }
+            | Self::NotImplemented
+            | Self::InvalidConfiguration(_)
+            | Self::RateLimitExceeded
+            | Self::HttpClientBuild { .. } => false,
+        }
+    }
+}
+
+/// Pages of webhooks read while looking for one by its URL. Providers allow
+/// far fewer webhooks per repository than this holds.
+pub(crate) const MAX_WEBHOOK_PAGES: u32 = 20;
+
+/// Send a webhook registration once and return the provider's answer.
+///
+/// The provider's reply is never quoted: it can echo the webhook's URL or
+/// secret back.
+pub(crate) async fn send_webhook_creation(
+    request: reqwest::RequestBuilder,
+    owner: &str,
+    repo: &str,
+) -> Result<reqwest::Response, GitProviderError> {
+    let response = request.send().await.map_err(|error| {
+        GitProviderError::ApiError(format!(
+            "No answer to the webhook registration on '{owner}/{repo}': {}",
+            error.without_url()
+        ))
+    })?;
+    let status = response.status();
+    if status.is_server_error() {
+        return Err(GitProviderError::ApiError(format!(
+            "The Git provider failed while registering a webhook on '{owner}/{repo}' (HTTP {status})"
+        )));
+    }
+    Ok(response)
+}
+
+/// The refusal of a webhook registration on `owner/repo`.
+pub(crate) fn webhook_rejected(
+    owner: &str,
+    repo: &str,
+    status: reqwest::StatusCode,
+) -> GitProviderError {
+    GitProviderError::WebhookRejected {
+        repository: format!("{owner}/{repo}"),
+        status: status.as_u16(),
+    }
+}
+
+/// More webhooks than [`MAX_WEBHOOK_PAGES`] holds: the lookup is incomplete,
+/// so "not found" must not be concluded from it.
+pub(crate) fn too_many_webhooks(owner: &str, repo: &str) -> GitProviderError {
+    GitProviderError::ApiError(format!(
+        "'{owner}/{repo}' has too many webhooks to look one up by its URL"
+    ))
 }
 
 /// Tokens issued by one successful call to a provider's OAuth token endpoint.
@@ -937,7 +1018,9 @@ pub trait GitProviderService: Send + Sync {
         per_page: u32,
     ) -> Result<Vec<Commit>, GitProviderError>;
 
-    /// Create a webhook for repository
+    /// Create a webhook for repository. Sent once: repeating a request whose
+    /// answer was lost would register a second webhook, so the caller decides
+    /// (see [`GitProviderError::webhook_may_exist`]).
     async fn create_webhook(
         &self,
         access_token: &str,
@@ -946,7 +1029,25 @@ pub trait GitProviderService: Send + Sync {
         config: WebhookConfig,
     ) -> Result<String, GitProviderError>;
 
-    /// Delete a webhook
+    /// IDs of the repository's webhooks whose URL contains `url_marker`.
+    ///
+    /// Finds a webhook whose creation was never answered, so its ID is not
+    /// known. The caller puts an unguessable value in each webhook's URL, which
+    /// makes a match its own webhook and no other.
+    ///
+    /// # Default
+    /// Returns [`GitProviderError::NotImplemented`].
+    async fn find_webhooks(
+        &self,
+        _access_token: &str,
+        _owner: &str,
+        _repo: &str,
+        _url_marker: &str,
+    ) -> Result<Vec<String>, GitProviderError> {
+        Err(GitProviderError::NotImplemented)
+    }
+
+    /// Delete a webhook. One that no longer exists counts as deleted.
     async fn delete_webhook(
         &self,
         access_token: &str,
@@ -954,23 +1055,6 @@ pub trait GitProviderService: Send + Sync {
         repo: &str,
         webhook_id: &str,
     ) -> Result<(), GitProviderError>;
-
-    /// Replace the configuration (URL, secret, events) of an existing webhook,
-    /// keeping its ID. Returns `Ok(false)` when the webhook no longer exists,
-    /// so the caller can register a new one instead.
-    ///
-    /// # Default
-    /// Returns [`GitProviderError::NotImplemented`].
-    async fn update_webhook(
-        &self,
-        _access_token: &str,
-        _owner: &str,
-        _repo: &str,
-        _webhook_id: &str,
-        _config: WebhookConfig,
-    ) -> Result<bool, GitProviderError> {
-        Err(GitProviderError::NotImplemented)
-    }
 
     /// Verify webhook signature
     async fn verify_webhook_signature(

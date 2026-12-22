@@ -15146,3 +15146,69 @@ COMMIT;
     migration.up(&manager).await?;
     Ok(())
 }
+
+/// A webhook registration outlives its project and its Git connection, always
+/// says how its webhook can be found, and the table can be dropped.
+#[tokio::test]
+async fn git_webhook_registrations_migration_keeps_what_is_left_to_remove_and_round_trips(
+) -> anyhow::Result<()> {
+    use sea_orm::{DatabaseBackend, Statement};
+    let container = start_pg_container!("Git webhook registrations");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261222_000001_git_webhook_registrations";
+    let migrations = Migrator::migrations();
+    let migration = migrations.iter().find(|m| m.name() == target).unwrap();
+    let manager = SchemaManager::new(&db);
+    Migrator::up(
+        &db,
+        Some(migrations.len() as u32 - steps_back_to(target) + 1),
+    )
+    .await?;
+
+    db.execute_unprepared(
+        r#"
+INSERT INTO git_providers(id,name,provider_type,auth_method,auth_config,is_active,is_default)
+    VALUES (9901,'example','github','pat','{}',true,false);
+INSERT INTO git_provider_connections(id,provider_id,account_name,account_type)
+    VALUES (9901,9901,'example-owner','User');
+INSERT INTO git_webhook_registrations
+    (project_id,connection_id,provider_type,repo_owner,repo_name,hook_id,state)
+    VALUES (9901,9901,'github','example-owner','example','11','removing');
+DELETE FROM git_provider_connections WHERE id = 9901;
+"#,
+    )
+    .await?;
+    let kept = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT connection_id, attempts FROM git_webhook_registrations WHERE project_id = 9901",
+        ))
+        .await?
+        .expect("the record outlives its connection");
+    assert_eq!(kept.try_get::<Option<i32>>("", "connection_id")?, None);
+    assert_eq!(kept.try_get::<i32>("", "attempts")?, 0);
+
+    for (invalid, why) in [
+        ("NULL, NULL, 'staged'", "a webhook nothing can find"),
+        ("'marker', NULL, 'unknown'", "an unknown state"),
+    ] {
+        let inserted = db
+            .execute_unprepared(&format!(
+                "INSERT INTO git_webhook_registrations \
+                 (project_id,provider_type,repo_owner,repo_name,url_marker,hook_id,state) \
+                 VALUES (9902,'github','example-owner','example',{invalid})"
+            ))
+            .await;
+        assert!(inserted.is_err(), "{why} was accepted");
+    }
+
+    migration.down(&manager).await?;
+    assert!(!manager.has_table("git_webhook_registrations").await?);
+    migration.up(&manager).await?;
+    assert!(manager.has_table("git_webhook_registrations").await?);
+    Ok(())
+}
