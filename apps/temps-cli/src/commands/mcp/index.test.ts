@@ -51,11 +51,13 @@ afterEach(() => {
 describe('mintedKeyExpiryNotice', () => {
   const NOW = new Date('2026-12-20T12:00:00Z')
   const EXPIRES = '2027-03-20T12:00:00Z'
+  const INSTANCE = 'https://temps.example.test'
 
   test("a plugin's key is renewed by removing and adding the plugin's own entry, not the Temps one", () => {
     const notice = mintedKeyExpiryNotice(
       { clientId: 'claude-code', plugin: 'notes', url: 'https://other.example.test' },
       EXPIRES,
+      INSTANCE,
       NOW,
     )
     expect(notice).toContain(
@@ -64,22 +66,22 @@ describe('mintedKeyExpiryNotice', () => {
   })
 
   test('the Temps entry of the default instance is renewed with neither --plugin nor --url', () => {
-    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, NOW)
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)
     expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
     expect(notice).not.toContain('--plugin')
     expect(notice).not.toContain('--url')
   })
 
   test('a key cut short by the login that created it is renewed after a new login', () => {
-    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-01-10T12:00:00Z', NOW)
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-01-10T12:00:00Z', INSTANCE, NOW)
     expect(notice).toContain('with this login')
-    expect(notice).toContain('run temps login, then temps mcp remove cursor, then temps mcp add cursor')
-    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, NOW)).not.toContain('temps login')
+    expect(notice).toContain('run temps login https://temps.example.test, then temps mcp remove cursor, then temps mcp add cursor')
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)).not.toContain('temps login')
   })
 
   test('a key with no expiry, or an unreadable one, has no notice', () => {
-    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, null)).toBeNull()
-    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, 'not a date')).toBeNull()
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, null, INSTANCE)).toBeNull()
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, 'not a date', INSTANCE)).toBeNull()
   })
 
   test("a plugin's entry is removed with --plugin", () => {
@@ -96,6 +98,7 @@ describe('mintedKeyExpiryNotice', () => {
         write: true,
       },
       EXPIRES,
+      INSTANCE,
       NOW,
     )
     expect(notice).toContain(

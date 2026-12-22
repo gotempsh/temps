@@ -51,13 +51,13 @@ test('the endpoint, with a path-safe match that ignores the instance', () => {
   }
 })
 
-test('the key has exactly the permissions a plugin reads, expires, and does not count as an agent of the instance', () => {
+test('the key has exactly the permissions a plugin reads, no expiry the login could not grant, and does not count as an agent of the instance', () => {
   const now = new Date('2026-12-02T00:00:00Z')
   const read = pluginKeyBody('reports', 'cursor', false, now)
   expect(read).toMatchObject({
     role_type: 'custom',
     permissions: ['projects:read'],
-    expires_at: '2027-03-02T00:00:00.000Z',
+    expires_at: null,
   })
   expect(read.name).toMatch(/^plugin-mcp-reports-cursor-2026-12-02-[0-9a-f]{6}$/)
   expect(pluginKeyBody('reports', 'cursor', true, now).permissions).toEqual(['projects:read', 'projects:write'])

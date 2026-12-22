@@ -174,7 +174,7 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
 
 - **One key per integration.** Keys are shown once at creation. Temps stores only a hash and the first characters (`tk_` prefix).
 - **Least privilege.** Use the `reader` or `api_reader` role for read-only integrations, or the `custom` role with only the permissions a pipeline needs. A key can never be granted permissions its creator does not have.
-- **Expiry.** Keys expire after 365 days unless you set another `expires_at`. Prefer shorter lifetimes for CI keys.
+- **Expiry.** Keys expire after 90 days unless you set another `expires_at`. Prefer shorter lifetimes for CI keys.
 - **Rotate and revoke.** Rotate a key with `POST /api/api-keys/{id}/rotate`, or deactivate it, from **Settings → API Keys**. Each key's page shows when it was last used, so you can find and remove unused ones.
 - **Deployment tokens.** Each project gets an automatically generated token, injected into its containers as `TEMPS_API_TOKEN`. It has full access to that project and does not expire. Treat it as a secret of the application, and rotate it from the project's deployment tokens if it leaks.
 

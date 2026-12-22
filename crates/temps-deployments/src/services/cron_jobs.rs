@@ -498,7 +498,7 @@ impl Finalizer for CronRunFinalizer {
 
 /// A run's variables: those of a running container of the deployment it
 /// runs beside, read from that container on this host and recomputed from
-/// its deployment on a worker, or when the environment delivers
+/// its deployment on a worker, or when that container was created with its
 /// credentials as files, which then reach the run as files too (see
 /// [`DeploymentService::job_import_env_variables`]).
 pub struct DeploymentEnvSource {

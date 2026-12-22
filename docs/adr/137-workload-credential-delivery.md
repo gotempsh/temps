@@ -148,12 +148,16 @@ That covers:
   agent is the one already split;
 - first deployments, promotions and rollbacks;
 - the deployment token and the other platform secrets (§6);
-- scheduled jobs that run beside a deployment and import its variables:
-  under `file` they are recomputed and delivered as files, never read
-  back from a running container. A container created under `file` carries
-  the label `sh.temps.credential_delivery=file`, so a run beside it after
-  a switch back to `env` is recomputed too, while every other container's
-  variables are copied as before.
+- scheduled jobs that run beside a deployment and import its variables.
+  A run starts that deployment's image, so it gets credentials the way
+  the deployment got them, whatever the setting says since: a change
+  applies to the next deployment, for jobs too. A container created under
+  `file` carries the label `sh.temps.credential_delivery=file`; the run
+  beside it gets its variables recomputed and its credentials as files,
+  never read back from the running container. Every other container's
+  variables are copied, or recomputed on a worker, as before. When a
+  worker cannot say how its container was created, the current setting
+  decides.
 
 Not covered, and refused rather than silently delivered through the
 environment:

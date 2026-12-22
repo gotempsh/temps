@@ -693,6 +693,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       ? mintedKeyExpiryNotice(
           { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
           mintedKeyExpiresAt,
+          target.url ?? getApiUrl(),
         )
       : null
     if (expiry) info(expiry)
@@ -843,18 +844,20 @@ const DEFAULT_KEY_DAYS = 90
  * `mcp add` again keeps a key the server still accepts, so renewing is a
  * remove and an add of this same install. A key never outlives the login that
  * created it, so one that got less than the default life renews only after a
- * new login.
+ * new login. That line names the instance: `temps login` alone does nothing
+ * while a login is saved.
  */
 export function mintedKeyExpiryNotice(
   install: McpInstall,
   expiresAt: string | null,
+  instanceUrl: string,
   now: Date = new Date(),
 ): string | null {
   if (!expiresAt) return null
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
   const cutShort = day.getTime() - now.getTime() < (DEFAULT_KEY_DAYS - 1) * 24 * 60 * 60 * 1000
-  const login = cutShort ? 'temps login, then ' : ''
+  const login = cutShort ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
   const why = cutShort ? ', with this login' : ''
   return `Its API key expires on ${day.toLocaleDateString()}${why}. To renew it, run ${login}${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
 }

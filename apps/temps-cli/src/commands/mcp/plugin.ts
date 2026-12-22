@@ -12,9 +12,6 @@ import { postInitialize, type McpProbeResult } from './probe.js'
 /** Apps that can keep a second server's key out of the user's shell profile. */
 export const PLUGIN_CLIENT_IDS = ['claude-code', 'claude-desktop', 'cursor', 'vscode', 'windsurf', 'zed'] as const
 
-/** Days until a key made for a plugin connection expires. */
-export const PLUGIN_KEY_DAYS = 90
-
 /** Names that are Temps's own: its entry in an app, and its plugin API. */
 const RESERVED = new Set(['temps', 'plugins'])
 
@@ -46,15 +43,16 @@ export function isPluginMcpUrl(url: string | null, plugin: string): boolean {
 /**
  * What a plugin reads of its caller, and no role. Not the `mcp-` name of a
  * key `mcp add` makes for Temps itself: that one tells the console an agent
- * can operate the instance, which this key cannot.
+ * can operate the instance, which this key cannot. Without an expiry the
+ * server gives it the default life, or the login's when that ends sooner: a
+ * key that asks to outlive the login that creates it is refused.
  */
 export function pluginKeyBody(plugin: string, clientId: string, write: boolean, now: Date = new Date()) {
-  const expires = new Date(now.getTime() + PLUGIN_KEY_DAYS * 24 * 60 * 60 * 1000)
   return {
     name: `plugin-mcp-${plugin}-${clientId}-${now.toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`,
     role_type: 'custom',
     permissions: write ? ['projects:read', 'projects:write'] : ['projects:read'],
-    expires_at: expires.toISOString(),
+    expires_at: null,
   }
 }
 

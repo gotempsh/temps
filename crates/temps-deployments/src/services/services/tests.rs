@@ -6037,40 +6037,33 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
     assert!(vars.contains_key("TEMPS_ASSET_PREFIX"), "{:?}", vars.keys());
 
-    // ADR-137: once the environment delivers credentials as files, the run
-    // gets them as files too, and its variables carry none of them. That
-    // holds for a container on this host as well, whose configured
-    // environment no longer has them to read.
+    // ADR-137: this worker cannot say how it created the container, so the
+    // environment's setting decides. Under `file` the run gets the
+    // credentials as files and its variables carry none of them.
     let mut active: environments::ActiveModel = environment.clone().into();
     active.credential_delivery =
         Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
     active.update(db.as_ref()).await?;
-    for node_id in [Some(node.id), None] {
-        let mut active: deployment_containers::ActiveModel = container.clone().into();
-        active.node_id = Set(node_id);
-        active.update(db.as_ref()).await?;
-        let imported = service
-            .job_import_env_variables(project.id, environment.id, container.container_id.clone())
-            .await?;
-        let vars: HashMap<String, String> = imported.vars.into_iter().collect();
-        assert!(!vars.contains_key("APP_SECRET"), "node {node_id:?}");
-        assert!(
-            vars.values().all(|value| !value.contains(SEEDED)),
-            "node {node_id:?}: a variable still carries the credential"
-        );
-        assert_eq!(
-            vars.get("APP_SECRET_FILE").map(String::as_str),
-            Some("/run/secrets/APP_SECRET"),
-            "node {node_id:?}"
-        );
-        assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
-        let file = imported
-            .secret_files
-            .iter()
-            .find(|file| file.name == "APP_SECRET")
-            .unwrap_or_else(|| panic!("node {node_id:?}: no file for APP_SECRET"));
-        assert_eq!(file.value, SEEDED);
-    }
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("APP_SECRET"));
+    assert!(
+        vars.values().all(|value| !value.contains(SEEDED)),
+        "a variable still carries the credential"
+    );
+    assert_eq!(
+        vars.get("APP_SECRET_FILE").map(String::as_str),
+        Some("/run/secrets/APP_SECRET")
+    );
+    assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
+    let file = imported
+        .secret_files
+        .iter()
+        .find(|file| file.name == "APP_SECRET")
+        .ok_or("a file for APP_SECRET")?;
+    assert_eq!(file.value, SEEDED);
 
     // An unknown container is not found, by name.
     let other = service
@@ -6080,12 +6073,44 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     Ok(())
 }
 
-/// A container created under file delivery holds only `*_FILE` pointers.
-/// When its environment is switched back to `env` without a redeploy, a job
-/// run beside it must get the credentials recomputed into its environment,
-/// not that container's pointers to files the run does not have.
+/// A deployer whose containers say they were created under `file` delivery
+/// while `under_file` holds, and hold `variables` in their environment.
+fn deployer_reporting_delivery(
+    under_file: Arc<std::sync::atomic::AtomicBool>,
+    variables: &[(&str, &str)],
+) -> MockContainerDeployer {
+    let variables: HashMap<String, String> = variables
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_get_container_info().returning(move |id| {
+        let mut labels = HashMap::new();
+        if under_file.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::services::credential_delivery::label_delivery(
+                &mut labels,
+                temps_workload_env::CredentialDelivery::File,
+            );
+        }
+        Ok(temps_deployer::ContainerInfo {
+            container_id: id.to_string(),
+            container_name: id.to_string(),
+            image_name: "nginx:latest".to_string(),
+            created_at: Utc::now(),
+            environment_vars: variables.clone(),
+            status: temps_deployer::ContainerStatus::Running,
+            labels,
+            ..Default::default()
+        })
+    });
+    deployer
+}
+
+/// A changed setting applies to the next deployment. Until then a job run
+/// starts the running deployment's image, so it gets the credentials the way
+/// that deployment did, in both directions.
 #[tokio::test]
-async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentials_after_a_switch_back(
+async fn a_job_beside_a_container_gets_credentials_as_that_container_did_until_the_next_deployment(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::services::workflow_planner::WorkflowPlanner;
     use temps_entities::{env_var_environments, env_vars};
@@ -6121,33 +6146,13 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
     // The running container was created under `file`; the environment is
     // on `env` (its default) now.
     let created_under_file = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut deployer = MockContainerDeployer::new();
-    let under_file = Arc::clone(&created_under_file);
-    deployer.expect_get_container_info().returning(move |id| {
-        let mut labels = HashMap::new();
-        if under_file.load(std::sync::atomic::Ordering::Relaxed) {
-            crate::services::credential_delivery::label_delivery(
-                &mut labels,
-                temps_workload_env::CredentialDelivery::File,
-            );
-        }
-        Ok(temps_deployer::ContainerInfo {
-            container_id: id.to_string(),
-            container_name: id.to_string(),
-            image_name: "nginx:latest".to_string(),
-            created_at: Utc::now(),
-            environment_vars: std::collections::HashMap::from([
-                (
-                    "APP_SECRET_FILE".to_string(),
-                    "/run/secrets/APP_SECRET".to_string(),
-                ),
-                ("HOST".to_string(), "0.0.0.0".to_string()),
-            ]),
-            status: temps_deployer::ContainerStatus::Running,
-            labels,
-            ..Default::default()
-        })
-    });
+    let deployer = deployer_reporting_delivery(
+        Arc::clone(&created_under_file),
+        &[
+            ("APP_SECRET", "in-the-running-container"),
+            ("HOST", "0.0.0.0"),
+        ],
+    );
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
     let server_config = Arc::new(temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
@@ -6167,26 +6172,34 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
     let imported = service
         .job_import_env_variables(project.id, environment.id, container.container_id.clone())
         .await?;
-    assert!(
-        imported.secret_files.is_empty(),
-        "env delivery imports variables only"
-    );
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET" && file.value == SEEDED));
     let vars: HashMap<String, String> = imported.vars.into_iter().collect();
-    assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
-    assert!(!vars.contains_key("APP_SECRET_FILE"), "{:?}", vars.keys());
-
-    // The same variables in a container that was never under `file`: the
-    // `*_FILE` name is the workload's or its image's own, and the run copies
-    // what the container has, as it always did.
-    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
-    let imported = service
-        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
-        .await?;
-    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
-    assert_eq!(vars.len(), 2, "{:?}", vars.keys());
+    assert!(!vars.contains_key("APP_SECRET"), "{:?}", vars.keys());
     assert_eq!(
         vars.get("APP_SECRET_FILE").map(String::as_str),
         Some("/run/secrets/APP_SECRET")
+    );
+
+    // The other way round: created under `env`, and the environment switched
+    // to `file` with no deployment since. Its code reads the environment, so
+    // the run copies what the container has.
+    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery =
+        Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.len(), 2, "{:?}", vars.keys());
+    assert_eq!(
+        vars.get("APP_SECRET").map(String::as_str),
+        Some("in-the-running-container")
     );
     Ok(())
 }
@@ -6370,7 +6383,11 @@ async fn a_job_run_under_file_delivery_keeps_a_variable_containing_a_declared_se
     .insert(db.as_ref())
     .await?;
 
-    let service = create_deployment_service_for_test(db.clone());
+    let mut service = create_deployment_service_for_test(db.clone());
+    service.deployer = Arc::new(deployer_reporting_delivery(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        &[],
+    ));
     let mut active: environments::ActiveModel = environment.clone().into();
     active.credential_delivery =
         Set(temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery::File);
@@ -6496,7 +6513,11 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
     assert!(!config.to_string().contains(MARKED), "names only");
 
     // A job run beside the container.
-    let service = create_deployment_service_for_test(db.clone());
+    let mut service = create_deployment_service_for_test(db.clone());
+    service.deployer = Arc::new(deployer_reporting_delivery(
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        &[],
+    ));
     service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
     let imported = service
         .job_import_env_variables(project.id, environment.id, container.container_id.clone())

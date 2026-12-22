@@ -266,7 +266,7 @@ environment. Workflow APIs and workflow credential
 issuance remain blocked for both project-scoped and environment-scoped keys.
 Scope is immutable; revoke and recreate to
 change it. The API accepts `project_id` and optional `environment_id` at creation.
-Keys expire after one year by default, or at the earlier expiry you select.
+Keys expire after 90 days by default, or at the expiry you select.
 
 Scoped API keys use the `tkp_` prefix. Older servers reject them, so rolling back
 the server does not silently broaden access. Deleting an environment deactivates

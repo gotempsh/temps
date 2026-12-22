@@ -199,6 +199,21 @@ pub(crate) fn delivered_as_files(labels: &HashMap<String, String>) -> bool {
         .is_some_and(|mode| mode == "file")
 }
 
+/// How a job run beside a container gets its credentials: the way that
+/// container, whose image it starts, was created with. `setting`, the
+/// environment's own, applies to the next deployment, so it decides only
+/// when the container's labels could not be read.
+pub(crate) fn delivery_beside(
+    labels: Option<&HashMap<String, String>>,
+    setting: EnvironmentCredentialDelivery,
+) -> EnvironmentCredentialDelivery {
+    match labels {
+        Some(labels) if delivered_as_files(labels) => EnvironmentCredentialDelivery::File,
+        Some(_) => EnvironmentCredentialDelivery::Env,
+        None => setting,
+    }
+}
+
 /// Split a deployment container's variables and declared secrets into its
 /// configured environment and its secret files. `marked_secret` names the
 /// variables their owner marked as secret, which always move, whatever they
@@ -484,6 +499,29 @@ mod tests {
             .expect("read")
             .expect("the environment")
             .credential_delivery
+    }
+
+    #[test]
+    fn a_job_run_follows_the_container_beside_it_and_not_a_setting_changed_since() {
+        let mut as_files = HashMap::new();
+        label_delivery(&mut as_files, CredentialDelivery::File);
+        let mut in_environment = HashMap::new();
+        label_delivery(&mut in_environment, CredentialDelivery::Env);
+        for setting in [
+            EnvironmentCredentialDelivery::Env,
+            EnvironmentCredentialDelivery::File,
+        ] {
+            assert_eq!(
+                delivery_beside(Some(&as_files), setting),
+                EnvironmentCredentialDelivery::File
+            );
+            assert_eq!(
+                delivery_beside(Some(&in_environment), setting),
+                EnvironmentCredentialDelivery::Env
+            );
+            // Nobody can say how the container was created.
+            assert_eq!(delivery_beside(None, setting), setting);
+        }
     }
 
     #[test]

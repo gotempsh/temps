@@ -957,22 +957,22 @@ impl DeploymentService {
 
     /// What a job cron run beside `container_id` gets.
     ///
+    /// The run starts the container's image, so it gets credentials the way
+    /// that container was created with (its label), not the way the
+    /// environment delivers them now: a changed setting applies to the next
+    /// deployment, whose code may be what reads them the new way (ADR-137).
+    ///
     /// Its variables are read from the container when it runs on this host
-    /// and its environment delivers credentials in the environment. They
-    /// are recomputed from the container's deployment otherwise:
+    /// and was created under `env` delivery. They are recomputed from the
+    /// container's deployment otherwise:
     ///
     /// - on a worker, because a worker's `/agent/*` API never returns a
     ///   container's variables (an empty import would start the run
     ///   without its configuration);
-    /// - when the environment delivers credentials as files (ADR-137),
-    ///   because the container's configured environment then holds none of
-    ///   them. The run gets them the way the deployment does, as files
-    ///   under `/run/secrets` beside the environment's declared secrets,
-    ///   never back in its environment;
-    /// - when the container was created under file delivery and the
-    ///   environment has since been switched back to `env` without a
-    ///   redeploy: its environment holds only `*_FILE` pointers, so the run
-    ///   gets the variables, in its environment, as `env` delivers them.
+    /// - when the container was created under `file` delivery, because its
+    ///   configured environment then holds none of its credentials. The run
+    ///   gets them as files under `/run/secrets` beside the environment's
+    ///   declared secrets, never back in its environment.
     ///
     /// Carries secret values: never log the result (its `Debug` prints
     /// names only).
@@ -987,7 +987,7 @@ impl DeploymentService {
         let (container, _) = self
             .get_container_detail(project_id, environment_id, container_id.clone())
             .await?;
-        let environment = environments::Entity::find_by_id(environment_id)
+        let mut environment = environments::Entity::find_by_id(environment_id)
             .filter(environments::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
             .await?
@@ -997,31 +997,46 @@ impl DeploymentService {
                      project {project_id}"
                 ))
             })?;
-        let delivery = environment.credential_delivery;
-        let in_environment = delivery == EnvironmentCredentialDelivery::Env;
-        if container.node_id.is_none() && in_environment {
-            let info = self
-                .deployer_for_node(None)
+        let info = async {
+            self.deployer_for_node(container.node_id)
                 .await?
                 .get_container_info(&container.container_id)
                 .await
-                .map_err(|e| {
-                    DeploymentError::Other(format!("Failed to get container info: {}", e))
-                })?;
-            // A container created before the environment was switched back
-            // to `env` names its credentials without holding them; copying
-            // its environment would leave the run with neither.
-            if !crate::services::credential_delivery::delivered_as_files(&info.labels) {
-                let configured: Vec<(String, String)> = info.environment_vars.into_iter().collect();
-                return Ok(configured.into());
+                .map_err(|e| DeploymentError::Other(format!("Failed to get container info: {e}")))
+        }
+        .await;
+        let info = match (info, container.node_id) {
+            (Ok(info), _) => Some(info),
+            (Err(error), None) => return Err(error),
+            // The variables do not come from the worker, so a run is not lost
+            // because it does not answer now: the setting is what it was
+            // created with unless it changed since.
+            (Err(error), Some(node_id)) => {
+                warn!(
+                    node_id,
+                    environment_id,
+                    container_id = %container_id,
+                    %error,
+                    "could not read how the container got its credentials; the job run gets \
+                     them the way its environment delivers them now"
+                );
+                None
             }
+        };
+        // From here on the run is resolved as a replica of that deployment.
+        environment.credential_delivery = crate::services::credential_delivery::delivery_beside(
+            info.as_ref().map(|info| &info.labels),
+            environment.credential_delivery,
+        );
+        if let (Some(info), None, EnvironmentCredentialDelivery::Env) =
+            (info, container.node_id, environment.credential_delivery)
+        {
+            let configured: Vec<(String, String)> = info.environment_vars.into_iter().collect();
+            return Ok(configured.into());
         }
         let placement = match container.node_id {
             Some(node_id) => format!("on node {node_id}"),
-            None if in_environment => {
-                "created while its environment delivered credentials as files".to_string()
-            }
-            None => "whose environment delivers credentials as files".to_string(),
+            None => "created with its credentials as files".to_string(),
         };
         let planner = self.workflow_planner.get().ok_or_else(|| {
             DeploymentError::Other(format!(
@@ -1076,7 +1091,9 @@ impl DeploymentService {
             )
             .await?;
         let delivered = crate::services::credential_delivery::deliver(
-            crate::services::credential_delivery::workload_delivery(delivery),
+            crate::services::credential_delivery::workload_delivery(
+                environment.credential_delivery,
+            ),
             vars.values,
             declared,
             &vars.secret_names,
