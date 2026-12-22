@@ -1037,7 +1037,11 @@ or depart from their letter. Phase 3a:
   Otherwise undo stops and says why. An address that moved to another project
   or environment keeps the entry; the reconciler takes the entry off once the
   address is removed, renamed or bound elsewhere, and also takes off a custom
-  domain's entry whose runs are all deleted. An Access app stays while any
+  domain's entry whose runs are all deleted. Everything else such an address
+  answers through stays too: its certificate, DNS record, tunnel choice, edge
+  rules, and the DNS provider and zone that manage its record. Undo asks whose
+  the address is before it removes any of them, and asks the user before it
+  removes a tunnel that still publishes it. An Access app stays while any
   address still signs people in through it. Undo puts an address back behind
   an Access app only while that app still signs people in to it; otherwise
   (setups undone oldest first, or the app deleted in Cloudflare) the address
