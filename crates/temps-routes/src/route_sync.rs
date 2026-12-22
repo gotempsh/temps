@@ -626,7 +626,7 @@ async fn lookup_acme_challenge(
         });
     }
     domains::Entity::find()
-        .filter(domains::Column::Domain.eq(host.clone()))
+        .filter(domains::live_named([host.as_str()]))
         .filter(domains::Column::HttpChallengeToken.eq(token))
         .one(db)
         .await
@@ -1529,7 +1529,10 @@ async fn encrypt_public_certificates(
             reason: error.to_string(),
         }
     })?;
+    // A superseded duplicate is never exported: the live row for the name is
+    // the one certificate a worker serves.
     let domain_rows = domains::Entity::find()
+        .filter(domains::live())
         .filter(domains::Column::Status.is_in(domains::CERT_SERVING_STATUSES))
         .all(state.db.as_ref())
         .await
@@ -2708,6 +2711,9 @@ pub(crate) mod tests {
             on_demand_failure_streak: 0,
             on_demand_last_failure_at: None,
             failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }
