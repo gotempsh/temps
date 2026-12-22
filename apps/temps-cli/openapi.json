@@ -9176,15 +9176,6 @@
         ],
         "type": "object"
       },
-      "AuditChainCopyCheck": {
-        "enum": [
-          "match",
-          "mismatch",
-          "missing",
-          "expired"
-        ],
-        "type": "string"
-      },
       "AuditChainProblemKind": {
         "enum": [
           "row_altered",
@@ -9193,9 +9184,7 @@
           "entry_altered",
           "entry_missing",
           "head_altered",
-          "key_unusable",
-          "copy_mismatch",
-          "copy_entry_missing"
+          "key_unusable"
         ],
         "type": "string"
       },
@@ -9256,17 +9245,6 @@
       "AuditChainVerificationResponse": {
         "description": "One page of a verification of the audit log.",
         "properties": {
-          "copy": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/AuditChainCopyCheck",
-                "description": "Whether this log still has the entry given by `copy_seq`."
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "entries_checked": {
             "description": "Entries checked on this page, including `entries_expired`.",
             "format": "int64",
@@ -9291,7 +9269,7 @@
             ]
           },
           "head_hash": {
-            "description": "Hash of the last entry. Kept elsewhere, it proves later that nothing up\nto here was changed or removed.",
+            "description": "Hash of the last entry.",
             "type": [
               "string",
               "null"
@@ -126401,25 +126379,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "description": "Position of an entry in a copy kept elsewhere, to check that this log\nstill has it. First page only, together with `copy_hash`.",
-            "in": "query",
-            "name": "copy_seq",
-            "required": false,
-            "schema": {
-              "format": "int64",
-              "type": "integer"
-            }
-          },
-          {
-            "description": "`hash` of that entry in the copy.",
-            "in": "query",
-            "name": "copy_hash",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
           }
         ],
         "responses": {
@@ -126434,7 +126393,7 @@
             "description": "Result of this page"
           },
           "400": {
-            "description": "Invalid cursor or copy reference"
+            "description": "Invalid cursor"
           },
           "401": {
             "description": "Unauthorized"

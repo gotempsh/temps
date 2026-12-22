@@ -7,7 +7,6 @@ import { Download, ShieldCheck } from 'lucide-react'
 import {
   Button,
   Callout,
-  CopyAction,
   HelpPopover,
   fmtDateTime,
   fmtNumber,
@@ -121,15 +120,6 @@ function VerificationResult({ result }: { result: AuditLogVerification }) {
             A log rewritten with the encryption key, or restored from an older
             backup, only shows against an export kept elsewhere.
           </p>
-        ) : null}
-        {result.head ? (
-          <div className="flex flex-wrap items-center gap-x-2">
-            <span>Last entry {fmtNumber(result.head.seq)}</span>
-            <code className="text-xs [overflow-wrap:anywhere]">
-              {result.head.hash}
-            </code>
-            <CopyAction value={result.head.hash} label="Copy hash" />
-          </div>
         ) : null}
       </div>
     </Callout>

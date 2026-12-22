@@ -4462,9 +4462,7 @@ export type AudienceChoice = {
     ways_in: Array<WayInChoice>;
 };
 
-export type AuditChainCopyCheck = 'match' | 'mismatch' | 'missing' | 'expired';
-
-export type AuditChainProblemKind = 'row_altered' | 'row_missing' | 'row_unlinked' | 'entry_altered' | 'entry_missing' | 'head_altered' | 'key_unusable' | 'copy_mismatch' | 'copy_entry_missing';
+export type AuditChainProblemKind = 'row_altered' | 'row_missing' | 'row_unlinked' | 'entry_altered' | 'entry_missing' | 'head_altered' | 'key_unusable';
 
 export type AuditChainProblemResponse = {
     audit_date?: string | null;
@@ -4487,7 +4485,6 @@ export type AuditChainStatus = 'intact' | 'broken' | 'incomplete' | 'not_started
  * One page of a verification of the audit log.
  */
 export type AuditChainVerificationResponse = {
-    copy?: AuditChainCopyCheck | null;
     /**
      * Entries checked on this page, including `entries_expired`.
      */
@@ -4498,8 +4495,7 @@ export type AuditChainVerificationResponse = {
     entries_expired: number;
     first_problem?: AuditChainProblemResponse | null;
     /**
-     * Hash of the last entry. Kept elsewhere, it proves later that nothing up
-     * to here was changed or removed.
+     * Hash of the last entry.
      */
     head_hash?: string | null;
     /**
@@ -61662,22 +61658,13 @@ export type VerifyAuditChainData = {
          * `next_cursor` of the previous page. Leave out to start.
          */
         cursor?: string;
-        /**
-         * Position of an entry in a copy kept elsewhere, to check that this log
-         * still has it. First page only, together with `copy_hash`.
-         */
-        copy_seq?: number;
-        /**
-         * `hash` of that entry in the copy.
-         */
-        copy_hash?: string;
     };
     url: '/audit/chain/verify';
 };
 
 export type VerifyAuditChainErrors = {
     /**
-     * Invalid cursor or copy reference
+     * Invalid cursor
      */
     400: unknown;
     /**

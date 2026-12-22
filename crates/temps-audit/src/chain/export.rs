@@ -8,6 +8,10 @@
 //! exported fields are the hashed ones, as the text that was hashed, so the
 //! chain can be recomputed from the file alone.
 //!
+//! Retention may merge entries while an export runs. The merged run is then
+//! exported too, although lines above it already cover its beginning: its seal
+//! is over the whole run, so it cannot be cut. A reader counts what is new.
+//!
 //! Rows are read in batches bounded by count and by payload size, one batch at
 //! a time as the client takes them. No connection is held in between, so a
 //! slow client costs one batch of memory and nothing else.

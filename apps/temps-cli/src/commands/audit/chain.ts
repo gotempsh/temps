@@ -16,14 +16,12 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { failure, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
-import { checkCopy, splitLines, type CopyReport, type EntryReference } from './chain-file.js'
+import { checkExport, compareWithLog, splitLines, type Comparison, type ExportReport } from './chain-file.js'
 
 /** Entries normally wait less than a second; longer means nothing links them. */
 const PENDING_WARNING_MS = 5 * 60 * 1000
 
-type VerifyQuery = { cursor?: string; copy_seq?: number; copy_hash?: string }
-
-export type FetchPage = (query: VerifyQuery) => Promise<AuditChainVerificationResponse>
+export type FetchPage = (query: { cursor?: string }) => Promise<AuditChainVerificationResponse>
 
 export interface VerificationResult {
   status: AuditChainStatus
@@ -37,21 +35,20 @@ export interface VerificationResult {
   oldest_pending_at: string | null
   head_seq: number | null
   head_hash: string | null
-  /** Set when a copy was given: which of its entries this log still has. */
-  copy?: { status: string; seq: number | null }
+  /** Set when a copy was given. */
+  copy?: {
+    entries: number
+    head_seq: number
+    /** The first entry of the copy the log does not have, and why. */
+    difference: string | null
+    /** The first thing that does not add up within the copy itself. */
+    problem: string | null
+  }
 }
 
-/**
- * Follow the cursor to the end and combine the pages. With a copy, its last
- * entry is compared; if retention removed that one, its last lasting entry is.
- */
-export async function verifyAll(fetchPage: FetchPage, copy?: CopyReport): Promise<VerificationResult> {
-  let reference = copy?.head
-  let first = await fetchPage(referenceQuery(reference))
-  if (first.copy === 'expired' && copy?.lasting) {
-    reference = copy.lasting
-    first = await fetchPage(referenceQuery(reference))
-  }
+/** Follow the cursor to the end and combine the pages. */
+export async function verifyAll(fetchPage: FetchPage): Promise<VerificationResult> {
+  const first = await fetchPage({})
   const result: VerificationResult = {
     status: first.status,
     entries_checked: first.entries_checked,
@@ -65,7 +62,6 @@ export async function verifyAll(fetchPage: FetchPage, copy?: CopyReport): Promis
     head_seq: first.head_seq ?? null,
     head_hash: first.head_hash ?? null,
   }
-  if (copy) result.copy = { status: first.copy ?? 'empty', seq: reference?.seq ?? null }
 
   let cursor = first.next_cursor
   while (cursor) {
@@ -88,8 +84,24 @@ export async function verifyAll(fetchPage: FetchPage, copy?: CopyReport): Promis
   return result
 }
 
-function referenceQuery(reference: EntryReference | undefined): VerifyQuery {
-  return reference ? { copy_seq: reference.seq, copy_hash: reference.hash } : {}
+/** Add what comparing with a copy found. */
+export function withComparison(
+  result: VerificationResult,
+  { copy, log, difference }: Comparison,
+): VerificationResult {
+  // A problem the server reported as well is not news. One it did not is: the
+  // export is recomputed here, without taking the server's word.
+  const changed = difference ?? (result.status === 'broken' ? undefined : log.problem)
+  return {
+    ...result,
+    status: changed ? 'broken' : result.status,
+    copy: {
+      entries: copy.entries,
+      head_seq: copy.headSeq,
+      difference: changed ?? null,
+      problem: copy.problem ?? null,
+    },
+  }
 }
 
 /** What a result means, in the order someone reading it needs. */
@@ -101,8 +113,12 @@ export function describeResult(
   const warnings: string[] = []
   const covered = result.entries_checked - result.entries_expired
   let headline: string
-  if (result.status === 'broken') {
-    const count = result.problem_count
+  const count = result.problem_count
+  if (count === 0 && result.copy?.difference) {
+    headline = 'The audit log is not the one in the copy.'
+  } else if (count === 0 && result.copy?.problem) {
+    headline = 'The copy does not add up, so it cannot show that the log is unchanged.'
+  } else if (result.status === 'broken') {
     headline = `The audit log was changed: ${count} problem${count === 1 ? '' : 's'} found.`
   } else if (result.status === 'not_started') {
     headline = 'No audit row is covered yet. Rows are covered from the first one written after the upgrade.'
@@ -125,39 +141,41 @@ export function describeResult(
     )
   }
   if (result.copy) {
-    if (result.copy.status === 'match') {
-      notes.push(`The log still has everything in the copy, up to entry ${result.copy.seq}.`)
-    } else if (result.copy.status === 'expired' || result.copy.status === 'empty') {
-      warnings.push('The copy has no entry left to compare. Use a newer one.')
+    if (result.copy.difference) {
+      warnings.push(result.copy.difference)
+    } else if (result.copy.entries === 0) {
+      warnings.push('The copy has no entry to compare. Use a newer one.')
+    } else {
+      notes.push(`The log still has everything in the copy, up to entry ${result.copy.head_seq}.`)
     }
+    if (result.copy.problem) warnings.push(`In the copy: ${result.copy.problem}`)
   } else if (result.status === 'intact') {
     notes.push(
       'This cannot rule out a log rewritten by someone who also has the encryption key, or cut back to an earlier state. Keep an export elsewhere and compare it with --against.',
     )
   }
-  return { ok: result.status !== 'broken', headline, notes, warnings }
+  const ok = result.status !== 'broken' && !result.copy?.problem
+  return { ok, headline, notes, warnings }
 }
 
 export async function verifyAction(options: { json?: boolean; against?: string }): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  let copy: CopyReport | undefined
-  if (options.against) {
-    const path = options.against
-    copy = await withSpinner('Checking the copy...', () => checkCopy(splitLines(createReadStream(path))))
-    if (copy.problem) {
-      failure(`${path} cannot be used to check the log. ${copy.problem}`)
-      return
-    }
-  }
-  const result = await withSpinner('Verifying the audit log...', () =>
+  let result = await withSpinner('Verifying the audit log...', () =>
     verifyAll(async (query) => {
       const { data, error } = await verifyAuditChain({ client, query })
       if (error || !data) throw new Error(getErrorMessage(error))
       return data
-    }, copy),
+    }),
   )
+  if (options.against) {
+    const path = options.against
+    const comparison = await withSpinner('Comparing with the copy...', () =>
+      compareWithLog(splitLines(createReadStream(path)), async () => splitLines(chunksOf(await openExport()))),
+    )
+    result = withComparison(result, comparison)
+  }
 
   const { ok, headline, notes, warnings } = describeResult(result)
   if (options.json) {
@@ -176,13 +194,16 @@ export async function verifyAction(options: { json?: boolean; against?: string }
     if (problem.operation_type) keyValue('Operation', problem.operation_type)
     if (problem.audit_date) keyValue('Date', problem.audit_date)
   }
-  if (result.head_seq != null) {
-    keyValue('Last entry', result.head_seq)
-    keyValue('Last hash', result.head_hash)
-  }
+  if (result.head_seq != null) keyValue('Last entry', result.head_seq)
   for (const line of warnings) warning(line)
   for (const line of notes) info(line)
   newline()
+}
+
+async function openExport(): Promise<ReadableStream<Uint8Array>> {
+  const { data, error } = await exportAuditLogs({ client, parseAs: 'stream' })
+  if (error || !data) throw new Error(getErrorMessage(error))
+  return data as unknown as ReadableStream<Uint8Array>
 }
 
 async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
@@ -205,7 +226,7 @@ async function* chunksOf(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uin
 export async function saveExport(
   stream: ReadableStream<Uint8Array>,
   path: string,
-): Promise<CopyReport> {
+): Promise<ExportReport> {
   const partial = `${path}.partial`
   // The log holds names, emails and addresses: readable by its owner only.
   const file = createWriteStream(partial, { flags: 'wx', mode: 0o600 })
@@ -221,7 +242,7 @@ export async function saveExport(
         yield chunk
       }
     }
-    const report = await checkCopy(splitLines(written()))
+    const report = await checkExport(splitLines(written()))
     file.end()
     await Promise.race([once(file, 'close'), failed])
     await rename(partial, path)
@@ -242,19 +263,13 @@ export async function exportAction(options: { output?: string }): Promise<void> 
     failure(`${path} already exists. Choose another name with --output.`)
     return
   }
-  const report = await withSpinner('Exporting the audit log...', async () => {
-    const { data, error } = await exportAuditLogs({ client, parseAs: 'stream' })
-    if (error || !data) throw new Error(getErrorMessage(error))
-    return saveExport(data as unknown as ReadableStream<Uint8Array>, path)
-  })
+  const report = await withSpinner('Exporting the audit log...', async () =>
+    saveExport(await openExport(), path),
+  )
   newline()
   success(`Exported ${report.entries + report.unchainedRows} audit rows to ${path}`)
   if (report.problem) {
     warning(`The exported log does not add up. ${report.problem} Run: temps audit verify`)
-  }
-  if (report.head) {
-    keyValue('Last entry', report.head.seq)
-    keyValue('Last hash', report.head.hash)
   }
   info(`Keep it on another machine. Compare later with: temps audit verify --against ${path}`)
   newline()

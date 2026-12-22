@@ -7,9 +7,11 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AuditChainVerificationResponse } from '../../api/types.gen.js'
-import { describeResult, saveExport, verifyAll } from './chain.js'
-import { checkCopy, contentHash, entryHash, splitLines, type ExportedEntry } from './chain-file.js'
+import { describeResult, saveExport, verifyAll, withComparison } from './chain.js'
+import { checkExport, compareWithLog, contentHash, entryHash, splitLines, type ExportedEntry } from './chain-file.js'
 
+/** More than the 90 days retention keeps a denial, after `AT`. */
+const EXPORTED_AT = '2027-06-01T00:00:00.000000Z'
 const AT = '2026-12-23T04:26:40.123456Z'
 
 function row(id: number, data = '{}') {
@@ -27,7 +29,9 @@ function row(id: number, data = '{}') {
 
 /** A well-formed export of `count` rows. */
 function exported(count: number, operation = 'FIXTURE'): Record<string, any>[] {
-  const lines: Record<string, any>[] = [{ type: 'header', format: 'temps-audit-export', version: 1 }]
+  const lines: Record<string, any>[] = [
+    { type: 'header', format: 'temps-audit-export', version: 1, exported_at: EXPORTED_AT },
+  ]
   let previous = '0'.repeat(64)
   for (let seq = 1; seq <= count; seq += 1) {
     const content = { ...row(seq, `{"n":"\u2028${seq}"}`), operation_type: operation }
@@ -70,8 +74,26 @@ function streamOf(data: Uint8Array, size = 7): ReadableStream<Uint8Array> {
   })
 }
 
-const check = (lines: Record<string, any>[]) =>
-  checkCopy(splitLines(streamOf(bytes(lines)) as unknown as AsyncIterable<Uint8Array>))
+const linesOf = (lines: Record<string, any>[]) =>
+  splitLines(streamOf(bytes(lines)) as unknown as AsyncIterable<Uint8Array>)
+const check = (lines: Record<string, any>[]) => checkExport(linesOf(lines))
+
+/** Replace entries `first` to `last` with a run, as retention does. */
+function collapse(lines: Record<string, any>[], first: number, last: number): Record<string, any>[] {
+  const run = {
+    type: 'expired',
+    version: 1,
+    seq: first,
+    last_seq: last,
+    prev_hash: lines[first]!.prev_hash,
+    hash: lines[last]!.hash,
+    operation_type: 'PERMISSION_DENIED',
+    audit_date: AT,
+  }
+  const result = [...lines.slice(0, first), run, ...lines.slice(last + 1)]
+  result[result.length - 1] = { ...result.at(-1), lines: result.length - 1 }
+  return result
+}
 
 describe('the exported chain', () => {
   // The values `version_1_hashes_do_not_change` asserts on the server.
@@ -109,26 +131,45 @@ describe('the exported chain', () => {
     const report = await check(lines)
     expect(report.problem).toBeUndefined()
     expect(report.entries).toBe(3)
-    expect(report.head).toEqual({ seq: 3, hash: lines[3]!.hash })
-    expect(report.lasting).toEqual(report.head)
+    expect(report.headSeq).toBe(3)
   })
 
   test('entries removed by retention keep the chain joined', async () => {
-    const lines = exported(4)
-    const [second, third] = [lines[2]!, lines[3]!]
-    lines.splice(2, 2, {
-      type: 'expired',
-      version: 1,
-      seq: 2,
-      last_seq: 3,
-      prev_hash: second.prev_hash,
-      hash: third.hash,
-      operation_type: 'PERMISSION_DENIED',
-    })
-    lines.at(-1)!.lines = lines.length - 1
+    const lines = collapse(exported(4), 2, 3)
     const report = await check(lines)
     expect(report.problem).toBeUndefined()
     expect(report.entries).toBe(4)
+  })
+
+  test('a run that retention merged while the export ran is not a gap', async () => {
+    const lines = exported(5, 'PERMISSION_DENIED')
+    const [run] = collapse(lines, 2, 4).slice(2)
+    lines.splice(4, 1, run!)
+    const report = await check(lines)
+    expect(report.problem).toBeUndefined()
+    expect(report.entries).toBe(5)
+  })
+
+  test('retention explains only the rows it removes', async () => {
+    const recent = collapse(exported(3, 'PERMISSION_DENIED'), 2, 2)
+    recent[0]!.exported_at = AT
+    expect((await check(recent)).problem).toContain('retention, which would not remove them')
+
+    const lines = exported(3)
+    Object.assign(lines[2]!, { row: null, row_state: 'expired' })
+    expect((await check(lines)).problem).toContain('was already missing')
+  })
+
+  test('a row that no entry covers is reported unless it is older than the chain', async () => {
+    for (const predates of [true, false]) {
+      const lines = exported(1)
+      lines.splice(1, 0, { type: 'unchained_row', predates_chain: predates, row: row(9) })
+      lines.at(-1)!.lines += 1
+      const { problem, unchainedRows } = await check(lines)
+      expect(unchainedRows).toBe(1)
+      if (predates) expect(problem).toBeUndefined()
+      else expect(problem).toContain('audit row 9 was written after the chain began')
+    }
   })
 
   test('the actor of a deleted account still checks', async () => {
@@ -165,7 +206,7 @@ describe('the exported chain', () => {
     await expect(check([{ ...lines[0], version: 2 }])).rejects.toThrow('Update it')
     const cut = bytes(lines).slice(0, -200)
     await expect(
-      checkCopy(splitLines(streamOf(cut) as unknown as AsyncIterable<Uint8Array>)),
+      checkExport(splitLines(streamOf(cut) as unknown as AsyncIterable<Uint8Array>)),
     ).rejects.toThrow('cut short')
   })
 })
@@ -200,6 +241,105 @@ describe('saving an export', () => {
     const report = await saveExport(streamOf(bytes(lines)), join(folder, 'log.jsonl'))
     expect(report.problem).toContain('already altered')
     expect(readdirSync(folder)).toEqual(['log.jsonl'])
+  })
+})
+
+describe('comparing with a copy', () => {
+  const compare = (copy: Record<string, any>[], log: Record<string, any>[]) =>
+    compareWithLog(linesOf(copy), async () => linesOf(log))
+
+  test('a log that grew, or lost only what retention removes, has everything', async () => {
+    const denials = exported(6, 'PERMISSION_DENIED')
+    const cases: [Record<string, any>[], Record<string, any>[]][] = [
+      [exported(3), exported(5)],
+      [exported(3), exported(3)],
+      [exported(0), exported(3)],
+      [denials, collapse(denials, 2, 5)],
+      [denials, collapse(denials, 1, 6)],
+      [collapse(denials, 2, 3), collapse(denials, 1, 5)],
+    ]
+    for (const [copy, log] of cases) {
+      const result = await compare(copy, log)
+      expect(result.difference).toBeUndefined()
+      expect(result.log.problem).toBeUndefined()
+      expect(result.copy.entries).toBe(copy.at(-1)!.head_seq)
+    }
+  })
+
+  test('a log cut back or written again is found', async () => {
+    expect((await compare(exported(4), exported(2))).difference).toBe(
+      'The log ends at entry 2. The copy has entry 3.',
+    )
+    // The same length and well formed, with other content.
+    expect((await compare(exported(4), exported(4, 'OTHER'))).difference).toBe(
+      'Entry 1 of the log is not entry 1 of the copy.',
+    )
+  })
+
+  // Both need the encryption key: the runs are sealed and the hashes join, so
+  // the last entry is the same on both sides.
+  test('entries hidden in a run sealed as retention are found', async () => {
+    const copy = exported(6)
+    for (const [first, last] of [[2, 4], [2, 6]] as const) {
+      const log = collapse(copy, first, last)
+      expect((await check(log)).problem).toBeUndefined()
+      const { difference } = await compare(copy, log)
+      expect(difference).toContain('Entry 2 (FIXTURE) was removed from the log as if by retention')
+    }
+    const denials = exported(3, 'PERMISSION_DENIED')
+    const log = collapse(denials, 2, 2)
+    log[0]!.exported_at = AT
+    expect((await compare(denials, log)).difference).toContain('Entry 2 (PERMISSION_DENIED)')
+  })
+
+  test('a file that is not an export is refused before the log is read', async () => {
+    let opened = false
+    const open = async () => {
+      opened = true
+      return linesOf(exported(1))
+    }
+    await expect(compareWithLog(linesOf([{ type: 'other' }]), open)).rejects.toThrow(
+      'not an audit log export',
+    )
+    expect(opened).toBe(false)
+    await expect(compare(exported(2), exported(2).slice(0, -1))).rejects.toThrow('cut short')
+    await expect(compare(exported(2).slice(0, -1), exported(2))).rejects.toThrow('cut short')
+  })
+
+  test('a row changed for good does not stop later copies from being compared', async () => {
+    const altered = (count: number) => {
+      const lines = exported(count)
+      Object.assign(lines[1]!, { row_state: 'altered' })
+      return lines
+    }
+    const broken = await verifyAll(async () => page({ status: 'broken', problem_count: 1 }))
+    const same = withComparison(broken, await compare(altered(3), altered(4)))
+    expect(same.copy).toMatchObject({ head_seq: 3, difference: null })
+    expect(describeResult(same).ok).toBe(false)
+    expect(describeResult(same).notes.join(' ')).toContain('up to entry 3')
+    const cut = withComparison(broken, await compare(altered(3), altered(2)))
+    expect(cut.copy!.difference).toContain('The log ends at entry 2')
+  })
+
+  test('what the comparison finds decides, whatever the server said', async () => {
+    const intact = await verifyAll(async () => page())
+    const cut = withComparison(intact, await compare(exported(3), exported(2)))
+    expect(cut.status).toBe('broken')
+    expect(describeResult(cut)).toMatchObject({
+      ok: false,
+      headline: 'The audit log is not the one in the copy.',
+    })
+    const edited = exported(3)
+    edited[2]!.row.data = 'edited'
+    expect(withComparison(intact, await compare(exported(3), edited)).copy!.difference).toContain(
+      'the row of entry 2 was changed',
+    )
+    const damaged = withComparison(intact, await compare(edited, exported(3)))
+    expect(damaged.status).toBe('intact')
+    expect(describeResult(damaged)).toMatchObject({ ok: false })
+    expect(describeResult(damaged).headline).toContain('The copy does not add up')
+    const empty = describeResult(withComparison(intact, await compare(exported(0), exported(3))))
+    expect(empty.warnings.join(' ')).toContain('no entry to compare')
   })
 })
 
@@ -246,19 +386,6 @@ describe('verifying the log', () => {
   test('a server that does not advance ends in an error', async () => {
     const stuck = async () => page({ status: 'incomplete', next_cursor: 'entry:1' })
     await expect(verifyAll(stuck)).rejects.toThrow('did not get past entry:1')
-  })
-
-  test('a copy is compared by its last entry, then by its last lasting one', async () => {
-    const lasting = { seq: 4, hash: 'bb' }
-    const copy = { entries: 6, unchainedRows: 0, head: { seq: 6, hash: 'cc' }, lasting }
-    const seqs: (number | undefined)[] = []
-    const result = await verifyAll(async (query) => {
-      seqs.push(query.copy_seq)
-      return page({ copy: query.copy_seq === 6 ? 'expired' : 'match' })
-    }, copy)
-    expect(seqs).toEqual([6, 4])
-    expect(result.copy).toEqual({ status: 'match', seq: 4 })
-    expect(describeResult(result).notes.join(' ')).toContain('up to entry 4')
   })
 
   test('rows older than the chain and rows left waiting are said plainly', async () => {

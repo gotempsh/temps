@@ -49,9 +49,6 @@ pub enum ChainError {
     #[error("Invalid cursor {cursor:?}: pass the next_cursor of the previous response unchanged")]
     InvalidCursor { cursor: String },
 
-    #[error("Invalid copy reference: {reason}")]
-    InvalidCopy { reason: String },
-
     #[error("Already running {limit} audit log {activity}; try again when one finishes")]
     Busy {
         activity: &'static str,

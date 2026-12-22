@@ -83,8 +83,8 @@ impl Fixture {
         .await;
     }
 
-    async fn page(&self, request: VerificationRequest) -> VerificationPage {
-        self.chain.verify(request).await.unwrap()
+    async fn page(&self, cursor: Option<&str>) -> VerificationPage {
+        self.chain.verify(cursor).await.unwrap()
     }
 
     /// Verify everything, following cursors in pages small enough to need them.
@@ -93,15 +93,15 @@ impl Fixture {
             items: 1,
             time: Duration::from_secs(60),
         };
-        let mut request = VerificationRequest::default();
+        let mut cursor: Option<String> = None;
         let mut whole: Option<VerificationPage> = None;
         for _ in 0..1_000 {
             let page = self
                 .chain
-                .verify_within(request.clone(), limits)
+                .verify_within(cursor.as_deref(), limits)
                 .await
                 .unwrap();
-            request.cursor = page.next_cursor.clone();
+            cursor = page.next_cursor.clone();
             whole = Some(match whole {
                 None => page,
                 Some(before) => VerificationPage {
@@ -115,13 +115,12 @@ impl Fixture {
                     problem_count: before.problem_count + page.problem_count,
                     first_problem: before.first_problem.or(page.first_problem),
                     rows_before_chain: before.rows_before_chain,
-                    copy: before.copy,
                     ..page
                 },
             });
-            if request.cursor.is_none() {
+            if cursor.is_none() {
                 // One unbounded page has to agree with many small ones.
-                let single = self.page(VerificationRequest::default()).await;
+                let single = self.page(None).await;
                 let whole = whole.unwrap();
                 assert_eq!(single.status, whole.status);
                 assert_eq!(single.problem_count, whole.problem_count);
@@ -603,7 +602,7 @@ async fn a_forged_run_cannot_swallow_the_entries_after_it() {
              (SELECT audit_log_id FROM audit_chain_links WHERE seq = 3)",
         )
         .await;
-    let page = fixture.page(VerificationRequest::default()).await;
+    let page = fixture.page(None).await;
     let first = page.first_problem.unwrap();
     assert_eq!(
         (first.kind, first.seq),
@@ -617,6 +616,58 @@ async fn a_forged_run_cannot_swallow_the_entries_after_it() {
         .filter_map(|line| line["seq"].as_i64())
         .collect();
     assert_eq!(seqs, [1, 2, 3, 4]);
+    fixture.done().await;
+}
+
+/// The same on the last link, where nothing after it shows where it ends. The
+/// check has to finish and say so, page by page too, and new rows are linked.
+#[tokio::test]
+async fn an_altered_last_link_does_not_stall_the_check_or_the_sealer() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let mut rows = 3;
+    fixture.write(rows).await;
+    fixture.chain.seal_pending().await.unwrap();
+    for claimed in ["last_seq + 1", "9223372036854775807"] {
+        fixture
+            .sql(&format!(
+                "UPDATE audit_chain_links SET last_seq = {claimed} WHERE seq = {rows}"
+            ))
+            .await;
+        for items in [1, 1_000] {
+            let limits = PageLimits {
+                items,
+                time: Duration::from_secs(60),
+            };
+            let mut cursor = None;
+            let mut first = None;
+            for _ in 0..10 {
+                let page = fixture
+                    .chain
+                    .verify_within(cursor.as_deref(), limits)
+                    .await
+                    .unwrap();
+                first = first.or(page.first_problem);
+                assert_ne!(page.next_cursor, cursor.or(Some(String::new())));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(cursor, None, "the check did not finish");
+            let first = first.unwrap();
+            assert_eq!(first.kind, ChainProblemKind::EntryAltered);
+        }
+        fixture.write(1).await;
+        assert_eq!(fixture.chain.seal_pending().await.unwrap(), 1);
+        rows += 1;
+        let page = fixture.page(None).await;
+        assert_eq!(page.head.unwrap().seq, rows);
+        assert_eq!(page.pending.count, 0);
+    }
+    // One altered link for each claim, and nothing else.
+    assert_eq!(fixture.page(None).await.problem_count, 2);
     fixture.done().await;
 }
 
@@ -785,7 +836,6 @@ async fn retention_is_not_tampering_and_its_links_collapse() {
     fixture.write_denials(2, old).await; // 6-7
     fixture.write_denials(1, 1).await; // 8, not expired
     fixture.chain.seal_pending().await.unwrap();
-    let export_before = fixture.export().await;
 
     let audit = fixture.audit_service();
     let cutoff = Utc::now() - chrono::Duration::days(PERMISSION_DENIED_RETENTION_DAYS);
@@ -803,23 +853,6 @@ async fn retention_is_not_tampering_and_its_links_collapse() {
     let links = "SELECT count(*) FROM audit_chain_links";
     assert_eq!(fixture.number(links).await, 5, "two runs and three entries");
     assert_eq!(fixture.chain.collapse_expired().await.unwrap(), 0);
-
-    // A copy made before still agrees, except inside a collapsed run.
-    for (seq, expected) in [
-        (1, CopyCheck::Match),
-        (3, CopyCheck::Expired),
-        (4, CopyCheck::Match),
-        (8, CopyCheck::Match),
-    ] {
-        let hash = export_before
-            .iter()
-            .find(|line| line["seq"] == seq)
-            .and_then(|line| line["hash"].as_str())
-            .unwrap();
-        let page = fixture.page(copy(seq, hash)).await;
-        assert_eq!(page.copy, Some(expected), "{seq}");
-        assert_eq!(page.status, ChainStatus::Intact);
-    }
 
     // A denial that has not expired is protected like any other row.
     fixture
@@ -908,43 +941,24 @@ async fn a_verification_continues_across_a_collapse() {
         items: 1,
         time: Duration::from_secs(60),
     };
-    let first = fixture
-        .chain
-        .verify_within(VerificationRequest::default(), limits)
-        .await
-        .unwrap();
+    let first = fixture.chain.verify_within(None, limits).await.unwrap();
     assert_eq!(first.status, ChainStatus::Incomplete);
     assert_eq!(first.next_cursor.as_deref(), Some("entry:1000"));
     fixture
         .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
         .await;
     fixture.chain.collapse_expired().await.unwrap();
-    let rest = fixture
-        .page(VerificationRequest {
-            cursor: first.next_cursor,
-            copy: None,
-        })
-        .await;
+    let rest = fixture.page(first.next_cursor.as_deref()).await;
     assert_eq!(rest.first_problem, None);
     assert_eq!(rest.status, ChainStatus::Intact);
     assert_eq!(first.entries_checked + rest.entries_checked, 1_501);
     fixture.done().await;
 }
 
-fn copy(seq: i64, hash: &str) -> VerificationRequest {
-    VerificationRequest {
-        cursor: None,
-        copy: Some(CopyReference {
-            seq,
-            hash: hash.to_string(),
-        }),
-    }
-}
-
 /// What the chain alone cannot show: someone who kept an old head, or holds
-/// the key, rewinds the log. A copy kept elsewhere does show it.
+/// the key, rewinds the log. An export made before has entries this log lacks.
 #[tokio::test]
-async fn a_rewound_log_verifies_alone_and_not_against_a_copy() {
+async fn a_rewound_log_verifies_alone_and_differs_from_an_export() {
     let Some(fixture) = Fixture::with_rows(2).await else {
         return;
     };
@@ -952,11 +966,7 @@ async fn a_rewound_log_verifies_alone_and_not_against_a_copy() {
         .sql("CREATE TABLE old_head AS SELECT * FROM audit_chain_state")
         .await;
     fixture.write(2).await;
-    let export = fixture.export().await;
-    let trailer = export.last().unwrap();
-    assert_eq!(trailer["head_seq"], 4);
-    let hash = trailer["head_hash"].as_str().unwrap();
-
+    let kept = fixture.export().await;
     fixture
         .sql(
             "DELETE FROM audit_logs WHERE id IN \
@@ -966,23 +976,16 @@ async fn a_rewound_log_verifies_alone_and_not_against_a_copy() {
         )
         .await;
     fixture.assert_intact(2).await;
-    let page = fixture.page(copy(4, hash)).await;
-    assert_eq!(page.copy, Some(CopyCheck::Missing));
-    assert_eq!(page.status, ChainStatus::Broken);
-    assert_eq!(
-        page.first_problem.unwrap().kind,
-        ChainProblemKind::CopyEntryMissing
-    );
+    let head = |export: &[serde_json::Value]| export.last().unwrap()["head_hash"].clone();
+    assert_eq!(kept.last().unwrap()["head_seq"], 4);
+    assert_eq!(fixture.export().await.last().unwrap()["head_seq"], 2);
 
     // New rows fill the same positions with other content.
     fixture.write(2).await;
-    fixture.chain.seal_pending().await.unwrap();
-    let page = fixture.page(copy(4, hash)).await;
-    assert_eq!(page.copy, Some(CopyCheck::Mismatch));
-    assert_eq!(
-        page.first_problem.unwrap().kind,
-        ChainProblemKind::CopyMismatch
-    );
+    let now = fixture.export().await;
+    fixture.assert_intact(4).await;
+    assert_eq!(now.last().unwrap()["head_seq"], 4);
+    assert_ne!(head(&now), head(&kept));
     fixture.done().await;
 }
 
@@ -993,10 +996,7 @@ async fn an_unusable_key_is_reported_and_never_replaced() {
     };
     // Another encryption key, as after restoring a database elsewhere.
     let elsewhere = ChainService::new(fixture.db(), encryption("two"));
-    let page = elsewhere
-        .verify(VerificationRequest::default())
-        .await
-        .unwrap();
+    let page = elsewhere.verify(None).await.unwrap();
     assert_eq!(page.status, ChainStatus::Broken);
     assert_eq!(
         page.first_problem.unwrap().kind,
@@ -1088,6 +1088,46 @@ async fn an_export_carries_every_row_and_a_chain_that_can_be_recomputed() {
     fixture.done().await;
 }
 
+/// Retention merges entries an export has already written with ones it has not.
+/// The export repeats the start of the run and misses nothing.
+#[tokio::test]
+async fn an_export_continues_across_a_collapse() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.write(1).await;
+    fixture
+        .write_denials(300, PERMISSION_DENIED_RETENTION_DAYS + 1)
+        .await;
+    fixture.write(1).await;
+    let mut stream = Box::pin(fixture.chain.clone().export().await.unwrap());
+    let first = stream.try_next().await.unwrap().unwrap();
+    fixture
+        .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
+        .await;
+    assert_eq!(fixture.chain.collapse_expired().await.unwrap(), 300);
+    let rest: Vec<Bytes> = stream.try_collect().await.unwrap();
+    let parse = |bytes: &[u8]| -> Vec<serde_json::Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    assert_eq!(parse(&first).last().unwrap()["seq"], 200);
+    let rest = parse(&rest.concat());
+    assert_eq!(rest.len(), 3, "the run, the last entry and the trailer");
+    assert_eq!(rest[0]["type"], "expired");
+    assert_eq!(
+        (&rest[0]["seq"], &rest[0]["last_seq"]),
+        (&2.into(), &301.into())
+    );
+    assert_eq!(rest[1]["seq"], 302);
+    assert_eq!(rest[1]["prev_hash"], rest[0]["hash"]);
+    assert_eq!(rest[2]["head_seq"], 302);
+    fixture.done().await;
+}
+
 /// Exports are bounded, and a dropped one frees its place.
 #[tokio::test]
 async fn only_a_few_exports_run_at_once() {
@@ -1105,27 +1145,5 @@ async fn only_a_few_exports_run_at_once() {
     running.pop();
     assert_eq!(fixture.export().await.len(), 3);
     drop(running);
-    fixture.done().await;
-}
-
-#[tokio::test]
-async fn an_invalid_cursor_or_copy_is_refused() {
-    let Some(fixture) = Fixture::new().await else {
-        return;
-    };
-    let hash = "00".repeat(32);
-    for request in [
-        copy(0, &hash),
-        copy(1, "short"),
-        VerificationRequest {
-            cursor: Some("entry:1".to_string()),
-            ..copy(1, &hash)
-        },
-    ] {
-        assert!(matches!(
-            fixture.chain.verify(request).await,
-            Err(ChainError::InvalidCopy { .. })
-        ));
-    }
     fixture.done().await;
 }

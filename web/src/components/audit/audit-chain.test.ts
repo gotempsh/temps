@@ -20,8 +20,6 @@ function page(
     entries_expired: 0,
     problem_count: 0,
     pending_rows: 0,
-    head_seq: 10,
-    head_hash: 'aa',
     started_at: AT,
     ...over,
   }
@@ -46,7 +44,7 @@ describe('verifyAuditLog', () => {
         next_cursor: 'row:0',
         entries_expired: 2,
       }),
-      'row:0': page({ entries_checked: 0, head_seq: 20, head_hash: 'bb' }),
+      'row:0': page({ entries_checked: 0 }),
     }
     const progress: number[] = []
     const result = await verifyAuditLog(
@@ -59,7 +57,6 @@ describe('verifyAuditLog', () => {
       checked: 20,
       expired: 2,
       rowsBeforeChain: 4,
-      head: { seq: 20, hash: 'bb' },
     })
     expect(verificationHeadline(result)).toBe('No change found in 18 rows')
   })
@@ -112,9 +109,8 @@ describe('verificationNotes', () => {
 
   test('a log with nothing covered yet is not called intact', async () => {
     const result = await verifyAuditLog(async () =>
-      page({ status: 'not_started', entries_checked: 0, head_seq: null })
+      page({ status: 'not_started', entries_checked: 0 })
     )
     expect(verificationHeadline(result)).toBe('No audit row is covered yet')
-    expect(result.head).toBeNull()
   })
 })

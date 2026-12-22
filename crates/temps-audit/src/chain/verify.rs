@@ -12,8 +12,9 @@
 
 use super::encoding::{Hash, SigningKey};
 use super::{
-    audit_chain_links, audit_chain_state, head_is_sealed, last_link, link_is_authentic, retention,
-    statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED, STORED_ROW_COLUMNS,
+    audit_chain_links, audit_chain_state, end_of, head_is_sealed, last_link, link_is_authentic,
+    retention, statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED,
+    STORED_ROW_COLUMNS,
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -36,21 +37,6 @@ const PAGE_LIMITS: PageLimits = PageLimits {
     items: 50_000,
     time: Duration::from_secs(5),
 };
-
-/// What to verify: the next page, or the first one, optionally against an
-/// entry of a copy kept elsewhere.
-#[derive(Debug, Clone, Default)]
-pub struct VerificationRequest {
-    pub cursor: Option<String>,
-    pub copy: Option<CopyReference>,
-}
-
-/// An entry of an exported copy: its position and its hash in hex.
-#[derive(Debug, Clone)]
-pub struct CopyReference {
-    pub seq: i64,
-    pub hash: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainStatus {
@@ -80,10 +66,6 @@ pub enum ChainProblemKind {
     HeadAltered,
     /// The signing key is gone or cannot be decrypted.
     KeyUnusable,
-    /// The copy has a different entry at the same position.
-    CopyMismatch,
-    /// The copy has an entry this log no longer has.
-    CopyEntryMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,15 +76,6 @@ pub struct ChainProblem {
     pub operation_type: Option<String>,
     pub audit_date: Option<DateTime<Utc>>,
     pub detail: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyCheck {
-    Match,
-    Mismatch,
-    Missing,
-    /// Retention removed the entry since the copy was made; compare another.
-    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +106,6 @@ pub struct VerificationPage {
     /// Rows written and not linked yet.
     pub pending: PendingRows,
     pub head: Option<ChainHead>,
-    pub copy: Option<CopyCheck>,
 }
 
 /// Where a page starts.
@@ -254,7 +226,9 @@ impl Position {
 
     pub(super) fn advance(&mut self, link: &audit_chain_links::Model) {
         self.seq = self.seq.max(link.seq);
-        self.covered = self.covered.max(link.last_seq);
+        // Not the highest so far: an altered link may claim any, and would
+        // hide what is merged after it.
+        self.covered = link.last_seq;
     }
 
     pub(super) fn values(self, limit: i64) -> [sea_orm::Value; 3] {
@@ -409,10 +383,9 @@ fn chain_problem(kind: ChainProblemKind, detail: impl Into<String>) -> ChainProb
 
 impl ChainService {
     /// Check the next page of the chain.
-    pub async fn verify(
-        &self,
-        request: VerificationRequest,
-    ) -> Result<VerificationPage, ChainError> {
+    ///
+    /// `cursor` is the `next_cursor` of the page before, or `None` to start.
+    pub async fn verify(&self, cursor: Option<&str>) -> Result<VerificationPage, ChainError> {
         let _permit = self
             .verifications
             .try_acquire()
@@ -420,22 +393,16 @@ impl ChainService {
                 activity: "verifications",
                 limit: super::MAX_CONCURRENT_VERIFICATIONS,
             })?;
-        self.verify_within(request, PAGE_LIMITS).await
+        self.verify_within(cursor, PAGE_LIMITS).await
     }
 
     pub(super) async fn verify_within(
         &self,
-        request: VerificationRequest,
+        cursor: Option<&str>,
         limits: PageLimits,
     ) -> Result<VerificationPage, ChainError> {
         let started = Instant::now();
-        let cursor = request.cursor.as_deref().map(Cursor::parse).transpose()?;
-        let copy = request.copy.as_ref().map(parse_copy).transpose()?;
-        if copy.is_some() && cursor.is_some() {
-            return Err(ChainError::InvalidCopy {
-                reason: "it is compared on the first page only; leave out the cursor".to_string(),
-            });
-        }
+        let cursor = cursor.map(Cursor::parse).transpose()?;
         let pending = self.pending_rows().await?;
         let mut findings = Findings::default();
 
@@ -443,10 +410,9 @@ impl ChainService {
         let last = last_link(self.db.as_ref())
             .await
             .map_err(ChainError::database("read the last link"))?;
-        let last_seq = last.as_ref().map_or(0, |link| link.last_seq);
         let key = match &state {
             None => Err(ChainError::StateMissing),
-            Some(state) => self.existing_key(state, last_seq),
+            Some(state) => self.existing_key(state, last.as_ref()),
         };
         let (state, key) = match (state, key) {
             (Some(state), Ok(key)) => (state, key),
@@ -468,7 +434,6 @@ impl ChainService {
                     rows_before_chain: None,
                     pending,
                     head: None,
-                    copy: None,
                 });
             }
             (None, Ok(_)) => return Err(ChainError::StateMissing),
@@ -478,11 +443,6 @@ impl ChainService {
             None => Some(self.rows_before_chain(state.predates_max_id).await?),
             Some(_) => None,
         };
-        let copy = match &copy {
-            None => None,
-            Some((seq, hash)) => Some(self.check_copy(*seq, hash, &mut findings).await?),
-        };
-
         let within = |findings: &Findings, rows: u64| {
             findings.checked + rows < limits.items && started.elapsed() < limits.time
         };
@@ -509,10 +469,17 @@ impl ChainService {
             ChainStatus::Broken
         } else if next.is_some() {
             ChainStatus::Incomplete
-        } else if last_seq == 0 && state.head_seq == 0 {
+        } else if last.is_none() && state.head_seq == 0 {
             ChainStatus::NotStarted
         } else {
             ChainStatus::Intact
+        };
+        let head = match (&last, &key) {
+            (Some(link), Some(key)) => Some(ChainHead {
+                seq: end_of(link, key)?,
+                hash: hex::encode(&link.hash),
+            }),
+            (Some(_), None) | (None, _) => None,
         };
         Ok(VerificationPage {
             status,
@@ -524,11 +491,7 @@ impl ChainService {
             started_at: Some(state.started_at),
             rows_before_chain,
             pending,
-            head: last.map(|link| ChainHead {
-                seq: link.last_seq,
-                hash: hex::encode(link.hash),
-            }),
-            copy,
+            head,
         })
     }
 
@@ -543,23 +506,21 @@ impl ChainService {
         let Some(key) = key else {
             return Ok(Some(Cursor::Row(0)));
         };
-        let hash = if seq == 0 {
-            Some(GENESIS.to_vec())
-        } else {
-            self.link_covering(seq)
-                .await?
-                .filter(|link| link.last_seq == seq)
-                .map(|link| link.hash)
-        };
         let mut walk = Walk {
             seq,
             position: Position::at(seq),
-            hash,
+            hash: (seq == 0).then(|| GENESIS.to_vec()),
         };
-        loop {
-            if !within(findings, 0) {
-                return Ok(Some(Cursor::Entry(walk.seq)));
+        if let Some(link) = self.link_covering(seq).await? {
+            if link.last_seq == seq {
+                walk.hash = Some(link.hash);
+            } else if link.seq == seq && !link_is_authentic(&link, key)? {
+                // The page before ended with this altered link and reported it.
+                walk.position.advance(&link);
             }
+        }
+        // Every page reads at least one batch, so every cursor moves on.
+        loop {
             let links = self.linked_rows_after(walk.position).await?;
             let now = Utc::now();
             for linked in &links {
@@ -567,6 +528,9 @@ impl ChainService {
             }
             if links.is_empty() && self.check_head(&walk, key, findings).await? {
                 return Ok(Some(Cursor::Row(0)));
+            }
+            if !within(findings, 0) {
+                return Ok(Some(Cursor::Entry(walk.seq)));
             }
         }
     }
@@ -583,19 +547,25 @@ impl ChainService {
         struct Ending {
             #[sea_orm(nested)]
             state: audit_chain_state::Model,
-            last_seq: Option<i64>,
+            link_seq: Option<i64>,
+            link_last_seq: Option<i64>,
         }
         // One statement, so the head and the last link are of the same moment.
         let ending = Ending::find_by_statement(statement(
-            "SELECT s.*, (SELECT last_seq FROM audit_chain_links ORDER BY seq DESC LIMIT 1) \
-             AS last_seq FROM audit_chain_state s",
+            "SELECT s.*, last.seq AS link_seq, last.last_seq AS link_last_seq \
+             FROM audit_chain_state s LEFT JOIN \
+             (SELECT seq, last_seq FROM audit_chain_links ORDER BY seq DESC LIMIT 1) last ON true",
             [],
         ))
         .one(self.db.as_ref())
         .await
         .map_err(ChainError::database("read the head of the chain"))?
         .ok_or(ChainError::StateMissing)?;
-        if ending.last_seq.unwrap_or(0) > walk.seq {
+        // Against what was read, not what was believed: an altered last link
+        // may claim to cover more, and reading it again would never end.
+        if ending.link_seq.unwrap_or(0) > walk.position.seq
+            || ending.link_last_seq.unwrap_or(0) > walk.position.covered
+        {
             return Ok(false);
         }
         let state = &ending.state;
@@ -633,9 +603,6 @@ impl ChainService {
     ) -> Result<Option<Cursor>, ChainError> {
         let mut seen = 0;
         loop {
-            if !within(findings, seen) {
-                return Ok(Some(Cursor::Row(id)));
-            }
             let rows = RowWithoutLink::find_by_statement(statement(
                 "SELECT l.id, l.operation_type, l.audit_date, \
                  NOT EXISTS (SELECT 1 FROM audit_chain_links c WHERE c.audit_log_id = l.id) \
@@ -665,38 +632,10 @@ impl ChainService {
                         .to_string(),
                 });
             }
+            if !within(findings, seen) {
+                return Ok(Some(Cursor::Row(id)));
+            }
         }
-    }
-
-    async fn check_copy(
-        &self,
-        seq: i64,
-        hash: &Hash,
-        findings: &mut Findings,
-    ) -> Result<CopyCheck, ChainError> {
-        let covering = self
-            .link_covering(seq)
-            .await?
-            .filter(|link| link.last_seq >= seq);
-        let (check, kind, detail) = match covering {
-            Some(link) if link.last_seq == seq && link.hash == hash => return Ok(CopyCheck::Match),
-            Some(link) if link.last_seq > seq => return Ok(CopyCheck::Expired),
-            Some(_) => (
-                CopyCheck::Mismatch,
-                ChainProblemKind::CopyMismatch,
-                format!("Entry {seq} of the copy is not entry {seq} of this log."),
-            ),
-            None => (
-                CopyCheck::Missing,
-                ChainProblemKind::CopyEntryMissing,
-                format!("The copy holds entry {seq}, which this log no longer has."),
-            ),
-        };
-        findings.report(ChainProblem {
-            seq: Some(seq),
-            ..chain_problem(kind, detail)
-        });
-        Ok(check)
     }
 
     pub(super) async fn chain_state(&self) -> Result<Option<audit_chain_state::Model>, ChainError> {
@@ -760,19 +699,6 @@ impl ChainService {
         .await
         .map_err(ChainError::database("read links with their rows"))
     }
-}
-
-fn parse_copy(copy: &CopyReference) -> Result<(i64, Hash), ChainError> {
-    let mut hash: Hash = [0; 32];
-    if copy.seq < 1 {
-        return Err(ChainError::InvalidCopy {
-            reason: format!("entry numbers start at 1, got {}", copy.seq),
-        });
-    }
-    hex::decode_to_slice(&copy.hash, &mut hash).map_err(|_| ChainError::InvalidCopy {
-        reason: "the hash must be 64 hexadecimal characters".to_string(),
-    })?;
-    Ok((copy.seq, hash))
 }
 
 #[cfg(test)]

@@ -53,7 +53,6 @@ const page = {
   oldest_pending_at: null,
   head_seq: 5,
   head_hash: 'ab'.repeat(32),
-  copy: null,
 }
 
 test('nothing is checked until asked, then every page is', async () => {
@@ -77,7 +76,6 @@ test('nothing is checked until asked, then every page is', async () => {
     expect(cursors).toEqual([null, 'entry:5'])
     expect(ui.getByText(/3 rows from before this check/)).toBeTruthy()
     expect(ui.getByText(/only shows against an export/)).toBeTruthy()
-    expect(ui.getByText(page.head_hash)).toBeTruthy()
   } finally {
     api.restore()
   }

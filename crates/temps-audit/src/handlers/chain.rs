@@ -4,10 +4,7 @@
 //! Verifying the audit log's chain and exporting the log with it (ADR-139).
 
 use super::types::AppState;
-use crate::chain::{
-    ChainError, ChainProblem, ChainProblemKind, ChainStatus, CopyCheck, CopyReference,
-    VerificationPage, VerificationRequest,
-};
+use crate::chain::{ChainError, ChainProblem, ChainProblemKind, ChainStatus, VerificationPage};
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -33,11 +30,6 @@ const BUSY_RETRY_AFTER_SECS: u32 = 10;
 pub struct VerifyAuditChainQuery {
     /// `next_cursor` of the previous page. Leave out to start.
     pub cursor: Option<String>,
-    /// Position of an entry in a copy kept elsewhere, to check that this log
-    /// still has it. First page only, together with `copy_hash`.
-    pub copy_seq: Option<i64>,
-    /// `hash` of that entry in the copy.
-    pub copy_hash: Option<String>,
 }
 
 /// One page of a verification of the audit log.
@@ -67,11 +59,8 @@ pub struct AuditChainVerificationResponse {
     pub oldest_pending_at: Option<DateTime<Utc>>,
     /// Position of the last entry.
     pub head_seq: Option<i64>,
-    /// Hash of the last entry. Kept elsewhere, it proves later that nothing up
-    /// to here was changed or removed.
+    /// Hash of the last entry.
     pub head_hash: Option<String>,
-    /// Whether this log still has the entry given by `copy_seq`.
-    pub copy: Option<AuditChainCopyCheck>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -89,17 +78,6 @@ pub enum AuditChainStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum AuditChainCopyCheck {
-    Match,
-    Mismatch,
-    /// The log ends before that entry, or the entry was removed.
-    Missing,
-    /// Retention removed that entry. Compare another one.
-    Expired,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
 pub enum AuditChainProblemKind {
     RowAltered,
     RowMissing,
@@ -108,8 +86,6 @@ pub enum AuditChainProblemKind {
     EntryMissing,
     HeadAltered,
     KeyUnusable,
-    CopyMismatch,
-    CopyEntryMissing,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -136,17 +112,6 @@ impl From<ChainStatus> for AuditChainStatus {
     }
 }
 
-impl From<CopyCheck> for AuditChainCopyCheck {
-    fn from(check: CopyCheck) -> Self {
-        match check {
-            CopyCheck::Match => Self::Match,
-            CopyCheck::Mismatch => Self::Mismatch,
-            CopyCheck::Missing => Self::Missing,
-            CopyCheck::Expired => Self::Expired,
-        }
-    }
-}
-
 impl From<ChainProblemKind> for AuditChainProblemKind {
     fn from(kind: ChainProblemKind) -> Self {
         match kind {
@@ -157,8 +122,6 @@ impl From<ChainProblemKind> for AuditChainProblemKind {
             ChainProblemKind::EntryMissing => Self::EntryMissing,
             ChainProblemKind::HeadAltered => Self::HeadAltered,
             ChainProblemKind::KeyUnusable => Self::KeyUnusable,
-            ChainProblemKind::CopyMismatch => Self::CopyMismatch,
-            ChainProblemKind::CopyEntryMissing => Self::CopyEntryMissing,
         }
     }
 }
@@ -192,7 +155,6 @@ impl From<VerificationPage> for AuditChainVerificationResponse {
             oldest_pending_at: page.pending.oldest,
             head_seq,
             head_hash,
-            copy: page.copy.map(Into::into),
         }
     }
 }
@@ -202,10 +164,6 @@ impl From<ChainError> for Problem {
         match &error {
             ChainError::InvalidCursor { .. } => temps_core::error_builder::bad_request()
                 .title("Invalid Cursor")
-                .detail(error.to_string())
-                .build(),
-            ChainError::InvalidCopy { .. } => temps_core::error_builder::bad_request()
-                .title("Invalid Copy Reference")
                 .detail(error.to_string())
                 .build(),
             ChainError::Busy { .. } => temps_core::error_builder::too_many_requests()
@@ -270,7 +228,7 @@ impl AuditOperation for AuditLogExportedAudit {
     params(VerifyAuditChainQuery),
     responses(
         (status = 200, description = "Result of this page", body = AuditChainVerificationResponse),
-        (status = 400, description = "Invalid cursor or copy reference"),
+        (status = 400, description = "Invalid cursor"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 429, description = "Too many verifications are running"),
@@ -284,22 +242,9 @@ pub(super) async fn verify_audit_chain(
     Query(query): Query<VerifyAuditChainQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, AuditRead);
-    let copy = match (query.copy_seq, query.copy_hash) {
-        (Some(seq), Some(hash)) => Some(CopyReference { seq, hash }),
-        (None, None) => None,
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(ChainError::InvalidCopy {
-                reason: "copy_seq and copy_hash go together".to_string(),
-            }
-            .into())
-        }
-    };
     let page = app_state
         .chain_service
-        .verify(VerificationRequest {
-            cursor: query.cursor,
-            copy,
-        })
+        .verify(query.cursor.as_deref())
         .await?;
     Ok(Json(AuditChainVerificationResponse::from(page)))
 }
@@ -480,17 +425,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_queries_are_bad_requests() {
-        for query in [
-            "cursor=nonsense",
-            "copy_seq=1",
-            "copy_hash=00",
-            "copy_seq=1&copy_hash=00",
-        ] {
-            let uri = format!("/audit/chain/verify?{query}");
-            let (status, _, body) = get(&mock_app(), &uri, Some(admin())).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
-        }
+    async fn an_invalid_cursor_is_a_bad_request_and_a_busy_server_says_so() {
+        let uri = "/audit/chain/verify?cursor=nonsense";
+        let (status, _, body) = get(&mock_app(), uri, Some(admin())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let problem = Problem::from(ChainError::Busy {
             activity: "exports",
             limit: 2,
@@ -540,15 +478,10 @@ mod tests {
             .expect("the export was not recorded");
         assert_eq!(recorded.try_get::<i32>("", "user_id").unwrap(), 1);
 
-        let uri = format!(
-            "/audit/chain/verify?copy_seq=1&copy_hash={}",
-            last["head_hash"].as_str().unwrap()
-        );
-        let (status, _, body) = get(&app, &uri, Some(admin())).await;
+        let (status, _, body) = get(&app, "/audit/chain/verify", Some(admin())).await;
         assert_eq!(status, StatusCode::OK);
         let page: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(page["status"], "intact");
-        assert_eq!(page["copy"], "match");
         assert_eq!(page["pending_rows"], 1);
         assert_eq!(page["rows_before_chain"], 0);
         assert_eq!(page["head_hash"], last["head_hash"]);

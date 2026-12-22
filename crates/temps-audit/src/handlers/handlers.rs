@@ -16,8 +16,8 @@ use tracing::error;
 use utoipa::OpenApi;
 
 use super::chain::{
-    export_audit_logs, verify_audit_chain, AuditChainCopyCheck, AuditChainProblemKind,
-    AuditChainProblemResponse, AuditChainStatus, AuditChainVerificationResponse,
+    export_audit_logs, verify_audit_chain, AuditChainProblemKind, AuditChainProblemResponse,
+    AuditChainStatus, AuditChainVerificationResponse,
 };
 use super::types::{AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo, ListAuditLogsQuery};
 
@@ -36,7 +36,6 @@ use super::types::{AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo, ListAudit
         AuditLogIpInfo,
         AuditChainVerificationResponse,
         AuditChainStatus,
-        AuditChainCopyCheck,
         AuditChainProblemKind,
         AuditChainProblemResponse
     )),

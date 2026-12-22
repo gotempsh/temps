@@ -26,7 +26,6 @@ export interface AuditLogVerification {
   rowsBeforeChain: number
   pending: number
   oldestPendingAt: string | null
-  head: { seq: number; hash: string } | null
 }
 
 /** Check every page of the log and combine the answers. */
@@ -62,10 +61,6 @@ export async function verifyAuditLog(
     rowsBeforeChain: rows_before_chain ?? 0,
     pending: page.pending_rows,
     oldestPendingAt: page.oldest_pending_at ?? null,
-    head:
-      page.head_seq != null && page.head_hash != null
-        ? { seq: page.head_seq, hash: page.head_hash }
-        : null,
   }
 }
 

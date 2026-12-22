@@ -5,8 +5,8 @@
 
 use super::encoding::{EntryContent, Hash, SigningKey, ENCODING_VERSION, GENESIS};
 use super::{
-    audit_chain_links, audit_chain_state, head, head_is_sealed, last_link, statement, ChainError,
-    ChainService, StoredRow, KIND_ENTRY, STORED_ROW_COLUMNS,
+    audit_chain_links, audit_chain_state, end_of, head, head_is_sealed, last_link, statement,
+    ChainError, ChainService, StoredRow, KIND_ENTRY, STORED_ROW_COLUMNS,
 };
 use chrono::{DateTime, SubsecRound, Utc};
 use sea_orm::{
@@ -71,9 +71,12 @@ impl ChainService {
         let last = last_link(txn)
             .await
             .map_err(ChainError::database("read the last link"))?;
-        let last_seq = last.as_ref().map_or(0, |link| link.last_seq);
-        let Some(key) = self.existing_key(&state, last_seq)? else {
+        let Some(key) = self.existing_key(&state, last.as_ref())? else {
             return self.start_chain(txn, state).await;
+        };
+        let last_seq = match &last {
+            Some(link) => end_of(link, &key)?,
+            None => 0,
         };
 
         let agrees = head_is_sealed(&state, &key)?;

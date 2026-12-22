@@ -127,12 +127,18 @@ table.
 entry, every entry with its row, and a trailer with the last position and hash.
 A file without a trailer was cut short. Batches are bounded by rows (200) and
 payload (4 MB), no database connection is held between them, and two exports may
-run at once. An export is itself audited.
+run at once. An export is itself audited. If retention merges entries meanwhile,
+the merged run is exported whole and overlaps the lines above it.
 
 `temps audit export` recomputes the chain while it writes the file.
-`temps audit verify --against <file>` recomputes the file, then asks the
-instance whether it still has the copy's last entry. Because each entry's hash
-depends on all before it, one match covers everything up to it.
+`temps audit verify --against <file>` also reads a fresh export and compares the
+two entry by entry, side by side and in constant memory. An entry the log no
+longer has must be one that retention removes.
+
+*Rejected: asking the instance whether it still has the copy's last entry.* It
+is one request instead of a whole export. But someone with the key can seal an
+`expired` run over any entries and keep the hash after them, so the last entry
+would still match.
 
 ## What the chain does not prove
 

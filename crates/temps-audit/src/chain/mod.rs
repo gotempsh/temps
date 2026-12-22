@@ -35,8 +35,7 @@ use tokio::sync::{Notify, Semaphore};
 pub use error::ChainError;
 pub use export::EXPORT_FORMAT;
 pub use verify::{
-    ChainHead, ChainProblem, ChainProblemKind, ChainStatus, CopyCheck, CopyReference, PendingRows,
-    VerificationPage, VerificationRequest,
+    ChainHead, ChainProblem, ChainProblemKind, ChainStatus, PendingRows, VerificationPage,
 };
 
 const KIND_ENTRY: &str = "entry";
@@ -121,8 +120,9 @@ impl ChainService {
     fn existing_key(
         &self,
         state: &audit_chain_state::Model,
-        last_seq: i64,
+        last: Option<&audit_chain_links::Model>,
     ) -> Result<Option<SigningKey>, ChainError> {
+        let last_seq = last.map_or(0, |link| link.seq);
         match &state.signing_key_encrypted {
             Some(encrypted) => self.signing_key(encrypted).map(Some),
             None if last_seq > 0 || state.head_seq > 0 || state.head_seal.is_some() => {
@@ -201,6 +201,16 @@ fn link_is_authentic(
         (KIND_EXPIRED, None, None) => key.accepts_expired(&expired_run(link), &link.seal),
         _ => Ok(false),
     }
+}
+
+/// The last position a link covers. What an altered link claims is not believed:
+/// it covers its own position and nothing else.
+fn end_of(link: &audit_chain_links::Model, key: &SigningKey) -> Result<i64, ChainError> {
+    Ok(if link_is_authentic(link, key)? {
+        link.last_seq
+    } else {
+        link.seq
+    })
 }
 
 /// An audit row as the chain reads it. Absent when the row was deleted.
