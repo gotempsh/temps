@@ -1534,7 +1534,8 @@ jobs:
         package(temps-product-telemetry) or
         package(temps-revenue) or package(temps-signatures) or
         package(temps-teams) or package(temps-plugin-protocol))
-        and kind(=lib)
+        and kind(=lib) or
+        (package(temps-config-handlers) and binary(startup_settings_guard))
     steps: &unit-test-steps
       # These checks are required, and the build they test is not: without
       # this step a failed build would leave the group skipped, which GitHub
