@@ -35,6 +35,7 @@ import {
   GitFork,
   Globe,
   History,
+  KeyRound,
   LayoutGrid,
   ListChecks,
   Mail,
@@ -50,7 +51,6 @@ import {
   Bot,
   ToggleRight,
   Truck,
-  Vault,
   Waypoints,
   Workflow,
   type LucideIcon,
@@ -377,7 +377,7 @@ export const SETTINGS_AREA_GROUPS: { label: string; areas: ServerNavArea[] }[] =
         {
           id: 'vault',
           title: 'Vault',
-          icon: Vault,
+          icon: KeyRound,
           url: '/vault',
           description:
             'Credentials agents and sandboxes may use, and for how long.',

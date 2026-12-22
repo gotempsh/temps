@@ -408,7 +408,7 @@ fn compose() -> String {
     use std::os::unix::fs::MetadataExt;
     let mine = tempfile::tempfile().unwrap().metadata().unwrap();
     format!(
-        "services:\n  app:\n    image: {IMAGE}\n    user: \"{}:{}\"\n    command: [\"sleep\", \"600\"]\n    init: true\n    stop_grace_period: 1s\n    volumes:\n      - ./config:/config:ro\n      - ./data:/data\n",
+        "services:\n  app:\n    image: {IMAGE}\n    user: \"{}:{}\"\n    command: [\"sleep\", \"600\"]\n    init: true\n    restart: \"no\"\n    stop_grace_period: 1s\n    volumes:\n      - ./config:/config:ro\n      - ./data:/data\n",
         mine.uid(),
         mine.gid()
     )
