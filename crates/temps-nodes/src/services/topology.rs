@@ -194,6 +194,11 @@ pub struct WorkerRoles {
     /// active, a recent heartbeat, not dedicated, and nothing blocking
     /// placement.
     pub accepting_applications: u32,
+    /// How many of `accepting_applications` reported an architecture images
+    /// can be built for. Only words the summary; not part of the response.
+    #[serde(skip)]
+    #[schema(ignore)]
+    applications_that_build: u32,
     /// Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
     /// the same rules, but only from environments that select them.
     pub accepting_dedicated: u32,
@@ -264,7 +269,8 @@ impl NodeRoleRow {
     }
 
     /// Whether it reported an architecture images can be built for, as the
-    /// scheduler requires of a build-only node.
+    /// scheduler requires of a build-only node and a build requires of the
+    /// worker it is for.
     fn can_build(&self) -> bool {
         self.architecture
             .as_deref()
@@ -399,6 +405,7 @@ fn add_to_counts(workers: &mut WorkerRoles, rows: &[NodeRoleRow], heartbeat_cuto
                 workers.accepting_dedicated += accepts;
             } else {
                 workers.accepting_applications += accepts;
+                workers.applications_that_build += accepts * u32::from(row.can_build());
             }
         }
         if row.public_ingress_enabled {
@@ -540,7 +547,21 @@ fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
         }
         TopologyLayout::WorkersOnly => {
             let mut takers = Vec::new();
-            if workers.accepting_applications > 0 {
+            // A build is for the architecture of the worker that will run it,
+            // so it is refused while none has reported one, build node or not.
+            let builds_wait =
+                workers.accepting_applications > 0 && workers.applications_that_build == 0;
+            if builds_wait {
+                takers.push(format!(
+                    "{apps} can take applications, but none has reported an architecture to \
+                     build for, so builds have to wait"
+                ));
+            } else if workers.applications_that_build < workers.accepting_applications {
+                takers.push(format!(
+                    "{apps} can take applications and {} of them can take builds",
+                    workers.applications_that_build
+                ));
+            } else if workers.accepting_applications > 0 {
                 takers.push(format!("{apps} can take them"));
             }
             if workers.accepting_dedicated > 0 {
@@ -548,7 +569,7 @@ fn summary(layout: TopologyLayout, workers: &WorkerRoles) -> String {
                     "{dedicated} can take only environments that select {selected}"
                 ));
             }
-            if workers.accepting_builds > 0 {
+            if workers.accepting_builds > 0 && !builds_wait {
                 takers.push(format!("{builds} can take builds"));
             }
             if accepting.0 + accepting.1 == 0 && accepting.2 > 0 {
@@ -918,6 +939,59 @@ mod tests {
         }
     }
 
+    /// A prebuilt image can go to a worker that never reported its
+    /// architecture, but a build for it is refused, so the summary must not
+    /// name it as a place for builds.
+    #[test]
+    fn a_worker_without_a_reported_architecture_is_not_said_to_take_builds() {
+        let unreported = || NodeRoleRow {
+            architecture: None,
+            ..worker()
+        };
+        let summary_of = |rows: &[NodeRoleRow]| {
+            describe(
+                &LocalWorkloadPolicy::control_plane(false),
+                Some(&process(true)),
+                count_workers(rows),
+                Vec::new(),
+            )
+            .summary
+        };
+        for rows in [vec![unreported()], vec![unreported(), builder()]] {
+            assert_eq!(count_workers(&rows).accepting_applications, 1);
+            let summary = summary_of(&rows);
+            assert!(
+                summary.contains(
+                    ": 1 worker node can take applications, but none has reported an \
+                     architecture to build for, so builds have to wait. Containers"
+                ),
+                "{summary}"
+            );
+        }
+        let summary = summary_of(&[unreported(), worker()]);
+        assert!(
+            summary.contains(
+                ": 2 worker nodes can take applications and 1 of them can take builds. Containers"
+            ),
+            "{summary}"
+        );
+    }
+
+    /// The count that only words the summary is not in the API.
+    #[test]
+    fn the_response_and_its_schema_carry_only_the_documented_counts() {
+        use utoipa::PartialSchema;
+        let json = serde_json::to_string(&WorkerRoles::default()).expect("serializes");
+        let schema = serde_json::to_string(&WorkerRoles::schema()).expect("serializes");
+        for described in [json, schema] {
+            assert!(described.contains("accepting_applications"));
+            assert!(
+                !described.contains("applications_that_build"),
+                "{described}"
+            );
+        }
+    }
+
     /// The scheduler places on a dedicated node only what selects it, so it
     /// is never a target for "applications" in general.
     #[test]
@@ -1068,6 +1142,7 @@ mod tests {
                 applications: 3,
                 builders: 1,
                 accepting_applications: 1,
+                applications_that_build: 1,
                 accepting_dedicated: 0,
                 accepting_builds: 1,
                 edges: 2,
