@@ -52844,7 +52844,8 @@
           "pending",
           "done",
           "absent",
-          "conflict"
+          "conflict",
+          "kept"
         ],
         "type": "string"
       },
@@ -97318,9 +97319,16 @@
         "type": "object"
       },
       "UndoResult": {
-        "description": "What undoing one resource did.",
+        "description": "What undoing one resource did. Built only through [`UndoResult::done`],\n[`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a\nresource left in place on purpose always carries its reason in `kept`,\nso the run, the console and the audit never count it as removed.",
         "properties": {
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "description": "Set when undo left the resource in place on purpose, with why and\nwhat the user can do about it; it was not removed.",
             "type": [
               "string",
               "null"
@@ -97330,6 +97338,7 @@
             "type": "string"
           },
           "ok": {
+            "description": "The resource is settled: removed, put back, or kept on purpose.",
             "type": "boolean"
           },
           "resource": {

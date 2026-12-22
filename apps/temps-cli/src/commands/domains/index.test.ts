@@ -9,6 +9,7 @@ import {
   isProvisionedStatus,
   pendingProvisionHint,
   removeTarget,
+  storedDomainName,
   domainListColumns,
   duplicateOfLabel,
   removeByNameErrorMessage,
@@ -26,6 +27,18 @@ describe('wildcardBaseDomain', () => {
 
   test('only strips a leading wildcard, not one that appears elsewhere', () => {
     expect(wildcardBaseDomain('sub.*.example.com')).toBe('sub.*.example.com')
+  })
+})
+
+describe('storedDomainName', () => {
+  test('follow-up commands use the name the server stored, not the submitted spelling', () => {
+    expect(storedDomainName('App.Example.TEST.', { domain: 'app.example.test' })).toBe('app.example.test')
+    expect(storedDomainName('*.Example.TEST', { domain: '*.example.test' })).toBe('*.example.test')
+  })
+
+  test('falls back to the submitted name when the response carries none', () => {
+    expect(storedDomainName('app.example.test', undefined)).toBe('app.example.test')
+    expect(storedDomainName('app.example.test', { domain: '' })).toBe('app.example.test')
   })
 })
 

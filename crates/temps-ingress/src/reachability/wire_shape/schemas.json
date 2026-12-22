@@ -964,7 +964,8 @@
       "pending",
       "done",
       "absent",
-      "conflict"
+      "conflict",
+      "kept"
     ]
   },
   "RunResource": {
@@ -1848,6 +1849,12 @@
     "type": "object",
     "properties": {
       "error": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "kept": {
         "type": [
           "string",
           "null"

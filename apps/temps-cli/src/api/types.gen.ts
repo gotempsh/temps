@@ -24756,7 +24756,7 @@ export type JournalEntry = {
     unwritten?: boolean;
 };
 
-export type JournalState = 'pending' | 'done' | 'absent' | 'conflict';
+export type JournalState = 'pending' | 'done' | 'absent' | 'conflict' | 'kept';
 
 /**
  * A single event in the visitor journey timeline
@@ -45692,11 +45692,22 @@ export type UnavailableSource = {
 };
 
 /**
- * What undoing one resource did.
+ * What undoing one resource did. Built only through [`UndoResult::done`],
+ * [`UndoResult::kept`], [`UndoResult::failed`] and [`UndoResult::of`]: a
+ * resource left in place on purpose always carries its reason in `kept`,
+ * so the run, the console and the audit never count it as removed.
  */
 export type UndoResult = {
     error?: string | null;
+    /**
+     * Set when undo left the resource in place on purpose, with why and
+     * what the user can do about it; it was not removed.
+     */
+    kept?: string | null;
     label: string;
+    /**
+     * The resource is settled: removed, put back, or kept on purpose.
+     */
     ok: boolean;
     resource: RunResource;
 };
