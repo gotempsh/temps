@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
     QuerySelect, Set, TransactionTrait,
@@ -81,6 +82,29 @@ fn validate_failure_threshold(
             reason: error.to_string(),
         },
     })
+}
+
+/// Whether `request` sets the failure threshold and no other field. Lists
+/// every field, so a new one has to be decided here.
+fn changes_only_threshold(request: &UpdateTargetMonitorRequest) -> bool {
+    let UpdateTargetMonitorRequest {
+        name,
+        target,
+        check,
+        request,
+        check_interval_seconds,
+        is_active,
+        probe_from_nodes,
+        failure_threshold,
+    } = request;
+    failure_threshold.is_some()
+        && name.is_none()
+        && target.is_none()
+        && check.is_none()
+        && request.is_none()
+        && check_interval_seconds.is_none()
+        && is_active.is_none()
+        && probe_from_nodes.is_none()
 }
 
 /// How long a save waits for a target's address. A lookup that takes
@@ -344,6 +368,12 @@ impl TargetMonitorService {
             .failure_threshold
             .map(|requested| validate_failure_threshold(project_id, requested))
             .transpose()?;
+        if let (Some(threshold), true) = (failure_threshold, changes_only_threshold(&request)) {
+            return self
+                .update_threshold(project_id, monitor_id, threshold)
+                .await
+                .map(Some);
+        }
         let current = self.checks.decode(&model)?;
 
         let spec = request.check.unwrap_or_else(|| current.stored.spec.clone());
@@ -423,5 +453,38 @@ impl TargetMonitorService {
             "updated a target monitor"
         );
         Ok(Some(model))
+    }
+
+    /// Store the failure threshold and nothing else. A probe checks the same
+    /// thing whatever the threshold, so this leaves alone `updated_at` (the
+    /// token that discards the result of a probe in flight), the last answers
+    /// per location and the time of the next check: a recovery in flight is
+    /// still recorded. Same rule as `MonitorService::update_monitor`.
+    async fn update_threshold(
+        &self,
+        project_id: i32,
+        monitor_id: i32,
+        threshold: Option<i32>,
+    ) -> Result<status_monitors::Model, TargetMonitorError> {
+        // Not through the active model: saving one moves `updated_at`.
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::FailureThreshold,
+                Expr::value(threshold),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor_id))
+            .filter(status_monitors::Column::ProjectId.eq(project_id))
+            .exec(self.db.as_ref())
+            .await?;
+        let model = status_monitors::Entity::find_by_id(monitor_id)
+            .filter(status_monitors::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(TargetMonitorError::NotFound { monitor_id })?;
+        info!(
+            project_id,
+            monitor_id, "updated the failure threshold of a target monitor"
+        );
+        Ok(model)
     }
 }
