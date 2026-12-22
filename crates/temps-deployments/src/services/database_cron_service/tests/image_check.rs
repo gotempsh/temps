@@ -83,6 +83,157 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
     );
 }
 
+/// What happens to a cron while its image is being checked.
+enum Meanwhile {
+    /// Another server starts a run of it.
+    AnotherRun(Box<(DatabaseCronConfigService, crons::Model)>),
+    Time(Duration),
+    Removed(Arc<DatabaseConnection>, i32),
+}
+
+#[async_trait]
+impl ImageCheck for Meanwhile {
+    async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        match self {
+            Self::AnotherRun(run) => run
+                .0
+                .dispatch_job(&run.1, Utc::now(), Utc::now())
+                .await
+                .expect("another run"),
+            Self::Time(time) => tokio::time::sleep(*time).await,
+            Self::Removed(db, cron) => {
+                crons::Entity::update_many()
+                    .col_expr(crons::Column::DeletedAt, Expr::value(Utc::now()))
+                    .filter(crons::Column::Id.eq(*cron))
+                    .exec(db.as_ref())
+                    .await
+                    .expect("removed");
+            }
+        }
+        Ok(Some("sha256:checked".to_string()))
+    }
+}
+
+/// A check can take minutes, so whether the run may start is decided after it.
+#[tokio::test]
+async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let another_server = cron_service(&db);
+    another_server.set_workload_plane(plane.clone());
+    // Due exactly as long ago as the starting deadline allows.
+    let now = Utc::now();
+    let deadline = cron.starting_deadline_seconds.expect("a starting deadline");
+    let due = now - chrono::Duration::seconds(i64::from(deadline));
+
+    let mut recorded = 0;
+    for (meanwhile, active_after, reason) in [
+        (
+            Meanwhile::Time(Duration::from_millis(10)),
+            0,
+            Some("MissedStartingDeadline"),
+        ),
+        (
+            Meanwhile::AnotherRun(Box::new((another_server, cron.clone()))),
+            1,
+            Some("ConcurrencyForbidden"),
+        ),
+        (Meanwhile::Removed(db.clone(), cron.id), 0, None),
+    ] {
+        for run in plane.list_active(&owner).await.expect("active") {
+            plane
+                .delete(run.id, "Test", "the next case starts without a run")
+                .await
+                .expect("deleted");
+        }
+        let due = match meanwhile {
+            Meanwhile::Time(_) => due,
+            _ => now,
+        };
+        let service = cron_service(&db);
+        service.set_workload_plane(plane.clone());
+        service.set_image_check(Arc::new(meanwhile));
+        service
+            .dispatch_job(&cron, due, now)
+            .await
+            .expect("decided");
+
+        let active = plane.list_active(&owner).await.expect("active");
+        assert_eq!(active.len(), active_after, "{reason:?}");
+        assert!(
+            active
+                .iter()
+                .all(|run| run.spec.artifact != temps_workload::Artifact::oci("sha256:checked")),
+            "{reason:?}"
+        );
+        let executions = executions_of(db.as_ref(), cron.id).await;
+        let skipped: Vec<_> = executions
+            .iter()
+            .filter(|run| run.state.as_deref() == Some(cron_executions::STATE_SKIPPED))
+            .collect();
+        recorded += usize::from(reason.is_some());
+        assert_eq!(skipped.len(), recorded, "{reason:?}");
+        if let (Some(reason), Some(last)) = (reason, skipped.last()) {
+            assert!(
+                last.error_message
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with(reason)),
+                "{last:?}"
+            );
+        }
+    }
+}
+
+/// `replace` stops a run to make room for the next one, not for none.
+#[tokio::test]
+async fn a_refused_image_does_not_stop_the_run_it_was_to_replace() {
+    struct Refuses;
+    #[async_trait]
+    impl ImageCheck for Refuses {
+        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+            Err(ImageCheckError::Refused {
+                reason: "not signed".to_string(),
+            })
+        }
+    }
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    let due = Utc::now();
+    service
+        .dispatch_job(&cron, due, due)
+        .await
+        .expect("dispatched");
+    let running = plane.list_active(&owner).await.expect("active");
+    assert_eq!(running.len(), 1);
+
+    let refusing = cron_service(&db);
+    refusing.set_workload_plane(plane.clone());
+    refusing.set_image_check(Arc::new(Refuses));
+    let next = due + chrono::Duration::minutes(1);
+    refusing
+        .dispatch_job(&cron, next, next)
+        .await
+        .expect("recorded");
+
+    let active = plane.list_active(&owner).await.expect("active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, running[0].id);
+}
+
 /// A run waits for the answer in one of the few slots all crons share.
 #[tokio::test(start_paused = true)]
 async fn a_check_that_never_answers_gives_its_slot_back() {

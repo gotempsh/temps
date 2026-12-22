@@ -1720,15 +1720,42 @@ impl DatabaseCronConfigService {
         };
 
         let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-        let active: Vec<i64> = plane
-            .list_active(&owner)
-            .await
-            .map_err(plane_error("listing active runs"))?
-            .into_iter()
-            .map(|run| run.id)
-            .collect();
-        let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
-        match job_dispatch_decision(policy, cron.starting_deadline_seconds, due_at, now, &active) {
+        let decide = |now: DateTime<Utc>| {
+            let owner = &owner;
+            async move {
+                let active: Vec<i64> = plane
+                    .list_active(owner)
+                    .await
+                    .map_err(plane_error("listing active runs"))?
+                    .into_iter()
+                    .map(|run| run.id)
+                    .collect();
+                let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
+                Ok::<_, CronServiceError>(job_dispatch_decision(
+                    policy,
+                    cron.starting_deadline_seconds,
+                    due_at,
+                    now,
+                    &active,
+                ))
+            }
+        };
+        let mut decision = decide(now).await?;
+        let mut checked = None;
+        if let (Some(check), JobDispatch::Run | JobDispatch::Replace { .. }) =
+            (self.image_check.get(), &decision)
+        {
+            let started = time::Instant::now();
+            let Some(run) = self.checked_run(check.as_ref(), cron, now).await? else {
+                return Ok(());
+            };
+            checked = Some(run);
+            // The check can take minutes: another run may have started
+            // meanwhile, or the time to start this one may have passed.
+            let waited = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            decision = decide(now + waited).await?;
+        }
+        match decision {
             JobDispatch::Run => {}
             JobDispatch::Skip { reason, message } => {
                 info!(cron_id = cron.id, reason, "job cron run skipped: {message}");
@@ -1762,46 +1789,16 @@ impl DatabaseCronConfigService {
             }
         }
 
-        let target = match self.job_target(cron).await {
-            Ok(target) => target,
-            Err(e) => {
-                warn!(cron_id = cron.id, "job cron run could not start: {e}");
-                return self
-                    .record_job_outcome(
-                        cron,
-                        now,
-                        cron_executions::STATE_FAILED,
-                        format!("NoDeployment: {e}"),
-                    )
-                    .await;
+        let (target, image) = match checked {
+            Some(run) => run,
+            None => {
+                let Some(target) = self.target_or_failure(cron, now).await? else {
+                    return Ok(());
+                };
+                let image = target.image.clone();
+                (target, image)
             }
         };
-        // The run is a new container, made from a tag that may have moved since
-        // the deployment: what a check lets through is run by its image ID.
-        let mut image = target.image.clone();
-        if let Some(check) = self.image_check.get() {
-            let image_use = ImageUse {
-                project_id: cron.project_id,
-                environment_id: cron.environment_id,
-                deployment_id: target.deployment_id,
-                node_id: target.container_node_id,
-            };
-            match check_job_image(check.as_ref(), &target.image, image_use).await {
-                Ok(None) => {}
-                Ok(Some(image_id)) => image = image_id,
-                Err(error) => {
-                    warn!(cron_id = cron.id, %error, "job cron run refused: its image may not run");
-                    return self
-                        .record_job_outcome(
-                            cron,
-                            now,
-                            cron_executions::STATE_FAILED,
-                            format!("ImageRefused: {error}"),
-                        )
-                        .await;
-                }
-            }
-        }
         let import =
             deployment_container_import(cron.project_id, cron.environment_id, &target.container_id);
         let spec = match job_spec(cron, &image, import, target.container_node_id) {
@@ -1849,6 +1846,79 @@ impl DatabaseCronConfigService {
                 .await
             }
         }
+    }
+
+    /// [`Self::job_target`], or `None` once the run is recorded as failed.
+    async fn target_or_failure(
+        &self,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+    ) -> Result<Option<JobTarget>, CronServiceError> {
+        match self.job_target(cron).await {
+            Ok(target) => Ok(Some(target)),
+            Err(e) => {
+                warn!(cron_id = cron.id, "job cron run could not start: {e}");
+                self.record_job_outcome(
+                    cron,
+                    now,
+                    cron_executions::STATE_FAILED,
+                    format!("NoDeployment: {e}"),
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// What the run starts from once its image was checked, or `None` if it
+    /// must not start; a refusal is recorded. Nothing has been stopped or
+    /// created yet.
+    ///
+    /// The run is a new container, made from a tag that may have moved since
+    /// the deployment: what the check lets through is run by its image ID.
+    async fn checked_run(
+        &self,
+        check: &dyn ImageCheck,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(JobTarget, String)>, CronServiceError> {
+        let Some(target) = self.target_or_failure(cron, now).await? else {
+            return Ok(None);
+        };
+        let image_use = ImageUse {
+            project_id: cron.project_id,
+            environment_id: cron.environment_id,
+            deployment_id: target.deployment_id,
+            node_id: target.container_node_id,
+        };
+        let image = match check_job_image(check, &target.image, image_use).await {
+            Ok(None) => target.image.clone(),
+            Ok(Some(image_id)) => image_id,
+            Err(error) => {
+                warn!(cron_id = cron.id, %error, "job cron run refused: its image may not run");
+                self.record_job_outcome(
+                    cron,
+                    now,
+                    cron_executions::STATE_FAILED,
+                    format!("ImageRefused: {error}"),
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
+        let still_there = crons::Entity::find_by_id(cron.id)
+            .filter(crons::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+            .is_some();
+        if !still_there {
+            info!(
+                cron_id = cron.id,
+                "job cron was removed while its image was checked"
+            );
+            return Ok(None);
+        }
+        Ok(Some((target, image)))
     }
 
     /// The image, a running container (whose variables the run gets) and
