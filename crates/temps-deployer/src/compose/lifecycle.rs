@@ -282,6 +282,7 @@ impl ComposeExecutor {
             redact_values,
             secret_generation: generation.to_string(),
             has_materialized_secrets: !request.secrets.is_empty(),
+            expectations: Self::deployment_expectations(request),
         })
     }
 
@@ -304,6 +305,7 @@ impl ComposeExecutor {
             redact_values,
             secret_generation,
             has_materialized_secrets,
+            expectations,
         } = prepared;
 
         // The previous stack has stopped, so its writable volumes can take
@@ -380,11 +382,6 @@ impl ComposeExecutor {
         // `running` (and `healthy`, for services that define a healthcheck)
         // so a crash-looping or slow-starting service surfaces as a failed
         // deployment instead of a false "success".
-        let expectations = Self::readiness_expectations(
-            &request.compose_content,
-            request.compose_override.as_deref(),
-            &request.routed_services,
-        );
         if let Err(error) = self
             .wait_for_services_ready(
                 &effective_dir,
@@ -431,6 +428,14 @@ impl ComposeExecutor {
                 !completed
             })
             .collect();
+
+        let running = containers
+            .iter()
+            .filter(|container| container.status == "running")
+            .map(|container| container.service_name.as_str());
+        if let Some(warning) = expectations.restart.undecided_warning(running) {
+            Self::report_bind_warnings(request, &[warning]).await;
+        }
 
         // 5b. Verify the ownership labels written by the generated override.
         // Never register containers cleanup cannot prove belong to this stack.
