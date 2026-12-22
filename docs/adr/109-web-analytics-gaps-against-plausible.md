@@ -373,7 +373,7 @@ they come last.
 ## Settled while implementing D3
 
 - **The default for new projects.** `cookieless`, the column default since
-  `m20261217_000001`. In `persistent` mode the proxy sets both cookies on the
+  `m20261223_000001`. In `persistent` mode the proxy sets both cookies on the
   first page it serves, before a consent banner can ask and whether or not
   the site loads the tracker, so a project nobody configured must not be in
   it. Projects that existed before keep the mode they had: an upgrade does
