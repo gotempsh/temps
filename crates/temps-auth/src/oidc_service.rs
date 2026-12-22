@@ -536,7 +536,10 @@ impl OidcService {
         self.discovery_cache.lock().await.remove(&provider_id);
 
         if disabling {
-            Self::revoke_sessions_for_provider(self.db.as_ref(), provider_id).await?;
+            // One transaction, so no session ends without its ingress grants.
+            let txn = self.db.begin().await?;
+            Self::revoke_sessions_for_provider(&txn, provider_id).await?;
+            txn.commit().await?;
         }
 
         Ok(updated)
@@ -563,28 +566,36 @@ impl OidcService {
         // both safer (one round-trip, one lock) and clearer here.
         // Parameterised via $1 — no injection surface even though
         // the input is an i32.
-        let result = conn
-            .execute(Statement::from_sql_and_values(
+        let ended = conn
+            .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "DELETE FROM sessions WHERE user_id IN \
                  (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
-                 OR mfa_pending_origin = $2",
+                 OR mfa_pending_origin = $2 RETURNING user_id",
                 vec![provider_id.into(), format!("oidc:{provider_id}").into()],
             ))
             .await?;
 
         // The Temps-login ingress grants those sessions minted would keep
         // opening protected environments for up to twelve hours otherwise.
-        // Same user set as the session delete above (pending MFA challenges
-        // never mint a grant, so the `mfa_pending_origin` arm has no
-        // counterpart here).
-        let grants_revoked =
-            crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id).await?;
+        // Besides the provider's current users, that is everyone whose
+        // session was just deleted: a full session keeps the origin it was
+        // issued by, so the `mfa_pending_origin` arm also ends sessions of
+        // users since linked to another provider.
+        let mut ended_users = ended
+            .iter()
+            .map(|row| row.try_get::<i32>("", "user_id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        ended_users.sort_unstable();
+        ended_users.dedup();
+        let grants_revoked = crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id)
+            .await?
+            + crate::ingress_grants::revoke_for_users(conn, &ended_users).await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
             provider_id = provider_id,
-            sessions_revoked = result.rows_affected(),
+            sessions_revoked = ended.len(),
             ingress_grants_revoked = grants_revoked,
             "Revoked SSO sessions and ingress login grants for provider"
         );
@@ -3611,6 +3622,66 @@ mod tests {
                 .is_none(),
             "the session created by the losing callback must be deleted again"
         );
+    }
+
+    /// A full session keeps the provider it was issued by, so removing that
+    /// provider ends it even after the user was linked to another one. The
+    /// ingress grants minted from it end too; a user the provider never
+    /// signed in keeps theirs.
+    #[tokio::test]
+    async fn revoking_a_provider_ends_the_grants_of_users_linked_elsewhere_since() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let mut grants = Vec::new();
+        for (name, origin) in [
+            ("relinked", Some(format!("oidc:{}", provider.id))),
+            ("unrelated", Some(format!("oidc:{}", provider.id + 1))),
+        ] {
+            let user = users::ActiveModel {
+                name: Set(name.to_string()),
+                email: Set(format!("{name}@example.com")),
+                email_verified: Set(true),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("test user must insert");
+            sessions::ActiveModel {
+                user_id: Set(user.id),
+                session_token: Set(format!("session-of-{name}")),
+                expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+                mfa_pending: Set(false),
+                mfa_pending_origin: Set(origin),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("test session must insert");
+            grants.push(crate::ingress_grants::test_support::live_grant(&db.db, user.id).await);
+        }
+
+        assert!(service
+            .revoke_managed_cloud_provider()
+            .await
+            .expect("revoke must succeed"));
+
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, grants[0]).await,
+            "the grant must end with the session the provider issued"
+        );
+        assert!(!crate::ingress_grants::test_support::is_revoked(&db.db, grants[1]).await);
+        let left = sessions::Entity::find()
+            .all(db.db.as_ref())
+            .await
+            .expect("query must succeed");
+        assert_eq!(left.len(), 1);
     }
 
     /// SECURITY: a login that already redirected to the IdP must not be able

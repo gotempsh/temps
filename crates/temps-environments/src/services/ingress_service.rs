@@ -10,19 +10,23 @@
 //!   environment's existing settings when the proxy builds its route
 //!   snapshot, so it is not stored here.
 //! - **Login grants**: one `ingress_login_grants` row per sign-in, so a grant
-//!   can be revoked before it expires.
+//!   can be revoked before it expires. A grant is only recorded while the
+//!   console session asking for it is alive, checked under a row lock in the
+//!   transaction that inserts it (see [`IngressService::insert_login_grant`]).
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use sea_orm::sea_query::LockType;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    QuerySelect, Set, TransactionTrait,
 };
 use temps_entities::ingress_access_policies::StoredPolicy;
 use temps_entities::ingress_mode::{IngressMode, SandboxPreviewAccess};
 use temps_entities::{
     environments, ingress_access_policies, ingress_endpoints, ingress_login_grants, sandboxes,
+    sessions, users,
 };
 use temps_workload_ingress::{AccessPolicy, ProductKind};
 use thiserror::Error;
@@ -87,6 +91,28 @@ pub enum IngressError {
         #[source]
         source: DbErr,
     },
+
+    #[error(
+        "Console session {session_id} of user {user_id} has ended; sign in to Temps again to open this site"
+    )]
+    SessionEnded { user_id: i32, session_id: i32 },
+}
+
+/// The console session a login grant is issued from. The grant never
+/// outlives it: see [`IngressService::insert_login_grant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantSession {
+    pub user_id: i32,
+    pub session_id: i32,
+}
+
+impl GrantSession {
+    fn ended(self) -> IngressError {
+        IngressError::SessionEnded {
+            user_id: self.user_id,
+            session_id: self.session_id,
+        }
+    }
 }
 
 /// What a Temps-login grant for a sandbox preview is checked against.
@@ -340,18 +366,19 @@ impl IngressService {
         Ok(settings)
     }
 
-    /// Records a grant for `user_id` to open `host` of the environment.
-    /// `expires_at` is when the last session cookie it can buy expires.
+    /// Records a grant for the session's user to open `host` of the
+    /// environment. `expires_at` is when the last session cookie it can buy
+    /// expires. [`IngressError::SessionEnded`] when the session is over.
     pub async fn record_login_grant(
         &self,
-        user_id: i32,
+        session: GrantSession,
         environment_id: i32,
         host: &str,
         permission: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<IssuedLoginGrant, IngressError> {
         self.insert_login_grant(
-            user_id,
+            session,
             ProductKind::Environment,
             i64::from(environment_id),
             host,
@@ -359,7 +386,8 @@ impl IngressService {
             expires_at,
         )
         .await
-        .map_err(Self::db_error(environment_id, "login grant insert"))
+        .map_err(Self::db_error(environment_id, "login grant insert"))?
+        .ok_or_else(|| session.ended())
     }
 
     /// A live sandbox whose preview asks for a Temps login, for a login
@@ -420,18 +448,19 @@ impl IngressService {
         })
     }
 
-    /// Records a grant for `user_id` to open `host`, a preview host of the
-    /// sandbox.
+    /// Records a grant for the session's user to open `host`, a preview host
+    /// of the sandbox. [`IngressError::SessionEnded`] when the session is
+    /// over.
     pub async fn record_sandbox_login_grant(
         &self,
-        user_id: i32,
+        session: GrantSession,
         sandbox_id: i32,
         host: &str,
         permission: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<IssuedLoginGrant, IngressError> {
         self.insert_login_grant(
-            user_id,
+            session,
             ProductKind::Sandbox,
             i64::from(sandbox_id),
             host,
@@ -443,18 +472,58 @@ impl IngressService {
             sandbox_id,
             operation: "login grant insert",
             source,
-        })
+        })?
+        .ok_or_else(|| session.ended())
     }
 
+    /// Inserts the grant if `session` is still alive; `None` when it ended.
+    ///
+    /// Whatever ends a session deletes its row, or soft-deletes the user,
+    /// and then revokes the user's grants, in one transaction. The request
+    /// was authenticated before this one started, so the session is checked
+    /// again here with both rows locked until the insert commits:
+    ///
+    /// - the session ends first: the locks wait for that transaction, the
+    ///   row is gone when they return, and nothing is inserted;
+    /// - the grant commits first: ending the session waits for the lock, so
+    ///   its revocation runs afterwards and sees the grant.
+    ///
+    /// `FOR KEY SHARE` conflicts with deleting the session and with the
+    /// `FOR UPDATE` that deleting a user takes, not with a step-up or a
+    /// concurrent grant. The user is locked first, as in every transaction
+    /// that takes both.
     async fn insert_login_grant(
         &self,
-        user_id: i32,
+        session: GrantSession,
         owner_kind: ProductKind,
         owner_id: i64,
         host: &str,
         permission: &str,
         expires_at: DateTime<Utc>,
-    ) -> Result<IssuedLoginGrant, DbErr> {
+    ) -> Result<Option<IssuedLoginGrant>, DbErr> {
+        let GrantSession {
+            user_id,
+            session_id,
+        } = session;
+        let txn = self.db.begin().await?;
+        let user = users::Entity::find_by_id(user_id)
+            .filter(users::Column::DeletedAt.is_null())
+            .lock(LockType::KeyShare)
+            .one(&txn)
+            .await?;
+        if user.is_none() {
+            return Ok(None);
+        }
+        let live = sessions::Entity::find_by_id(session_id)
+            .filter(sessions::Column::UserId.eq(user_id))
+            .filter(sessions::Column::MfaPending.eq(false))
+            .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+            .lock(LockType::KeyShare)
+            .one(&txn)
+            .await?;
+        if live.is_none() {
+            return Ok(None);
+        }
         let row = ingress_login_grants::ActiveModel {
             user_id: Set(user_id),
             owner_kind: Set(owner_kind.as_str().to_string()),
@@ -464,19 +533,20 @@ impl IngressService {
             expires_at: Set(expires_at),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await?;
-        Ok(IssuedLoginGrant {
+        txn.commit().await?;
+        Ok(Some(IssuedLoginGrant {
             grant_id: row.id,
             expires_at: row.expires_at,
-        })
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{DatabaseBackend, MockDatabase};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, MockDatabase, Statement};
     use temps_entities::{preset::Preset, projects, upstream_config::UpstreamList, users};
     use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
@@ -779,9 +849,13 @@ mod tests {
         assert_eq!(by_id, settings);
 
         let expires_at = Utc::now() + chrono::Duration::hours(12);
+        let session = GrantSession {
+            user_id: user.id,
+            session_id: session_for(db.as_ref(), user.id).await,
+        };
         let grant = service
             .record_login_grant(
-                user.id,
+                session,
                 environment.id,
                 "Shop.Example.Test",
                 ENVIRONMENT_LOGIN_PERMISSION,
@@ -820,5 +894,320 @@ mod tests {
                 .await,
             Err(IngressError::EnvironmentNotFound { .. })
         ));
+    }
+
+    async fn session_for(db: &DatabaseConnection, user_id: i32) -> i32 {
+        sessions::ActiveModel {
+            user_id: Set(user_id),
+            session_token: Set(format!("session-of-{user_id}")),
+            expires_at: Set(Utc::now() + chrono::Duration::days(7)),
+            mfa_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("session fixture")
+        .id
+    }
+
+    struct NoNotifications;
+
+    #[temps_core::async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    async fn signed_in(db: &DatabaseConnection, name: &str) -> GrantSession {
+        let user = users::ActiveModel {
+            name: Set(name.to_string()),
+            email: Set(format!("{name}@example.test")),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("user fixture");
+        GrantSession {
+            user_id: user.id,
+            session_id: session_for(db, user.id).await,
+        }
+    }
+
+    fn issue(
+        db: &Arc<DatabaseConnection>,
+        session: GrantSession,
+    ) -> tokio::task::JoinHandle<Result<IssuedLoginGrant, IngressError>> {
+        let service = IngressService::new(db.clone());
+        tokio::spawn(async move {
+            service
+                .record_login_grant(
+                    session,
+                    1,
+                    "app.example.test",
+                    ENVIRONMENT_LOGIN_PERMISSION,
+                    Utc::now() + chrono::Duration::hours(12),
+                )
+                .await
+        })
+    }
+
+    async fn live_grants(db: &DatabaseConnection, user_id: i32) -> usize {
+        ingress_login_grants::Entity::find()
+            .filter(ingress_login_grants::Column::UserId.eq(user_id))
+            .filter(ingress_login_grants::Column::RevokedAt.is_null())
+            .filter(ingress_login_grants::Column::ExpiresAt.gt(Utc::now()))
+            .all(db)
+            .await
+            .expect("read grants")
+            .len()
+    }
+
+    async fn backend_pid<C: ConnectionTrait>(conn: &C) -> i32 {
+        conn.query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("read backend pid")
+        .expect("one row")
+        .try_get("", "pid")
+        .expect("pid")
+    }
+
+    /// The backend waiting for a lock `holder` has, and its statement.
+    /// `None` when `task` finishes, or ten seconds pass, without one.
+    async fn blocked_by<T>(
+        db: &DatabaseConnection,
+        holder: i32,
+        task: &tokio::task::JoinHandle<T>,
+    ) -> Option<(i32, String)> {
+        for _ in 0..500 {
+            let row = db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT pid, query FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    vec![holder.into()],
+                ))
+                .await
+                .expect("read blocked backends");
+            if let Some(row) = row {
+                return Some((
+                    row.try_get("", "pid").expect("pid"),
+                    row.try_get("", "query").expect("query"),
+                ));
+            }
+            if task.is_finished() {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    /// The session is being ended when the grant is asked for: the request
+    /// was authenticated, then sign-out deleted the session and revoked the
+    /// grants it could see, and commits only after the grant's transaction
+    /// has started.
+    #[tokio::test]
+    async fn a_session_ending_before_the_grant_commits_leaves_no_grant() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let session = signed_in(db.as_ref(), "signing-out").await;
+
+        // What `AuthService::logout` runs, held before its commit.
+        let sign_out = db.begin().await.expect("begin sign-out");
+        sessions::Entity::delete_many()
+            .filter(sessions::Column::UserId.eq(session.user_id))
+            .exec(&sign_out)
+            .await
+            .expect("delete sessions");
+        temps_auth::ingress_grants::revoke_for_user(&sign_out, session.user_id)
+            .await
+            .expect("revoke grants");
+
+        let grant = issue(&db, session);
+        let waited = blocked_by(db.as_ref(), backend_pid(&sign_out).await, &grant).await;
+        sign_out.commit().await.expect("commit sign-out");
+        let result = grant.await.expect("grant task");
+
+        assert_eq!(
+            live_grants(db.as_ref(), session.user_id).await,
+            0,
+            "a grant outlived the session it was issued from: {result:?}"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(IngressError::SessionEnded { user_id, session_id })
+                    if user_id == session.user_id && session_id == session.session_id
+            ),
+            "{result:?}"
+        );
+        assert!(waited.is_some(), "the grant must wait for the sign-out");
+    }
+
+    /// The grant is being inserted when the user signs out: sign-out waits
+    /// for it at the session row, so its revocation sees the grant.
+    #[tokio::test]
+    async fn a_session_ending_while_a_grant_is_issued_revokes_that_grant() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let session = signed_in(db.as_ref(), "issuing").await;
+
+        // Holds the grant's transaction at its insert.
+        let hold = db.begin().await.expect("begin hold");
+        hold.execute_unprepared("LOCK TABLE ingress_login_grants IN SHARE MODE")
+            .await
+            .expect("lock grants table");
+        let grant = issue(&db, session);
+        let (issuing_pid, _) = blocked_by(db.as_ref(), backend_pid(&hold).await, &grant)
+            .await
+            .expect("the insert waits for the table lock");
+
+        let auth = temps_auth::AuthService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "ingress-test",
+            )),
+        );
+        let sign_out = tokio::spawn(async move {
+            auth.logout(session.user_id, &axum::http::HeaderMap::new())
+                .await
+        });
+        let waiting = blocked_by(db.as_ref(), issuing_pid, &sign_out).await;
+        hold.commit().await.expect("release grants table");
+
+        let issued = grant.await.expect("grant task").expect("session was alive");
+        sign_out.await.expect("sign-out task").expect("sign out");
+        assert_eq!(
+            live_grants(db.as_ref(), session.user_id).await,
+            0,
+            "grant {} outlived the session it was issued from",
+            issued.grant_id
+        );
+        let (_, statement) = waiting.expect("sign-out must wait for the grant");
+        assert!(
+            statement.starts_with("DELETE FROM \"sessions\""),
+            "sign-out must wait before it revokes grants, not at: {statement}"
+        );
+    }
+
+    /// Deleting a user keeps their session rows and refuses them by
+    /// `deleted_at`, so the grant checks the user under a lock too.
+    #[tokio::test]
+    async fn a_user_deleted_before_the_grant_commits_gets_no_grant() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let session = signed_in(db.as_ref(), "leaving").await;
+
+        // What `UserService::delete_user` runs, held before its commit.
+        let deletion = db.begin().await.expect("begin deletion");
+        let user = users::Entity::find_by_id(session.user_id)
+            .lock_exclusive()
+            .one(&deletion)
+            .await
+            .expect("lock user")
+            .expect("user exists");
+        let mut user: users::ActiveModel = user.into();
+        user.deleted_at = Set(Some(Utc::now()));
+        user.update(&deletion).await.expect("soft-delete user");
+        temps_auth::ingress_grants::revoke_for_user(&deletion, session.user_id)
+            .await
+            .expect("revoke grants");
+
+        let grant = issue(&db, session);
+        blocked_by(db.as_ref(), backend_pid(&deletion).await, &grant)
+            .await
+            .expect("the grant waits for the deletion");
+        deletion.commit().await.expect("commit deletion");
+
+        let result = grant.await.expect("grant task");
+        assert!(
+            matches!(result, Err(IngressError::SessionEnded { .. })),
+            "{result:?}"
+        );
+        assert_eq!(live_grants(db.as_ref(), session.user_id).await, 0);
+    }
+
+    /// Expired sessions, sign-ins still waiting for a second factor and
+    /// another user's session issue nothing.
+    #[tokio::test]
+    async fn only_a_live_session_of_the_user_issues_a_grant() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let owner = signed_in(db.as_ref(), "owner").await;
+        let neighbour = signed_in(db.as_ref(), "neighbour").await;
+        let refused = |session: GrantSession| {
+            let db = db.clone();
+            async move {
+                let result = issue(&db, session).await.expect("grant task");
+                assert!(
+                    matches!(result, Err(IngressError::SessionEnded { .. })),
+                    "{session:?}: {result:?}"
+                );
+            }
+        };
+
+        refused(GrantSession {
+            user_id: owner.user_id,
+            session_id: neighbour.session_id,
+        })
+        .await;
+        for change in [
+            sessions::ActiveModel {
+                id: Set(owner.session_id),
+                mfa_pending: Set(true),
+                ..Default::default()
+            },
+            sessions::ActiveModel {
+                id: Set(owner.session_id),
+                mfa_pending: Set(false),
+                expires_at: Set(Utc::now() - chrono::Duration::seconds(1)),
+                ..Default::default()
+            },
+        ] {
+            change.update(db.as_ref()).await.expect("change session");
+            refused(owner).await;
+        }
+
+        // The neighbour's own session is unaffected.
+        issue(&db, neighbour)
+            .await
+            .expect("grant task")
+            .expect("a live session issues a grant");
+        assert_eq!(live_grants(db.as_ref(), owner.user_id).await, 0);
+        assert_eq!(live_grants(db.as_ref(), neighbour.user_id).await, 1);
     }
 }

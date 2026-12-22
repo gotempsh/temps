@@ -15,6 +15,12 @@
 //! survived. A user who still has access just signs in again through the
 //! same redirect; a user who lost it is not let through in the meantime.
 //!
+//! A grant is only inserted while its console session is alive, under a lock
+//! on that session's row (`IngressService::insert_login_grant` in
+//! `temps-environments`). So a transaction that ends sessions must delete
+//! them *before* it calls a helper here: the delete waits for a grant being
+//! issued, and the revocation that follows then sees it.
+//!
 //! They take a connection so the caller can run them inside the
 //! transaction that removes the access: if revocation fails, the access
 //! change rolls back with it instead of half-applying.
@@ -49,10 +55,11 @@ pub async fn revoke_for_users<C: ConnectionTrait>(
 }
 
 /// Revokes every live grant held by a user who signs in through OIDC provider
-/// `provider_id`. Mirrors the user set whose console sessions
-/// `OidcService::revoke_sessions_for_provider` deletes: removing or revoking
-/// the provider ends those sessions, so the ingress cookies minted from them
-/// must end with them.
+/// `provider_id`: removing or revoking the provider ends their console
+/// sessions, so the ingress cookies minted from them must end with them.
+/// `OidcService::revoke_sessions_for_provider` also ends sessions the
+/// provider issued to users no longer linked to it, and revokes those users'
+/// grants itself.
 pub async fn revoke_for_oidc_provider<C: ConnectionTrait>(
     conn: &C,
     provider_id: i32,

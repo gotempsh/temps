@@ -36,8 +36,8 @@ use super::audit::{
 };
 use crate::services::environment_service::EnvironmentService;
 use crate::services::ingress_service::{
-    IngressError, IngressService, IngressSettings, IngressSettingsUpdate, IssuedLoginGrant,
-    SandboxLoginTarget,
+    GrantSession, IngressError, IngressService, IngressSettings, IngressSettingsUpdate,
+    IssuedLoginGrant, SandboxLoginTarget,
 };
 
 pub struct IngressAppState {
@@ -58,6 +58,10 @@ impl From<IngressError> for Problem {
                 .build(),
             IngressError::NotLoginProtected { .. } => temps_core::error_builder::conflict()
                 .title("Temps Login Not Required")
+                .detail(error.to_string())
+                .build(),
+            IngressError::SessionEnded { .. } => temps_core::error_builder::unauthorized()
+                .title("Session Ended")
                 .detail(error.to_string())
                 .build(),
             IngressError::EndpointMissing { .. } | IngressError::Database { .. } => {
@@ -631,6 +635,22 @@ pub async fn update_ingress_settings(
     Ok(Json(IngressSettingsResponse::from(settings)))
 }
 
+/// The console session a login grant is issued from: a grant opens a site
+/// in this browser and ends with the session, so API keys, tokens and
+/// anything else without a session of its own get none.
+fn grant_session(auth: &temps_auth::AuthContext) -> Result<GrantSession, Problem> {
+    let session_id = auth.session_id().ok_or_else(|| {
+        temps_core::error_builder::forbidden()
+            .title("Browser Session Required")
+            .detail("Temps login grants are issued to signed-in console sessions only, not to API keys or tokens")
+            .build()
+    })?;
+    Ok(GrantSession {
+        user_id: auth.user_id(),
+        session_id,
+    })
+}
+
 /// Records, signs and audits an exchange grant that opens `target`'s
 /// preview on `request`'s host for the caller: the checks and the record
 /// every sandbox preview login goes through, from the proxy's sign-in page
@@ -638,6 +658,7 @@ pub async fn update_ingress_settings(
 async fn issue_sandbox_login_grant(
     state: &IngressAppState,
     auth: &temps_auth::AuthContext,
+    session: GrantSession,
     context: AuditContext,
     target: &SandboxLoginTarget,
     request: &VerifiedLoginRequest,
@@ -657,13 +678,13 @@ async fn issue_sandbox_login_grant(
             .build());
     }
     may_open_sandbox(state, auth, target).await?;
-    let user_id = auth.user_id();
+    let user_id = session.user_id;
     let (_, expires_at) = session_expiry(now);
     let permission = SandboxPreviewAccess::LOGIN_PERMISSION;
     let issued = state
         .ingress_service
         .record_sandbox_login_grant(
-            user_id,
+            session,
             target.sandbox_id,
             &request.host,
             permission,
@@ -780,15 +801,7 @@ pub async fn create_sandbox_preview_session(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateSandboxPreviewSessionRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    if !auth.is_session() {
-        return Err(temps_core::error_builder::forbidden()
-            .title("Browser Session Required")
-            .detail(format!(
-                "Preview sessions for sandbox {} are issued to signed-in console sessions only, not to API keys or tokens",
-                request.sandbox_id
-            ))
-            .build());
-    }
+    let session = grant_session(&auth)?;
     let page = preview_page(&request.sandbox_id, &request.url)?;
     let target = state
         .ingress_service
@@ -808,7 +821,7 @@ pub async fn create_sandbox_preview_session(
     };
     let now = now_secs();
     let (issued, token) =
-        issue_sandbox_login_grant(&state, &auth, context, &target, &verified, now).await?;
+        issue_sandbox_login_grant(&state, &auth, session, context, &target, &verified, now).await?;
     let redirect_url = redirect_url(&verified, &token, &page.next)?;
     Ok((
         StatusCode::CREATED,
@@ -845,19 +858,12 @@ pub async fn create_ingress_login_grant(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateIngressLoginGrantRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    // A grant opens a site in this browser; API keys and tokens never
-    // need one.
-    if !auth.is_session() {
-        return Err(temps_core::error_builder::forbidden()
-            .title("Browser Session Required")
-            .detail("Temps login grants are issued to signed-in console sessions only, not to API keys or tokens")
-            .build());
-    }
+    let session = grant_session(&auth)?;
     let now = now_secs();
     let master = state.cookie_crypto.ingress_grant_master_key();
     let verified = verify_login_request(master, &request, now)?;
     let next = safe_next(request.next.as_deref());
-    let user_id = auth.user_id();
+    let user_id = session.user_id;
     let context = AuditContext {
         user_id,
         ip_address: Some(metadata.ip_address.clone()),
@@ -871,7 +877,8 @@ pub async fn create_ingress_login_grant(
                 .ingress_service
                 .sandbox_login_target(verified.owner_id)
                 .await?;
-            issue_sandbox_login_grant(&state, &auth, context, &target, &verified, now).await?
+            issue_sandbox_login_grant(&state, &auth, session, context, &target, &verified, now)
+                .await?
         }
         ProductKind::Environment | ProductKind::Database | ProductKind::Function => {
             let environment_id = verified.owner_id;
@@ -887,7 +894,7 @@ pub async fn create_ingress_login_grant(
             let issued = state
                 .ingress_service
                 .record_login_grant(
-                    user_id,
+                    session,
                     environment_id,
                     &verified.host,
                     &permission,
@@ -1591,7 +1598,19 @@ mod tests {
             status(IngressError::EndpointMissing { environment_id: 2 }.into()),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        assert_eq!(
+            status(
+                IngressError::SessionEnded {
+                    user_id: 1,
+                    session_id: 2
+                }
+                .into()
+            ),
+            StatusCode::UNAUTHORIZED
+        );
     }
+
+    const SESSION_ID: i32 = 21;
 
     fn user(role: temps_auth::Role) -> temps_auth::AuthContext {
         let user = temps_entities::users::Model {
@@ -1614,7 +1633,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        temps_auth::AuthContext::new_session(user, role)
+        temps_auth::AuthContext::new_persisted_session(user, role, SESSION_ID)
     }
 
     struct NoProjects;
@@ -1788,6 +1807,19 @@ mod tests {
         }
     }
 
+    fn session_row() -> temps_entities::sessions::Model {
+        temps_entities::sessions::Model {
+            id: SESSION_ID,
+            user_id: 1,
+            session_token: "digest".into(),
+            expires_at: Utc::now() + chrono::Duration::days(7),
+            mfa_pending: false,
+            step_up_expires_at: None,
+            mfa_pending_origin: None,
+            mfa_failed_attempts: 0,
+        }
+    }
+
     async fn preview_session(
         state: IngressAppState,
         auth: temps_auth::AuthContext,
@@ -1811,6 +1843,8 @@ mod tests {
         let host = "ws-0123456789abcdef-3000.localho.st";
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![sandbox_row(SandboxPreviewAccess::TempsLogin)]])
+            .append_query_results([vec![user(temps_auth::Role::User).user.expect("user")]])
+            .append_query_results([vec![session_row()]])
             .append_query_results([vec![grant_row(host)]])
             .into_connection();
         let audit = Arc::new(RecordingAudit::default());
@@ -1923,6 +1957,35 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status(problem), StatusCode::NOT_FOUND);
+
+        // A session that ended after the request was authenticated.
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![sandbox_row(SandboxPreviewAccess::TempsLogin)]])
+            .append_query_results([vec![user(temps_auth::Role::User).user.expect("user")]])
+            .append_query_results([Vec::<temps_entities::sessions::Model>::new()])
+            .into_connection();
+        let audit = Arc::new(RecordingAudit::default());
+        let problem = preview_session(
+            state_on(db, None, audit.clone()),
+            user(temps_auth::Role::User),
+            "http://ws-0123456789abcdef-3000.localho.st:8055/",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(problem), StatusCode::UNAUTHORIZED);
+        assert!(audit.0.lock().expect("audit").is_empty());
+
+        // A session context with no session row behind it, which nothing
+        // could end.
+        let owner = user(temps_auth::Role::User).user.expect("user");
+        let problem = preview_session(
+            state(None),
+            temps_auth::AuthContext::new_session(owner, temps_auth::Role::User),
+            "http://ws-0123456789abcdef-3000.localho.st:8055/",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status(problem), StatusCode::FORBIDDEN);
 
         // An API key, before anything is looked up.
         let owner = user(temps_auth::Role::Admin).user.expect("user");
