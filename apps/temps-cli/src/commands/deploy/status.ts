@@ -5,6 +5,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client } from '../../lib/api-client.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { getDeployment, getProjectBySlug } from '../../api/sdk.gen.js'
+import type { DeploymentResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { newline, header, icons, json, colors, info, formatDate } from '../../ui/output.js'
 import { detailsTable, statusBadge } from '../../ui/table.js'
@@ -81,6 +82,7 @@ export async function status(options: StatusOptions): Promise<void> {
     Branch: deployment.branch ?? '-',
     Commit: deployment.commit_hash?.substring(0, 7) ?? '-',
     Message: deployment.commit_message ?? '-',
+    ...imageRows(deployment),
     Duration: duration,
     URL: deployment.url ?? '-',
     Created: formatDate(deployment.created_at),
@@ -114,6 +116,18 @@ export async function status(options: StatusOptions): Promise<void> {
   }
 
   newline()
+}
+
+/**
+ * The registry image a deployment was asked to run and the digest it runs.
+ * Nothing for an image built or uploaded on the server.
+ */
+export function imageRows(
+  deployment: Pick<DeploymentResponse, 'metadata' | 'resolved_image' | 'image_digest'>
+): Record<string, string> {
+  const image = deployment.metadata?.externalImageRef ?? deployment.resolved_image
+  if (!image || !deployment.image_digest) return {}
+  return { Image: image, Digest: deployment.image_digest }
 }
 
 /** The time between two ISO 8601 instants, as "Xm Ys" or "Ys". */

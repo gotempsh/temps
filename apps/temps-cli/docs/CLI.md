@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-18
+> Generated on: 2026-12-22
 
 ## Installation
 
@@ -2562,6 +2562,40 @@ Delete a Temps-owned DNS record
 | `-t, --type <type>` | Record type (A, AAAA, CNAME) | - | Yes |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
+
+## `image-policy`
+
+Which images may be deployed, on the whole server or in one environment
+
+**Subcommands:**
+
+- `show` - Show the image policy of the server, or of an environment
+- `set` - Change the image policy of the server (instance administrators), or of an environment
+
+### `image-policy show`
+
+Show the image policy of the server, or of an environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-e, --environment <environment>` | Environment name or slug (default: the whole server) | - | No |
+| `-p, --project <project>` | Project slug or ID of the environment | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `image-policy set`
+
+Change the image policy of the server (instance administrators), or of an environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--require-digest <on\|off>` | Refuse a registry image that is not pinned as name@sha256:... | - | Yes |
+| `-e, --environment <environment>` | Environment name or slug (default: the whole server) | - | No |
+| `-p, --project <project>` | Project slug or ID of the environment | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ## `services` (alias: `svc`)
 

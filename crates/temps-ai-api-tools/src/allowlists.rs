@@ -1136,6 +1136,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // Whether images must be pinned by digest, for the server and for an
+    // environment of a project the caller can read: switches only. Changing
+    // either is withheld (see `EXCLUDED`).
+    "get_environment_image_policy",
+    "get_server_image_policy",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",

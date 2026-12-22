@@ -8,6 +8,7 @@ import {
   Boxes,
   Clock,
   Cloud,
+  Fingerprint,
   Gauge,
   Globe,
   Hammer,
@@ -184,6 +185,13 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         icon: Network,
         description: 'What services may reach, and what may reach them.',
         keywords: ['egress', 'ingress', 'firewall', 'rules', 'isolation'],
+      },
+      {
+        title: 'Image policy',
+        url: '/settings/image-policy',
+        icon: Fingerprint,
+        description: 'Which container images may be deployed.',
+        keywords: ['digest', 'sha256', 'pin', 'tag', 'docker', 'registry'],
       },
       {
         title: 'Rate limiting',

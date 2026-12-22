@@ -28193,6 +28193,13 @@
             "format": "int32",
             "type": "integer"
           },
+          "image_digest": {
+            "description": "The digest part of `resolved_image` (`sha256:…`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "image_user": {
             "description": "The `USER` the image declares, as written (`nodejs`, `10001:10001`).\n`null` when it declares none (it then runs as root) or the deployment\nwas not checked.",
             "type": [
@@ -28227,6 +28234,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "resolved_image": {
+            "description": "The registry image this deployment runs, by digest\n(`registry.example.com/team/app@sha256:…`). A tag it was deployed by\nwas looked up once; restarts, replicas, other nodes, rollbacks and\npromotions all use this. `null` for an image built or uploaded here,\nuntil the image is pulled, and for deployments older than the field.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "runs_as_root": {
@@ -35530,6 +35544,43 @@
           "preview_domain_usable",
           "warning",
           "confirm_token"
+        ],
+        "type": "object"
+      },
+      "EnvironmentImagePolicyResponse": {
+        "description": "Which images one environment accepts.",
+        "properties": {
+          "effective_require_digest": {
+            "description": "What applies to a deployment: either of the two.",
+            "type": "boolean"
+          },
+          "require_digest": {
+            "description": "This environment's own setting.",
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "Send it back as `expected_revision` to change the policy. `0` while\nnobody has set one for this environment.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "server_require_digest": {
+            "description": "The server's setting. While it is `true`, this environment cannot\nlift the rule.",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "description": "When this environment's policy was last changed (ISO 8601); absent\nwhile nobody has.",
+            "example": "2026-01-15T12:30:00Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "require_digest",
+          "server_require_digest",
+          "effective_require_digest",
+          "revision"
         ],
         "type": "object"
       },
@@ -47860,6 +47911,13 @@
           "platform": {
             "description": "Full platform string (e.g., \"linux/amd64\")",
             "type": "string"
+          },
+          "repo_digests": {
+            "description": "Registry digests of this image (`repository@sha256:...`). Empty for an\nimage that never touched a registry, and when the agent that answered\npredates this field.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "size_bytes": {
             "description": "Image size in bytes",
@@ -84436,6 +84494,33 @@
         ],
         "type": "object"
       },
+      "ServerImagePolicyResponse": {
+        "description": "Which images the whole server accepts.",
+        "properties": {
+          "require_digest": {
+            "description": "Refuse to deploy an image that is not pinned by `sha256` digest, in\nevery environment. Off until an administrator turns it on.",
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "Send it back as `expected_revision` to change the policy. `0` while\nnobody has set one.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "description": "When the policy was last changed (ISO 8601); absent while nobody has.",
+            "example": "2026-01-15T12:30:00Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "require_digest",
+          "revision"
+        ],
+        "type": "object"
+      },
       "ServerTlsMode": {
         "description": "Server-side TLS mode of one managed service.",
         "enum": [
@@ -99832,6 +99917,25 @@
         },
         "required": [
           "mode"
+        ],
+        "type": "object"
+      },
+      "UpdateImagePolicyRequest": {
+        "description": "A new image policy for the server or for one environment.",
+        "properties": {
+          "expected_revision": {
+            "description": "The `revision` last read. A change based on an older one is refused\nwith 409.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "require_digest": {
+            "description": "Refuse to deploy an image that is not pinned by `sha256` digest.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "require_digest",
+          "expected_revision"
         ],
         "type": "object"
       },
@@ -147524,6 +147628,88 @@
         ]
       }
     },
+    "/image-policy": {
+      "get": {
+        "operationId": "get_server_image_policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerImagePolicyResponse"
+                }
+              }
+            },
+            "description": "The policy that applies to every environment"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the server's image policy",
+        "tags": [
+          "Image Policy"
+        ]
+      },
+      "put": {
+        "description": "Applies to every environment from the next deployment on; what already\nruns keeps running. Only an instance administrator may change it.",
+        "operationId": "update_server_image_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateImagePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerImagePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy changed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator"
+          },
+          "409": {
+            "description": "The policy changed since it was read"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the server's image policy",
+        "tags": [
+          "Image Policy"
+        ]
+      }
+    },
     "/imports/discover": {
       "post": {
         "operationId": "discover_workloads",
@@ -181234,6 +181420,9 @@
           "404": {
             "description": "Project, deployment, or target environment not found"
           },
+          "422": {
+            "description": "The image policy does not allow this image"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -181346,6 +181535,9 @@
           },
           "409": {
             "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from"
+          },
+          "422": {
+            "description": "The image policy does not allow this image"
           },
           "500": {
             "description": "Internal server error"
@@ -186127,6 +186319,9 @@
           "409": {
             "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of"
           },
+          "422": {
+            "description": "The image policy does not allow this image"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -186895,6 +187090,138 @@
         "summary": "The environment's recorded outbound connections, newest first.",
         "tags": [
           "Environments"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/image-policy": {
+      "get": {
+        "operationId": "get_environment_image_policy",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentImagePolicyResponse"
+                }
+              }
+            },
+            "description": "The environment's own policy and what applies with the server's"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get an environment's image policy",
+        "tags": [
+          "Image Policy"
+        ]
+      },
+      "put": {
+        "description": "An environment can add a rule the server does not have. It cannot lift\none the server has.",
+        "operationId": "update_environment_image_policy",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateImagePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentImagePolicyResponse"
+                }
+              }
+            },
+            "description": "Policy changed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "409": {
+            "description": "The policy changed since it was read"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change an environment's image policy",
+        "tags": [
+          "Image Policy"
         ]
       }
     },
@@ -228069,6 +228396,10 @@
     {
       "description": "File-mounted secrets (/run/secrets/<KEY>)",
       "name": "Secrets"
+    },
+    {
+      "description": "Which container images the server and its environments may run",
+      "name": "Image Policy"
     },
     {
       "description": "Project management endpoints",

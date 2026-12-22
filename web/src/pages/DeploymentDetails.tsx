@@ -30,6 +30,7 @@ import { DeploymentImpactCard } from '@/components/deployments/DeploymentImpactC
 import { servedTraffic } from '@/components/deployments/deployment-impact'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { CopyButton } from '@/components/ui/copy-button'
+import { DeployedImage } from '@/components/deployments/DeployedImage'
 import {
   Dialog,
   DialogContent,
@@ -1612,6 +1613,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           buildStats={buildStats}
           actions={overviewProps.actions}
         />
+
+        <DeployedImage deployment={deployment} />
 
         {/* Failure/cancellation reason — prominent, directly under the header. */}
         <CancelledReason

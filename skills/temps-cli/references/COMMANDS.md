@@ -97,6 +97,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`delivery-profiles`](#delivery-profiles-alias-delivery-profile) - Manage traffic delivery profiles (Cloudflare proxy, Bunny CDN) used by project domains
 - [`delivery`](#delivery) - Route project domains through a delivery provider (Cloudflare proxy, Bunny CDN)
 - [`ip-access`](#ip-access-alias-ipa) - Manage instance-wide IP access control rules, and per-project lists (ip-access project)
+- [`image-policy`](#image-policy) - Which images may be deployed, on the whole server or in one environment
 - [`preview-gateway`](#preview-gateway-alias-pgw) - Manage the preview gateway that serves workspace preview URLs (status, settings, logs, restart, upgrade)
 - [`edge-rules`](#edge-rules-alias-edge-rule) - Block, allow, challenge, redirect or log requests before they reach the app. Rules run top to bottom; the first match decides
 - [`network-policy`](#network-policy-alias-netpol) - Manage network policy for workloads: rules, egress/ingress profiles and the effective policy
@@ -15661,6 +15662,40 @@ Sign everyone out of a signed-in address
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+## `image-policy`
+
+Which images may be deployed, on the whole server or in one environment
+
+**Subcommands:**
+
+- `show` - Show the image policy of the server, or of an environment
+- `set` - Change the image policy of the server (instance administrators), or of an environment
+
+### `image-policy show`
+
+Show the image policy of the server, or of an environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-e, --environment <environment>` | Environment name or slug (default: the whole server) | - | No |
+| `-p, --project <project>` | Project slug or ID of the environment | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `image-policy set`
+
+Change the image policy of the server (instance administrators), or of an environment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--require-digest <on\|off>` | Refuse a registry image that is not pinned as name@sha256:... | - | Yes |
+| `-e, --environment <environment>` | Environment name or slug (default: the whole server) | - | No |
+| `-p, --project <project>` | Project slug or ID of the environment | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `preview-gateway` (alias: `pgw`)
