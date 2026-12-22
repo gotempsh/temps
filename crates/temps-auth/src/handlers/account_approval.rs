@@ -19,7 +19,7 @@ use temps_entities::users;
 use crate::context::AuthContext;
 use crate::permissions::Permission;
 use crate::types::CreateUserRequest;
-use crate::user_service::UserServiceError;
+use crate::user_service::{normalize_user_email, UserServiceError};
 use crate::{ApprovalGate, ApprovalSubmission};
 
 /// Told to a caller who creates an account with a password while the request
@@ -126,6 +126,43 @@ pub(super) async fn require_if_gated(
     let user = load.await?;
     let summary = summary(&user);
     require_second_person(call, action, &user, summary, more).await
+}
+
+/// Hold a change of the email address of `user_id`, whom `load` reads, to `email`.
+///
+/// Answers whether the address is to be written. The console sends the
+/// stored one back with a new name; that changes no address and asks nobody.
+pub(super) async fn require_for_email(
+    call: Call<'_>,
+    user_id: i32,
+    load: impl Future<Output = Result<users::Model, UserServiceError>>,
+    email: &str,
+    new_name: Option<&str>,
+) -> Result<bool, Problem> {
+    let action = SensitiveAction::ChangeUserEmail { user_id };
+    let user = match call.approved {
+        Some(_) => load.await?,
+        None => {
+            // The account is only read while the change is gated.
+            if call.gate.allows(call.auth, &action).await {
+                return Ok(true);
+            }
+            let user = load.await?;
+            if normalize_user_email(email).as_deref() == Some(user.email.as_str())
+                || email == user.email
+            {
+                return Ok(false);
+            }
+            user
+        }
+    };
+    let mut changes = vec![ApprovalDetail::new("New email", email)];
+    if let Some(name) = new_name {
+        changes.push(ApprovalDetail::new("New name", name));
+    }
+    let summary = format!("Change the email address of {}", user.name);
+    require_second_person(call, action, &user, summary, changes).await?;
+    Ok(true)
 }
 
 /// Hold the creation of an account. One that sets a password is refused:

@@ -4029,8 +4029,13 @@ async fn update_settings(
     // ADR-136: password reset links point at this address, so whoever answers
     // there receives the tokens in them. The document is too large and too
     // often saved to wait for an approval; only a save that moves the address
-    // is refused, and only while approvals are on.
-    if settings.external_url != stored_settings.external_url {
+    // is refused, and only while approvals are on. Compared as it would be
+    // stored: the console sends an empty address when none is set.
+    settings.external_url = sanitize_optional_url("External", settings.external_url)?;
+    let stored_external_url =
+        sanitize_optional_url("External", stored_settings.external_url.clone())
+            .unwrap_or_else(|_| stored_settings.external_url.clone());
+    if settings.external_url != stored_external_url {
         temps_auth::second_person::require_unheld(
             app_state.sensitive_action_authorizer.as_ref(),
             &auth,
@@ -4186,7 +4191,6 @@ async fn update_settings(
     validate_error_ingest_settings(&settings.error_ingest)?;
     normalize_trusted_private_networks(&mut settings.trusted_private_networks)?;
 
-    settings.external_url = sanitize_optional_url("External", settings.external_url)?;
     settings.internal_url = sanitize_optional_url("Internal", settings.internal_url)?;
     settings.public_ingress_url = validate_public_ingress_url(
         &app_state.config_service,
@@ -8599,14 +8603,20 @@ mod tests {
             }
         }
 
-        let stored = AppSettings {
-            external_url: Some("https://console.example.test".into()),
-            ..Default::default()
-        };
-        for (url, refused) in [
-            ("https://elsewhere.example.test", true),
-            ("https://console.example.test", false),
+        let console = Some("https://console.example.test");
+        for (stored, url, refused) in [
+            (console, "https://elsewhere.example.test", true),
+            (console, "", true),
+            (None, "https://console.example.test", true),
+            (console, "https://console.example.test", false),
+            // The console repeats the address it read, blank when none is set.
+            (console, " https://console.example.test/ ", false),
+            (None, "", false),
         ] {
+            let stored = AppSettings {
+                external_url: stored.map(str::to_string),
+                ..Default::default()
+            };
             let now = chrono::Utc::now();
             let db = Arc::new(
                 sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)

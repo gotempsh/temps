@@ -175,6 +175,30 @@ async fn renaming_an_account_asks_nobody() {
     assert!(app.held.recorded().is_empty());
 }
 
+#[tokio::test]
+async fn a_rename_that_repeats_the_address_asks_nobody_and_writes_no_address() {
+    // The console sends the whole form back. Writing the address it read
+    // could undo a change of it a second person has approved since.
+    let stored = user(TARGET, true);
+    for repeated in [stored.email.clone(), stored.email.to_uppercase()] {
+        let app = gated(knows_target(), SensitiveActionDecision::RequireApproval);
+        // The write itself fails: this database answers one read.
+        let _ = app
+            .send(
+                "PATCH",
+                "/users/8",
+                administrator(),
+                None,
+                Some(json!({ "username": "New Name", "email": repeated })),
+            )
+            .await;
+        assert!(app.held.recorded().is_empty(), "{repeated}");
+        let statements = app.statements();
+        assert!(statements.contains("FOR UPDATE"), "{statements}");
+        assert!(!statements.contains("lower("), "{statements}");
+    }
+}
+
 fn wrote() -> MockExecResult {
     MockExecResult {
         last_insert_id: 0,

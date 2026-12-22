@@ -2507,12 +2507,9 @@ async fn update_user(
     }
 
     // Whoever receives an account's mail can reset its password.
+    let mut new_email = update_req.email.clone();
     if let Some(email) = &update_req.email {
-        let mut changes = vec![ApprovalDetail::new("New email", email.clone())];
-        if let Some(username) = &username {
-            changes.push(ApprovalDetail::new("New name", username.clone()));
-        }
-        account_approval::require_if_gated(
+        let changes_address = account_approval::require_for_email(
             account_approval::Call {
                 gate: &app_state.approval_gate,
                 auth: &auth,
@@ -2520,17 +2517,23 @@ async fn update_user(
                 approved: approved.as_deref(),
                 held,
             },
-            temps_core::SensitiveAction::ChangeUserEmail { user_id },
+            user_id,
             app_state.user_service.get_user_by_id(user_id),
-            |user| format!("Change the email address of {}", user.name),
-            changes,
+            email,
+            username.as_deref(),
         )
         .await?;
+        if !changes_address {
+            // Let through because it repeats the stored address: write the
+            // rest only, so it cannot put that address back over one a
+            // second person has approved since.
+            new_email = None;
+        }
     }
 
     let updated_user = app_state
         .user_service
-        .update_user(user_id, update_req.email.clone(), username.clone())
+        .update_user(user_id, new_email, username.clone())
         .await?;
     info!("Successfully updated user {}", user_id);
 
