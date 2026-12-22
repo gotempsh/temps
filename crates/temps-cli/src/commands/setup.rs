@@ -3480,10 +3480,12 @@ mod tests {
             ["203.0.113.0/24", "10.0.0.0/8", "192.0.2.1"]
         );
         assert!(command.console_access.validate().is_ok());
-        assert!(parse_setup(&["--console-allowed-host", "https://console.example.com"])
-            .console_access
-            .validate()
-            .is_err());
+        assert!(
+            parse_setup(&["--console-allowed-host", "https://console.example.com"])
+                .console_access
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

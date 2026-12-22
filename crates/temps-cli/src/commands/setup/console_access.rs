@@ -234,10 +234,7 @@ fn ask_rules(
     output.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
-    Ok(
-        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-            .then_some(rules),
-    )
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes").then_some(rules))
 }
 
 fn describe(rules: &Rules) -> String {
@@ -345,7 +342,9 @@ impl ConsoleAccessStep {
         } else {
             match stored {
                 Ok(Some(current)) if !is_open(&current) => {
-                    return Ok(vec!["The stored console allowlist stays as it is.".to_string()]);
+                    return Ok(vec![
+                        "The stored console allowlist stays as it is.".to_string()
+                    ]);
                 }
                 Ok(_) => {}
                 // A document this build cannot read may be restricting
@@ -596,7 +595,9 @@ mod tests {
     fn leaving_out_the_consoles_own_name_is_pointed_out() {
         let rules = args(&[], &["other.example.com"]).rules().unwrap();
         let found = warnings(&rules, Some("console.example.com"));
-        assert!(found.iter().any(|line| line.contains("console.example.com")));
+        assert!(found
+            .iter()
+            .any(|line| line.contains("console.example.com")));
         let rules = args(&["127.0.0.0/8"], &["console.example.com"])
             .rules()
             .unwrap();
@@ -635,10 +636,15 @@ mod tests {
             .flat_map(|transaction| transaction.statements())
             .find(|statement| statement.sql.starts_with("UPDATE "))
             .and_then(|statement| {
-                statement.values.as_ref()?.0.iter().find_map(|value| match value {
-                    sea_orm::sea_query::Value::Json(Some(data)) => Some(data.as_ref().clone()),
-                    _ => None,
-                })
+                statement
+                    .values
+                    .as_ref()?
+                    .0
+                    .iter()
+                    .find_map(|value| match value {
+                        sea_orm::sea_query::Value::Json(Some(data)) => Some(data.as_ref().clone()),
+                        _ => None,
+                    })
             })
             .expect("settings update");
         assert_eq!(saved["preview_domain"], "apps.example.com");
