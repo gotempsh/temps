@@ -6,9 +6,9 @@
 //! notification routes, and without the throttle and the notification record
 //! of ordinary alerts. The audit log is the record of a security event.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
-use futures::StreamExt;
+use futures::stream::{FuturesUnordered, StreamExt};
 use temps_core::security_events::CloudSecurityDestination;
 
 use super::*;
@@ -33,8 +33,15 @@ const SECURITY_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// switches it off.
 const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Most messages of one email provider in flight at once.
-const SECURITY_EMAIL_CONCURRENCY: usize = 4;
+/// Most messages of one email provider in flight at once, each on a
+/// connection of its own. Mail services limit the connections of one account;
+/// Exchange Online refuses a fourth.
+const SECURITY_EMAIL_CONCURRENCY: usize = 3;
+
+/// How long a refused message waits before its second try. A connection that
+/// has just sent one goes back to its pool in the meantime, so the second try
+/// uses it instead of asking the server for another.
+const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What became of one send.
 enum Sent {
@@ -186,10 +193,20 @@ impl NotificationService {
         let email = self.email_from_config(provider.id, &config).await?;
         let mut mailboxes = email.to_addresses.clone();
         mailboxes.extend(email.admin_emails().await);
-        let email = &email;
-        send_to_each(provider.id, mailboxes, within, |mailbox| {
-            email.send_only_to(notification, vec![mailbox])
-        })
+        // Each sender has a connection pool of its own, so that one given up
+        // on takes its connection with it.
+        let open = || {
+            let mut sender = email.clone();
+            sender.initialize_mailer(email.db.clone())?;
+            Ok(sender)
+        };
+        send_to_each(
+            provider.id,
+            mailboxes,
+            within,
+            open,
+            |sender, mailbox| async move { sender.send_only_to(notification, vec![mailbox]).await },
+        )
         .await
     }
 
@@ -264,44 +281,98 @@ async fn send_through_cloudflare(
     within: std::time::Duration,
 ) -> Result<Sent> {
     let mailboxes = cloudflare.to_addresses.clone();
-    send_to_each(provider_id, mailboxes, within, |mailbox| {
-        let one = CloudflareProvider {
-            to_addresses: vec![mailbox],
-            ..cloudflare.clone()
-        };
-        async move { one.send(notification).await }
-    })
+    send_to_each(
+        provider_id,
+        mailboxes,
+        within,
+        || Ok(cloudflare.clone()),
+        |mut sender, mailbox| async move {
+            sender.to_addresses = vec![mailbox];
+            sender.send(notification).await
+        },
+    )
     .await
 }
 
 /// Send one message to each of `mailboxes` with `send`, each in `within`: one
 /// the server never answers for does not keep the others from theirs.
 /// Accepted when anyone was reached, since sending again would repeat it to
-/// them.
-async fn send_to_each<F>(
+/// them; that is why a refused message is tried once more here.
+///
+/// `open` makes a sender, which is used for one message at a time and again
+/// for the next. One that did not answer in time is not used again: its
+/// connection is still waiting for that answer.
+async fn send_to_each<S, F>(
     provider_id: i32,
     mut mailboxes: Vec<String>,
     within: std::time::Duration,
-    send: impl Fn(String) -> F,
+    open: impl Fn() -> Result<S>,
+    send: impl Fn(S, String) -> F,
 ) -> Result<Sent>
 where
+    S: Clone,
     F: std::future::Future<Output = Result<()>>,
 {
     mailboxes.sort();
     mailboxes.dedup();
     let total = mailboxes.len();
     let deadline = tokio::time::Instant::now() + within * 2;
-    let mut sending = futures::stream::iter(mailboxes)
-        .map(|mailbox| tokio::time::timeout(within, send(mailbox)))
-        .buffer_unordered(SECURITY_EMAIL_CONCURRENCY);
+    let (open, send) = (&open, &send);
+    let attempt = |known: Option<S>, mailbox: String, again: bool| async move {
+        let accepted_before = known.is_some();
+        let sender = match known.map_or_else(open, Ok) {
+            Ok(sender) => sender,
+            Err(error) => return (None, mailbox, again, Ok(Err(error))),
+        };
+        if again {
+            tokio::time::sleep(SECOND_TRY_PAUSE).await;
+        }
+        let sent = tokio::time::timeout(within, send(sender.clone(), mailbox.clone())).await;
+        // Only a sender the server has accepted a message from is kept.
+        let keep = accepted_before || matches!(sent, Ok(Ok(())));
+        (keep.then_some(sender), mailbox, again, sent)
+    };
+    let mut waiting: VecDeque<(String, bool)> = mailboxes
+        .into_iter()
+        .map(|mailbox| (mailbox, false))
+        .collect();
+    let mut idle: Vec<S> = Vec::new();
+    let mut at_once = SECURITY_EMAIL_CONCURRENCY;
+    let mut sending = FuturesUnordered::new();
     let (mut accepted, mut refused) = (0, 0);
     let mut last_error = None;
-    while let Ok(Some(sent)) = tokio::time::timeout_at(deadline, sending.next()).await {
+    loop {
+        while sending.len() < at_once {
+            // Second tries come after every first one, and one at a time.
+            let Some((mailbox, again)) =
+                waiting.pop_front_if(|(_, again)| !*again || sending.is_empty())
+            else {
+                break;
+            };
+            sending.push(attempt(idle.pop(), mailbox, again));
+        }
+        let Ok(Some((sender, mailbox, again, sent))) =
+            tokio::time::timeout_at(deadline, sending.next()).await
+        else {
+            break;
+        };
         match sent {
-            Ok(Ok(())) => accepted += 1,
+            Ok(Ok(())) => {
+                accepted += 1;
+                idle.extend(sender);
+            }
             Ok(Err(error)) => {
-                refused += 1;
                 last_error = Some(error);
+                idle.extend(sender);
+                if again {
+                    refused += 1;
+                } else {
+                    // Perhaps one connection too many for the server, which
+                    // other mail of this account may also be using: send
+                    // fewer at once, and this one again after the others.
+                    at_once = at_once.saturating_sub(1).max(1);
+                    waiting.push_back((mailbox, true));
+                }
             }
             Err(_) => {}
         }
@@ -400,9 +471,10 @@ mod tests {
     use super::*;
     use crate::services::tests::{
         refused_smtp_port, service_with_managed_sender, start_recording_smtp_server,
-        MockManagedNotificationSender,
+        start_smtp_server_allowing, MockManagedNotificationSender,
     };
     use sea_orm::MockDatabase;
+    use std::sync::Mutex;
     use temps_core::security_events::CLOUD_DISCONNECTED_OPERATION;
     use temps_entities::security_notification_destinations;
 
@@ -561,6 +633,87 @@ mod tests {
         let mut told = delivered.lock().unwrap().clone();
         told.sort();
         assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
+    }
+
+    /// Send through one email provider to `recipients`, and return what the
+    /// provider counts as with the recipients the server accepted.
+    async fn told_through_one_provider(
+        (port, delivered): (u16, Arc<Mutex<Vec<String>>>),
+        recipients: &[&str],
+        within: std::time::Duration,
+    ) -> (SecurityDeliveryAttempt, Vec<String>) {
+        let encryption = encryption();
+        let provider = email_provider_to(&encryption, 1, port, recipients);
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![approval(1, Some(1))]])
+            .append_query_results([vec![provider]])
+            .append_query_results([Vec::<roles::Model>::new()]);
+        let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
+        let attempt = service
+            .deliver_security_event(&notice(), &HashSet::new(), within)
+            .await
+            .unwrap();
+        let mut told = delivered.lock().unwrap().clone();
+        told.sort();
+        (attempt, told)
+    }
+
+    /// A mail server that limits the connections of one account, as Exchange
+    /// Online does at three, also when other mail already uses some of them:
+    /// every recipient is told, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_limits_connections_still_gets_a_message_to_everybody() {
+        let recipients: Vec<String> = (1..=9).map(|n| format!("admin{n}@example.test")).collect();
+        let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
+        for allowed in [3, 2, 1] {
+            let (attempt, told) = told_through_one_provider(
+                start_smtp_server_allowing(allowed).await,
+                &recipients,
+                WITHIN,
+            )
+            .await;
+            assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+            assert_eq!(told, recipients, "{allowed} connections allowed");
+        }
+    }
+
+    /// A recipient the server refuses for good is tried twice and no more,
+    /// and the others are told once.
+    #[tokio::test]
+    async fn a_recipient_refused_for_good_does_not_keep_the_others_from_theirs() {
+        let (attempt, told) = told_through_one_provider(
+            start_recording_smtp_server().await,
+            &[
+                "ada@example.test",
+                "reject@example.test",
+                "zoe@example.test",
+            ],
+            WITHIN,
+        )
+        .await;
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
+    }
+
+    /// More recipients the server never answers for than messages sent at
+    /// once, all before one it does answer for: that one gets a connection
+    /// that is not still waiting for somebody else's answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_given_up_on_is_not_used_for_the_next_recipient() {
+        let (attempt, told) = told_through_one_provider(
+            start_recording_smtp_server().await,
+            &[
+                "stall1@example.test",
+                "stall2@example.test",
+                "stall3@example.test",
+                "stall4@example.test",
+                "zoe@example.test",
+            ],
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(told, ["zoe@example.test"]);
     }
 
     /// The same for Cloudflare, which also sends one message per recipient.

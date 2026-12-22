@@ -244,6 +244,8 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
             detail("Role", "role"),
             detail("Previous email address", "previous_email"),
             detail("New email address", "new_values.email"),
+            detail("Changed through", "source"),
+            detail("Sign-in provider", "provider_name"),
         ],
         can_be_turned_off: true,
     },

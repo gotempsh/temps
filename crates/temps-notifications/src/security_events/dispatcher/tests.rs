@@ -521,6 +521,24 @@ fn cases() -> Vec<Case> {
             sentence: "Ada <ada@example.test> took an administrator role away from a user.",
             object: &["User: sam", "User ID: 7", "Role: admin"],
         },
+        // Single sign-on changed the role, not the administrator who is
+        // named as the actor because they signed in.
+        Case {
+            operation: "ROLE_REMOVED",
+            actor: Some(1),
+            fields: serde_json::json!({
+                "target_user_id": 1, "username": "ada", "role": "admin",
+                "source": "oidc_sign_in", "provider_name": "workforce"
+            }),
+            rule: "administrator_account_changed",
+            sentence: "Ada <ada@example.test> took an administrator role away from a user.",
+            object: &[
+                "User: ada",
+                "Role: admin",
+                "Changed through: oidc_sign_in",
+                "Sign-in provider: workforce",
+            ],
+        },
         Case {
             operation: "USER_DELETED",
             actor: Some(1),

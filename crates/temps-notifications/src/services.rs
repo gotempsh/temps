@@ -4921,16 +4921,34 @@ mod tests {
     /// of a delivered message, lowercased. A recipient starting with `stall`
     /// is never answered.
     pub(super) async fn start_recording_smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+        start_smtp_server_allowing(usize::MAX).await
+    }
+
+    /// [`start_recording_smtp_server`], refusing with a 432 every connection
+    /// past `allowed` open at once.
+    pub(super) async fn start_smtp_server_allowing(
+        allowed: usize,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let log = delivered.clone();
+        let open = Arc::new(());
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // This function holds one of the references.
+                if Arc::strong_count(&open) > allowed {
+                    let _ = stream
+                        .write_all(b"432 4.3.2 Concurrent connections limit exceeded\r\n")
+                        .await;
+                    continue;
+                }
                 let log = log.clone();
+                let connection = open.clone();
                 tokio::spawn(async move {
+                    let _connection = connection;
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     let _ = write.write_all(b"220 fake ESMTP\r\n").await;
