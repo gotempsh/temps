@@ -49,12 +49,14 @@ afterEach(() => {
 // scheme-downgraded URL could be treated as matching a saved, trusted
 // context and inherit its credential.
 describe('mintedKeyExpiryNotice', () => {
+  const NOW = new Date('2026-12-20T12:00:00Z')
   const EXPIRES = '2027-03-20T12:00:00Z'
 
   test("a plugin's key is renewed by removing and adding the plugin's own entry, not the Temps one", () => {
     const notice = mintedKeyExpiryNotice(
       { clientId: 'claude-code', plugin: 'notes', url: 'https://other.example.test' },
       EXPIRES,
+      NOW,
     )
     expect(notice).toContain(
       'run temps mcp remove claude-code --plugin notes, then temps mcp add claude-code --plugin notes --url https://other.example.test',
@@ -62,10 +64,17 @@ describe('mintedKeyExpiryNotice', () => {
   })
 
   test('the Temps entry of the default instance is renewed with neither --plugin nor --url', () => {
-    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES)
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, NOW)
     expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
     expect(notice).not.toContain('--plugin')
     expect(notice).not.toContain('--url')
+  })
+
+  test('a key cut short by the login that created it is renewed after a new login', () => {
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-01-10T12:00:00Z', NOW)
+    expect(notice).toContain('with this login')
+    expect(notice).toContain('run temps login, then temps mcp remove cursor, then temps mcp add cursor')
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, NOW)).not.toContain('temps login')
   })
 
   test('a key with no expiry, or an unreadable one, has no notice', () => {
@@ -87,6 +96,7 @@ describe('mintedKeyExpiryNotice', () => {
         write: true,
       },
       EXPIRES,
+      NOW,
     )
     expect(notice).toContain(
       "then temps mcp add claude-code --url https://temps.example.test --deploy-folder /home/dev/code --deploy-folder '/home/dev/my projects'",

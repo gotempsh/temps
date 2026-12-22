@@ -357,6 +357,10 @@ impl DeployImageJob {
         let (environment_vars, secrets) = self
             .deliver_replica_credentials(context, environment_vars)
             .await?;
+        crate::services::credential_delivery::label_delivery(
+            &mut labels,
+            self.config.credential_delivery,
+        );
 
         let request = DeployRequest {
             image_name: image_tag.to_string(),
@@ -2127,6 +2131,11 @@ mod tests {
                 assert_eq!(request.environment_vars.contains_key("SMTP_PASS"), !as_file);
                 assert_eq!(request.secrets.contains_key("SMTP_PASS"), as_file);
                 assert_eq!(request.environment_vars["SMTP_HOST"], "mail.example.test");
+                // What a job run beside the container later reads.
+                assert_eq!(
+                    crate::services::credential_delivery::delivered_as_files(&request.labels),
+                    as_file
+                );
             }
         }
     }

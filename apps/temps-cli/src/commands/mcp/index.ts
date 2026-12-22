@@ -834,17 +834,29 @@ export function mcpAddLine({ clientId, plugin, url, deployFolders = [], groups =
   return args.join(' ')
 }
 
+/** The server's lifetime for a key created without an expiry. */
+const DEFAULT_KEY_DAYS = 90
+
 /**
  * What to say about a minted key's expiry once the app is configured with
  * it: when it stops working, and how to renew it before then. Running
  * `mcp add` again keeps a key the server still accepts, so renewing is a
- * remove and an add of this same install.
+ * remove and an add of this same install. A key never outlives the login that
+ * created it, so one that got less than the default life renews only after a
+ * new login.
  */
-export function mintedKeyExpiryNotice(install: McpInstall, expiresAt: string | null): string | null {
+export function mintedKeyExpiryNotice(
+  install: McpInstall,
+  expiresAt: string | null,
+  now: Date = new Date(),
+): string | null {
   if (!expiresAt) return null
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
-  return `Its API key expires on ${day.toLocaleDateString()}. To renew it, run ${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
+  const cutShort = day.getTime() - now.getTime() < (DEFAULT_KEY_DAYS - 1) * 24 * 60 * 60 * 1000
+  const login = cutShort ? 'temps login, then ' : ''
+  const why = cutShort ? ', with this login' : ''
+  return `Its API key expires on ${day.toLocaleDateString()}${why}. To renew it, run ${login}${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
 }
 
 async function replaceRejectedKey(

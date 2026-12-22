@@ -3,6 +3,7 @@
 
 import { Command } from 'commander'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as prompts from '../../ui/prompts.js'
 import {
   registerApiKeysCommands,
   allowedFrom,
@@ -95,10 +96,13 @@ describe('apikeys create --yes', () => {
   const spies: { mockRestore: () => void }[] = []
   let bodies: Record<string, unknown>[] = []
   let printed: string[] = []
+  // When set, the server refuses an explicit expiry as later than this.
+  let loginExpires: string | null = null
 
   beforeEach(() => {
     bodies = []
     printed = []
+    loginExpires = null
     process.env.TEMPS_TOKEN = 'tk_test'
     process.env.TEMPS_API_URL = 'http://temps.test'
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -108,6 +112,16 @@ describe('apikeys create --yes', () => {
       }
       const body = (await request.json()) as Record<string, unknown>
       bodies.push(body)
+      if (loginExpires && body.expires_at) {
+        return new Response(
+          JSON.stringify({
+            detail: `API key 7 expires at ${loginExpires}`,
+            error_code: 'API_KEY_EXCEEDS_CALLER',
+            latest_expires_at: loginExpires,
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+        )
+      }
       return new Response(
         JSON.stringify({
           id: 1,
@@ -186,6 +200,32 @@ describe('apikeys create --yes', () => {
     expect(bodies[0]).not.toHaveProperty('allowed_cidrs')
     expect(bodies[0]!.expires_at ?? null).toBeNull()
     expect(printed.join('\n')).toContain('Any address')
+  })
+
+  test('an expiry later than the login says how to get the longest one it allows', async () => {
+    loginExpires = '2027-01-10T00:00:00Z'
+    const refused = await create('--name', 'ci', '--role', 'reader', '--expires-in', '365').then(
+      () => '',
+      (error: Error) => error.message,
+    )
+    expect(refused).toContain('expires at 2027-01-10T00:00:00Z')
+    expect(refused).toContain('Leave out --expires-in')
+    expect(bodies).toHaveLength(1)
+  })
+
+  test('the prompt offers the longest expiry the login allows when the one picked is later', async () => {
+    loginExpires = '2027-01-10T00:00:00Z'
+    const confirm = spyOn(prompts, 'promptConfirm').mockResolvedValue(true)
+    spies.push(confirm, spyOn(prompts, 'promptSelect').mockResolvedValue('365'))
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'create', '--name', 'ci', '--role', 'reader'], { from: 'user' })
+    expect(confirm.mock.calls.at(-1)?.[0].message).toContain('longest life this login allows')
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0]!.expires_at).toBeString()
+    expect(bodies[1]!.expires_at).toBeNull()
+    expect(printed.join('\n')).toContain('tk_created')
   })
 
   test('an --allowed-cidrs list with an empty entry creates nothing', async () => {

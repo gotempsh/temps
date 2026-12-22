@@ -1000,13 +1000,19 @@ impl DeploymentService {
         let delivery = environment.credential_delivery;
         let in_environment = delivery == EnvironmentCredentialDelivery::Env;
         if container.node_id.is_none() && in_environment {
-            let configured = self
-                .get_container_env_variables(project_id, environment_id, container_id.clone())
-                .await?;
+            let info = self
+                .deployer_for_node(None)
+                .await?
+                .get_container_info(&container.container_id)
+                .await
+                .map_err(|e| {
+                    DeploymentError::Other(format!("Failed to get container info: {}", e))
+                })?;
             // A container created before the environment was switched back
             // to `env` names its credentials without holding them; copying
             // its environment would leave the run with neither.
-            if !temps_workload_env::holds_moved_credentials(&configured) {
+            if !crate::services::credential_delivery::delivered_as_files(&info.labels) {
+                let configured: Vec<(String, String)> = info.environment_vars.into_iter().collect();
                 return Ok(configured.into());
             }
         }

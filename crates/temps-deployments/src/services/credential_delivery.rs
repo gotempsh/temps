@@ -179,6 +179,26 @@ pub fn read_secret_variables(config: &serde_json::Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// Label on a container created under `file` delivery. Its configured
+/// environment names its credentials without holding them, so whoever copies
+/// it (a job run beside the container) recomputes them instead. Absent under
+/// `env`, whose create request is what it was before.
+pub const CREDENTIAL_DELIVERY_LABEL: &str = "sh.temps.credential_delivery";
+
+/// Mark a container about to be created with how it gets its credentials.
+pub(crate) fn label_delivery(labels: &mut HashMap<String, String>, mode: CredentialDelivery) {
+    if mode == CredentialDelivery::File {
+        labels.insert(CREDENTIAL_DELIVERY_LABEL.to_string(), "file".to_string());
+    }
+}
+
+/// Whether a container with these labels was created under `file` delivery.
+pub(crate) fn delivered_as_files(labels: &HashMap<String, String>) -> bool {
+    labels
+        .get(CREDENTIAL_DELIVERY_LABEL)
+        .is_some_and(|mode| mode == "file")
+}
+
 /// Split a deployment container's variables and declared secrets into its
 /// configured environment and its secret files. `marked_secret` names the
 /// variables their owner marked as secret, which always move, whatever they
@@ -542,6 +562,9 @@ mod tests {
                         format!("x-temps-project=app,authorization=Bearer {token}")
                     }
                     "TEMPS_API_URL" => "https://temps.internal/api".to_string(),
+                    // Moves for its name; the addresses beside it do not.
+                    "SENTRY_URL" => "https://temps.internal".to_string(),
+                    "OTEL_EXPORTER_OTLP_ENDPOINT" => "https://temps.internal/api/otel".to_string(),
                     _ if variable.is_secret => token.to_string(),
                     name => format!("value-of-{name}"),
                 };
@@ -595,6 +618,10 @@ mod tests {
             "/run/secrets/TEMPS_API_TOKEN"
         );
         assert_eq!(delivered.env["TEMPS_API_URL"], "https://temps.internal/api");
+        assert_eq!(
+            delivered.env["OTEL_EXPORTER_OTLP_ENDPOINT"],
+            "https://temps.internal/api/otel"
+        );
     }
 
     #[tokio::test]

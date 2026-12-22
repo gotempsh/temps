@@ -199,6 +199,22 @@ pub fn is_credential_variable(name: &str) -> bool {
     is_secret_variable(name)
 }
 
+/// Whether a value is an address that carries no credential: a URL without a
+/// password in its authority, without a query, and without a path segment
+/// long enough to be a token (a webhook's address is a credential).
+fn is_plain_address(value: &str) -> bool {
+    const TOKEN_LEN: usize = 16;
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let authority = segments.next().unwrap_or_default();
+    !authority.contains('@')
+        && !rest.contains(['?', '#'])
+        && segments.all(|segment| segment.len() < TOKEN_LEN)
+        && !value_embeds_credential(value)
+}
+
 /// Whether a value carries a credential whatever its variable is called: a
 /// URL with a password in its authority (`scheme://user:password@host`), or
 /// a PEM private key.
@@ -262,7 +278,8 @@ impl fmt::Debug for Delivered {
 /// 2. its value embeds a credential ([`value_embeds_credential`]);
 /// 3. its value contains the value of a variable moved by 0, 1 or 2, or of a
 ///    declared secret (a header built from a token, a connection string
-///    built from a password).
+///    built from a password). A plain address that moved for its `*_URL`
+///    name is no credential, and takes nothing with it.
 ///
 /// Rules 0, 2 and 3 apply whatever `is_public` says. For every moved variable
 /// `<NAME>_FILE` is set to the file's path unless the workload sets that
@@ -296,10 +313,15 @@ pub fn deliver_credentials(
         .map(|(name, _)| name.clone())
         .collect();
     // Rule 3, to a fixed point: a variable moved for what it contains can
-    // itself be contained in another.
+    // itself be contained in another. A plain address, moved only because
+    // its name contains `URL`, is no credential: nothing leaves for
+    // containing it.
     let mut needles: Vec<String> = secret_files
         .values()
-        .chain(moved.iter().filter_map(|name| env.get(name)))
+        .chain(moved.iter().filter_map(|name| {
+            env.get(name)
+                .filter(|value| marked_secret.contains(name) || !is_plain_address(value))
+        }))
         .filter(|value| value.len() >= MIN_EMBEDDED_LEN)
         .cloned()
         .collect();
@@ -352,25 +374,6 @@ pub fn deliver_credentials(
         secret_files,
         moved: moved.into_iter().collect(),
         shadowed,
-    })
-}
-
-/// Whether an instance's configured environment may have been produced by
-/// [`CredentialDelivery::File`]: some `<NAME>_FILE` is set and `<NAME>`
-/// itself is absent. Such an environment names its credentials without
-/// holding them, so whoever copies it (a job run beside the instance) must
-/// recompute them rather than reuse it.
-///
-/// Deliberately broad. Under file delivery every moved variable is absent
-/// and named by a pointer, but the pointer can be the workload's own (any
-/// path, any spelling), so where it points proves nothing. A workload's own
-/// `*_FILE` convention under `env` delivery also matches; for the caller
-/// that only means recomputing, which is never wrong, where a miss would
-/// start the run without its credentials.
-pub fn holds_moved_credentials(env: &[(String, String)]) -> bool {
-    env.iter().any(|(name, _)| {
-        name.strip_suffix("_FILE")
-            .is_some_and(|moved| !moved.is_empty() && !env.iter().any(|(other, _)| other == moved))
     })
 }
 
@@ -902,53 +905,53 @@ mod tests {
         assert_eq!(as_variables.env["SMTP_PASS"], "hunter2-smtp");
     }
 
+    /// A `*_URL` variable moves for its name. When it is a plain address,
+    /// what else contains that address stays: it holds no credential.
     #[test]
-    fn an_environment_produced_by_file_delivery_is_recognised() {
-        let source = vars(&[
-            ("DATABASE_URL", "postgres://app:pw-123456@db:5432/app"),
-            ("PORT", "3000"),
-        ]);
-        let as_files = deliver_credentials(
-            CredentialDelivery::File,
-            source.clone(),
-            [],
-            &nothing_public,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        let as_files: Vec<_> = as_files.env.into_iter().collect();
-        assert!(holds_moved_credentials(&as_files));
+    fn a_plain_address_takes_no_other_variable_with_it() {
+        let platform = |name: &str| name == "TEMPS_API_URL";
+        let delivered = |vars: Vec<(String, String)>| {
+            deliver_credentials(
+                CredentialDelivery::File,
+                vars,
+                [],
+                &platform,
+                &BTreeSet::new(),
+            )
+            .unwrap()
+        };
+        let shared = delivered(vars(&[
+            ("API_URL", "https://api.example.com/v1"),
+            ("SENTRY_URL", "https://temps.example.com"),
+            ("TEMPS_API_URL", "https://temps.example.com/api"),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "https://temps.example.com/api/otel",
+            ),
+            ("NEXT_PUBLIC_API_BASE", "https://api.example.com/v1"),
+            ("CORS_ORIGIN", "https://temps.example.com"),
+        ]));
+        assert_eq!(shared.moved, ["API_URL", "SENTRY_URL"]);
 
-        let in_env = deliver_credentials(
-            CredentialDelivery::Env,
-            source,
-            [],
-            &nothing_public,
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        let in_env: Vec<_> = in_env.env.into_iter().collect();
-        assert!(!holds_moved_credentials(&in_env));
-
-        // Whatever path or spelling the pointer uses: a workload may set
-        // its own, and file delivery keeps it.
-        for pointer in [
-            "/run/secrets/./TOKEN",
-            "/run//secrets/TOKEN",
-            "/etc/app/token",
+        // An address that is itself a credential still does, whichever part
+        // of it holds the secret.
+        for address in [
+            "https://hooks.example.com/services/T01/B02/XyZ0123456789abcdef",
+            "https://api.example.com/v1?key=1234",
+            "https://token-0123456789@git.example.com",
+            "https://app:hunter2-pw@api.example.com",
         ] {
-            assert!(
-                holds_moved_credentials(&vars(&[("TOKEN_FILE", pointer), ("PORT", "3000")])),
-                "{pointer}"
+            let copied = delivered(vars(&[
+                ("NOTIFY_URL", address),
+                ("NOTIFY_COPY", address),
+                ("NEXT_PUBLIC_NOTIFY", address),
+            ]));
+            assert_eq!(
+                copied.moved,
+                ["NEXT_PUBLIC_NOTIFY", "NOTIFY_COPY", "NOTIFY_URL"],
+                "{address}"
             );
         }
-        // A pointer beside its variable moved nothing.
-        assert!(!holds_moved_credentials(&vars(&[
-            ("TOKEN_FILE", "/run/secrets/TOKEN"),
-            ("TOKEN", "abc"),
-        ])));
-        assert!(!holds_moved_credentials(&vars(&[("_FILE", "/x")])));
-        assert!(!holds_moved_credentials(&vars(&[("PORT", "3000")])));
     }
 
     #[test]

@@ -3807,7 +3807,7 @@ Create a new API key
 |------|-------------|---------|----------|
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
-| `-e, --expires-in <days>` | Expires in N days (default: 90) | - | No |
+| `-e, --expires-in <days>` | Expires in N days (default: 90, or when this login expires if that is sooner) | - | No |
 | `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |

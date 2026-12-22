@@ -610,13 +610,25 @@ impl ApiKeyServiceError {
                     .build()
             }
             ApiKeyServiceError::NetworksWidenedByMachine { .. }
-            | ApiKeyServiceError::NetworksExceedCaller { .. }
-            | ApiKeyServiceError::ExpiryExceedsCaller { .. } => {
+            | ApiKeyServiceError::NetworksExceedCaller { .. } => {
                 ErrorBuilder::new(StatusCode::FORBIDDEN)
                     .type_("https://temps.sh/probs/api-key-exceeds-caller")
                     .title("API Key Exceeds Its Caller")
                     .detail(self.to_string())
                     .value("error_code", "API_KEY_EXCEEDS_CALLER")
+                    .build()
+            }
+            ApiKeyServiceError::ExpiryExceedsCaller { latest, .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/api-key-exceeds-caller")
+                    .title("API Key Exceeds Its Caller")
+                    .detail(self.to_string())
+                    .value("error_code", "API_KEY_EXCEEDS_CALLER")
+                    // What tells a client this refusal is about the expiry.
+                    .value(
+                        "latest_expires_at",
+                        latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    )
                     .build()
             }
             ApiKeyServiceError::NetworksWideningUnconfirmed { .. } => {

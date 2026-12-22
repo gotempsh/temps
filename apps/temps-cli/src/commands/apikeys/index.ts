@@ -38,6 +38,20 @@ export function computeExpiryIso(daysInput: string, from: Date = new Date()): st
   return expiry.toISOString()
 }
 
+/** An expiry later than that of the API key this CLI is signed in with. */
+class OutlivesLoginError extends Error {
+  constructor(reason: string) {
+    super(
+      `${reason}. Leave out --expires-in for the longest life this login allows, or create the key in the console`,
+    )
+  }
+}
+
+/** Whether the server refused a key for outliving the one that asked for it. */
+function outlivesLogin(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'latest_expires_at' in error
+}
+
 /**
  * The role type to send for a key with `permissions`. An explicit permission
  * list makes a custom key: a predefined role carries its own permissions, and
@@ -182,7 +196,7 @@ export function registerApiKeysCommands(program: Command): void {
     .description('Create a new API key')
     .option('-n, --name <name>', 'API key name')
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
-    .option('-e, --expires-in <days>', 'Expires in N days (default: 90)')
+    .option('-e, --expires-in <days>', 'Expires in N days (default: 90, or when this login expires if that is sooner)')
     .option('--allowed-cidrs <cidrs>', 'Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address)')
     .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
     .option('--owner-user-id <id>', 'Issue for another active user (instance admin and explicit permissions required)')
@@ -379,7 +393,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     })
 
     const hasExpiry = await promptConfirm({
-      message: 'Choose when the key expires? (otherwise in 90 days)',
+      message: 'Choose when the key expires? (otherwise in 90 days, or when this login expires if that is sooner)',
       default: false,
     })
 
@@ -440,24 +454,45 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     info(`Using the custom role: the key gets exactly the permissions listed, not those of the ${pickedRole} role`)
   }
 
-  const result = await withSpinner('Creating API key...', async () => {
-    const { data, error } = await createApiKey({
-      client,
-      body: {
-        ...scope,
-        ...(ownerUserId === null ? {} : { owner_user_id: ownerUserId }),
-        name,
-        role_type: roleType,
-        expires_at: expiresAt,
-        permissions: selectedPermissions,
-        ...(allowedCidrs === undefined ? {} : { allowed_cidrs: allowedCidrs }),
-      },
+  const create = (expires: string | null) =>
+    withSpinner('Creating API key...', async () => {
+      const { data, error } = await createApiKey({
+        client,
+        body: {
+          ...scope,
+          ...(ownerUserId === null ? {} : { owner_user_id: ownerUserId }),
+          name,
+          role_type: roleType,
+          expires_at: expires,
+          permissions: selectedPermissions,
+          ...(allowedCidrs === undefined ? {} : { allowed_cidrs: allowedCidrs }),
+        },
+      })
+      if (error) {
+        if (outlivesLogin(error)) throw new OutlivesLoginError(getErrorMessage(error))
+        throw new Error(getErrorMessage(error))
+      }
+      return data
     })
-    if (error) {
-      throw new Error(getErrorMessage(error))
+
+  let result: Awaited<ReturnType<typeof create>>
+  try {
+    result = await create(expiresAt)
+  } catch (error) {
+    // A key this login creates never outlives the login's own key. Without
+    // an expiry the server gives it the longest life it can have.
+    if (!(error instanceof OutlivesLoginError) || isAutomation) throw error
+    warning(error.message)
+    const asLongAsLogin = await promptConfirm({
+      message: 'Create it with the longest life this login allows instead?',
+      default: true,
+    })
+    if (!asLongAsLogin) {
+      cancelled()
+      return
     }
-    return data
-  })
+    result = await create(null)
+  }
 
   if (result) {
     newline()

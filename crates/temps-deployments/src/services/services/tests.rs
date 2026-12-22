@@ -6120,8 +6120,17 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
 
     // The running container was created under `file`; the environment is
     // on `env` (its default) now.
+    let created_under_file = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut deployer = MockContainerDeployer::new();
-    deployer.expect_get_container_info().returning(|id| {
+    let under_file = Arc::clone(&created_under_file);
+    deployer.expect_get_container_info().returning(move |id| {
+        let mut labels = HashMap::new();
+        if under_file.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::services::credential_delivery::label_delivery(
+                &mut labels,
+                temps_workload_env::CredentialDelivery::File,
+            );
+        }
         Ok(temps_deployer::ContainerInfo {
             container_id: id.to_string(),
             container_name: id.to_string(),
@@ -6135,6 +6144,7 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
                 ("HOST".to_string(), "0.0.0.0".to_string()),
             ]),
             status: temps_deployer::ContainerStatus::Running,
+            labels,
             ..Default::default()
         })
     });
@@ -6164,6 +6174,20 @@ async fn a_job_beside_a_container_created_under_file_delivery_gets_its_credentia
     let vars: HashMap<String, String> = imported.vars.into_iter().collect();
     assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
     assert!(!vars.contains_key("APP_SECRET_FILE"), "{:?}", vars.keys());
+
+    // The same variables in a container that was never under `file`: the
+    // `*_FILE` name is the workload's or its image's own, and the run copies
+    // what the container has, as it always did.
+    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.len(), 2, "{:?}", vars.keys());
+    assert_eq!(
+        vars.get("APP_SECRET_FILE").map(String::as_str),
+        Some("/run/secrets/APP_SECRET")
+    );
     Ok(())
 }
 

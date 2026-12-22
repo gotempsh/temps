@@ -2286,6 +2286,10 @@ mod tests {
             .await
             .expect_err("a key must not outlive the one extending it");
             assert_exceeds_caller(&error, "API key 7 expires at");
+            assert!(
+                error.body.contains_key("latest_expires_at"),
+                "the CLI offers the longest life instead"
+            );
             assert!(!statements(db)
                 .iter()
                 .any(|sql| sql.contains("UPDATE \"api_keys\"")));

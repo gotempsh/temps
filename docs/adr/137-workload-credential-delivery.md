@@ -105,7 +105,10 @@ any of these holds:
 3. **Its value contains the value of a variable that moved** (eight
    characters or more), so `API_BASE=https://user:pw@host` or a
    composed connection string does not keep a copy. This is applied to
-   a fixed point.
+   a fixed point. A plain address that moved only because its name
+   contains `URL` is no credential, and takes nothing with it: the
+   instance's own address in `SENTRY_URL` must not remove
+   `TEMPS_API_URL` or the OTLP endpoint.
 4. **Its owner marked it secret**: a project or group variable saved as a
    secret, and every value a secrets manager supplies, whatever the name
    (`SMTP_PASS`) or the value looks like. The planner records the names
@@ -129,8 +132,9 @@ The files are the existing channel: one host directory per container
 (`0700`), one file per value (`0400`), owned by the image's user, bound
 read-only at `/run/secrets`. Nothing new is written to disk compared
 with a declared secret file, and the values no longer appear in the
-container's configuration. They go when the container is removed, when
-its creation fails, and when the container is found to have disappeared.
+container's configuration. They go when the container is removed and
+when its creation fails; the workload plane's node runtime also removes
+them when it finds the container gone.
 
 ### 4. What is covered
 
@@ -146,7 +150,10 @@ That covers:
 - the deployment token and the other platform secrets (§6);
 - scheduled jobs that run beside a deployment and import its variables:
   under `file` they are recomputed and delivered as files, never read
-  back from a running container.
+  back from a running container. A container created under `file` carries
+  the label `sh.temps.credential_delivery=file`, so a run beside it after
+  a switch back to `env` is recomputed too, while every other container's
+  variables are copied as before.
 
 Not covered, and refused rather than silently delivered through the
 environment:
