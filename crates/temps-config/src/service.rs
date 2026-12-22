@@ -86,7 +86,9 @@ pub struct SettingsUpdateResult {
     pub revision: Option<String>,
 }
 
-/// An optimistic-concurrency precondition on a settings write.
+/// Optimistic-concurrency preconditions on a settings write: the revision a
+/// client read (`expected`) and the document the caller merged the request
+/// onto (`merge_base`).
 ///
 /// The revision is computed by the caller's `revision_of` (the handler's,
 /// over the masked view a reader sees), so this crate never decides what a
@@ -99,12 +101,16 @@ pub struct SettingsRevisionCheck {
     pub expected: Option<String>,
     pub revision_of: fn(&AppSettings) -> String,
     /// The stored document the caller merged the request onto (omitted
-    /// fields, masked secrets). With an `expected` revision, the write is
-    /// refused when the locked row no longer matches it: the revision covers
-    /// only what a reader sees, so a rotated credential or a field outside
-    /// the view could otherwise change underneath a matching revision and be
-    /// reverted from this older base. Sections the write keeps from the
-    /// locked row anyway are not compared.
+    /// fields, masked secrets). The write is refused when the locked row no
+    /// longer matches it, whether or not a revision was expected: every
+    /// field the client did not send would otherwise be written back from
+    /// this older base, reverting what another save stored since. With an
+    /// `expected` revision that is [`ConfigServiceError::StaleRevision`]
+    /// (the revision covers only what a reader sees, so a rotated credential
+    /// can change underneath a matching one); without one it is
+    /// [`ConfigServiceError::MergeBaseMoved`], and the caller merges again
+    /// onto the current row. Sections the write keeps from the locked row
+    /// anyway are not compared.
     pub merge_base: Option<AppSettings>,
 }
 
@@ -226,6 +232,12 @@ pub enum ConfigServiceError {
 
     #[error(transparent)]
     StaleRevision(temps_core::revision::StaleRevision),
+
+    #[error(
+        "Platform settings (row 1) were saved again while this save was being prepared, so \
+         nothing was written: merge the change onto the settings as they are now and save again"
+    )]
+    MergeBaseMoved,
 
     #[error("Failed to read external TLS policy from settings row 1: {source}")]
     ExternalTlsSettingDatabase {
@@ -2119,7 +2131,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// [`Self::update_settings_with_proxy_intent`] with an optional
     /// [`SettingsRevisionCheck`]: a stale `expected` revision is refused with
-    /// [`ConfigServiceError::StaleRevision`] and nothing is written.
+    /// [`ConfigServiceError::StaleRevision`], a `merge_base` the row has
+    /// moved past without one with [`ConfigServiceError::MergeBaseMoved`],
+    /// and nothing is written.
     pub async fn update_settings_checked(
         &self,
         mut settings: AppSettings,
@@ -2194,30 +2208,33 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         if let Some(check) = &revision_check {
             let current = (check.revision_of)(&locked_settings);
-            let stale = temps_core::revision::check_expected_revision(
+            let refused = temps_core::revision::check_expected_revision(
                 || "Platform settings".to_string(),
                 check.expected.as_deref(),
                 &current,
             )
             .err()
+            .map(ConfigServiceError::StaleRevision)
             .or_else(|| {
-                let expected = check.expected.as_ref()?;
                 let base = check.merge_base.as_ref()?;
-                merge_base_is_stale(base, &locked_settings).then(|| {
-                    temps_core::revision::StaleRevision {
-                        resource: "Platform settings (saved again while this save was being \
-                                   prepared)"
-                            .to_string(),
-                        expected: expected.clone(),
-                        current: current.clone(),
+                merge_base_is_stale(base, &locked_settings).then(|| match &check.expected {
+                    Some(expected) => {
+                        ConfigServiceError::StaleRevision(temps_core::revision::StaleRevision {
+                            resource: "Platform settings (saved again while this save was being \
+                                       prepared)"
+                                .to_string(),
+                            expected: expected.clone(),
+                            current: current.clone(),
+                        })
                     }
+                    None => ConfigServiceError::MergeBaseMoved,
                 })
             });
-            if let Some(stale) = stale {
+            if let Some(refused) = refused {
                 if let Err(rollback) = txn.rollback().await {
                     warn!(%rollback, "Failed to roll back a refused stale settings update");
                 }
-                return Err(ConfigServiceError::StaleRevision(stale));
+                return Err(refused);
             }
         }
         settings.trusted_private_networks = match trusted_private_networks_intent {
@@ -5307,6 +5324,7 @@ mod tests {
             "a rotation leaves the revision as it was"
         );
 
+        let base_for_unconditional = base.clone();
         let mut stale = base.clone();
         stale.preview_domain = "mine.example.test".to_string();
         let check = |merge_base: AppSettings| SettingsRevisionCheck {
@@ -5335,6 +5353,38 @@ mod tests {
             stored.docker_registry.password.as_deref(),
             Some("after-rotation"),
             "the rotation is kept"
+        );
+
+        // The same save without an expected revision is refused too: the
+        // fields its client did not send still come from the older document.
+        let mut unconditional = base_for_unconditional.clone();
+        unconditional.preview_domain = "mine.example.test".to_string();
+        let refused = service
+            .update_settings_checked(
+                unconditional,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(SettingsRevisionCheck {
+                    expected: None,
+                    ..check(base_for_unconditional)
+                }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ConfigServiceError::MergeBaseMoved)),
+            "an unconditional save merged onto a stale document was not refused"
+        );
+        assert_eq!(
+            service
+                .get_settings_uncached()
+                .await
+                .expect("read")
+                .docker_registry
+                .password
+                .as_deref(),
+            Some("after-rotation"),
+            "the rotation is still kept"
         );
 
         // Merged onto the current row, the same change is saved.
