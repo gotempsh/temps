@@ -156,8 +156,9 @@ server.on('upgrade', (req: IncomingMessage, socket, head) => {
     return
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.once('message', (m: Buffer) => {
-      envFrames.push(m.toString())
+    // A session with variables sends them first; one without starts at once.
+    const start = (m?: Buffer) => {
+      if (m) envFrames.push(m.toString())
       if (tabFailsBeforeStart) {
         ws.send(JSON.stringify({ type: 'ready', existed: false }))
         ws.send(Buffer.from('temps run: sh is not installed in the sandbox\r\n'))
@@ -178,7 +179,9 @@ server.on('upgrade', (req: IncomingMessage, socket, head) => {
         return
       }
       setTimeout(() => ws.terminate(), 50)
-    })
+    }
+    if (req.url?.includes('session_env=true')) ws.once('message', start)
+    else start()
   })
 })
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))

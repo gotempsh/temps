@@ -10,15 +10,19 @@ import { encodeOutputFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pip
 import { DetachDetector, outputLimits, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
 import { READY_MARKER } from './workspace.js'
 
-/** A stand-in for the terminal endpoint that plays a script once the env frame arrives. */
+/**
+ * A stand-in for the terminal endpoint that plays a script once the env frame
+ * arrives, or at once for a session that announced none.
+ */
 function fakeTerminal(script: (ws: ServerSocket) => void): Promise<{ url: string; close: () => void }> {
   return new Promise((resolve) => {
     const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' }, () => {
       const { port } = wss.address() as AddressInfo
       resolve({ url: `http://127.0.0.1:${port}`, close: () => wss.close() })
     })
-    wss.on('connection', (ws) => {
-      ws.once('message', () => script(ws))
+    wss.on('connection', (ws, req) => {
+      if (req.url?.includes('session_env=true')) ws.once('message', () => script(ws))
+      else script(ws)
     })
   })
 }
@@ -775,4 +779,48 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     expect(r.result.lost).toBe(false)
     expect(Date.now() - started).toBeLessThan(3000)
   })
+})
+
+test('session variables are announced and sent only when there are some', async () => {
+  // A terminal that notes how it was opened and every text frame it received.
+  const opened: Array<{ url: string; text: string[] }> = []
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+  await new Promise<void>((r) => wss.once('listening', () => r()))
+  servers.push(() => wss.close())
+  wss.on('connection', (ws, req) => {
+    const seen = { url: req.url ?? '', text: [] as string[] }
+    opened.push(seen)
+    ws.on('message', (m: Buffer, isBinary: boolean) => {
+      if (!isBinary) seen.text.push(m.toString())
+    })
+    // Long enough for a frame sent on open to arrive before the agent "exits".
+    setTimeout(() => {
+      ws.send(JSON.stringify({ type: 'ready', existed: false }))
+      ws.send(Buffer.from(READY_MARKER))
+      ws.send(encodeOutputFrame(FRAME_EXIT, 0, Buffer.from('0')))
+      ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+      ws.close()
+    }, 100)
+  })
+  const run = (env: Record<string, string>) =>
+    runAgentSession({
+      baseUrl: `http://127.0.0.1:${(wss.address() as AddressInfo).port}`,
+      apiKey: 'tk_test',
+      sandboxId: 'sbx_test',
+      tab: 'run-test',
+      cmd: 'agent',
+      env,
+      stopRemote: async () => undefined,
+      log: () => undefined,
+      readyMarker: READY_MARKER,
+    })
+
+  // Nothing to protect: an ordinary terminal, which every worker node serves.
+  expect((await run({})).code).toBe(0)
+  expect(opened[0]?.url).not.toContain('session_env')
+  expect(opened[0]?.text.filter((t) => t.includes('"env"'))).toEqual([])
+
+  expect((await run({ TOKEN: 'value' })).code).toBe(0)
+  expect(opened[1]?.url).toContain('session_env=true')
+  expect(opened[1]?.text[0]).toBe(JSON.stringify({ type: 'env', vars: { TOKEN: 'value' } }))
 })

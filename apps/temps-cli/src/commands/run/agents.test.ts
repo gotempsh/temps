@@ -21,6 +21,40 @@ describe('agentArgs', () => {
     ])
   })
 
+  test('a caller that chooses the approval mode itself gets no bypass over it', () => {
+    const untouched: Array<[string, string[]]> = [
+      // Claude would let the bypass win over the mode the caller asked for.
+      ['claude', ['--permission-mode', 'plan', '-p', 'hi']],
+      ['claude', ['--permission-mode=default']],
+      ['claude', ['--output-format', 'stream-json', '--permission-prompt-tool', 'stdio']],
+      // Codex refuses the bypass next to these, or twice under its other name.
+      ['codex', ['exec', '-a', 'on-request', 'x']],
+      ['codex', ['--ask-for-approval=never', 'exec', 'x']],
+      ['codex', ['--yolo', 'exec', 'x']],
+      ['codex', ['exec', '--sandbox', 'read-only', 'x']],
+      ['codex', ['-sread-only', 'exec', 'x']],
+      ['codex', ['-c', 'approval_policy="on-request"', 'exec', 'x']],
+      ['codex', ['--config=sandbox_mode="read-only"', 'exec', 'x']],
+    ]
+    for (const [agent, args] of untouched) expect(agentArgs(agentSpec(agent), args, true)).toEqual(args)
+  })
+
+  test('arguments that only look like an approval option still get the bypass', () => {
+    const bypassed: Array<[string, string[]]> = [
+      // A prompt that mentions the option, another option with the same start,
+      // a setting for something else, and `-c` as Claude's --continue.
+      ['claude', ['-p', 'what does --permission-mode plan do?']],
+      ['claude', ['--permission-mode-help']],
+      ['claude', ['-c']],
+      ['codex', ['exec', '--skip-git-repo-check', 'x']],
+      ['codex', ['-c', 'model="o3"', '--search', 'exec', 'x']],
+    ]
+    for (const [agent, args] of bypassed) {
+      const spec = agentSpec(agent)
+      expect(agentArgs(spec, args, true)).toEqual([...spec.bypassArgs, ...args])
+    }
+  })
+
   test('--no-bypass leaves the arguments alone', () => {
     expect(agentArgs(agentSpec('codex'), ['exec', 'x'], false)).toEqual(['exec', 'x'])
   })

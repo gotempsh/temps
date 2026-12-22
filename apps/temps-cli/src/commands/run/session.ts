@@ -168,13 +168,17 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
   const piped = opts.readyMarker !== undefined
   const { cols, rows } = tty ? terminalSize() : { cols: 200, rows: 50 }
+  // Asked for only with variables to send: the server then takes the
+  // terminal's input encrypted to the sandbox's worker node or not at all,
+  // which a run that carries no credential has no reason to be refused by.
+  const sendsEnv = Object.keys(opts.env).length > 0
   // api-coverage: GET /v1/sandboxes/{id}/terminal (a WebSocket upgrade, with session_env)
   const url = terminalWsUrl(opts.baseUrl, opts.sandboxId, {
     tab: opts.tab,
     cmd: opts.cmd,
     cols: String(cols),
     rows: String(rows),
-    session_env: 'true',
+    ...(sendsEnv ? { session_env: 'true' } : {}),
   })
   const socket = new WebSocket(url, {
     headers: { Authorization: `Bearer ${opts.apiKey}` },
@@ -502,7 +506,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     socket.on('open', () => {
       if (cancelledBeforeStart) return
       // The credential goes first, before the server opens the tab.
-      socket.send(JSON.stringify({ type: 'env', vars: opts.env }))
+      if (sendsEnv) socket.send(JSON.stringify({ type: 'env', vars: opts.env }))
       if (tty) {
         process.stdin.setRawMode(true)
         rawMode = true

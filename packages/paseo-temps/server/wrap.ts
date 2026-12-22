@@ -14,6 +14,10 @@
  * directory outside git runs without `--sync-every`, which the CLI refuses
  * there; it says that the changes stay in the sandbox.
  *
+ * Each wrapped agent keeps one terminal open on the Temps server while it
+ * runs, and the server allows 4 per user: a fifth agent started meanwhile is
+ * refused with that reason until one ends.
+ *
  * `--workspace` matters: Paseo starts Codex's app-server from the daemon's
  * own directory and passes each thread's directory over JSON-RPC, so the
  * process cwd does not say which workspace an agent belongs to.

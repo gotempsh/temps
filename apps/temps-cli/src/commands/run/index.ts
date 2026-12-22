@@ -1000,7 +1000,7 @@ export function registerRunCommand(program: Command): void {
     .option('--sandbox <id>', 'Use this sandbox instead of the one linked to this directory')
     .option('--new', 'Create a fresh sandbox for this directory')
     .option('--no-upload', 'Do not upload the working tree when creating the sandbox')
-    .option('--no-bypass', "Keep the agent's own approval prompts")
+    .option('--no-bypass', "Keep the agent's own approval prompts (also kept when its arguments choose an approval mode)")
     .option('--no-pull', "Do not apply the sandbox's changes locally when the agent exits")
     .option('-e, --env <NAME[=VALUE]>', 'Extra variable for the agent (repeatable)', collect)
     .option('--image <image>', 'Image for a new sandbox')
@@ -1016,7 +1016,10 @@ export function registerRunCommand(program: Command): void {
       '\nPut `--` before the agent when its arguments include flags, so they reach\n' +
         'the agent untouched:\n' +
         '  temps run claude -- -p "fix the tests" --output-format stream-json\n' +
-        '  temps run -- claude --continue\n',
+        '  temps run -- claude --continue\n' +
+        '\nEach run keeps one terminal open on the server for as long as the agent runs,\n' +
+        'and the server allows 4 open terminals per user: a fifth agent is refused\n' +
+        'until one of them ends.\n',
     )
     .action(async (agent: string, args: string[], opts: RunOptions) => {
       await runAction(agent, args, opts)

@@ -2096,7 +2096,9 @@ async fn pump_byte_channel(
     } = attachment;
 
     let seal_path = byte_channel_seal_path(&sandbox);
+    // Ends with why the channel was refused, when a sealed frame did not open.
     let to_guest = async {
+        let mut refused = None;
         while let Some(message) = from_cp.next().await {
             match message {
                 Ok(WsMessage::Binary(frame)) => {
@@ -2110,6 +2112,7 @@ async fn pump_byte_channel(
                                     %error,
                                     "Closed a sandbox byte channel: a sealed frame did not open"
                                 );
+                                refused = Some(error.to_string());
                                 break;
                             }
                         },
@@ -2124,6 +2127,7 @@ async fn pump_byte_channel(
             }
         }
         let _ = input.shutdown().await;
+        refused
     };
 
     let from_guest = async {
@@ -2150,9 +2154,18 @@ async fn pump_byte_channel(
         let _ = to_cp.send(WsMessage::Close(None)).await;
     };
 
-    tokio::select! {
-        _ = to_guest => {}
-        _ = from_guest => {}
+    let refused = tokio::select! {
+        refused = to_guest => refused,
+        _ = from_guest => None,
+    };
+    // Said to the control plane, which reports it to whoever opened the
+    // terminal: a channel that just ended reads as a lost connection, and the
+    // cause (this node's key is not the one on record) has a remedy.
+    if let Some(error) = refused {
+        if let Ok(text) = serde_json::to_string(&RemoteByteChannelError { error }) {
+            let _ = to_cp.send(WsMessage::Text(text.into())).await;
+        }
+        let _ = to_cp.send(WsMessage::Close(None)).await;
     }
     tracing::debug!(sandbox = %sandbox, "Sandbox byte channel closed");
 }
@@ -2816,6 +2829,21 @@ mod tests {
             .expect("the channel ends")
             .unwrap();
         assert!(got.is_empty(), "the guest got {} bytes", got.len());
+
+        // And the caller is told why, not left with a channel that just ended.
+        use futures::StreamExt;
+        let ended = tokio::time::timeout(Duration::from_secs(20), attachment.output.next())
+            .await
+            .expect("the node answers");
+        let Some(Err(error)) = ended else {
+            panic!("the channel ended without saying why");
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("cannot be opened with this node's key"),
+            "{said}"
+        );
+        assert!(said.contains("temps join"), "{said}");
     }
 
     fn exec_req(handle: SandboxHandle) -> Json<RemoteExecRequest> {

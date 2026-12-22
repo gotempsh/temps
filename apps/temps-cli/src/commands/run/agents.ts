@@ -15,8 +15,19 @@
 export interface AgentSpec {
   /** Executable name inside the sandbox. */
   binary: string
-  /** Prepended unless already present or `--no-bypass` was given. */
+  /**
+   * Prepended unless `--no-bypass` was given or the caller's arguments
+   * choose the agent's approval mode themselves (see `ownModeArgs`).
+   */
   bypassArgs: string[]
+  /**
+   * Options by which a caller says how the agent asks for approval. With
+   * one of them (or a bypass flag) among the arguments, no bypass is added:
+   * it would override that choice, or be refused next to it.
+   */
+  ownModeArgs: string[]
+  /** Configuration keys that do the same, as in `-c key=value`. */
+  ownModeConfig: string[]
   /** Forwarded to the agent process when set locally. */
   credentialEnv: string[]
   /** At least one of these should be set; otherwise warn. */
@@ -27,6 +38,8 @@ export const AGENTS: Record<string, AgentSpec> = {
   claude: {
     binary: 'claude',
     bypassArgs: ['--dangerously-skip-permissions'],
+    ownModeArgs: ['--permission-mode', '--permission-prompt-tool', '--permission-prompts'],
+    ownModeConfig: [],
     credentialEnv: [
       'CLAUDE_CODE_OAUTH_TOKEN',
       'ANTHROPIC_API_KEY',
@@ -39,12 +52,16 @@ export const AGENTS: Record<string, AgentSpec> = {
   codex: {
     binary: 'codex',
     bypassArgs: ['--dangerously-bypass-approvals-and-sandbox'],
+    ownModeArgs: ['--yolo', '-a', '--ask-for-approval', '--approve-for-me', '-s', '--sandbox', '--full-auto'],
+    ownModeConfig: ['approval_policy', 'sandbox_mode'],
     credentialEnv: ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'],
     requiredOneOf: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
   },
   opencode: {
     binary: 'opencode',
     bypassArgs: [],
+    ownModeArgs: [],
+    ownModeConfig: [],
     credentialEnv: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY'],
     requiredOneOf: [],
   },
@@ -56,17 +73,40 @@ export function agentSpec(name: string): AgentSpec {
     AGENTS[name] ?? {
       binary: name,
       bypassArgs: [],
+      ownModeArgs: [],
+      ownModeConfig: [],
       credentialEnv: [],
       requiredOneOf: [],
     }
   )
 }
 
-/** The agent's arguments with its approval bypass in front, once. */
+/** Whether `arg` is `option`, alone or with its value attached (`--mode=x`, `-ax`). */
+function isOption(arg: string, option: string): boolean {
+  if (arg === option) return true
+  return option.startsWith('--') ? arg.startsWith(`${option}=`) : arg.startsWith(option) && !arg.startsWith('--')
+}
+
+/** Whether the caller's arguments already say how the agent asks for approval. */
+function choosesOwnMode(spec: AgentSpec, args: string[]): boolean {
+  const options = [...spec.bypassArgs, ...spec.ownModeArgs]
+  return args.some((arg, i) => {
+    if (options.some((option) => isOption(arg, option))) return true
+    // `-c key=value`, `--config key=value` or `--config=key=value`.
+    const setting = arg === '-c' || arg === '--config' ? args[i + 1] : /^--config=(.*)$/s.exec(arg)?.[1]
+    return setting !== undefined && spec.ownModeConfig.some((key) => setting.startsWith(`${key}=`))
+  })
+}
+
+/**
+ * The agent's arguments with its approval bypass in front. Left as they are
+ * when they choose an approval mode themselves: the bypass would override a
+ * caller who asked to be asked (Claude) or make the agent refuse to start
+ * (Codex takes one of the two, not both).
+ */
 export function agentArgs(spec: AgentSpec, args: string[], bypass: boolean): string[] {
-  if (!bypass) return args
-  const missing = spec.bypassArgs.filter((flag) => !args.includes(flag))
-  return [...missing, ...args]
+  if (!bypass || choosesOwnMode(spec, args)) return args
+  return [...spec.bypassArgs, ...args]
 }
 
 /**

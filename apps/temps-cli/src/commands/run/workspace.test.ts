@@ -573,6 +573,49 @@ describe('upload and pull round trip', () => {
     ).toBe('https://git.example.test/org/repo.git')
   })
 
+  test('every archive is made without macOS extended-attribute members', () => {
+    // A `tar` in front of the real one that notes what it was started with.
+    const bin = scratch()
+    const seen = join(bin, 'seen')
+    writeFileSync(
+      join(bin, 'tar'),
+      '#!/bin/sh\nprintf "%s\\n" "${COPYFILE_DISABLE-unset}" >> "$TAR_SEEN"\nPATH="$TAR_REAL_PATH" exec tar "$@"\n',
+      { mode: 0o755 },
+    )
+    const saved = { path: process.env.PATH, seen: process.env.TAR_SEEN, real: process.env.TAR_REAL_PATH }
+    process.env.TAR_SEEN = seen
+    process.env.TAR_REAL_PATH = saved.path
+    process.env.PATH = `${bin}:${saved.path}`
+    const members: string[] = []
+    try {
+      const root = gitRepo()
+      // What macOS tar would turn into a `._a.txt` member.
+      if (process.platform === 'darwin') execFileSync('xattr', ['-w', 'com.example.note', 'x', join(root, 'a.txt')])
+      const plain = scratch()
+      writeFileSync(join(plain, 'notes.txt'), 'outside git\n')
+      if (process.platform === 'darwin') execFileSync('xattr', ['-w', 'com.example.note', 'x', join(plain, 'notes.txt')])
+      for (const dir of [root, plain]) {
+        const bundle = buildUploadBundle(identifyWorkspace(dir, 'u'))
+        try {
+          for (const file of [bundle.tree, bundle.gitDir]) {
+            if (file) members.push(...execFileSync('tar', ['-tzf', file], { encoding: 'utf8', env: { ...process.env, PATH: saved.path } }).split('\n'))
+          }
+        } finally {
+          bundle.dispose()
+        }
+      }
+    } finally {
+      for (const [key, value] of [['PATH', saved.path], ['TAR_SEEN', saved.seen], ['TAR_REAL_PATH', saved.real]] as const) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+    // The tree and the `.git` of the checkout, and the tree of the plain folder.
+    expect(readFileSync(seen, 'utf8')).toBe('1\n1\n1\n')
+    expect(members).toContain('a.txt')
+    expect(members.filter((m) => /(^|\/)\._/.test(m))).toEqual([])
+  })
+
   test('a file list longer than one read piece is uploaded whole, minus deleted files', () => {
     const root = gitRepo()
     const dir = join(root, 'many')

@@ -784,6 +784,22 @@ export function stageForcedScript(dir: string): string {
   ].join('\n')
 }
 
+/**
+ * Run the system tar in `cwd`. `COPYFILE_DISABLE` stops macOS tar adding a
+ * `._name` member for every file with an extended attribute (the quarantine
+ * mark of a download, a Finder tag). In the sandbox those would be real
+ * files next to the source: in the agent's `git status`, picked up by test
+ * globs, and part of the first sync point, so deleting one there makes a
+ * patch that does not apply here.
+ */
+function archive(args: string[], cwd: string): void {
+  execFileSync('tar', args, {
+    cwd,
+    stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  })
+}
+
 export interface UploadBundle {
   /** Gzipped tar of the working tree (a file in a private temp dir). */
   tree: string
@@ -810,12 +826,9 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
       // directory, never with its contents, which `ls-files` did not select
       // and may be ignored. The empty directory keeps the submodule's
       // gitlink from looking deleted in the sandbox.
-      execFileSync('tar', ['-czf', tree, '--no-recursion', '--null', '-T', list], {
-        cwd: id.root,
-        stdio: ['ignore', 'ignore', 'inherit'],
-      })
+      archive(['-czf', tree, '--no-recursion', '--null', '-T', list], id.root)
     } else {
-      execFileSync('tar', ['-czf', tree, '.'], { cwd: id.root, stdio: ['ignore', 'ignore', 'inherit'] })
+      archive(['-czf', tree, '.'], id.root)
     }
 
     let gitDir: string | null = null
@@ -861,7 +874,7 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
         }
       }
       gitDir = join(scratch, 'git.tgz')
-      execFileSync('tar', ['-czf', gitDir, '.git'], { cwd: clone, stdio: ['ignore', 'ignore', 'inherit'] })
+      archive(['-czf', gitDir, '.git'], clone)
       rmSync(clone, { recursive: true, force: true })
     }
     return { tree, gitDir, dispose }
