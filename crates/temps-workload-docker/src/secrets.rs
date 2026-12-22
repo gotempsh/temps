@@ -339,6 +339,12 @@ pub enum AccountFilesError {
     EmptyArchive { path: String },
     #[error("reading the account files of image '{image}' timed out after {seconds}s")]
     Timeout { image: String, seconds: u64 },
+    #[error("reading the account files of image '{image}' stopped before it finished: {source}")]
+    Interrupted {
+        image: String,
+        #[source]
+        source: tokio::task::JoinError,
+    },
 }
 
 /// The numeric `(uid, gid)` image `image` runs as, from its `Config.User`,
@@ -415,7 +421,24 @@ fn helper_remove_options() -> bollard::query_parameters::RemoveContainerOptions 
 /// Read `/etc/passwd` and `/etc/group` from image `image`, through a
 /// container created from it and never started, removed on every path
 /// together with its anonymous volumes.
+///
+/// It runs as its own task, bounded by [`ACCOUNT_FILES_TIMEOUT`]: a caller
+/// that is cancelled (a cancelled deployment drops this future) stops
+/// waiting, and the container is still removed.
 pub async fn image_account_files(
+    docker: &Docker,
+    image: &str,
+) -> Result<ImageAccountFiles, AccountFilesError> {
+    let (docker, name) = (docker.clone(), image.to_string());
+    tokio::spawn(async move { read_and_remove_helper(&docker, &name).await })
+        .await
+        .map_err(|source| AccountFilesError::Interrupted {
+            image: image.to_string(),
+            source,
+        })?
+}
+
+async fn read_and_remove_helper(
     docker: &Docker,
     image: &str,
 ) -> Result<ImageAccountFiles, AccountFilesError> {
@@ -900,6 +923,39 @@ mod tests {
         let options = helper_remove_options();
         assert!(options.force);
         assert!(options.v, "anonymous volumes of the helper must be removed");
+    }
+
+    /// A cancelled deployment drops the lookup while its helper container
+    /// exists. The container is removed all the same.
+    #[tokio::test]
+    async fn a_cancelled_lookup_still_removes_its_helper() {
+        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
+        fake.allow_create("temps-account-files-");
+        let docker = fake.docker();
+        tokio::select! {
+            biased;
+            () = async {
+                while fake.creates().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+            _ = image_account_files(&docker, "app:1") => panic!("finished before it was cancelled"),
+        }
+        let helper = fake.creates()[0].name.clone().expect("the helper's name");
+        let removal = async {
+            loop {
+                let calls = fake.calls();
+                if let Some(call) = calls.into_iter().find(|call| call.method == "DELETE") {
+                    return call;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let call = tokio::time::timeout(std::time::Duration::from_secs(10), removal)
+            .await
+            .expect("the helper is removed after the lookup is cancelled");
+        assert_eq!(call.path, format!("/containers/{helper}"));
+        assert!(call.query.contains("v=true"), "{}", call.query);
     }
 
     /// An image whose `USER` is a name (`USER nobody`) gets its secret files
