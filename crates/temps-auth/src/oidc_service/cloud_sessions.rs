@@ -22,18 +22,24 @@
 //! Password sessions, other providers and every workload are unaffected, and
 //! an instance without the managed provider does nothing at all.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use base64::Engine;
 use chrono::Utc;
 use openidconnect::core::{CoreJsonWebKey, CoreJwsSigningAlgorithm};
 use openidconnect::JsonWebKey;
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement,
+    TransactionTrait,
+};
 use uuid::Uuid;
 
 use super::{check_request_target, normalize_issuer_url, OidcService};
+use crate::auth_service::PasswordTokenPurpose;
 use crate::oidc_errors::OidcError;
-use temps_entities::oidc_providers;
+use temps_entities::{oidc_providers, users};
 
 /// `events` member that makes a JWT a logout token.
 pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
@@ -288,6 +294,8 @@ impl OidcService {
         subjects: Option<&[String]>,
     ) -> Result<u64, OidcError> {
         let txn = self.db.begin().await?;
+        // Counted before anything is cleared: see `assert_no_cloud_logout_since`.
+        self.cloud_logouts.fetch_add(1, Ordering::SeqCst);
         Self::clear_first_login_credentials(&txn, provider_id, subjects).await?;
         let session_origin = origin(provider_id);
         let users: Vec<i32> = match subjects {
@@ -338,6 +346,57 @@ impl OidcService {
         crate::ingress_grants::revoke_for_users(&txn, &users).await?;
         txn.commit().await?;
         Ok(deleted)
+    }
+
+    /// How many times Cloud ended access so far. A sign-in reads it before it
+    /// asks the provider about the user.
+    pub(crate) fn cloud_logouts(&self) -> u64 {
+        self.cloud_logouts.load(Ordering::SeqCst)
+    }
+
+    /// Discard the first-login password change `token` just issued to
+    /// `user_id` if Cloud ended anyone's access since the sign-in read
+    /// `logouts_before`. A logout leaves the provider enabled and the user
+    /// linked, so nothing else tells that sign-in it is over, and unlike a
+    /// session the credential is not covered by the periodic re-check.
+    ///
+    /// Called after the credential is committed. A logout counts itself before
+    /// it clears, so it is either counted here or clears what it finds
+    /// committed. The count is not per user: another user's sign-in caught in
+    /// that moment starts again.
+    pub(crate) async fn assert_no_cloud_logout_since(
+        &self,
+        logouts_before: u64,
+        provider_id: i32,
+        user_id: i32,
+        token: &str,
+    ) -> Result<(), OidcError> {
+        if self.cloud_logouts() == logouts_before {
+            return Ok(());
+        }
+        users::Entity::update_many()
+            .col_expr(
+                users::Column::PasswordResetToken,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                users::Column::PasswordResetExpires,
+                Expr::value(Option::<chrono::DateTime<Utc>>::None),
+            )
+            .filter(users::Column::Id.eq(user_id))
+            .filter(
+                users::Column::PasswordResetToken
+                    .eq(PasswordTokenPurpose::FirstLogin.stored_value(token)),
+            )
+            .exec(self.db.as_ref())
+            .await?;
+        tracing::warn!(
+            target: "temps_auth::oidc",
+            provider_id,
+            user_id,
+            "Discarded a first-login password change issued while Temps Cloud was ending access"
+        );
+        Err(OidcError::ProviderRevokedDuringLogin { provider_id })
     }
 
     /// Subjects behind live Cloud-issued sessions. Cloud-issued sessions of a
@@ -490,8 +549,6 @@ impl OidcService {
     /// logged, never fatal: the sessions were confirmed, and a missed record
     /// only makes a later outage end them sooner.
     async fn record_cloud_sessions_confirmed(&self, provider_id: i32) {
-        use sea_orm::sea_query::Expr;
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
         if let Err(error) = oidc_providers::Entity::update_many()
             .col_expr(
                 oidc_providers::Column::CloudSessionsConfirmedAt,

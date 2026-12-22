@@ -6,6 +6,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -226,6 +227,9 @@ pub struct OidcService {
     encryption_service: Arc<EncryptionService>,
     user_service: Arc<UserService>,
     discovery_cache: Mutex<DiscoveryCache>,
+    /// How many times Temps Cloud ended someone's access here. See
+    /// [`Self::assert_no_cloud_logout_since`].
+    cloud_logouts: AtomicU64,
     /// HTTP client used for every outbound call to the IdP
     /// (discovery and token exchange). openidconnect 4.x lets us
     /// own this and thread it through `discover_async` and
@@ -341,6 +345,7 @@ impl OidcService {
             encryption_service,
             user_service,
             discovery_cache: Mutex::new(DiscoveryCache::default()),
+            cloud_logouts: AtomicU64::new(0),
             http_client,
         }
     }
@@ -3843,6 +3848,58 @@ mod tests {
             assert!(holds_credential(conn, elsewhere).await, "{ending}");
             assert!(holds_credential(conn, local).await, "{ending}");
         }
+    }
+
+    /// A Cloud logout clears the credentials it can see. One issued right
+    /// after it, by a sign-in that was already in progress, is discarded.
+    #[tokio::test]
+    async fn a_password_change_issued_across_a_cloud_logout_is_discarded() {
+        use PasswordTokenPurpose::FirstLogin;
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let before = service.cloud_logouts();
+        let leaver = user_changing_password(conn, "leaver", Some(provider.id), FirstLogin).await;
+        let colleague =
+            user_changing_password(conn, "colleague", Some(provider.id), FirstLogin).await;
+        service
+            .assert_no_cloud_logout_since(before, provider.id, leaver, "leaver")
+            .await
+            .expect("no logout happened during this sign-in");
+        assert!(holds_credential(conn, leaver).await);
+
+        service
+            .end_cloud_sessions(provider.id, Some(&["leaver".to_string()]))
+            .await
+            .expect("logout must succeed");
+        assert!(!holds_credential(conn, leaver).await);
+        users::ActiveModel {
+            id: Set(leaver),
+            password_reset_token: Set(Some(FirstLogin.stored_value("overlapping"))),
+            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+            ..Default::default()
+        }
+        .update(conn)
+        .await
+        .expect("the overlapping sign-in issues its credential");
+
+        assert!(matches!(
+            service
+                .assert_no_cloud_logout_since(before, provider.id, leaver, "overlapping")
+                .await,
+            Err(OidcError::ProviderRevokedDuringLogin { provider_id }) if provider_id == provider.id
+        ));
+        assert!(!holds_credential(conn, leaver).await);
+        assert!(holds_credential(conn, colleague).await);
+        service
+            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+            .await
+            .expect("a sign-in that starts after the logout is unaffected");
     }
 
     /// Disabling and ending access are one change: when the second half

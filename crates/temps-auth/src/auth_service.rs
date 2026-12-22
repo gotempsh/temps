@@ -1674,11 +1674,14 @@ impl AuthService {
         &self,
         token: &str,
     ) -> Result<temps_entities::users::Model, UserAuthError> {
-        // Find user by verification token
+        // Find user by verification token. The row stays locked until the
+        // update commits, so an account deleted meanwhile is not verified.
+        let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find()
             .filter(temps_entities::users::Column::EmailVerificationToken.eq(token))
             .filter(temps_entities::users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or(UserAuthError::InvalidToken)?;
 
@@ -1697,7 +1700,8 @@ impl AuthService {
         user_update.email_verification_token = Set(None);
         user_update.email_verification_expires = Set(None);
         user_update.updated_at = Set(Utc::now());
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let updated_user = user_update.update(&transaction).await?;
+        transaction.commit().await?;
 
         Ok(updated_user)
     }
@@ -3027,6 +3031,45 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after, before, "nothing about the deleted account changed");
+    }
+
+    /// A deletion that commits while a verification waits for the row wins.
+    #[tokio::test]
+    async fn an_email_verification_that_overlaps_a_deletion_is_refused() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "leaving@example.test", "Password123!").await;
+        let mut update: users::ActiveModel = user.into();
+        update.email_verified = Set(false);
+        update.email_verification_token = Set(Some("verify-leaving".to_string()));
+        update.email_verification_expires = Set(Some(Utc::now() + Duration::hours(1)));
+        let user = update.update(db.db.as_ref()).await.unwrap();
+
+        let deletion = db.db.begin().await.unwrap();
+        let mut deleted: users::ActiveModel = user.clone().into();
+        deleted.deleted_at = Set(Some(Utc::now()));
+        deleted.update(&deletion).await.unwrap();
+        let mut verifying =
+            tokio::spawn(async move { auth_service.verify_email("verify-leaving").await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut verifying)
+                .await
+                .is_err(),
+            "verification must wait for the deletion"
+        );
+        deletion.commit().await.unwrap();
+
+        assert!(matches!(
+            verifying.await.unwrap(),
+            Err(UserAuthError::InvalidToken)
+        ));
+        let stored = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.email_verified);
     }
 
     /// An SSO sign-in to an account with a temporary password gets its

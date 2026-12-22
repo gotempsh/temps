@@ -660,6 +660,7 @@ async fn complete_oidc_login(
         metadata.base_url.trim_end_matches('/')
     );
 
+    let cloud_logouts = state.oidc_service.cloud_logouts();
     let claims = state
         .oidc_service
         .exchange_code(&provider, &redirect_uri, code, &login_state)
@@ -692,6 +693,10 @@ async fn complete_oidc_login(
                     ),
                 },
             })?;
+        state
+            .oidc_service
+            .assert_no_cloud_logout_since(cloud_logouts, provider.id, user.id, &reset_token)
+            .await?;
         let encrypted_token = state.cookie_crypto.encrypt(&reset_token).map_err(|error| {
             OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
