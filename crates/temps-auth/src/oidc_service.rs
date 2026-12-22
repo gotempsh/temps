@@ -46,8 +46,6 @@ use temps_entities::types::RoleType;
 use temps_entities::users;
 
 pub(crate) const LOGIN_STATE_TTL_MINUTES: i64 = 10;
-/// Sessions a provider teardown deletes per statement.
-const PROVIDER_SESSION_BATCH: i64 = 500;
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3600);
 /// Hard cap on how long an OIDC discovery or token-exchange round-trip
 /// can take. openidconnect 4.x lets us own the `reqwest::Client`, so
@@ -564,61 +562,64 @@ impl OidcService {
         conn: &C,
         provider_id: i32,
     ) -> Result<(), OidcError> {
-        // Sea-ORM has no first-class subquery DELETE, so raw SQL,
-        // parameterised via $1..$3.
+        // Raw SQL, parameterised via $1 and $2, because the user IDs stay in
+        // the database: a provider can have issued any number of sessions.
         //
-        // In batches, so memory stays bounded however many sessions the
-        // provider issued. Each batch deletes sessions before it revokes
-        // grants (see `ingress_grants`), and in two statements: one that did
-        // both could not see a grant committed while its delete waited.
-        //
-        // The grants of everyone whose session was deleted go, not only of
+        // Every session is locked before any grant is touched, the order
+        // other session sweeps use, so this cannot deadlock with one. The
+        // lock waits for grants being issued from these sessions and stops
+        // new ones. It is a statement of its own because the next one has to
+        // start after that wait: its snapshot then includes those grants,
+        // which a delete that did the waiting itself would miss.
+        let params = || vec![provider_id.into(), format!("oidc:{provider_id}").into()];
+        conn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) FROM (SELECT id FROM sessions WHERE user_id IN \
+             (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
+             OR mfa_pending_origin = $2 FOR UPDATE) AS locked",
+            params(),
+        ))
+        .await?;
+
+        // The grants of everyone whose session is deleted go, not only of
         // the provider's current users: a full session keeps the origin it
         // was issued by, so the `mfa_pending_origin` arm also ends sessions
         // of users since linked to another provider. A pending MFA challenge
         // never minted a grant, so deleting one revokes nothing.
-        let mut sessions_revoked: usize = 0;
-        let mut grants_revoked: u64 = 0;
-        loop {
-            let deleted = conn
-                .query_all(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE user_id IN \
-                     (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
-                     OR mfa_pending_origin = $2 LIMIT $3) RETURNING user_id, mfa_pending",
-                    vec![
-                        provider_id.into(),
-                        format!("oidc:{provider_id}").into(),
-                        PROVIDER_SESSION_BATCH.into(),
-                    ],
-                ))
-                .await?;
-            if deleted.is_empty() {
-                break;
-            }
-            sessions_revoked += deleted.len();
-            let mut users = Vec::with_capacity(deleted.len());
-            for row in &deleted {
-                if !row.try_get::<bool>("", "mfa_pending")? {
-                    users.push(row.try_get::<i32>("", "user_id")?);
-                }
-            }
-            users.sort_unstable();
-            users.dedup();
-            grants_revoked += crate::ingress_grants::revoke_for_users(conn, &users).await?;
-        }
+        let ended = conn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "WITH ended AS (DELETE FROM sessions WHERE user_id IN \
+                 (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
+                 OR mfa_pending_origin = $2 RETURNING user_id, mfa_pending), \
+                 revoked AS (UPDATE ingress_login_grants SET revoked_at = now() \
+                 WHERE revoked_at IS NULL AND expires_at > now() \
+                 AND user_id IN (SELECT user_id FROM ended WHERE NOT mfa_pending) RETURNING id) \
+                 SELECT (SELECT count(*) FROM ended) AS sessions, \
+                 (SELECT count(*) FROM revoked) AS grants",
+                params(),
+            ))
+            .await?;
+        let (sessions_revoked, grants_of_ended) = match ended {
+            Some(row) => (
+                row.try_get::<i64>("", "sessions")?,
+                row.try_get::<i64>("", "grants")?,
+            ),
+            None => (0, 0),
+        };
 
         // Current users of the provider with no session left may still hold
         // a grant, which would keep opening protected environments for up to
-        // twelve hours.
-        grants_revoked +=
+        // twelve hours. This also covers a session one of them started since
+        // the lock above.
+        let grants_of_users =
             crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id).await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
             provider_id = provider_id,
             sessions_revoked,
-            ingress_grants_revoked = grants_revoked,
+            ingress_grants_revoked = grants_of_ended.unsigned_abs() + grants_of_users,
             "Revoked SSO sessions and ingress login grants for provider"
         );
 
@@ -3696,16 +3697,6 @@ mod tests {
         ))
         .await
         .expect("pending challenge must insert");
-        // More sessions than one batch deletes.
-        db.execute_sql(&format!(
-            "INSERT INTO sessions (user_id, session_token, expires_at, mfa_pending, \
-             mfa_pending_origin) SELECT s.user_id, 'extra-' || n, s.expires_at, false, \
-             s.mfa_pending_origin FROM sessions s, generate_series(1, {PROVIDER_SESSION_BATCH}) n \
-             WHERE s.session_token = 'session-of-relinked'"
-        ))
-        .await
-        .expect("extra sessions must insert");
-
         assert!(service
             .revoke_managed_cloud_provider()
             .await
@@ -3726,6 +3717,158 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["session-of-unrelated"]
         );
+    }
+
+    /// A user linked to no provider any more, with a full session issued by
+    /// provider `issued_by`. Returns `(user_id, session_id)`.
+    async fn relinked_user(db: &DatabaseConnection, issued_by: i32) -> (i32, i32) {
+        let user = users::ActiveModel {
+            name: Set("Relinked".to_string()),
+            email: Set("relinked@example.com".to_string()),
+            email_verified: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test user must insert");
+        let session = temps_entities::sessions::ActiveModel {
+            user_id: Set(user.id),
+            session_token: Set("session-of-relinked".to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+            mfa_pending: Set(false),
+            mfa_pending_origin: Set(Some(format!("oidc:{issued_by}"))),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test session must insert");
+        (user.id, session.id)
+    }
+
+    /// Waits until another connection is blocked by `holder`'s locks.
+    async fn wait_until_blocked_by(db: &DatabaseConnection, holder: &sea_orm::DatabaseTransaction) {
+        let pid = holder
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
+            .await
+            .expect("query must succeed")
+            .expect("one row")
+            .try_get::<i32>("", "pid")
+            .expect("pid");
+        for _ in 0..500 {
+            let blocked = db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT 1 AS n FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    vec![pid.into()],
+                ))
+                .await
+                .expect("query must succeed");
+            if blocked.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing waited for the held locks");
+    }
+
+    /// A grant being issued while the provider is removed is waited for, and
+    /// then revoked with the session it came from.
+    #[tokio::test]
+    async fn revoking_a_provider_revokes_a_grant_being_issued() {
+        use temps_entities::{ingress_login_grants, sessions};
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let (user_id, session_id) = relinked_user(&db.db, provider.id).await;
+
+        // What issuing a grant does, held before its commit.
+        let issuing = db.db.begin().await.expect("begin");
+        sessions::Entity::find_by_id(session_id)
+            .lock(sea_orm::sea_query::LockType::KeyShare)
+            .one(&issuing)
+            .await
+            .expect("lock session")
+            .expect("session is alive");
+        let grant = ingress_login_grants::ActiveModel {
+            user_id: Set(user_id),
+            owner_kind: Set("environment".to_string()),
+            owner_id: Set(1),
+            host: Set("app.example.test".to_string()),
+            permission: Set("projects:read".to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::hours(12)),
+            ..Default::default()
+        }
+        .insert(&issuing)
+        .await
+        .expect("insert grant");
+
+        let teardown = tokio::spawn(async move { service.revoke_managed_cloud_provider().await });
+        wait_until_blocked_by(&db.db, &issuing).await;
+        issuing.commit().await.expect("commit grant");
+
+        assert!(teardown.await.expect("task").expect("revoke must succeed"));
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, grant.id).await,
+            "the grant outlived the session it was issued from"
+        );
+    }
+
+    /// Another sweep of the same user's sessions, such as MFA enrolment,
+    /// deletes sessions and then revokes grants. Provider removal holds no
+    /// grant while it waits for a session, so the two cannot deadlock.
+    #[tokio::test]
+    async fn revoking_a_provider_does_not_deadlock_with_another_session_sweep() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let (user_id, _) = relinked_user(&db.db, provider.id).await;
+        db.execute_sql(
+            "INSERT INTO sessions (user_id, session_token, expires_at, mfa_pending, \
+             mfa_pending_origin) SELECT s.user_id, 'extra-' || n, s.expires_at, false, \
+             s.mfa_pending_origin FROM sessions s, generate_series(1, 1000) n",
+        )
+        .await
+        .expect("extra sessions must insert");
+        let grant = crate::ingress_grants::test_support::live_grant(&db.db, user_id).await;
+
+        let sweep = db.db.begin().await.expect("begin");
+        sessions::Entity::delete_many()
+            .filter(sessions::Column::SessionToken.eq("extra-1000"))
+            .exec(&sweep)
+            .await
+            .expect("delete a session");
+        let teardown = tokio::spawn(async move { service.revoke_managed_cloud_provider().await });
+        wait_until_blocked_by(&db.db, &sweep).await;
+        crate::ingress_grants::revoke_for_user(&sweep, user_id)
+            .await
+            .expect("the other sweep must not deadlock");
+        sweep.commit().await.expect("commit the other sweep");
+
+        assert!(teardown
+            .await
+            .expect("task")
+            .expect("provider removal must not deadlock"));
+        assert!(crate::ingress_grants::test_support::is_revoked(&db.db, grant).await);
+        assert!(sessions::Entity::find()
+            .one(db.db.as_ref())
+            .await
+            .expect("query must succeed")
+            .is_none());
     }
 
     /// Disabling a provider is one transaction: when the ingress grants
