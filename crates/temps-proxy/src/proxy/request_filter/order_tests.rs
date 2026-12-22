@@ -1833,6 +1833,130 @@ async fn a_status_page_host_through_the_control_planes_tunnel_is_not_redirected(
     assert_eq!(reply.upstream_header("x-forwarded-proto"), Some("https"));
 }
 
+// ── Status-page hostname, with TLS ending in front of the proxy ─────────────
+
+const STATUS_HOST: &str = "status.example.com";
+
+/// A published status page on `STATUS_HOST`, over a database holding only
+/// `rows`: the stored `external_tls`, one per read. Later reads fail.
+fn status_page_fixture(rows: &[bool]) -> Fixture {
+    let now = chrono::Utc::now();
+    let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+    for external_tls in rows {
+        let mut data =
+            serde_json::to_value(temps_config::AppSettings::default()).expect("settings serialize");
+        data["external_tls"] = serde_json::json!(external_tls);
+        mock = mock.append_query_results([vec![settings::Model {
+            id: 1,
+            data,
+            created_at: now,
+            updated_at: now,
+        }]]);
+    }
+    let db = mock
+        .append_query_errors(
+            (0..16).map(|_| sea_orm::DbErr::Custom("settings unavailable".to_string())),
+        )
+        .into_connection();
+    let f = fixture_with_db(
+        ProxyConfig {
+            console_ingress_address: Some("127.0.0.1:1".to_string()),
+            ..ProxyConfig::default()
+        },
+        Arc::new(db),
+    );
+    f.routes
+        .insert_status_page_host_for_test(STATUS_HOST, Some("my-page"));
+    f
+}
+
+/// The request goes on to the page, and only to the public listener.
+fn assert_status_page_served(reply: &Reply) {
+    reply.assert_forwarded("status_page_host");
+    assert!(reply.ctx.status_page_host);
+    assert_eq!(reply.ctx.path, "/api/status/my-page");
+}
+
+/// TLS ends in front of the proxy: a redirect to HTTPS would come back here
+/// over plain HTTP forever. Known at startup, it costs no settings read.
+#[tokio::test]
+async fn a_status_page_host_behind_external_tls_is_served_over_plain_http() {
+    let mut f = status_page_fixture(&[]);
+    f.lb = f.lb.with_external_tls(true);
+    assert_status_page_served(&send(&f.lb, &get_on(STATUS_HOST, "/"), CLEAN_IP).await);
+}
+
+/// `temps setup` switched external TLS on while this proxy was running. The
+/// stored setting is read once and reused: the second read would fail.
+#[tokio::test]
+async fn external_tls_switched_on_later_stops_the_status_page_redirect() {
+    let f = status_page_fixture(&[true]);
+    for _ in 0..3 {
+        assert_status_page_served(&send(&f.lb, &get_on(STATUS_HOST, "/"), CLEAN_IP).await);
+    }
+}
+
+#[tokio::test]
+async fn a_status_page_host_without_external_tls_is_redirected_to_https() {
+    let f = status_page_fixture(&[false]);
+    for path in ["/", "/summary.json"] {
+        let reply = send(&f.lb, &get_on(STATUS_HOST, path), CLEAN_IP).await;
+        reply.assert_answered("status_page_host_https_redirect", "301");
+        assert!(
+            reply
+                .head
+                .contains(&format!("Location: https://{STATUS_HOST}{path}\r\n")),
+            "{}",
+            reply.head
+        );
+    }
+}
+
+/// The operator's switch still decides alone, without a settings read.
+#[tokio::test]
+async fn disable_https_redirect_still_suppresses_the_status_page_redirect() {
+    let mut f = status_page_fixture(&[]);
+    f.lb.disable_https_redirect = true;
+    assert_status_page_served(&send(&f.lb, &get_on(STATUS_HOST, "/"), CLEAN_IP).await);
+}
+
+/// Who ends TLS is unknown: neither a possible loop nor plain HTTP, as for
+/// the console.
+#[tokio::test]
+async fn an_unreadable_external_tls_setting_refuses_the_status_page_with_a_503() {
+    let f = status_page_fixture(&[]);
+    let reply = send(&f.lb, &get_on(STATUS_HOST, "/"), CLEAN_IP).await;
+    reply.assert_answered("status_page_host_https_policy_unavailable", "503");
+    let head = reply.head.to_ascii_lowercase();
+    assert!(head.contains("retry-after: 5"), "{head}");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+}
+
+/// External TLS changes the redirect only: without the public listener the
+/// host still fails closed, never reaching the full console.
+#[tokio::test]
+async fn a_status_page_host_behind_external_tls_never_reaches_the_console() {
+    let mut f = fixture();
+    f.lb = f.lb.with_external_tls(true);
+    f.routes
+        .insert_status_page_host_for_test(STATUS_HOST, Some("my-page"));
+    send(&f.lb, &get_on(STATUS_HOST, "/"), CLEAN_IP)
+        .await
+        .assert_answered("status_page_host_not_found", "404");
+}
+
+/// Any client can send these headers, so they never stop the redirect.
+#[tokio::test]
+async fn forged_scheme_headers_do_not_stop_the_status_page_redirect() {
+    let f = status_page_fixture(&[false]);
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {STATUS_HOST}\r\nX-Forwarded-Proto: https\r\nCF-Visitor: {{\"scheme\":\"https\"}}\r\n\r\n"
+    );
+    send(&f.lb, &request, CLEAN_IP)
+        .await
+        .assert_answered("status_page_host_https_redirect", "301");
+}
+
 /// The redirect keeps a request from ever reaching the upstream preparation.
 #[tokio::test]
 async fn a_redirect_answers_before_the_upstream_request_is_prepared() {

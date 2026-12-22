@@ -389,16 +389,19 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
-/// How long the stored `external_tls` read for the console override is reused.
+/// How long the stored `external_tls` read is reused by the plain-HTTP requests
+/// that need it: the console under `console_force_https = true`, and status
+/// page hostnames.
 ///
 /// This is a deliberate staleness window: `external_tls` is written by the
 /// separate `temps setup` process, so the proxy cannot be told when it
 /// changes and cannot invalidate the value on write. After a setup rerun that
-/// switches it, a console request may be decided on the old value for up to
-/// this long. The shorter the window, the more database reads on the (rare)
-/// plain-HTTP console path; 30 s keeps that to a couple per minute. The check
-/// runs for every plain-HTTP console request under `console_force_https =
-/// true`, with or without the operator's `--disable-https-redirect` switch.
+/// switches it, such a request may be decided on the old value for up to
+/// this long. The shorter the window, the more database reads on these (rare)
+/// plain-HTTP paths; 30 s keeps that to a couple per minute. The check runs
+/// for every plain-HTTP console request under `console_force_https = true`,
+/// with or without the operator's `--disable-https-redirect` switch, and for
+/// a status page's hostname only while redirects are on.
 const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
 
 /// After a failed read, how long before the next attempt: an outage costs one
@@ -419,13 +422,13 @@ where
     match tokio::time::timeout(limit, read).await {
         Ok(Ok(enabled)) => Some(enabled),
         Ok(Err(error)) => {
-            warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
+            warn!(error = %error, "Failed to read external TLS setting for the HTTPS redirect");
             None
         }
         Err(_) => {
             warn!(
                 timeout_ms = limit.as_millis() as u64,
-                "Timed out reading external TLS setting for the console HTTPS override"
+                "Timed out reading external TLS setting for the HTTPS redirect"
             );
             None
         }
@@ -728,7 +731,7 @@ pub struct LoadBalancer {
     /// Unlike the operator's `--disable-https-redirect` switch, an explicit
     /// `console_force_https` never overrides it.
     external_tls: bool,
-    /// The stored `external_tls`, as last read for the console override, and
+    /// The stored `external_tls`, as last read by `live_external_tls`, and
     /// when, as one word so a reader never pairs a value with another read's
     /// time: `(milliseconds since external_tls_epoch) << 1 | value`, 0 = never. Refreshed at
     /// most every `EXTERNAL_TLS_RECHECK_MS`, so the request path reads atomics.
@@ -1090,9 +1093,10 @@ impl LoadBalancer {
         }
     }
 
-    /// The stored `external_tls`, for the console override only. Cached for
-    /// `EXTERNAL_TLS_RECHECK_MS`; `None` when it cannot be read and no value is
-    /// fresh enough, so the caller can refuse rather than guess.
+    /// The stored `external_tls`, for the console override and status page
+    /// hostnames. Cached for `EXTERNAL_TLS_RECHECK_MS`; `None` when it cannot
+    /// be read and no value is fresh enough, so the caller can refuse rather
+    /// than guess.
     async fn live_external_tls(&self) -> Option<bool> {
         let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
             .unwrap_or(u64::MAX)
@@ -1142,8 +1146,9 @@ impl LoadBalancer {
         }
     }
 
-    /// Record that TLS is terminated in front of this proxy, so the console is
-    /// never redirected to HTTPS by `console_force_https`.
+    /// Record that TLS is terminated in front of this proxy, so neither the
+    /// console (by `console_force_https`) nor a status page's hostname is
+    /// ever redirected to HTTPS.
     pub fn with_external_tls(mut self, external_tls: bool) -> Self {
         self.external_tls = external_tls;
         self
@@ -2020,17 +2025,7 @@ impl LoadBalancer {
                 );
                 return self.write_misdirected(session, ctx).await;
             }
-        } else if !is_https && !self.disable_https_redirect {
-            // A verified hostname always has its certificate: upgrade.
-            let location = format!("https://{host}{}", ctx.path);
-            let mut resp = https_redirect_response(
-                &location,
-                &ctx.request_id,
-                self.expose_probe_markers(session),
-            )?;
-            ctx.routing_status = "status_page_host_https_redirect".to_string();
-            self.protect_probe_response(session, &mut resp)?;
-            session.write_response_header(Box::new(resp), true).await?;
+        } else if !is_https && self.upgrade_status_page_host(session, ctx, &host).await? {
             return Ok(true);
         }
 
@@ -2078,6 +2073,49 @@ impl LoadBalancer {
         ctx.query_string = None;
         ctx.status_page_host = true;
         Ok(false)
+    }
+
+    /// Answer a plain-HTTP request for a status page's hostname with the
+    /// redirect to HTTPS, unless redirects are off or TLS ends in front of
+    /// this proxy, where the redirect would come straight back. Returns
+    /// whether it answered.
+    ///
+    /// The startup `external_tls` can be stale after a `temps setup` rerun,
+    /// so while it is off the stored value is consulted (cached for 30 s).
+    /// When that cannot be read the TLS owner is unknown: 503, as for the
+    /// console, rather than a possible loop or plain HTTP.
+    async fn upgrade_status_page_host(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+        host: &str,
+    ) -> Result<bool> {
+        let redirects_off = |external_tls| {
+            https_redirect_globally_disabled(self.disable_https_redirect, external_tls, None)
+        };
+        if redirects_off(self.external_tls) {
+            return Ok(false);
+        }
+        match self.live_external_tls().await {
+            Some(external_tls) if redirects_off(external_tls) => return Ok(false),
+            Some(_) => {}
+            None => {
+                ctx.routing_status = "status_page_host_https_policy_unavailable".to_string();
+                write_https_policy_unavailable(session, &ctx.request_id).await?;
+                return Ok(true);
+            }
+        }
+        // A verified hostname always has its certificate: upgrade.
+        let location = format!("https://{host}{}", ctx.path);
+        let mut resp = https_redirect_response(
+            &location,
+            &ctx.request_id,
+            self.expose_probe_markers(session),
+        )?;
+        ctx.routing_status = "status_page_host_https_redirect".to_string();
+        self.protect_probe_response(session, &mut resp)?;
+        session.write_response_header(Box::new(resp), true).await?;
+        Ok(true)
     }
 
     /// SNI captured during the TLS handshake (`TlsExtensionData`), if any.
@@ -3851,6 +3889,21 @@ fn edge_forwarded_plain_http(request: &RequestHeader) -> bool {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(',').next())
         .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("http"))
+}
+
+/// The answer when a plain-HTTP request's redirect depends on who ends TLS
+/// and the stored `external_tls` cannot be read. The caller sets the routing
+/// status.
+async fn write_https_policy_unavailable(
+    session: &mut PingoraSession,
+    request_id: &str,
+) -> Result<()> {
+    let mut resp = ResponseHeader::build(503, None)?;
+    resp.insert_header("Content-Length", "0")?;
+    resp.insert_header("Retry-After", "5")?;
+    resp.insert_header("Cache-Control", "no-store")?;
+    resp.insert_header("X-Request-ID", request_id)?;
+    session.write_response_header(Box::new(resp), true).await
 }
 
 /// Strip every client-controlled IP/forwarding header from the request that

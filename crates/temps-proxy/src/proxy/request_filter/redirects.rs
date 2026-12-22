@@ -293,13 +293,8 @@ impl LoadBalancer {
             match self.live_external_tls().await {
                 Some(enabled) => enabled,
                 None => {
-                    let mut resp = ResponseHeader::build(503, None)?;
-                    resp.insert_header("Content-Length", "0")?;
-                    resp.insert_header("Retry-After", "5")?;
-                    resp.insert_header("Cache-Control", "no-store")?;
-                    resp.insert_header("X-Request-ID", &ctx.request_id)?;
                     ctx.routing_status = "console_https_policy_unavailable".to_string();
-                    session.write_response_header(Box::new(resp), true).await?;
+                    write_https_policy_unavailable(session, &ctx.request_id).await?;
                     return Ok(Flow::Answered);
                 }
             }
