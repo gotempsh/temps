@@ -18,6 +18,7 @@ import {
   getPreviewDomainStatusOptions,
   getControlPlaneReachOptions,
 } from '@/api/client/@tanstack/react-query.gen'
+import { isServedWildcard } from '@/components/domains/domain-duplicates'
 import { useSettings } from './useSettings'
 import { useIsInstanceAdmin } from './useIsInstanceAdmin'
 import { SIMULATE_EMPTY_INSTALL } from '@/lib/devSimulate'
@@ -235,8 +236,7 @@ export function useActivationSignals(): ActivationSignals {
     (connections?.connections?.filter((c) => c.is_active).length ?? 0) > 0
 
   const wildcardDomainReady =
-    domainsData?.domains?.some((d) => d.is_wildcard && d.status === 'active') ??
-    false
+    domainsData?.domains?.some(isServedWildcard) ?? false
 
   const appsReachable = appsReachableSignal(
     isAdmin,
