@@ -867,9 +867,9 @@ containers it started then are moved or stopped
   recovered from a backup.
 
 To see which layout an installation is in, open **Settings > Worker Nodes**:
-the line **Where roles run**, above the node list, states whether applications
-and builds can run on the machine that holds the installation key. The CLI
-prints the same
+the line **Where roles run**, above the node list, states whether new
+applications and builds are placed on the machine that holds the installation
+key, and how many workers can take them now. The CLI prints the same
 statement, with the roles each machine runs:
 
 ```bash
@@ -884,27 +884,36 @@ curl -H "Authorization: Bearer $TEMPS_API_KEY" https://your-temps/api/platform/t
 
 ```json
 {
-  "layout": "separate_workloads",
-  "summary": "Applications and builds run on 2 worker nodes, never on the control plane, which holds the database credentials and the installation key.",
-  "workloads_share_control_plane": false,
+  "layout": "workers_only",
+  "summary": "New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 1 worker node can take both, and 1 build node can take builds. Containers already running there are not checked.",
+  "control_plane_workloads": "not_placed_existing_unchecked",
   "profile": "control-plane",
   "control_plane": {
-    "roles": ["console_api", "public_ingest", "key_material", "public_proxy", "database"],
+    "roles": ["console_api", "public_ingest", "key_material", "public_proxy"],
     "key_material": "data_directory",
-    "database": "local_address",
+    "database_address": "local_address",
     "public_proxy": "in_process"
   },
   "proxies": [],
-  "workers": { "total": 2, "active": 2, "applications": 1, "builders": 1, "edges": 0, "public_ingress": 0 },
+  "workers": { "total": 2, "active": 2, "applications": 1, "builders": 1, "accepting_applications": 1, "accepting_builds": 1, "edges": 0, "public_ingress": 0 },
   "docs_url": "https://temps.sh/docs/multi-node#trust-boundaries"
 }
 ```
 
 `key_material` says where the control plane read the installation key from
-(`data_directory`, `injected_file` or `environment`), never the key. `database`
-is `local_address` for a loopback address or a socket and `other_address` for
-anything else, which may be another machine or a container on the same one.
-A value Temps cannot establish is reported as `unknown`.
+(`data_directory`, `injected_file` or `environment`), never the key.
+`database_address` is the kind of address the database is reached at, not the
+machine it runs on: `local_address` for a loopback address or a socket, which
+can be a forward to another machine, and `other_address` for anything else,
+which can be a container on the same one. A value Temps cannot establish is
+reported as `unknown`.
+
+`control_plane_workloads` is the placement policy. `placed_here` means new
+workloads can go to the control plane. `not_placed_existing_unchecked` means
+none do, and that Temps has not looked for containers started there earlier:
+check with `docker ps` on that machine before relying on the separation. The
+`accepting_` counts are the workers that can take work now. A worker that is
+offline, draining or out of disk still counts in `total`.
 
 ---
 

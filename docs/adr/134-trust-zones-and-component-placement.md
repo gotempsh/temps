@@ -332,17 +332,25 @@ it is mounted: a bounded channel drained by a batch writer, sent with
 which machines: the control plane's roles, where it read the installation key
 from, what kind of address its database is at, which process takes public
 traffic, separate proxy processes and the host names they report (a host
-name is not taken as proof of the machine), and the workers counted by role.
-It states one fact above the others: whether applications and builds can run
-on the machine that holds the installation key.
+name is not taken as proof of the machine), and the workers counted by role
+and by whether the scheduler would place work on them now. It states one fact
+above the others: whether new applications and builds are placed on the
+machine that holds the installation key.
 
 - The console shows it as one plain statement on the Worker Nodes page, with a
   link to the documented layouts. The CLI shows the same statement.
 - It is a description, not a warning. A single machine is a supported layout;
   the status does not grade it, colour it or repeat it elsewhere.
-- A fact the process cannot establish is reported as unknown. A database at
-  another address is reported as exactly that, since the process cannot tell
-  another machine from a container on the same one.
+- It reports placement policy, not verified isolation. Under
+  `--profile control-plane` no new workload is placed on the control plane, but
+  nothing looks for containers started there earlier, and the status says so
+  every time.
+- A joined worker is inventory. The statement names only the workers the
+  scheduler would accept now, by the scheduler's own rules.
+- A fact the process cannot establish is reported as unknown. The database is
+  reported by the kind of address it is reached at and never as a role of a
+  machine: a loopback address can be a forward to another machine, and another
+  address can be a container on this one.
 - As D2 to D5 land, each adds its role to this status, so the same place shows
   how far an installation has moved.
 
@@ -369,7 +377,7 @@ lands.
 
 | Phase | Scope | Testable when it lands |
 |---|---|---|
-| **P0** (this change) | The topology status and its console and CLI surfaces; the documentation of what the control-plane profile and worker joins protect; the proxy inventory, and the unused database handle removed from the standalone proxy's shutdown path | Handler tests for 401, 403 and the status body in each layout; the status reports `workloads_share_control_plane: false` under `--profile control-plane` |
+| **P0** (this change) | The topology status and its console and CLI surfaces; the documentation of what the control-plane profile and worker joins protect; the proxy inventory, and the unused database handle removed from the standalone proxy's shutdown path | Handler tests for 401, 403 and the status body in each layout; the status reports `control_plane_workloads: not_placed_existing_unchecked` under `--profile control-plane` |
 | **P1** Builds on builders (D4) | `builds.placement`, enforced in the four selection paths and the local build | With `builders_only` and no builder: the deployment fails before upload and names the architecture. With one: an application worker and the control plane are never asked, including when the builder is unreachable |
 | **P2** Front door (D2) | Proxy mode `off` (ADR-080 P4), then the Pingora engine on ingress nodes (ADR-080 P5) | With mode `off`, a request for an app host to the control plane gets the page naming where it is served, and the console host still answers. A cluster with a rate limit or an IP rule keeps its routes on an edge. The edge's data directory and process hold no database URL and no installation key, asserted by a test that scans both |
 | **P3** Ingest role (D5) | `--role=ingest`, its database role and grants, the proxy's routing of ingest paths | The process starts without the key file. Under its database role an insert into an ingest table succeeds and a read of `users` is refused. Events posted to the public host arrive; an admin path on the ingest listener is a 404 |
