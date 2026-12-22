@@ -14617,14 +14617,16 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Ok(())
 }
 
-/// #2410: `deployment_tokens.auto_injected` marks, per project and
-/// environment, only the newest token the deploy pipeline minted (no
-/// creator, no sandbox, not a workflow run's, a CI build's or a workspace
-/// session's; renamed or not, and an environment's even when it was also
-/// given an expiry or narrowed), so the pipeline stops reusing or replacing
-/// anyone else's and older superseded tokens are not shown as injected. A
-/// unique index then refuses a second injected token in a scope; `down`
-/// drops both.
+/// #2410: the migration adds `deployment_tokens.auto_injected` and nothing
+/// else, since its transaction locks a table every deployed app authenticates
+/// against: no row is decided and no index is built until it has committed.
+/// The backfill then marks, per project and environment, only the newest token
+/// the deploy pipeline minted (no creator, no sandbox, not a workflow run's, a
+/// CI build's or a workspace session's; renamed or not, and an environment's
+/// even when it was also given an expiry or narrowed), so the pipeline stops
+/// reusing or replacing anyone else's and older superseded tokens are not
+/// shown as injected. The previous release can go on inserting tokens, and
+/// `down` drops the column and the index built later.
 #[tokio::test]
 async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261222_000001_deployment_tokens_auto_injected";
@@ -14706,17 +14708,50 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
     )
     .await?;
 
-    Migrator::up(&db, Some(1)).await?;
-    let rows = db
-        .query_all(sea_orm::Statement::from_string(
+    async fn ids_where(
+        db: &sea_orm::DatabaseConnection,
+        condition: &str,
+    ) -> Result<Vec<i32>, sea_orm::DbErr> {
+        db.query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT id FROM deployment_tokens WHERE auto_injected ORDER BY id",
+            format!("SELECT id FROM deployment_tokens WHERE {condition} ORDER BY id"),
         ))
-        .await?;
-    let marked = rows
+        .await?
         .iter()
         .map(|row| row.try_get::<i32>("", "id"))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        ids_where(&db, "auto_injected IS NOT NULL").await?,
+        Vec::<i32>::new(),
+        "the migration decides no row while it locks the table"
+    );
+    let built = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('idx_deployment_tokens_one_injected_per_scope') IS NULL AS absent",
+        ))
+        .await?
+        .expect("row");
+    assert!(
+        built.try_get::<bool>("", "absent")?,
+        "nor does it build the index"
+    );
+
+    let first = temps_migrations::settle_injected_deployment_tokens(&db).await?;
+    assert_eq!(
+        (first.projects, first.tokens),
+        (4, 6),
+        "one injected token per project here, and two they superseded"
+    );
+    assert_eq!(
+        ids_where(&db, "auto_injected = false").await?,
+        vec![9706, 9707],
+        "a superseded token is decided too, so it is never picked up later"
+    );
+    let marked = ids_where(&db, "auto_injected").await?;
     assert_eq!(
         marked,
         vec![9701, 9702, 9708, 9712],
@@ -14742,17 +14777,26 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
         "[\"emails:send\"]"
     );
     assert!(narrowed.try_get::<bool>("", "expires_later")?);
-    let second = db
-        .execute_unprepared(
-            "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
-             is_active,auto_injected,created_at,updated_at) VALUES \
-             (9709,9701,'Second injected','h9','dt_i','[\"*\"]',true,true,now(),now())",
-        )
-        .await;
-    assert!(
-        second.is_err(),
-        "a second injected token in a project's scope is refused"
-    );
+    // The previous release, still running, does not name the column. The token
+    // it mints next to one already marked never takes its place.
+    db.execute_unprepared(
+        "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,created_at,updated_at) VALUES \
+         (9709,9701,'Auto-generated project token (4)','h9','dt_i','[\"*\"]',true,\
+          now() + interval '1 day',now())",
+    )
+    .await?;
+    let again = temps_migrations::settle_injected_deployment_tokens(&db).await?;
+    assert_eq!((again.projects, again.tokens), (1, 1));
+    assert_eq!(ids_where(&db, "auto_injected").await?, marked);
+    let done = temps_migrations::settle_injected_deployment_tokens(&db).await?;
+    assert_eq!(done, Default::default(), "nothing is left to decide");
+
+    db.execute_unprepared(
+        "CREATE UNIQUE INDEX idx_deployment_tokens_one_injected_per_scope \
+         ON deployment_tokens (project_id, COALESCE(environment_id, 0)) WHERE auto_injected",
+    )
+    .await?;
 
     roll_back_through(&db, MIGRATION).await?;
     assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);

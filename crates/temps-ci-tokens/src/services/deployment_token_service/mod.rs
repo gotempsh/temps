@@ -12,8 +12,8 @@ use chrono::Utc;
 use rand::RngExt;
 use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Order, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::error_builder::ErrorBuilder;
@@ -22,6 +22,7 @@ use temps_core::EncryptionService;
 use temps_core::UtcDateTime;
 use temps_database::DbConnection;
 use temps_entities::deployment_tokens::{
+    has_unsettled_injected_tokens, settle_injected_tokens,
     ActiveModel as DeploymentTokenActiveModel, DeploymentTokenPermission,
     Entity as DeploymentTokenEntity, Model as DeploymentTokenModel,
 };
@@ -82,7 +83,7 @@ impl From<DeploymentTokenModel> for DeploymentTokenResponse {
             last_used_at: model.last_used_at,
             created_at: model.created_at,
             created_by: model.created_by,
-            auto_injected: model.auto_injected,
+            auto_injected: model.auto_injected == Some(true),
         }
     }
 }
@@ -700,9 +701,17 @@ impl DeploymentTokenService {
             .paginate(self.db.as_ref(), page_size);
 
         let total = paginator.num_items().await?;
-        let tokens_models = paginator
-            .fetch_page(temps_core::config::page_index(page))
-            .await?;
+        let page = temps_core::config::page_index(page);
+        let mut tokens_models = paginator.fetch_page(page).await?;
+        // Right after an upgrade, so the list never shows the token
+        // deployments use as an ordinary one.
+        if tokens_models
+            .iter()
+            .any(|token| token.auto_injected.is_none())
+            && self.settle_injected_token(project_id).await?
+        {
+            tokens_models = paginator.fetch_page(page).await?;
+        }
 
         let tokens = tokens_models
             .into_iter()
@@ -712,15 +721,58 @@ impl DeploymentTokenService {
         Ok(DeploymentTokenListResponse { tokens, total })
     }
 
+    /// Decide which of the tokens an older release minted for this project is
+    /// the injected one, if nobody has yet, and whether that changed any row.
+    ///
+    /// Post-migration maintenance does this for every project, but only in the
+    /// background after an upgrade. Whatever reads the mark, or changes what
+    /// it is decided from (a token's name and expiry), does it first: a deploy
+    /// must not take a revoked token nobody has looked at yet for a missing
+    /// one and mint a replacement.
+    async fn settle_injected_token(
+        &self,
+        project_id: i32,
+    ) -> Result<bool, DeploymentTokenServiceError> {
+        if !has_unsettled_injected_tokens(self.db.as_ref(), project_id).await? {
+            return Ok(false);
+        }
+        let txn = self.db.begin().await?;
+        let settled = settle_injected_tokens(&txn, project_id).await?;
+        txn.commit().await?;
+        Ok(settled > 0)
+    }
+
+    /// The project's token `token_id`, settled. One whose `auto_injected` is
+    /// still `None` is not one the deploy pipeline minted.
+    async fn find_settled(
+        &self,
+        project_id: i32,
+        token_id: i32,
+    ) -> Result<Option<DeploymentTokenModel>, DeploymentTokenServiceError> {
+        let find = || {
+            DeploymentTokenEntity::find_by_id(token_id)
+                .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
+                .one(self.db.as_ref())
+        };
+        let mut token = find().await?;
+        if token
+            .as_ref()
+            .is_some_and(|token| token.auto_injected.is_none())
+            && self.settle_injected_token(project_id).await?
+        {
+            token = find().await?;
+        }
+        Ok(token)
+    }
+
     /// Get a specific deployment token
     pub async fn get_token(
         &self,
         project_id: i32,
         token_id: i32,
     ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+        let token = self
+            .find_settled(project_id, token_id)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -736,9 +788,8 @@ impl DeploymentTokenService {
         token_id: i32,
         request: UpdateDeploymentTokenRequest,
     ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+        let token = self
+            .find_settled(project_id, token_id)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -787,7 +838,12 @@ impl DeploymentTokenService {
         }
 
         let stored_expiry = token.expires_at;
+        let decided = token.auto_injected.is_some();
         let mut token_active: DeploymentTokenActiveModel = token.into();
+        if !decided {
+            // Another name or expiry must not make it look like one later.
+            token_active.auto_injected = Set(Some(false));
+        }
 
         if let Some(name) = name {
             token_active.name = Set(name);
@@ -833,9 +889,8 @@ impl DeploymentTokenService {
         project_id: i32,
         token_id: i32,
     ) -> Result<(), DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+        let token = self
+            .find_settled(project_id, token_id)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -860,9 +915,8 @@ impl DeploymentTokenService {
         project_id: i32,
         token_id: i32,
     ) -> Result<CreateDeploymentTokenResponse, DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+        let token = self
+            .find_settled(project_id, token_id)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound(format!(
@@ -885,7 +939,12 @@ impl DeploymentTokenService {
                 ))
             })?;
 
+        let decided = token.auto_injected.is_some();
         let mut token_active: DeploymentTokenActiveModel = token.into();
+        if !decided {
+            // Another prefix must not make it look like one later.
+            token_active.auto_injected = Set(Some(false));
+        }
         token_active.token_hash = Set(new_hash);
         token_active.token_prefix = Set(new_prefix.clone());
         token_active.encrypted_token = Set(Some(encrypted_token));
@@ -1023,11 +1082,10 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
-        // Looking for the injected token and inserting one are not atomic, so
-        // concurrent deployments of one scope can both mint. The second insert
-        // collides on the unique index allowing one injected token per scope
-        // (or on the `(project_id, name)` one); start over on that conflict and
-        // the winner's token is reused.
+        // Minting is serialized per project, so concurrent deployments of one
+        // scope share one token. The insert can still collide with a user
+        // creating a token under the name it picked; start over on that
+        // conflict, and another name is picked.
         let mut attempt = 1;
         loop {
             match self
@@ -1045,7 +1103,7 @@ impl DeploymentTokenService {
                         project_id,
                         environment_id,
                         attempt,
-                        "Deployment token creation raced another deployment; retrying"
+                        "Deployment token creation raced another token; retrying"
                     );
                     attempt += 1;
                 }
@@ -1066,7 +1124,10 @@ impl DeploymentTokenService {
         project_id: i32,
         environment_id: Option<i32>,
     ) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
-        let Some(token_model) = self.injected_token(project_id, environment_id).await? else {
+        self.settle_injected_token(project_id).await?;
+        let Some(token_model) =
+            Self::injected_token(self.db.as_ref(), project_id, environment_id).await?
+        else {
             return Ok(None);
         };
         if let Some(withheld) = withheld(&token_model) {
@@ -1095,8 +1156,9 @@ impl DeploymentTokenService {
     }
 
     /// The injected token for `environment_id`, else the project-wide one.
-    async fn injected_token(
-        &self,
+    /// Only sees tokens already [settled](Self::settle_injected_token).
+    async fn injected_token<C: ConnectionTrait>(
+        db: &C,
         project_id: i32,
         environment_id: Option<i32>,
     ) -> Result<Option<DeploymentTokenModel>, DeploymentTokenServiceError> {
@@ -1124,8 +1186,55 @@ impl DeploymentTokenService {
             .order_by_with_nulls(Column::EnvironmentId, Order::Desc, NullOrdering::Last)
             .order_by_desc(Column::CreatedAt)
             .order_by_desc(Column::Id)
-            .one(self.db.as_ref())
+            .one(db)
             .await?)
+    }
+
+    /// What a deployment gets from the injected token its scope already has.
+    async fn reuse_deployment_token(
+        &self,
+        project_id: i32,
+        token_model: DeploymentTokenModel,
+    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        if let Some(withheld) = withheld(&token_model) {
+            return Ok(withheld);
+        }
+
+        let token_id = token_model.id;
+        let can_write_telemetry = token_grants_events_write(token_model.permissions.as_ref());
+        let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
+        // Decrypt and return the stored token value
+        if let Some(ref encrypted_token) = token_model.encrypted_token {
+            let decrypted_token = self
+                .encryption_service
+                .decrypt_string(encrypted_token)
+                .map_err(|e| {
+                    DeploymentTokenServiceError::InternalServerError(format!(
+                        "Failed to decrypt token: {}",
+                        e
+                    ))
+                })?;
+            Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+                token: decrypted_token,
+                token_id,
+                can_write_telemetry,
+                can_upload_source_maps,
+            }))
+        } else {
+            // Token exists but encrypted_token is not stored (legacy token)
+            // We need to regenerate and update the token
+            tracing::warn!(
+                "Token ID {} exists but has no encrypted value stored. Regenerating token.",
+                token_model.id
+            );
+            let token = self.regenerate_legacy_token(project_id, token_id).await?;
+            Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+                token,
+                token_id,
+                can_write_telemetry,
+                can_upload_source_maps,
+            }))
+        }
     }
 
     async fn reuse_or_create_deployment_token(
@@ -1134,48 +1243,21 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
-        let existing_token = self.injected_token(project_id, environment_id).await?;
-
-        if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
-            return Ok(withheld);
+        self.settle_injected_token(project_id).await?;
+        if let Some(token) =
+            Self::injected_token(self.db.as_ref(), project_id, environment_id).await?
+        {
+            return self.reuse_deployment_token(project_id, token).await;
         }
 
-        if let Some(token_model) = existing_token {
-            let token_id = token_model.id;
-            let can_write_telemetry = token_grants_events_write(token_model.permissions.as_ref());
-            let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
-            // Decrypt and return the stored token value
-            if let Some(ref encrypted_token) = token_model.encrypted_token {
-                let decrypted_token = self
-                    .encryption_service
-                    .decrypt_string(encrypted_token)
-                    .map_err(|e| {
-                        DeploymentTokenServiceError::InternalServerError(format!(
-                            "Failed to decrypt token: {}",
-                            e
-                        ))
-                    })?;
-                return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
-                    token: decrypted_token,
-                    token_id,
-                    can_write_telemetry,
-                    can_upload_source_maps,
-                }));
-            } else {
-                // Token exists but encrypted_token is not stored (legacy token)
-                // We need to regenerate and update the token
-                tracing::warn!(
-                    "Token ID {} exists but has no encrypted value stored. Regenerating token.",
-                    token_model.id
-                );
-                let token = self.regenerate_legacy_token(project_id, token_id).await?;
-                return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
-                    token,
-                    token_id,
-                    can_write_telemetry,
-                    can_upload_source_maps,
-                }));
-            }
+        // Settling again takes the project's lock, held until the new token
+        // is committed: another deployment that found none either waits here,
+        // then finds this one.
+        let txn = self.db.begin().await?;
+        settle_injected_tokens(&txn, project_id).await?;
+        if let Some(token) = Self::injected_token(&txn, project_id, environment_id).await? {
+            txn.commit().await?;
+            return self.reuse_deployment_token(project_id, token).await;
         }
 
         // No token exists, create a default one
@@ -1208,7 +1290,7 @@ impl DeploymentTokenService {
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
             .filter(temps_entities::deployment_tokens::Column::Name.starts_with(&base_name))
             .into_tuple::<String>()
-            .all(self.db.as_ref())
+            .all(&txn)
             .await?
             .into_iter()
             .collect();
@@ -1229,11 +1311,12 @@ impl DeploymentTokenService {
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
             created_by: Set(None), // System-generated
-            auto_injected: Set(true),
+            auto_injected: Set(Some(true)),
             ..Default::default()
         };
 
-        let inserted = new_token.insert(self.db.as_ref()).await?;
+        let inserted = new_token.insert(&txn).await?;
+        txn.commit().await?;
 
         Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
             token,

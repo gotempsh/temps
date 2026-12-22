@@ -12,7 +12,9 @@
 
 use async_trait::async_trait;
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
+use sea_orm::{
+    ActiveValue::Set, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement,
+};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
@@ -53,8 +55,13 @@ pub struct Model {
     /// Whether this is the token the deploy pipeline minted and injects into
     /// deployments as `TEMPS_API_TOKEN`. The pipeline reuses only such a
     /// token and respects its state: once revoked or expired it injects
-    /// nothing rather than minting a replacement. Defaults to `false`.
-    pub auto_injected: bool,
+    /// nothing rather than minting a replacement.
+    ///
+    /// `NULL` when a release that does not know this column wrote the row:
+    /// nobody has decided yet. [`settle_injected_tokens`] decides, before
+    /// anything reads the mark. This release always writes it: a token
+    /// inserted without a value gets `false`.
+    pub auto_injected: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -130,12 +137,146 @@ impl ActiveModelBehavior for ActiveModel {
             if self.updated_at.is_not_set() {
                 self.updated_at = Set(now);
             }
+            // `NULL` says an older release wrote the row; see the field.
+            if self.auto_injected.is_not_set() {
+                self.auto_injected = Set(Some(false));
+            }
         } else {
             self.updated_at = Set(now);
         }
 
         Ok(self)
     }
+}
+
+/// Rows of `deployment_tokens` that the deploy pipeline of an older release
+/// minted and nobody has settled yet.
+///
+/// Such a token has no creator and no sandbox and starts with `dt_`. One bound
+/// to an environment is the pipeline's whatever its name, expiry, permissions
+/// or state: every other creator-less kind is project-wide (an agent workflow
+/// run's `workflow-run-*` and, in older releases, a workspace session's
+/// `workspace-session-*`) or is not a `dt_` token (a CI build's carries the
+/// `tbr_` prefix), and a token created through the API records who created it.
+/// An environment and a creator cannot be edited, so renaming the token,
+/// giving it an expiry or narrowing it does not hide it.
+///
+/// A project-wide token carries no such marker, so one is recognised by the
+/// name the pipeline gave it, whatever its state, or, renamed, by still being
+/// permanent and not having one of the names above.
+const UNSETTLED_PIPELINE_TOKEN: &str = "\
+    auto_injected IS NULL AND created_by IS NULL AND sandbox_id IS NULL \
+    AND left(token_prefix, 3) = 'dt_' \
+    AND (environment_id IS NOT NULL \
+         OR name LIKE 'Auto-generated project token%' \
+         OR name LIKE 'Auto-generated for environment %' \
+         OR (expires_at IS NULL \
+             AND name NOT LIKE 'workflow-run-%' \
+             AND name NOT LIKE 'workspace-session-%' \
+             AND name NOT LIKE 'ci-build-%'))";
+
+/// Serialize every decision about which token a project's deployments get,
+/// until `txn` ends: settling older rows, and minting a new injected token.
+/// Two deployments that both find none then mint one between them, also while
+/// the unique index allowing one per scope is still being built.
+async fn lock_injected_tokens(txn: &DatabaseTransaction, project_id: i32) -> Result<(), DbErr> {
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtext('temps:injected_deployment_token'), $1)",
+        [project_id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Whether [`settle_injected_tokens`] has anything to decide for the project.
+/// One read through the `project_id` index, so callers can ask every time.
+pub async fn has_unsettled_injected_tokens<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+) -> Result<bool, DbErr> {
+    Ok(db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT 1 AS unsettled FROM deployment_tokens \
+                 WHERE project_id = $1 AND {UNSETTLED_PIPELINE_TOKEN} LIMIT 1"
+            ),
+            [project_id.into()],
+        ))
+        .await?
+        .is_some())
+}
+
+/// The next `limit` projects after `after`, by id, that
+/// [`settle_injected_tokens`] has something to decide for.
+pub async fn projects_with_unsettled_injected_tokens<C: ConnectionTrait>(
+    db: &C,
+    after: i32,
+    limit: i64,
+) -> Result<Vec<i32>, DbErr> {
+    db.query_all(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        format!(
+            "SELECT DISTINCT project_id FROM deployment_tokens \
+             WHERE project_id > $1 AND {UNSETTLED_PIPELINE_TOKEN} \
+             ORDER BY project_id LIMIT $2"
+        ),
+        [after.into(), limit.into()],
+    ))
+    .await?
+    .iter()
+    .map(|row| row.try_get("", "project_id"))
+    .collect()
+}
+
+/// Decide, for the tokens an older release's deploy pipeline minted in this
+/// project, which one each scope (an environment, or the whole project) gets
+/// injected: the newest, unless the scope already has its injected token. The
+/// rest become ordinary tokens. Returns how many rows were decided.
+///
+/// Older releases minted a replacement only when the previous token had become
+/// unusable, so the newest is the one deployments were using. Marking only
+/// that one lets deleting it mint a new token instead of picking up an older
+/// row, and one minted by an older release next to a token its owner has
+/// revoked here does not take the revoked one's place.
+///
+/// Holds the project's lock until `txn` ends, so a caller that then finds no
+/// injected token can mint one: nobody else is doing the same. Rows already
+/// decided are never changed, so it is safe to repeat.
+pub async fn settle_injected_tokens(
+    txn: &DatabaseTransaction,
+    project_id: i32,
+) -> Result<u64, DbErr> {
+    lock_injected_tokens(txn, project_id).await?;
+    // `DISTINCT ON` treats NULL environment ids as one group, so the
+    // project-wide scope gets its one newest token like each environment.
+    let settled = txn
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "WITH unsettled AS ( \
+                   SELECT id, environment_id, created_at FROM deployment_tokens \
+                   WHERE project_id = $1 AND {UNSETTLED_PIPELINE_TOKEN} \
+                 ), newest AS ( \
+                   SELECT DISTINCT ON (environment_id) id, environment_id FROM unsettled \
+                   ORDER BY environment_id, created_at DESC, id DESC \
+                 ) \
+                 UPDATE deployment_tokens AS token \
+                 SET auto_injected = EXISTS ( \
+                       SELECT 1 FROM newest WHERE newest.id = token.id \
+                     ) AND NOT EXISTS ( \
+                       SELECT 1 FROM deployment_tokens AS current \
+                       WHERE current.project_id = $1 AND current.auto_injected \
+                         AND current.environment_id IS NOT DISTINCT FROM token.environment_id \
+                     ) \
+                 FROM unsettled \
+                 WHERE token.id = unsettled.id AND token.auto_injected IS NULL"
+            ),
+            [project_id.into()],
+        ))
+        .await?;
+    Ok(settled.rows_affected())
 }
 
 /// Deployment token permissions that can be granted to deployed applications

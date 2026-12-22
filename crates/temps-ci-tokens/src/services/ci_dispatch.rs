@@ -920,7 +920,7 @@ impl CiDispatchService {
         struct Token {
             id: i32,
         }
-        let token_row = Token::find_by_statement(statement("INSERT INTO deployment_tokens (project_id, environment_id, deployment_id, name, token_hash, token_prefix, permissions, is_active, expires_at, created_at, updated_at) SELECT project_id, environment_id, id, $2, $3, 'tbr_', '[\"build:execute\"]'::jsonb, TRUE, $4, NOW(), NOW() FROM deployments WHERE id = $1 RETURNING id", vec![build.deployment_id.into(), format!("ci-build-{id}").into(), hash.into(), expires.into()])).one(&transaction).await?.ok_or_else(|| build_error(id, "Cannot mint build-scoped deployment token"))?;
+        let token_row = Token::find_by_statement(statement("INSERT INTO deployment_tokens (project_id, environment_id, deployment_id, name, token_hash, token_prefix, permissions, is_active, expires_at, created_at, updated_at, auto_injected) SELECT project_id, environment_id, id, $2, $3, 'tbr_', '[\"build:execute\"]'::jsonb, TRUE, $4, NOW(), NOW(), FALSE FROM deployments WHERE id = $1 RETURNING id", vec![build.deployment_id.into(), format!("ci-build-{id}").into(), hash.into(), expires.into()])).one(&transaction).await?.ok_or_else(|| build_error(id, "Cannot mint build-scoped deployment token"))?;
         transaction
             .execute(statement(
                 "UPDATE ci_builds SET token_id = $2 WHERE id = $1",
@@ -1855,7 +1855,7 @@ mod tests {
             INSERT INTO deployments VALUES (1, 1, 1, 'running');
             CREATE TABLE deployment_jobs (id INTEGER PRIMARY KEY, deployment_id INTEGER, job_type TEXT, log_id TEXT);
             INSERT INTO deployment_jobs VALUES (1, 1, 'BuildImageJob', 'ci-test-build');
-            CREATE TABLE deployment_tokens (id SERIAL PRIMARY KEY, project_id INTEGER, environment_id INTEGER, deployment_id INTEGER REFERENCES deployments(id) ON DELETE CASCADE, name TEXT, token_hash TEXT, token_prefix TEXT, permissions JSON, is_active BOOLEAN, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);").await.unwrap();
+            CREATE TABLE deployment_tokens (id SERIAL PRIMARY KEY, project_id INTEGER, environment_id INTEGER, deployment_id INTEGER REFERENCES deployments(id) ON DELETE CASCADE, name TEXT, token_hash TEXT, token_prefix TEXT, permissions JSON, is_active BOOLEAN, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ, auto_injected BOOLEAN);").await.unwrap();
         use sea_orm_migration::MigrationTrait;
         temps_migrations::CiBuildDispatchMigration
             .up(&sea_orm_migration::SchemaManager::new(conn.as_ref()))
@@ -2070,6 +2070,15 @@ mod tests {
         };
         assert!(service.context_path(id).is_file());
         assert!(service.claim(id, &jwt).await.is_err());
+        let marked = service
+            .db
+            .query_all(statement("SELECT 1 FROM deployment_tokens WHERE auto_injected IS DISTINCT FROM FALSE AND name LIKE 'ci-build-%'", vec![]))
+            .await
+            .unwrap();
+        assert!(
+            marked.is_empty(),
+            "a build's token is never the injected one"
+        );
         let logs = Arc::new(temps_deployment_logs::LogService::new(
             root.path().join("logs"),
         ));

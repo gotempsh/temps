@@ -25,6 +25,13 @@ pub enum SchemaError {
         operation: &'static str,
         reason: String,
     },
+    #[error(
+        "Failed to settle which existing deployment tokens are injected into deployments: {source}"
+    )]
+    InjectedTokenBackfill {
+        #[source]
+        source: sea_orm::DbErr,
+    },
     #[error("Failed to attribute pre-migration audit events to their access vaults: {source}")]
     VaultAuditBackfill {
         #[source]
@@ -97,6 +104,7 @@ impl From<SchemaError> for ServiceError {
         match error {
             error @ (SchemaError::VaultIndex { .. }
             | SchemaError::VaultConstraint { .. }
+            | SchemaError::InjectedTokenBackfill { .. }
             | SchemaError::VaultAuditBackfill { .. }
             | SchemaError::AccessFoundationBackfill { .. }
             | SchemaError::AccessConsumerBackfill { .. }

@@ -978,7 +978,7 @@ async fn mark_injected(service: &DeploymentTokenService, token_id: i32) {
         .unwrap()
         .expect("token exists");
     let mut active: DeploymentTokenActiveModel = token.into();
-    active.auto_injected = Set(true);
+    active.auto_injected = Set(Some(true));
     active.update(service.db.as_ref()).await.unwrap();
 }
 
@@ -1023,8 +1023,9 @@ async fn test_get_or_create_skips_short_lived_tokens() {
         .unwrap()
         .expect("get_or_create should have created a token");
     assert!(minted.name.starts_with("Auto-generated"));
-    assert!(
+    assert_eq!(
         minted.auto_injected,
+        Some(true),
         "the minted token is marked as injected"
     );
     assert_eq!(minted.expires_at, None);
@@ -1328,7 +1329,7 @@ async fn a_users_permanent_full_access_token_is_never_injected() {
         .await
         .unwrap()
         .unwrap();
-    assert!(minted.auto_injected);
+    assert_eq!(minted.auto_injected, Some(true));
     assert_eq!(minted.name, "Auto-generated project token (2)");
 }
 
@@ -1381,55 +1382,6 @@ async fn an_environments_own_injected_token_wins_over_a_project_wide_one() {
     ));
 }
 
-/// One injected token per scope: the database refuses a second, which is
-/// what turns a race between two deployments minting one into a retry that
-/// reuses the winner's.
-#[tokio::test]
-async fn a_second_injected_token_in_a_scope_is_refused() {
-    let Some((db, service, project)) = setup_test_env().await else {
-        return;
-    };
-    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
-    issued(
-        service
-            .get_or_create_deployment_token(project.id, Some(environment.id), None)
-            .await
-            .unwrap(),
-    );
-    issued(
-        service
-            .get_or_create_deployment_token(project.id, None, None)
-            .await
-            .unwrap(),
-    );
-    let other = service
-        .create_token(
-            project.id,
-            None,
-            CreateDeploymentTokenRequest {
-                environment_id: Some(environment.id),
-                ..named("another")
-            },
-        )
-        .await
-        .unwrap();
-    let stored = DeploymentTokenEntity::find_by_id(other.id)
-        .one(service.db.as_ref())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut second: DeploymentTokenActiveModel = stored.into();
-    second.auto_injected = Set(true);
-    let error = second
-        .update(service.db.as_ref())
-        .await
-        .expect_err("a second injected token for the environment");
-    assert!(matches!(
-        error.sql_err(),
-        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
-    ));
-}
-
 #[test]
 fn only_grants_that_include_events_write_allow_telemetry() {
     for (permissions, expected) in [
@@ -1462,9 +1414,10 @@ fn an_issued_tokens_debug_output_hides_the_secret() {
     assert!(rendered.contains("***"));
 }
 
-/// Concurrent deployments of a project with no token race to create the
-/// default one under the same unique name. Every caller must still get a
-/// usable token: the losers retry and reuse the winner's.
+/// Concurrent deployments of a project with no token race to mint its first
+/// one. Every caller must still get a usable token, and the same one. The
+/// database here has no unique index on injected tokens yet, as right after
+/// an upgrade, so only the project's lock keeps them from minting several.
 #[tokio::test]
 async fn test_concurrent_get_or_create_all_receive_a_token() {
     let Some((_db, service, project)) = setup_test_env().await else {
@@ -2132,7 +2085,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         updated_at: now,
         created_by: None,
         sandbox_id: None,
-        auto_injected: false,
+        auto_injected: Some(false),
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
@@ -2629,4 +2582,307 @@ async fn concurrent_regeneration_of_a_legacy_token_hands_out_one_value() {
         .token,
         first
     );
+}
+
+// ── Tokens minted by a release that does not know `auto_injected` ─────────
+
+/// A token as the deploy pipeline of an older release stored it, `age_days`
+/// ago: the insert does not name `auto_injected`, so the column is `NULL`.
+async fn older_release_token(
+    service: &DeploymentTokenService,
+    project_id: i32,
+    environment_id: Option<i32>,
+    name: &str,
+    age_days: i32,
+) -> (i32, String) {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let token = service.generate_token();
+    let row = service
+        .db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO deployment_tokens (project_id, environment_id, name, token_hash, \
+             token_prefix, encrypted_token, permissions, is_active, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, '[\"*\"]', true, \
+             now() - $7 * interval '1 day', now()) RETURNING id",
+            [
+                project_id.into(),
+                environment_id.into(),
+                name.into(),
+                service.hash_token(&token).into(),
+                token.chars().take(8).collect::<String>().into(),
+                service
+                    .encryption_service
+                    .encrypt_string(&token)
+                    .unwrap()
+                    .into(),
+                age_days.into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .expect("inserted");
+    (row.try_get("", "id").unwrap(), token)
+}
+
+async fn mark_of(service: &DeploymentTokenService, token_id: i32) -> Option<bool> {
+    DeploymentTokenEntity::find_by_id(token_id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .expect("token exists")
+        .auto_injected
+}
+
+/// The first deploy after an upgrade can come before the background work that
+/// settles existing tokens. A token its owner had revoked must be withheld
+/// then too, not taken for a missing one and replaced.
+#[tokio::test]
+async fn a_token_revoked_before_the_upgrade_is_withheld_by_the_first_deploy_after_it() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let (token_id, _) =
+        older_release_token(&service, project.id, Some(environment.id), "Renamed", 1).await;
+    assert_eq!(mark_of(&service, token_id).await, None);
+    service.revoke_token_by_id(token_id).await.unwrap();
+    let before = token_count(&db).await;
+
+    assert!(
+        matches!(
+            service
+                .find_deployment_token(project.id, Some(environment.id))
+                .await
+                .unwrap(),
+            Some(DeploymentTokenForDeploy::Withheld { token_id: withheld, .. })
+                if withheld == token_id
+        ),
+        "the lookup that never mints sees it too"
+    );
+    assert!(matches!(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap(),
+        DeploymentTokenForDeploy::Withheld { token_id: withheld, .. } if withheld == token_id
+    ));
+    assert_eq!(token_count(&db).await, before, "nothing was minted");
+}
+
+/// Of the several tokens an older release left in a scope, only the newest is
+/// the injected one. Deleting it first thing after the upgrade mints a new
+/// token rather than bringing a superseded one back.
+#[tokio::test]
+async fn deleting_the_token_in_use_right_after_an_upgrade_revives_no_older_one() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (old_id, old) = older_release_token(
+        &service,
+        project.id,
+        None,
+        "Auto-generated project token",
+        9,
+    )
+    .await;
+    let (current_id, current) = older_release_token(
+        &service,
+        project.id,
+        None,
+        "Auto-generated project token (2)",
+        1,
+    )
+    .await;
+
+    service.delete_token(project.id, current_id).await.unwrap();
+    assert_eq!(mark_of(&service, old_id).await, Some(false));
+
+    let minted = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(minted.token, old);
+    assert_ne!(minted.token, current);
+}
+
+/// A renamed project-wide token is recognised only while it has no expiry, so
+/// giving it one must settle it first. Otherwise the next deploy would not
+/// find it and mint a full-access token beside it.
+#[tokio::test]
+async fn giving_an_undecided_token_an_expiry_keeps_it_the_injected_one() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (token_id, token) =
+        older_release_token(&service, project.id, None, "My app token", 1).await;
+
+    let updated = service
+        .update_token(
+            project.id,
+            token_id,
+            UpdateDeploymentTokenRequest {
+                expires_at: Some(Some(Utc::now() + Duration::days(30))),
+                permissions: Some(vec!["emails:send".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(updated.auto_injected, "the console can tell it apart");
+
+    let deployed = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(deployed.token_id, token_id);
+    assert_eq!(deployed.token, token);
+    assert!(!deployed.can_write_telemetry, "the narrowing is kept");
+}
+
+#[tokio::test]
+async fn the_token_list_shows_the_injected_token_right_after_an_upgrade() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (old_id, _) = older_release_token(
+        &service,
+        project.id,
+        None,
+        "Auto-generated project token",
+        9,
+    )
+    .await;
+    let (current_id, _) = older_release_token(
+        &service,
+        project.id,
+        None,
+        "Auto-generated project token (2)",
+        1,
+    )
+    .await;
+
+    let listed = service.list_tokens(project.id, 1, 20).await.unwrap();
+    let injected: Vec<i32> = listed
+        .tokens
+        .iter()
+        .filter(|token| token.auto_injected)
+        .map(|token| token.id)
+        .collect();
+    assert_eq!(listed.total, 2);
+    assert_eq!(injected, vec![current_id]);
+    assert_eq!(mark_of(&service, old_id).await, Some(false));
+    assert!(
+        service
+            .get_token(project.id, current_id)
+            .await
+            .unwrap()
+            .auto_injected
+    );
+}
+
+/// During a rolling upgrade the previous release still deploys: it mints a
+/// replacement for the token revoked here, and a first token for a scope that
+/// has none. The replacement never takes the revoked token's place; the first
+/// one is that scope's injected token, as it would be on a single release.
+#[tokio::test]
+async fn tokens_a_previous_release_mints_after_the_upgrade_respect_a_revoke() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (production, _) = environment_with_deployment(&db, project.id, "production").await;
+    let (staging, _) = environment_with_deployment(&db, project.id, "staging").await;
+    let revoked = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(production.id), None)
+            .await
+            .unwrap(),
+    );
+    service.revoke_token_by_id(revoked.token_id).await.unwrap();
+    let (replacement_id, _) =
+        older_release_token(&service, project.id, Some(production.id), "Replacement", 0).await;
+    let (staging_id, staging_token) =
+        older_release_token(&service, project.id, Some(staging.id), "First", 0).await;
+
+    assert!(matches!(
+        service
+            .get_or_create_deployment_token(project.id, Some(production.id), None)
+            .await
+            .unwrap(),
+        DeploymentTokenForDeploy::Withheld { token_id, .. } if token_id == revoked.token_id
+    ));
+    assert_eq!(mark_of(&service, replacement_id).await, Some(false));
+    let deployed = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(staging.id), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(deployed.token_id, staging_id);
+    assert_eq!(deployed.token, staging_token);
+}
+
+/// This release says what it knows: a token it creates without a creator, or
+/// an older one it saves, is not left looking like one the deploy pipeline of
+/// an older release minted.
+#[tokio::test]
+async fn a_token_that_is_not_the_pipelines_never_becomes_the_injected_one() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let own = service
+        .create_token(
+            project.id,
+            None,
+            CreateDeploymentTokenRequest {
+                environment_id: Some(environment.id),
+                ..named("made by a system job")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mark_of(&service, own.id).await, Some(false));
+
+    let (renamed_id, _) =
+        older_release_token(&service, project.id, None, "workflow-run-1", 1).await;
+    service
+        .update_token(
+            project.id,
+            renamed_id,
+            UpdateDeploymentTokenRequest {
+                name: Some("kept".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mark_of(&service, renamed_id).await, Some(false));
+
+    // An older CI build's token: rotating it gives it the usual prefix.
+    let (rotated_id, _) =
+        older_release_token(&service, project.id, Some(environment.id), "ci-build-1", 1).await;
+    DeploymentTokenEntity::update_many()
+        .col_expr(
+            temps_entities::deployment_tokens::Column::TokenPrefix,
+            sea_orm::sea_query::Expr::value("tbr_"),
+        )
+        .filter(temps_entities::deployment_tokens::Column::Id.eq(rotated_id))
+        .exec(service.db.as_ref())
+        .await
+        .unwrap();
+    service.rotate_token(project.id, rotated_id).await.unwrap();
+    assert_eq!(mark_of(&service, rotated_id).await, Some(false));
+
+    let deployed = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap(),
+    );
+    assert!(![own.id, renamed_id, rotated_id].contains(&deployed.token_id));
 }

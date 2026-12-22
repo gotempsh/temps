@@ -16,6 +16,7 @@ mod access_consumer_backfill;
 mod access_foundation_backfill;
 mod access_vault_indexes;
 mod audit_scope_indexes;
+mod injected_token_backfill;
 mod vault_audit_backfill;
 
 pub use access_consumer_backfill::{
@@ -278,6 +279,21 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         predicate: Some("deleted_at IS NULL AND merged_from IS NOT NULL"),
         hypertable: false,
         unique: false,
+    },
+    // One injected deployment token per project and environment, the
+    // project-wide scope included. `m20261222_000001_deployment_tokens_auto_injected`
+    // only adds the column, because deployed apps authenticate against this
+    // table while it runs; until the index exists, the token service's
+    // per-project lock keeps two deployments from both minting one.
+    ReferenceIndex {
+        name: "idx_deployment_tokens_one_injected_per_scope",
+        table: "deployment_tokens",
+        column: "auto_injected",
+        key: Some("project_id, COALESCE(environment_id, 0)"),
+        partial: true,
+        predicate: Some("auto_injected"),
+        hypertable: false,
+        unique: true,
     },
 ];
 
@@ -1144,7 +1160,8 @@ pub enum MaintenanceProgress<'a> {
 /// The telemetry foreign keys are dropped first
 /// ([`DETACH_TELEMETRY_FOREIGN_KEYS_STEP`]): project deletes are refused until
 /// they are gone. A failure there does not stop the index builds, and is
-/// returned after them.
+/// returned after them. Neither does one while settling which existing
+/// deployment tokens are the injected ones, which runs before everything.
 pub async fn run_post_migration_indexes(db: &DatabaseConnection) -> SchemaResult<()> {
     run_post_migration_indexes_streaming(db, |_| {}).await
 }
@@ -1161,6 +1178,10 @@ pub async fn run_post_migration_indexes_streaming<F>(
 where
     F: Fn(MaintenanceProgress<'_>),
 {
+    // Before the maintenance connection is taken: this one goes through the
+    // pool, and `temps migrate`'s pool has a single connection.
+    let injected_tokens = injected_token_backfill::run(db).await;
+
     let pool = db.get_postgres_connection_pool();
     let mut connection = pool.acquire().await.map_err(|error| {
         ServiceError::Database(format!(
@@ -1209,7 +1230,7 @@ where
     // comes first: a lock exhaustion carries the setting to raise, which an
     // index failure reported in its place would hide.
     let indexes = build_post_migration_indexes(&mut connection, &on_progress).await;
-    let maintenance_result = detached.and(indexes);
+    let maintenance_result = detached.and(indexes).and(injected_tokens);
 
     // Do not leak maintenance-specific session settings back into the pool.
     let reset_lock_result = sqlx::query("RESET lock_timeout")
@@ -1792,6 +1813,20 @@ mod tests {
     }
 
     #[test]
+    fn injected_deployment_tokens_are_unique_per_scope_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_deployment_tokens_one_injected_per_scope")
+            .expect("the injected token index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \
+             idx_deployment_tokens_one_injected_per_scope \
+             ON deployment_tokens (project_id, COALESCE(environment_id, 0)) WHERE auto_injected"
+        );
+    }
+
+    #[test]
     fn visitors_are_indexed_by_user_id_for_identity_lookups() {
         let index = REFERENCE_INDEXES
             .iter()
@@ -1930,10 +1965,14 @@ mod tests {
             };
             let partial = sql.contains(&condition);
             // A unique index covers every row: a partial one would let a
-            // number repeat among the rows it leaves out.
+            // number repeat among the rows it leaves out. The exception is
+            // unique among the marked rows only: every token that is not
+            // injected shares its scope with others.
+            let unique_over_all_rows =
+                index.unique && index.name != "idx_deployment_tokens_one_injected_per_scope";
             assert_eq!(
                 partial,
-                index.column != "last_seen" && !index.unique,
+                index.column != "last_seen" && !unique_over_all_rows,
                 "{sql}"
             );
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");

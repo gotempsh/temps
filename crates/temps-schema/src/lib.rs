@@ -714,6 +714,112 @@ mod tests {
         Ok(())
     }
 
+    /// Which existing deployment tokens are injected is settled after the
+    /// migrations, project by project: one that fails holds back neither the
+    /// others nor the index, and the next run finishes it. The index then
+    /// refuses a second injected token in a scope.
+    #[tokio::test]
+    async fn test_post_migration_maintenance_settles_injected_tokens_and_resumes(
+    ) -> anyhow::Result<()> {
+        use sea_orm::TransactionTrait;
+
+        let Some((_container, db)) = start_fresh_db().await? else {
+            println!("Docker not available, skipping");
+            return Ok(());
+        };
+        run_migrations(db.as_ref()).await?;
+        // As an older release wrote them: no `auto_injected`.
+        db.execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) \
+             SELECT i,'p'||i,'repo','owner','/','main','nodejs','p'||i,now(),now() \
+             FROM generate_series(9801, 9803) i; \
+             INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+             is_active,created_at,updated_at) \
+             SELECT i * 10 + n, i, 'Auto-generated project token (' || n || ')', 'h' || i || n, \
+                    'dt_a', '[\"*\"]', true, now() - (3 - n) * interval '1 day', now() \
+             FROM generate_series(9801, 9803) i, generate_series(1, 2) n;",
+        )
+        .await?;
+        let marks = |db: std::sync::Arc<DbConnection>| async move {
+            db.query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id, auto_injected FROM deployment_tokens ORDER BY id".to_owned(),
+            ))
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get("", "id")?, row.try_get("", "auto_injected")?)))
+            .collect::<Result<Vec<(i32, Option<bool>)>, sea_orm::DbErr>>()
+        };
+        let index_is_valid = |db: std::sync::Arc<DbConnection>| async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT indisvalid AS is_valid FROM pg_index WHERE indexrelid = \
+                 to_regclass('idx_deployment_tokens_one_injected_per_scope')"
+                    .to_owned(),
+            ))
+            .await?
+            .map(|row| row.try_get::<bool>("", "is_valid"))
+            .transpose()
+        };
+        assert!(
+            marks(db.clone())
+                .await?
+                .iter()
+                .all(|(_, mark)| mark.is_none()),
+            "the migration changes no row"
+        );
+        assert_eq!(index_is_valid(db.clone()).await?, None);
+
+        // A deploy of the first project is deciding too, for longer than the
+        // run waits for it.
+        let deploy = db.begin().await?;
+        deploy
+            .execute_unprepared(
+                "SELECT pg_advisory_xact_lock(hashtext('temps:injected_deployment_token'), 9801)",
+            )
+            .await?;
+        let interrupted = run_post_migration_indexes(db.as_ref()).await;
+        assert!(
+            matches!(interrupted, Err(SchemaError::InjectedTokenBackfill { .. })),
+            "the caller learns that there is work left: {interrupted:?}"
+        );
+        assert_eq!(
+            marks(db.clone()).await?,
+            vec![
+                (98011, None),
+                (98012, None),
+                (98021, Some(false)),
+                (98022, Some(true)),
+                (98031, Some(false)),
+                (98032, Some(true)),
+            ],
+            "only the busy project is left"
+        );
+        assert_eq!(index_is_valid(db.clone()).await?, Some(true));
+        deploy.commit().await?;
+
+        run_post_migration_indexes(db.as_ref()).await?;
+        let settled = marks(db.clone()).await?;
+        assert_eq!(settled[..2], [(98011, Some(false)), (98012, Some(true))]);
+        run_post_migration_indexes(db.as_ref()).await?;
+        assert_eq!(marks(db.clone()).await?, settled, "a later run is a no-op");
+
+        let second = db
+            .execute_unprepared(
+                "UPDATE deployment_tokens SET auto_injected = true WHERE id = 98011",
+            )
+            .await;
+        assert!(
+            matches!(
+                second.as_ref().err().and_then(sea_orm::DbErr::sql_err),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ),
+            "a second injected token in a scope is refused: {second:?}"
+        );
+        Ok(())
+    }
+
     /// Every foreign key column under `projects` ends up with a valid index
     /// leading with it, built after the migrations; a column some other index
     /// already covers gets no duplicate.
