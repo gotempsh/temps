@@ -52,6 +52,16 @@
 //! international names are punycode). They are exempt from the check and the
 //! unique index, and every write path now rejects such names.
 //!
+//! # One transaction, not batches
+//!
+//! The usual rule is to add columns first and backfill in committed batches.
+//! Here every intermediate state is wrong: between dropping the exact
+//! constraint and creating the new index nothing stops two live rows of one
+//! name, and a row not yet lowercased is not found by the exact lookup. The
+//! tables hold one row per hostname, and the locks last as long as the whole
+//! migration: about 60 ms for 1,000 names and 1.5 s for 100,000, each with a
+//! certificate and its copy. `lock_timeout` bounds the wait to take them.
+//!
 //! # What else names a domain row
 //!
 //! - Certificate copies (`tls_acme_certificates`): linked to the row whose

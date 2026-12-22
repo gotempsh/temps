@@ -4257,6 +4257,33 @@ impl RunOps for LiveOps {
         }
     }
 
+    async fn address_not_ours(
+        &self,
+        host: &str,
+        attached: Option<i32>,
+    ) -> Result<Option<String>, String> {
+        let host = temps_domains::normalize_domain_name(host);
+        let Some(row) = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(host))
+            .one(self.deps.db.as_ref())
+            .await
+            .map_err(text)?
+        else {
+            return Ok(None);
+        };
+        Ok(
+            if Some(row.project_id) != self.project_id
+                || Some(row.environment_id) != self.environment_id
+            {
+                Some(super::run::NEEDED_BY_MOVED_ADDRESS.to_string())
+            } else if attached.is_some_and(|id| id != row.id) {
+                Some(super::run::NEEDED_BY_REATTACHED_ADDRESS.to_string())
+            } else {
+                None
+            },
+        )
+    }
+
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String> {
         self.deps
             .connectors
@@ -8031,6 +8058,84 @@ mod tests {
             .expect("read")
             .expect("address");
         assert_eq!(now.private_node_id, Some(seeded.b.id));
+    }
+
+    /// An address moved to another project keeps its certificate: undoing
+    /// the setup that ordered it deletes neither, while the same undo of an
+    /// address still its own deletes both and leaves the neighbour's alone.
+    #[tokio::test]
+    async fn undo_keeps_the_certificate_of_an_address_moved_to_another_project() {
+        use sea_orm::ActiveModelTrait;
+        let Some((test_db, service)) =
+            reachability_service("undo_keeps_a_moved_address_certificate").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let (project_id, environment_id) = seed_environment(db, "cert-moved-from").await;
+        let (other_project, other_environment) = seed_environment(db, "cert-moved-to").await;
+        let mut seeded = Vec::new();
+        for host in ["moved.example.com", "own.example.com"] {
+            let address = seed_custom_domain(db, project_id, environment_id, host).await;
+            let row = domain_row(host).insert(db).await.expect("row").id;
+            let entry = |intent: Intent, resource: RunResource| JournalEntry {
+                state: JournalState::Done,
+                resource: Some(resource),
+                ..JournalEntry::pending(intent.key(0), intent, Utc::now())
+            };
+            let journal = [
+                entry(
+                    Intent::CustomDomain {
+                        domain: host.into(),
+                        environment_id,
+                    },
+                    RunResource::CustomDomain {
+                        id: address.id,
+                        domain: host.into(),
+                    },
+                ),
+                entry(
+                    Intent::Certificate {
+                        domain: host.into(),
+                    },
+                    RunResource::Certificate {
+                        domain: host.into(),
+                        domain_id: Some(row),
+                    },
+                ),
+            ];
+            let run = seed_run_in(
+                db,
+                project_id,
+                environment_id,
+                RunState::Succeeded,
+                &journal,
+                None,
+            )
+            .await;
+            seeded.push((address.id, row, run.id));
+        }
+        let [(moved, moved_row, moved_run), (own, own_row, own_run)] = seeded[..] else {
+            unreachable!()
+        };
+        move_to_project(db, moved, other_project, other_environment).await;
+
+        for run in [moved_run, own_run] {
+            let attempt = service
+                .undo(project_id, environment_id, run)
+                .await
+                .expect("undo");
+            assert_eq!(
+                attempt.run.state,
+                RunState::Undone,
+                "{:?}",
+                attempt.run.error
+            );
+        }
+        assert!(custom_domain_exists(db, moved).await);
+        assert!(row_exists(db, moved_row).await);
+        assert!(!custom_domain_exists(db, own).await);
+        assert!(!row_exists(db, own_row).await);
     }
 
     /// Attach `domain_id` to another project, which keeps its worker.

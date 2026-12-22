@@ -307,6 +307,15 @@ pub trait RunOps: Send + Sync {
     /// while it still belongs to the run's project and environment under
     /// that hostname.
     async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String>;
+    /// Why the address named `host` is no longer this run's, when one still
+    /// answers under that name: it belongs to another project or
+    /// environment, or it is not `attached`, the address the run attached.
+    /// `None` when the name is the run's, or no address has it.
+    async fn address_not_ours(
+        &self,
+        host: &str,
+        attached: Option<i32>,
+    ) -> Result<Option<String>, String>;
     /// See `IngressConnectorService::hostname_choice`.
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String>;
     /// Chooses the tunnel for `host` only while its choice is still
@@ -3051,6 +3060,30 @@ pub const SERVES_MOVED_ADDRESS: &str = "the address was moved to another project
 /// Why undo keeps an address that moved away since the run attached it.
 pub const ADDRESS_MOVED: &str = "it was moved to another project or environment since this run attached it, so it is no longer this run's to remove";
 
+/// Why undo keeps what an address that moved away since still answers
+/// through: its certificate, DNS record, tunnel choice and edge rules.
+pub const NEEDED_BY_MOVED_ADDRESS: &str =
+    "the address belongs to another project or environment since this run, and still needs it";
+
+/// Why undo keeps what an address attached again after the run answers
+/// through.
+pub const NEEDED_BY_REATTACHED_ADDRESS: &str =
+    "the address was removed and attached again since this run, and still needs it";
+
+/// The address a resource exists for, when that address stops answering, or
+/// answers differently, without it. The address itself and the choices on it
+/// are settled when it is detached.
+fn answers_through(resource: &RunResource) -> Option<&str> {
+    match resource {
+        RunResource::Certificate { domain, .. } => Some(domain),
+        RunResource::DnsRecord { hostname, .. }
+        | RunResource::DnsChange { hostname, .. }
+        | RunResource::HostnameChoice { hostname, .. }
+        | RunResource::EdgeRule { hostname, .. } => Some(hostname),
+        _ => None,
+    }
+}
+
 /// Why undo keeps an address renamed since the run attached it.
 pub const ADDRESS_RENAMED: &str = "it was renamed since this run attached it, so it is no longer \
                                    the address this run made";
@@ -3360,6 +3393,17 @@ pub async fn undo(
     // Addresses something else still serves through what undo kept.
     let mut kept_addresses: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
+    // Whether each address this run set up is still its own, and why not:
+    // what an address in other hands answers through stays.
+    let mut not_ours: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    let attached_ids: std::collections::BTreeMap<String, i32> = journal
+        .iter()
+        .filter_map(|e| match &e.resource {
+            Some(RunResource::CustomDomain { id, domain }) => Some((address_key(domain), *id)),
+            _ => None,
+        })
+        .collect();
     // Addresses already asked about whether something else serves them.
     let mut asked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut with_address: std::collections::BTreeMap<String, Vec<(usize, RunResource, String)>> =
@@ -3417,6 +3461,87 @@ pub async fn undo(
             },
         };
         let checked = entry.undo_decision == Some(Decision::Overwrite);
+        // Asked before anything of an address goes, and for the tunnel it
+        // may answer through: the address itself is older than most of what
+        // it needs, so finding out when detaching it would be too late.
+        let asks_about: Vec<String> = match &resource {
+            RunResource::Connector { .. } if !entry.deleting && !checked => {
+                journaled.iter().cloned().collect()
+            }
+            RunResource::DnsProvider { .. }
+            | RunResource::ManagedDomain { .. }
+            | RunResource::AutoManageEnabled { .. } => journaled.iter().cloned().collect(),
+            _ if entry.deleting => Vec::new(),
+            resource => answers_through(resource)
+                .map(address_key)
+                .into_iter()
+                .collect(),
+        };
+        for key in asks_about {
+            if not_ours.contains_key(&key) {
+                continue;
+            }
+            match ops
+                .address_not_ours(&key, attached_ids.get(&key).copied())
+                .await
+            {
+                Ok(why) => {
+                    not_ours.insert(key, why);
+                }
+                Err(error) => {
+                    return stop_at(
+                        results,
+                        &resource,
+                        Stop::Failed(format!(
+                            "Temps could not tell whether {key} still belongs to this run, so it \
+                             left {} and everything this run did before it: {error} Undo again \
+                             to retry.",
+                            resource.describe()
+                        )),
+                    )
+                }
+            }
+        }
+        if !entry.deleting {
+            if let Some(Some(why)) =
+                answers_through(&resource).and_then(|host| not_ours.get(&address_key(host)))
+            {
+                entry.state = JournalState::Kept;
+                entry.at = now;
+                results.push(UndoResult::kept(
+                    resource.clone(),
+                    match &resource {
+                        RunResource::Certificate { domain, .. } => {
+                            format!("Kept the certificate record for {domain}")
+                        }
+                        other => format!("Kept {}", other.describe()),
+                    },
+                    why.clone(),
+                ));
+                continue;
+            }
+        }
+        // The DNS of an address in other hands is still managed through what
+        // this run connected.
+        let dns_for = match &resource {
+            RunResource::DnsProvider { .. }
+            | RunResource::ManagedDomain { .. }
+            | RunResource::AutoManageEnabled { .. } => not_ours
+                .iter()
+                .find_map(|(host, why)| why.is_some().then_some(host)),
+            _ => None,
+        };
+        if let Some(host) = dns_for {
+            entry.state = JournalState::Kept;
+            entry.at = now;
+            let why = format!("{host}, no longer this run's address, still has its DNS there");
+            results.push(UndoResult::kept(
+                resource.clone(),
+                format!("Kept {}", resource.describe()),
+                why,
+            ));
+            continue;
+        }
         // A provider's own resource is undone, or checked, by the provider
         // (ADR-117 D3).
         let provider = ops
@@ -3527,6 +3652,9 @@ pub async fn undo(
         if let RunResource::CustomDomain {
             domain: hostname, ..
         }
+        | RunResource::Certificate {
+            domain: hostname, ..
+        }
         | RunResource::AddressAudience { hostname, .. }
         | RunResource::HttpPolicy { hostname, .. } = &resource
         {
@@ -3611,6 +3739,18 @@ pub async fn undo(
                 results.push(UndoResult::kept(
                     resource.clone(),
                     format!("Kept {} with {hostname}", resource.describe()),
+                    why,
+                ));
+                continue;
+            }
+            // Its certificate too: a worker serves the address with it.
+            RunResource::Certificate { domain, .. } if kept_addresses.contains_key(domain) => {
+                entry.state = JournalState::Kept;
+                entry.at = now;
+                let why = kept_addresses.get(domain).cloned().unwrap_or_default();
+                results.push(UndoResult::kept(
+                    resource.clone(),
+                    format!("Kept the certificate record for {domain}"),
                     why,
                 ));
                 continue;
@@ -3822,7 +3962,10 @@ pub async fn undo(
                             let extra: Vec<String> = hosts
                                 .into_iter()
                                 .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-                                .filter(|h| !journaled.contains(h))
+                                .filter(|h| {
+                                    !journaled.contains(h)
+                                        || matches!(not_ours.get(h), Some(Some(_)))
+                                })
                                 .collect();
                             if !extra.is_empty() {
                                 return stop(results, pause(entry, extra.join(", "), now));
@@ -4317,6 +4460,8 @@ mod tests {
         serves_moved: bool,
         /// What detaching an address finds; `None` detaches it.
         detach: Option<DomainDetach>,
+        /// Why the address is no longer the run's.
+        not_ours: Option<&'static str>,
     }
 
     impl Fake {
@@ -4447,6 +4592,16 @@ mod tests {
                 return Err("database is down".into());
             }
             Ok(self.detach.unwrap_or(DomainDetach::Detached))
+        }
+        async fn address_not_ours(
+            &self,
+            _host: &str,
+            _attached: Option<i32>,
+        ) -> Result<Option<String>, String> {
+            if self.fail.contains(&"address_not_ours") {
+                return Err("database is down".into());
+            }
+            Ok(self.not_ours.map(str::to_string))
         }
         async fn hostname_choice(&self, _host: &str) -> Result<Option<Option<i32>>, String> {
             self.log("hostname_choice");
@@ -9967,6 +10122,269 @@ mod tests {
             outcome.results
         );
         assert!(journal.iter().all(|e| e.state == JournalState::Kept));
+    }
+
+    /// The journal of a setup that connected DNS, attached the address,
+    /// wrote its record and got its certificate, oldest first.
+    fn direct_managed_journal() -> Vec<JournalEntry> {
+        let host = || "myapp.example.com".to_string();
+        vec![
+            done(
+                Intent::DnsProvider {
+                    name: "Cloudflare".into(),
+                },
+                RunResource::DnsProvider {
+                    id: 3,
+                    name: "Cloudflare".into(),
+                },
+            ),
+            done(
+                Intent::ManagedDomain {
+                    provider_id: 3,
+                    domain: "example.com".into(),
+                },
+                RunResource::ManagedDomain {
+                    provider_id: 3,
+                    domain: "example.com".into(),
+                },
+            ),
+            done(
+                Intent::CustomDomain {
+                    domain: host(),
+                    environment_id: 7,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: host(),
+                },
+            ),
+            done(
+                Intent::DnsRecord {
+                    hostname: host(),
+                    label: "myapp".into(),
+                    record_type: "A".into(),
+                },
+                RunResource::DnsRecord {
+                    hostname: host(),
+                    label: "myapp".into(),
+                    record_type: "A".into(),
+                    content: Some("203.0.113.5".into()),
+                },
+            ),
+            done(
+                Intent::Certificate { domain: host() },
+                RunResource::Certificate {
+                    domain: host(),
+                    domain_id: Some(FAKE_CERTIFICATE_ROW),
+                },
+            ),
+        ]
+    }
+
+    /// An address that moved away answers through its certificate and DNS
+    /// record, and its DNS is managed through the provider the run
+    /// connected: undoing the run removes none of them, on a retry either.
+    #[tokio::test]
+    async fn undo_keeps_what_an_address_that_moved_away_answers_through() {
+        let ops = Fake {
+            detach: Some(DomainDetach::Moved),
+            not_ours: Some(NEEDED_BY_MOVED_ADDRESS),
+            ..Default::default()
+        };
+        let mut journal = direct_managed_journal();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert_eq!(outcome.results.len(), 5, "{:?}", outcome.results);
+        assert!(
+            outcome.results.iter().all(|r| r.ok && r.kept.is_some()),
+            "{:?}",
+            outcome.results
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Kept));
+        assert!(
+            ops.calls()
+                .iter()
+                .all(|c| !c.starts_with("delete_") && !c.starts_with("remove_")),
+            "{:?}",
+            ops.calls()
+        );
+
+        // Interrupted after the newest entries were settled: the provider is
+        // still asked about on its own.
+        let mut resumed = direct_managed_journal();
+        for entry in &mut resumed[2..] {
+            entry.state = JournalState::Kept;
+        }
+        let outcome = undo(&mut resumed, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert!(resumed.iter().all(|e| e.state == JournalState::Kept));
+    }
+
+    /// Its tunnel choice and the edge rules in front of it stay as well:
+    /// taking a rule off would open another project's address.
+    #[tokio::test]
+    async fn undo_keeps_the_tunnel_choice_and_edge_rules_of_an_address_that_moved_away() {
+        let ops = Fake {
+            not_ours: Some(NEEDED_BY_MOVED_ADDRESS),
+            ..Default::default()
+        };
+        let host = || "myapp.example.com".to_string();
+        let mut journal = vec![
+            done(
+                Intent::HostnameChoice {
+                    hostname: host(),
+                    connector_id: 9,
+                    previous: PreviousChoice::Automatic,
+                },
+                RunResource::HostnameChoice {
+                    hostname: host(),
+                    connector_id: 9,
+                    previous: PreviousChoice::Automatic,
+                },
+            ),
+            done(
+                Intent::EdgeRule {
+                    hostname: host(),
+                    purpose: EdgeRulePurpose::HttpsRedirect,
+                    connector_id: Some(9),
+                },
+                RunResource::EdgeRule {
+                    hostname: host(),
+                    purpose: EdgeRulePurpose::HttpsRedirect,
+                    provider_id: 3,
+                    zone: "example.com".into(),
+                    zone_id: "zone-1".into(),
+                    ruleset_id: "ruleset-1".into(),
+                    rule_id: "rule-1".into(),
+                    expression: "http.host eq \"myapp.example.com\"".into(),
+                },
+            ),
+        ];
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert!(journal.iter().all(|e| e.state == JournalState::Kept));
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|r| r.ok && r.kept.as_deref() == Some(NEEDED_BY_MOVED_ADDRESS)),
+            "{:?}",
+            outcome.results
+        );
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+    }
+
+    /// An address another setup's Serve entry keeps is served with its
+    /// certificate, so that stays with it.
+    #[tokio::test]
+    async fn undo_keeps_the_certificate_of_an_address_another_setup_serves() {
+        let host = "myapp.example.com";
+        let why = "homelab still serves it for another setup";
+        let ops = Fake {
+            serve_release: Some(ServeRelease::Kept(why.into())),
+            serve_shared: true,
+            ..Default::default()
+        };
+        let mut journal = direct_managed_journal().split_off(2);
+        journal.remove(1);
+        journal.push(served_on_worker_2(host));
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert_eq!(journal[0].state, JournalState::Kept);
+        assert_eq!(journal[1].state, JournalState::Kept);
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| c.starts_with("delete_certificate") || c.starts_with("detach_domain")),
+            "{:?}",
+            ops.calls()
+        );
+    }
+
+    /// The same setup, its address still its own, goes entirely.
+    #[tokio::test]
+    async fn undo_removes_what_its_own_address_answered_through() {
+        let ops = Fake {
+            dns: Mutex::new(None),
+            ..Default::default()
+        };
+        let mut journal = direct_managed_journal();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+        assert!(
+            outcome.results.iter().all(|r| r.ok && r.kept.is_none()),
+            "{:?}",
+            outcome.results
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Absent));
+        assert!(ops
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("delete_certificate")));
+    }
+
+    /// Not being able to tell whose the address is removes nothing.
+    #[tokio::test]
+    async fn undo_stops_when_it_cannot_tell_whose_the_address_is() {
+        let ops = Fake {
+            fail: vec!["address_not_ours"],
+            ..Default::default()
+        };
+        let mut journal = direct_managed_journal();
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert!(
+            matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("myapp.example.com")),
+            "{:?}",
+            outcome.stopped
+        );
+        assert!(journal.iter().all(|e| e.state == JournalState::Done));
+        assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+    }
+
+    /// A tunnel an address that moved away is still published through is not
+    /// removed without asking, though the run set that address up.
+    #[tokio::test]
+    async fn undo_asks_before_removing_the_tunnel_of_an_address_that_moved_away() {
+        let ops = Fake {
+            detach: Some(DomainDetach::Moved),
+            not_ours: Some(NEEDED_BY_MOVED_ADDRESS),
+            served: Mutex::new(vec!["myapp.example.com".into()]),
+            ..Default::default()
+        };
+        let mut journal = vec![
+            done(
+                Intent::Connector {
+                    name: "home".into(),
+                },
+                RunResource::Connector {
+                    id: 9,
+                    name: "home".into(),
+                },
+            ),
+            done(
+                Intent::CustomDomain {
+                    domain: "myapp.example.com".into(),
+                    environment_id: 7,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: "myapp.example.com".into(),
+                },
+            ),
+        ];
+        let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+        assert!(
+            matches!(&outcome.stopped, Some(Stop::Conflict(_))),
+            "{:?}",
+            outcome.stopped
+        );
+        assert!(
+            !ops.calls()
+                .iter()
+                .any(|c| c.starts_with("mark_tunnel_deleting") || c.starts_with("delete_tunnel")),
+            "{:?}",
+            ops.calls()
+        );
     }
 
     /// An address already gone is settled as removed, with its choices, and
