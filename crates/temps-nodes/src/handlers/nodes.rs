@@ -1050,7 +1050,14 @@ pub struct NodesApiDoc;
 /// These are mounted separately from the plugin system.
 pub fn configure_routes() -> Router<Arc<NodeAppState>> {
     Router::new()
-        .route("/internal/nodes/register", post(register_node))
+        .route(
+            "/internal/nodes/register",
+            // A node that was registered is always audited, also when the
+            // worker disconnects while its networking is set up.
+            post(register_node).layer(axum::middleware::from_fn(
+                temps_core::completed_writes::run_writes_to_completion,
+            )),
+        )
         // Not on the mesh node API (`is_node_route`): a worker only calls it
         // before it is on the mesh (ADR 055).
         .route("/internal/nodes/mesh-enroll", post(mesh_enroll))
@@ -6402,7 +6409,7 @@ mod tests {
         config_service: Arc<temps_config::ConfigService>,
         encryption_service: Arc<temps_core::EncryptionService>,
         test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
-        audit_service: Arc<RecordingAuditLogger>,
+        audit_service: Arc<dyn temps_core::AuditLogger>,
     ) -> axum::Router {
         let node_service = Arc::new(NodeService::new(db.clone()));
         let app_state = Arc::new(NodeAppState {
@@ -7072,11 +7079,12 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
     }
 
-    /// A node that registers is recorded in the audit trail, as an event the
-    /// security notifications announce, naming the node and not its token.
-    #[tokio::test]
-    async fn a_registered_node_is_audited_without_its_token() {
-        let node = sample_node();
+    /// A router for which registering `node` over the shared join token
+    /// succeeds, recording to `audit`, and that registration.
+    fn registration_of(
+        node: &nodes::Model,
+        audit: Arc<dyn temps_core::AuditLogger>,
+    ) -> (axum::Router, Request<Body>) {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![
                 crate::handlers::wireguard_mesh::admin_test_support::network_config(false, false),
@@ -7087,7 +7095,6 @@ mod tests {
             .append_query_results(vec![Vec::<nodes::Model>::new()])
             .append_query_results(vec![vec![node.clone()]])
             .into_connection();
-        let audit = Arc::new(RecordingAuditLogger::default());
         let app = make_app_with_audit(
             Arc::new(db),
             config_service_with(settings_with_join_token()),
@@ -7102,7 +7109,7 @@ mod tests {
                     ])
                     .into_connection(),
             ),
-            audit.clone(),
+            audit,
         );
         let body = serde_json::json!({
             "name": "worker-1",
@@ -7111,18 +7118,24 @@ mod tests {
             "address": "https://10.100.0.2:3100",
             "private_address": "10.100.0.2"
         });
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/nodes/register")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&body).unwrap()))
-                    .unwrap(),
-            )
-            .await
+        let request = Request::builder()
+            .method("POST")
+            .uri("/internal/nodes/register")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
             .unwrap();
+        (app, request)
+    }
+
+    /// A node that registers is recorded in the audit trail, as an event the
+    /// security notifications announce, naming the node and not its token.
+    #[tokio::test]
+    async fn a_registered_node_is_audited_without_its_token() {
+        let node = sample_node();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let (app, request) = registration_of(&node, audit.clone());
+
+        let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
         let payloads = audit.payloads.lock().unwrap().clone();
@@ -7150,6 +7163,48 @@ mod tests {
                 format!("Node address: {}", node.address),
             ]
         );
+    }
+
+    /// An audit writer that says when it was reached and stores the record
+    /// only once released.
+    #[derive(Default)]
+    struct GatedAudit {
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        stored: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for GatedAudit {
+        async fn create_audit_log(
+            &self,
+            _operation: &dyn temps_core::audit::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.reached.notify_one();
+            self.release.notified().await;
+            self.stored.notify_one();
+            Ok(())
+        }
+    }
+
+    /// The node is stored before its record is: a worker that disconnects in
+    /// between does not leave a node that joined without one.
+    #[tokio::test]
+    async fn a_registration_is_audited_after_the_worker_disconnects() {
+        let audit = Arc::new(GatedAudit::default());
+        let (app, request) = registration_of(&sample_node(), audit.clone());
+        let mut response = Box::pin(app.oneshot(request));
+        tokio::select! {
+            response = &mut response => panic!("answered before its record: {response:?}"),
+            _ = audit.reached.notified() => {}
+        }
+
+        drop(response);
+        audit.release.notify_one();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), audit.stored.notified())
+            .await
+            .expect("the record is stored although the worker left");
     }
 
     #[tokio::test]
