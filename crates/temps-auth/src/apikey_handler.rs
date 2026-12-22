@@ -282,15 +282,16 @@ pub async fn create_api_key(
     let role_type = request.role_type.clone();
     let permissions = request.permissions.clone();
 
+    let calling_key_id = auth.api_key_info().map(|(_, key_id)| key_id);
     let api_key = if issuing_for_another_user {
         state
             .api_key_service
-            .create_api_key_for_user(owner_user_id, actor_user_id, request.into())
+            .create_api_key_for_user(owner_user_id, actor_user_id, calling_key_id, request.into())
             .await
     } else {
         state
             .api_key_service
-            .create_api_key(actor_user_id, request.into())
+            .create_api_key_with(actor_user_id, calling_key_id, request.into())
             .await
     }
     .map_err(|e| e.to_problem())?;
@@ -670,7 +671,11 @@ pub async fn rotate_api_key(
 
     let mut rotated = state
         .api_key_service
-        .rotate_api_key(auth.user_id(), api_key_id)
+        .rotate_api_key_with(
+            auth.user_id(),
+            api_key_id,
+            auth.api_key_info().map(|(_, key_id)| key_id),
+        )
         .await
         .map_err(|e| e.to_problem())?;
     let cut = state.start_agent_key_cut(&rotated.role_type, rotated.id);

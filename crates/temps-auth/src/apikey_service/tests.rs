@@ -2366,3 +2366,102 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
 }
+
+/// Who issued a key also holds its secret. A key made, or rotated, with that
+/// key may be in their hands too, so it records them: nobody approves what
+/// their own keys ask for (ADR-136).
+#[tokio::test]
+async fn a_key_made_or_rotated_with_somebody_elses_key_records_that_person() {
+    let (db, service, owner) = setup_test_env().await;
+    let issuer = users::ActiveModel {
+        email: Set(format!("issuer_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Issuer".to_string()),
+        email_verified: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    let request = |name: &str| CreateApiKeyRequest {
+        project_id: None,
+        environment_id: None,
+        name: name.to_string(),
+        role_type: "custom".to_string(),
+        permissions: Some(vec!["projects:create".to_string()]),
+        expires_at: None,
+    };
+    let creator_of = |key_id: i32| {
+        let db = db.db.clone();
+        async move {
+            api_keys::Entity::find_by_id(key_id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .created_by_user_id
+        }
+    };
+
+    // The issuer makes a key for the owner, then uses it to make another,
+    // and that one to make a third.
+    let issued = service
+        .create_api_key_for_user(owner.id, issuer.id, None, request("issued"))
+        .await
+        .unwrap();
+    let second = service
+        .create_api_key_with(owner.id, Some(issued.id), request("second"))
+        .await
+        .unwrap();
+    let third = service
+        .create_api_key_with(owner.id, Some(second.id), request("third"))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(second.id).await, Some(issuer.id));
+    assert_eq!(creator_of(third.id).await, Some(issuer.id));
+
+    // Made in the owner's own session, and with a key of their own making,
+    // a key records nobody else.
+    let own = service
+        .create_api_key_with(owner.id, None, request("own"))
+        .await
+        .unwrap();
+    let from_own = service
+        .create_api_key_with(owner.id, Some(own.id), request("from own"))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(from_own.id).await, None);
+
+    // Rotated by its owner, a key keeps the creator it records.
+    service
+        .rotate_api_key_with(owner.id, second.id, None)
+        .await
+        .unwrap();
+    assert_eq!(creator_of(second.id).await, Some(issuer.id));
+    // Rotated with the issuer's key, the new secret is in the issuer's
+    // hands, so an own key is not the owner's alone any more.
+    service
+        .rotate_api_key_with(owner.id, own.id, Some(issued.id))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(own.id).await, Some(issuer.id));
+}
+
+#[tokio::test]
+async fn a_key_is_not_made_with_a_calling_key_that_is_gone() {
+    let service = ApiKeyService::new(Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<api_keys::Model>::new()])
+            .into_connection(),
+    ));
+    let error = service
+        .rotate_api_key_with(1, 2, Some(77))
+        .await
+        .expect_err("nobody can say who holds the new secret");
+    assert!(
+        matches!(&error, ApiKeyServiceError::NotFound(reason) if reason.contains("77")),
+        "{error:?}"
+    );
+}

@@ -616,17 +616,59 @@ impl ApiKeyService {
         self.create_key(user_id, None, request).await
     }
 
+    /// Issue a key for `user_id` at the request of a caller who
+    /// authenticated with `calling_key_id`, if with a key at all.
+    ///
+    /// Somebody who issued the calling key holds its secret, so they may be
+    /// the one asking and may keep the new secret too: the new key records
+    /// the same creator, and nobody approves what their own keys ask for
+    /// (ADR-136).
+    pub(crate) async fn create_api_key_with(
+        &self,
+        user_id: i32,
+        calling_key_id: Option<i32>,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        let created_by = self.creator_of_calling_key(calling_key_id).await?;
+        self.create_key(user_id, created_by, request).await
+    }
+
+    /// Who issued the key a caller authenticated with, when that was not the
+    /// account it belongs to.
+    async fn creator_of_calling_key(
+        &self,
+        calling_key_id: Option<i32>,
+    ) -> Result<Option<i32>, ApiKeyServiceError> {
+        let Some(key_id) = calling_key_id else {
+            return Ok(None);
+        };
+        let key = ApiKeyEntity::find_by_id(key_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| {
+                ApiKeyServiceError::NotFound(format!(
+                    "The API key {key_id} this request was made with no longer exists"
+                ))
+            })?;
+        Ok(key.created_by_user_id)
+    }
+
     /// Issue a custom key for another user after the caller passes the instance admin guard.
     pub(crate) async fn create_api_key_for_user(
         &self,
         owner_user_id: i32,
         creator_user_id: i32,
+        calling_key_id: Option<i32>,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         if request.role_type != "custom" {
             return Err(ApiKeyServiceError::OwnerRequiresCustomRole { owner_user_id });
         }
-        self.create_key(owner_user_id, Some(creator_user_id), request)
+        let created_by = self
+            .creator_of_calling_key(calling_key_id)
+            .await?
+            .unwrap_or(creator_user_id);
+        self.create_key(owner_user_id, Some(created_by), request)
             .await
     }
 
@@ -1332,6 +1374,22 @@ impl ApiKeyService {
         user_id: i32,
         api_key_id: i32,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.rotate_api_key_with(user_id, api_key_id, None).await
+    }
+
+    /// [`Self::rotate_api_key`] for a caller who authenticated with
+    /// `calling_key_id`, if with a key at all.
+    ///
+    /// The rotated key keeps the creator it records, except when the calling
+    /// key was issued by somebody else: they may be the one asking and may
+    /// learn the new secret, so the key records them from now on.
+    pub(crate) async fn rotate_api_key_with(
+        &self,
+        user_id: i32,
+        api_key_id: i32,
+        calling_key_id: Option<i32>,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        let learned_by = self.creator_of_calling_key(calling_key_id).await?;
         let api_key = ApiKeyEntity::find_by_id(api_key_id)
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
             .one(self.db.as_ref())
@@ -1358,6 +1416,9 @@ impl ApiKeyService {
         // The old secret is gone, so any "last used" timestamp recorded
         // against it no longer means anything for the new secret.
         api_key_active.last_used_at = Set(None);
+        if learned_by.is_some() {
+            api_key_active.created_by_user_id = Set(learned_by);
+        }
         api_key_active.updated_at = Set(Utc::now());
 
         let updated = api_key_active.update(self.db.as_ref()).await?;
