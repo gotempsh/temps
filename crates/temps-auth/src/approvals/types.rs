@@ -39,6 +39,10 @@ pub enum ApprovalRequestStatus {
     Executed,
     /// Approved, and the stored request failed; `error` says why.
     Failed,
+    /// Approved, and it is not known whether the change took effect: the
+    /// server stopped while it ran, or it did not answer in time. Check the
+    /// target before asking again.
+    Interrupted,
     /// An approver said no.
     Rejected,
     /// The requester withdrew it.
@@ -56,6 +60,7 @@ impl ApprovalRequestStatus {
             "executing" => Self::Executing,
             "executed" => Self::Executed,
             "failed" => Self::Failed,
+            "interrupted" => Self::Interrupted,
             "rejected" => Self::Rejected,
             "cancelled" => Self::Cancelled,
             "expired" => Self::Expired,
@@ -78,7 +83,8 @@ pub enum ApprovalListStatus {
     /// Waiting for a decision (the default).
     #[default]
     Pending,
-    /// No longer waiting: executed, failed, rejected, cancelled or expired.
+    /// No longer waiting: executed, failed, interrupted, rejected, cancelled
+    /// or expired.
     Decided,
     All,
 }
@@ -129,7 +135,28 @@ pub struct ApprovalDetailResponse {
     pub value: String,
 }
 
-/// An approval request. The stored request's body is never returned.
+/// One field the held request sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ApprovalRequestFieldResponse {
+    /// Where it is in the request, such as `services[0].name`.
+    pub name: String,
+    /// Its whole value, or `***` in place of a secret.
+    pub value: String,
+    /// Whether the value, or part of it, is hidden because it is a secret.
+    pub masked: bool,
+}
+
+/// A credential an approved change made, such as a temporary password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct IssuedCredentialResponse {
+    /// What it is.
+    pub label: String,
+    /// The credential, in plain text.
+    pub secret: String,
+}
+
+/// An approval request. The stored request's body is never returned as it is:
+/// `request_fields` lists what it sets, with the secrets hidden.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct ApprovalRequestResponse {
     pub id: i32,
@@ -140,6 +167,11 @@ pub struct ApprovalRequestResponse {
     pub summary: String,
     /// What the change will do.
     pub details: Vec<ApprovalDetailResponse>,
+    /// Every field the held request sets, whole. Present only when one
+    /// request is read by someone who can decide it; values that are secrets
+    /// are hidden, their names are not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_fields: Option<Vec<ApprovalRequestFieldResponse>>,
     /// How the requester authenticated: `user_session`, `api_key`,
     /// `cli_token`, `deployment_token` or `unattended`.
     pub requester_kind: String,
@@ -159,7 +191,7 @@ pub struct ApprovalRequestResponse {
     pub decision_note: Option<String>,
     /// HTTP status the request answered with when it ran.
     pub result_status: Option<i32>,
-    /// Why the run failed.
+    /// Why the run failed, or why its outcome is not known.
     pub error: Option<String>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -169,27 +201,48 @@ pub struct ApprovalRequestResponse {
     /// it is pending, they hold `approvals:write`, and they neither asked for
     /// it nor created the credential that did.
     pub can_decide: bool,
-    /// Whether the caller may also approve it: `can_decide`, and the
-    /// credential that asked still stands (it was not revoked, and it is not
-    /// a token Temps minted for a workload). A request nobody can approve can
-    /// still be rejected. Approving also needs a second factor, which is
-    /// checked when they try.
+    /// Whether the caller may also approve it: `can_decide`, the change is
+    /// not to their own account, and the session or credential that asked
+    /// still stands (it was not revoked and did not expire, and it is not a
+    /// token Temps minted for a workload). A request nobody can approve can
+    /// still be rejected. Approving also needs a second factor and a
+    /// requester who still holds the permission, checked when they try.
     pub can_approve: bool,
     /// Whether the caller asked for it and can still withdraw it.
     pub can_cancel: bool,
+    /// A credential the approved change made. Present once, in the answer to
+    /// the approval that ran it; it cannot be read again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issued_credential: Option<IssuedCredentialResponse>,
 }
 
 impl ApprovalRequestResponse {
     pub fn new(view: ApprovalRequestView, viewer: ApprovalViewer) -> Self {
-        // Asking, or creating the credential that asked, rules out deciding.
-        let stands_behind = viewer.user_id.is_some_and(|id| view.stands_behind(id));
+        let can_decide = view.can_be_decided_by(viewer, Utc::now());
         // Nobody can approve what a revoked or workload-minted credential
         // asked; it can still be rejected.
         let credential_stands = !view.credential.revoked && !view.credential.unattributed;
+        let issued_credential = view
+            .issued_credential
+            .map(|issued| IssuedCredentialResponse {
+                label: issued.label.to_string(),
+                secret: issued.secret.into_exposed(),
+            });
+        let request_fields = view.request_fields.map(|fields| {
+            fields
+                .into_iter()
+                .map(|field| ApprovalRequestFieldResponse {
+                    name: field.name,
+                    value: field.value,
+                    masked: field.masked,
+                })
+                .collect()
+        });
         let row = view.request;
+        // A change to one's own account is someone else's to approve.
+        let is_target = row.target_user_id.is_some() && row.target_user_id == viewer.user_id;
         let status = ApprovalRequestStatus::from_stored(&row.status, row.id);
         let pending = status == ApprovalRequestStatus::Pending && row.expires_at > Utc::now();
-        let can_decide = pending && viewer.can_decide && !stands_behind;
         let is_requester = row.requested_by.is_some() && row.requested_by == viewer.user_id;
         let details = serde_json::from_value::<Vec<ApprovalDetailResponse>>(row.details)
             .unwrap_or_else(|error| {
@@ -212,6 +265,7 @@ impl ApprovalRequestResponse {
             status,
             summary: row.summary,
             details,
+            request_fields,
             requester_kind: row.requester_kind,
             requested_by: view.requester.map(Into::into),
             project_id: row.project_id,
@@ -228,8 +282,9 @@ impl ApprovalRequestResponse {
             decided_at: row.decided_at,
             finished_at: row.finished_at,
             can_decide,
-            can_approve: can_decide && credential_stands,
+            can_approve: can_decide && credential_stands && !is_target,
             can_cancel: pending && is_requester,
+            issued_credential,
         }
     }
 }
@@ -288,14 +343,17 @@ pub struct ApprovalsStatusResponse {
 pub struct ApprovalSettingsResponse {
     /// Whether the gated actions wait for a second person.
     pub enabled: bool,
-    /// Hours an approver's second factor must have been enrolled.
+    /// Hours an approver must have had their second factor and their
+    /// administrator role.
     pub approver_mfa_min_age_hours: i32,
     /// Hours a request waits before it expires.
     pub request_ttl_hours: i32,
     /// Whether the caller may change these settings.
     pub can_edit: bool,
-    /// Administrators other than the caller with a second factor enrolled.
-    /// Turning approvals on needs at least one.
+    /// Administrators other than the caller who could approve now: their
+    /// second factor and their administrator role are both at least
+    /// `approver_mfa_min_age_hours` old. Saving with approvals on needs one,
+    /// counted with the age being saved.
     pub other_eligible_approvers: u64,
 }
 

@@ -24,8 +24,11 @@ use crate::context::AuthContext;
 /// row for), an unattended one that still names the account.
 pub fn sensitive_action_principal_or_unattended(auth: &AuthContext) -> SensitiveActionPrincipal {
     auth.sensitive_action_principal()
-        .unwrap_or(SensitiveActionPrincipal::Unattended {
+        .unwrap_or_else(|| SensitiveActionPrincipal::Unattended {
             user_id: auth.user_id_opt(),
+            // A plugin's call keeps the key it was made with, so whoever
+            // issued that key cannot approve what the plugin asks for.
+            key_id: auth.api_key_info().map(|(_, key_id)| key_id),
         })
 }
 
@@ -284,7 +287,20 @@ mod tests {
         let unattended = AuthContext::new_session(user(), Role::Admin);
         assert_eq!(
             sensitive_action_principal_or_unattended(&unattended),
-            SensitiveActionPrincipal::Unattended { user_id: Some(7) }
+            SensitiveActionPrincipal::Unattended {
+                user_id: Some(7),
+                key_id: None
+            }
+        );
+        // A plugin called with an API key names that key.
+        let key = AuthContext::new_api_key(user(), Some(Role::Admin), None, "ci".to_string(), 9);
+        let (delegated, _) = key.delegated_to_plugin([], []);
+        assert_eq!(
+            sensitive_action_principal_or_unattended(&delegated),
+            SensitiveActionPrincipal::Unattended {
+                user_id: Some(7),
+                key_id: Some(9)
+            }
         );
         let session = AuthContext::new_persisted_session(user(), Role::Admin, 11);
         assert!(matches!(

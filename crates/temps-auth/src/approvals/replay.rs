@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
-use temps_core::{ApprovedChange, ReplayableRequest};
+use temps_core::{ApprovedChange, IssuedCredential, ReplayableRequest};
 use tower::ServiceExt as _;
 
 use crate::context::AuthContext;
@@ -53,14 +53,18 @@ impl ApprovalReplayHandle {
 /// How a run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplayOutcome {
-    pub status: StatusCode,
+    /// What the request answered. `None` when it did not answer in time, so
+    /// whether the change took effect is not known.
+    pub status: Option<StatusCode>,
     /// Why it failed, from the response's problem details. `None` on success.
     pub error: Option<String>,
+    /// A credential the change made, for the approver alone.
+    pub issued: Option<IssuedCredential>,
 }
 
 impl ReplayOutcome {
     pub fn succeeded(&self) -> bool {
-        self.status.is_success()
+        self.status.is_some_and(|status| status.is_success())
     }
 }
 
@@ -81,23 +85,25 @@ pub(crate) async fn run_approved_request(
         Ok(request) => request,
         Err(error) => {
             return ReplayOutcome {
-                status: StatusCode::BAD_REQUEST,
+                status: Some(StatusCode::BAD_REQUEST),
                 error: Some(format!("The stored request could not be rebuilt: {error}")),
+                issued: None,
             };
         }
     };
     request.extensions_mut().insert(approver);
     request.extensions_mut().insert(approved);
 
-    let response = match router.oneshot(request).await {
+    let mut response = match router.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
     };
     let status = response.status();
     if status.is_success() {
         return ReplayOutcome {
-            status,
+            status: Some(status),
             error: None,
+            issued: response.extensions_mut().remove::<IssuedCredential>(),
         };
     }
     let error = match axum::body::to_bytes(response.into_body(), MAX_FAILURE_BODY_BYTES).await {
@@ -105,8 +111,9 @@ pub(crate) async fn run_approved_request(
         Err(_) => format!("The change answered HTTP {}", status.as_u16()),
     };
     ReplayOutcome {
-        status,
+        status: Some(status),
         error: Some(error),
+        issued: None,
     }
 }
 

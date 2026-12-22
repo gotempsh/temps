@@ -75,6 +75,12 @@ impl ApprovalGate {
         }
     }
 
+    /// The same gate asking a different policy.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn SensitiveActionAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+
     /// Build the gate from the registered authorizer, approval service and
     /// audit logger. For a plugin's `configure_routes`, where every plugin
     /// has registered its services.
@@ -105,6 +111,7 @@ impl ApprovalGate {
         F: FnOnce() -> ApprovalSubmission,
     {
         let action_name = action.as_str();
+        let target_user_id = action.target_user_id();
         if let Some(approved) = approved {
             if approved.action() == action_name {
                 if let Some(held) = approved.precondition() {
@@ -178,6 +185,7 @@ impl ApprovalGate {
                         requester,
                         project_id,
                         environment_id,
+                        target_user_id,
                         required_permission: submission.required_permission.to_string(),
                         summary: submission.summary,
                         details: submission.details,

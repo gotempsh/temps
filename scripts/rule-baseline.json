@@ -71,7 +71,7 @@
     },
     "temps-auth": {
       "lazy_error_variants": 28,
-      "unguarded_require_auth": 8,
+      "unguarded_require_auth": 6,
       "functions_over_300_lines": 1
     },
     "temps-authz": {

@@ -76,6 +76,54 @@ pub enum ApprovalError {
     ApproverCreatedCredential { request_id: i32, user_id: i32 },
 
     #[error(
+        "Approval request {request_id} changes the account of user {user_id}, so someone else \
+         must approve it"
+    )]
+    ApproverIsTarget { request_id: i32, user_id: i32 },
+
+    #[error(
+        "User {user_id} was shown the current temporary password of user {requester_id} when \
+         they approved request {reset_request_id}, so someone else must approve request \
+         {request_id}, which user {requester_id} asked for"
+    )]
+    ApproverHoldsRequesterPassword {
+        request_id: i32,
+        user_id: i32,
+        requester_id: i32,
+        reset_request_id: i32,
+    },
+
+    #[error(
+        "User {user_id} became an administrator too recently to approve request {request_id}; \
+         they can approve from {eligible_at}"
+    )]
+    ApproverRoleTooRecent {
+        request_id: i32,
+        user_id: i32,
+        eligible_at: DateTime<Utc>,
+    },
+
+    #[error(
+        "User {user_id}, who asked for approval request {request_id}, no longer holds the \
+         permission '{permission}' it needs, so it cannot run"
+    )]
+    RequesterLostPermission {
+        request_id: i32,
+        user_id: i32,
+        permission: String,
+    },
+
+    #[error(
+        "Could not check whether the requester of approval request {request_id} still reaches \
+         project {project_id}: {reason}"
+    )]
+    ProjectAccessCheck {
+        request_id: i32,
+        project_id: i32,
+        reason: String,
+    },
+
+    #[error(
         "Approval request {request_id} was asked for by deployment token {token_id}; Temps \
          hands deployment tokens to the deployments and workspaces it runs, so no person \
          stands behind it and it cannot be approved; ask again with an API key or from the \
@@ -103,10 +151,11 @@ pub enum ApprovalError {
     InvalidSettings { field: &'static str, reason: String },
 
     #[error(
-        "Approvals cannot be turned on: no other administrator has a second factor enrolled, \
-         so nobody could approve a request from user {user_id}"
+        "These approval settings were not saved: no other administrator has had both a second \
+         factor and the administrator role for {min_age_hours} hours, so nobody could approve a \
+         request from user {user_id}"
     )]
-    NoEligibleApprover { user_id: i32 },
+    NoEligibleApprover { user_id: i32, min_age_hours: i32 },
 
     #[error(
         "The approval settings changed while this save was checked (checked against {checked:?}, \

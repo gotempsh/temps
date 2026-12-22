@@ -5,31 +5,39 @@
 //! request once a second person approves (ADR-136).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use axum::http::Method;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::{
-    ApprovedChange, ChangeApprovalError, ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind,
-    EncryptionService, NewChangeRequest, ReplayableRequest, MAX_HELD_REQUEST_BYTES,
+    ApprovalDetail, ApprovedChange, AuditContext, AuditLogger, ChangeApprovalError,
+    ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind, EncryptionService, IssuedCredential,
+    NewChangeRequest, ProjectAccessChecker, ReplayableRequest, SensitiveAction,
+    MAX_HELD_REQUEST_BYTES,
 };
+use temps_entities::types::RoleType;
 use temps_entities::{
-    api_keys, approval_requests, deployment_tokens, sessions, user_mfa_enrollments, users,
+    api_keys, approval_requests, deployment_tokens, roles, sessions, user_mfa_enrollments,
+    user_roles, users,
 };
 
+use super::audit::{ApprovalGrantedAudit, ApprovalRejectedAudit};
+use super::disclosure::{visible, RequestField};
 use super::error::ApprovalError;
 use super::replay::{run_approved_request, ApprovalReplayHandle, ReplayOutcome};
 use super::settings::load_approval_settings;
 use crate::context::{AuthContext, AuthSource};
-use crate::permissions::Permission;
+use crate::permissions::{Permission, Role};
 
 /// Requests one requester may have waiting at once. A credential that keeps
 /// asking cannot fill the table or bury the requests that matter.
@@ -40,6 +48,8 @@ const MAX_SUMMARY_CHARS: usize = 300;
 const MAX_DETAILS: usize = 40;
 const MAX_DETAIL_LABEL_CHARS: usize = 80;
 const MAX_DETAIL_VALUE_CHARS: usize = 400;
+/// Stands in for a sealed detail wherever it is not opened.
+const SEALED_VALUE: &str = "Shown to a person who can decide this request, when they open it";
 /// Longest note an approver can leave on a rejection.
 pub const MAX_DECISION_NOTE_CHARS: usize = 500;
 /// How long an approved request may run before its outcome is recorded as
@@ -48,6 +58,15 @@ const RUN_TIMEOUT: StdDuration = StdDuration::from_secs(30 * 60);
 /// A request still `executing` this long after approval was cut off by a
 /// restart; it is longer than [`RUN_TIMEOUT`], so a live run is never swept.
 const INTERRUPTED_AFTER_MINUTES: i64 = 45;
+/// How long the audit event of a decision may stay unwritten before the
+/// background sweep writes it (again).
+const AUDIT_RETRY_MINUTES: i64 = 10;
+/// Events one sweep writes at most; the rest wait for the next one.
+const AUDIT_SWEEP_LIMIT: u64 = 50;
+/// How often overdue requests and audit events are swept.
+pub const SWEEP_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
+/// The user agent on an event the sweep writes.
+const AUDIT_SWEEP_USER_AGENT: &str = "temps-server";
 
 pub use temps_core::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 
@@ -68,6 +87,8 @@ pub enum ApprovalStatus {
     Executing,
     Executed,
     Failed,
+    /// Approved, and whether the change took effect is not known.
+    Interrupted,
     Rejected,
     Cancelled,
     Expired,
@@ -80,6 +101,7 @@ impl ApprovalStatus {
             Self::Executing => "executing",
             Self::Executed => "executed",
             Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
             Self::Rejected => "rejected",
             Self::Cancelled => "cancelled",
             Self::Expired => "expired",
@@ -141,6 +163,12 @@ pub struct ApprovalRequestView {
     pub decided_by: Option<ApprovalPerson>,
     /// What the credential that asked says about who stands behind it.
     pub credential: RequestCredential,
+    /// Every field the held request sets, for a viewer who can decide it and
+    /// opened it. Read from the encrypted body, stored nowhere else.
+    pub request_fields: Option<Vec<RequestField>>,
+    /// A credential the change made as it ran. Only the answer to the
+    /// approval carries it; it is stored nowhere.
+    pub issued_credential: Option<IssuedCredential>,
 }
 
 /// The credential a request was made with, as it is now. A deployment token
@@ -176,6 +204,15 @@ impl ApprovalRequestView {
     pub fn stands_behind(&self, user_id: i32) -> bool {
         self.request.requested_by == Some(user_id) || self.credential.created_by == Some(user_id)
     }
+
+    /// Whether `viewer` may decide this request at `now`: it still waits,
+    /// they may decide requests, and they do not stand behind it.
+    pub fn can_be_decided_by(&self, viewer: ApprovalViewer, now: DateTime<Utc>) -> bool {
+        self.request.status == ApprovalStatus::Pending.as_str()
+            && self.request.expires_at > now
+            && viewer.can_decide
+            && !viewer.user_id.is_some_and(|id| self.stands_behind(id))
+    }
 }
 
 /// One page of requests.
@@ -200,6 +237,9 @@ pub struct ApprovalService {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
     replay: Arc<ApprovalReplayHandle>,
+    /// Team access to projects, set once every plugin has registered. Unset
+    /// means no plugin restricts projects.
+    project_access: OnceLock<Arc<dyn ProjectAccessChecker>>,
 }
 
 impl ApprovalService {
@@ -212,6 +252,15 @@ impl ApprovalService {
             db,
             encryption,
             replay,
+            project_access: OnceLock::new(),
+        }
+    }
+
+    /// Connect the checker that says which projects an account may reach.
+    /// The first call wins.
+    pub fn set_project_access(&self, checker: Arc<dyn ProjectAccessChecker>) {
+        if self.project_access.set(checker).is_err() {
+            tracing::warn!("Approvals already had a project access checker; keeping the first one");
         }
     }
 
@@ -315,17 +364,17 @@ impl ApprovalService {
             .encryption
             .encrypt(&request.request.body)
             .map_err(|error| storage(&error))?;
-        let details: Vec<serde_json::Value> = request
-            .details
-            .iter()
-            .take(MAX_DETAILS)
-            .map(|detail| {
-                serde_json::json!({
-                    "label": truncate(&detail.label, MAX_DETAIL_LABEL_CHARS),
-                    "value": truncate(&detail.value, MAX_DETAIL_VALUE_CHARS),
-                })
-            })
-            .collect();
+        let (details, sealed) = stored_details(&request.details);
+        let sealed_details_encrypted = if sealed.is_empty() {
+            None
+        } else {
+            let json = serde_json::to_vec(&sealed).map_err(|error| storage(&error))?;
+            Some(
+                self.encryption
+                    .encrypt(&json)
+                    .map_err(|error| storage(&error))?,
+            )
+        };
 
         let row = approval_requests::ActiveModel {
             action: Set(action.to_string()),
@@ -335,9 +384,11 @@ impl ApprovalService {
             requester_credential_id: Set(request.requester.credential_id),
             project_id: Set(request.project_id),
             environment_id: Set(request.environment_id),
+            target_user_id: Set(request.target_user_id),
             required_permission: Set(request.required_permission),
             summary: Set(truncate(&request.summary, MAX_SUMMARY_CHARS)),
             details: Set(serde_json::Value::Array(details)),
+            sealed_details_encrypted: Set(sealed_details_encrypted),
             request_method: Set(request.request.method.to_string()),
             request_uri: Set(request.request.uri),
             request_digest: Set(digest),
@@ -427,7 +478,43 @@ impl ApprovalService {
             .one(self.db.as_ref())
             .await?
             .ok_or(ApprovalError::NotFound { request_id })?;
-        self.view(row).await
+        let mut view = self.view(row).await?;
+        if view.can_be_decided_by(viewer, Utc::now()) {
+            self.disclose(&mut view)?;
+        }
+        Ok(view)
+    }
+
+    /// Open the held request for the person deciding it: every field it sets
+    /// and the details that were stored encrypted.
+    fn disclose(&self, view: &mut ApprovalRequestView) -> Result<(), ApprovalError> {
+        let request_id = view.request.id;
+        let failed = |reason: String| ApprovalError::Encryption {
+            operation: "open",
+            request_id,
+            reason,
+        };
+        let open = |encrypted: &str| {
+            let bytes = self
+                .encryption
+                .decrypt(encrypted)
+                .map_err(|error| failed(error.to_string()))?;
+            String::from_utf8(bytes).map_err(|error| failed(error.to_string()))
+        };
+        view.request_fields = Some(super::disclosure::request_fields(
+            &view.request.request_uri,
+            &open(&view.request.request_body_encrypted)?,
+        ));
+        if let Some(encrypted) = view.request.sealed_details_encrypted.as_deref() {
+            let sealed: Vec<SealedDetail> = serde_json::from_str(&open(encrypted)?)
+                .map_err(|error| failed(error.to_string()))?;
+            for detail in sealed {
+                if let Some(shown) = view.request.details.get_mut(detail.index) {
+                    shown["value"] = serde_json::Value::String(detail.value);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn counts(&self, viewer: ApprovalViewer) -> Result<ApprovalCounts, ApprovalError> {
@@ -454,13 +541,13 @@ impl ApprovalService {
                 // Nor what was asked with a credential this viewer created:
                 // they may neither approve nor reject it.
                 .filter(
+                    asked_with_credential_of(ChangeRequesterKind::ApiKey, keys_created_by(user_id))
+                        .not(),
+                )
+                .filter(
                     asked_with_credential_of(
-                        ChangeRequesterKind::ApiKey,
-                        sea_orm::sea_query::Query::select()
-                            .column(api_keys::Column::Id)
-                            .from(api_keys::Entity)
-                            .and_where(api_keys::Column::CreatedByUserId.eq(user_id))
-                            .to_owned(),
+                        ChangeRequesterKind::Unattended,
+                        keys_created_by(user_id),
                     )
                     .not(),
                 )
@@ -491,10 +578,12 @@ impl ApprovalService {
     /// Approve `request_id` as `approver` and run the stored request.
     ///
     /// Every approver rule is checked before anything changes: a browser
-    /// session, not the requester, holding the action's own permission, with
-    /// a second factor enrolled in Temps long enough ago and verified in this
-    /// session. The approval itself is one compare-and-set from `pending`, so
-    /// two approvers cannot both run the request.
+    /// session, not the requester nor anyone who could act as them, holding
+    /// the action's own permission, an administrator for long enough, with a
+    /// second factor enrolled in Temps long enough ago and verified in this
+    /// session; and a requester who may still ask for it. The approval itself
+    /// is one compare-and-set from `pending`, so two approvers cannot both run
+    /// the request.
     ///
     /// The returned view carries the outcome: `executed`, or `failed` with
     /// the reason. A failed run is not an error of this call.
@@ -507,6 +596,9 @@ impl ApprovalService {
             interactive_session(approver).ok_or(ApprovalError::SessionRequired { request_id })?;
         let row = self.pending_request(request_id).await?;
         self.ensure_not_requester(&row, approver_id).await?;
+        self.ensure_not_in_control_of_requester(&row, approver_id)
+            .await?;
+        self.ensure_requester_still_permitted(&row).await?;
 
         let has_required_permission = Permission::from_str(&row.required_permission)
             .is_some_and(|permission| approver.has_permission(&permission));
@@ -517,6 +609,8 @@ impl ApprovalService {
             });
         }
         self.ensure_second_factor(request_id, approver_id, session_id)
+            .await?;
+        self.ensure_not_just_promoted(request_id, approver_id)
             .await?;
 
         let router = self
@@ -562,19 +656,24 @@ impl ApprovalService {
             // The credential that asked was checked above; checked again in
             // this statement, a revocation committed since stops the claim.
             .filter(credential_still_valid(&row, now))
+            .filter(requester_still_exists(&row))
             .exec(self.db.as_ref())
             .await?;
         if claimed.rows_affected == 0 {
-            // Someone else decided it, it expired, or its credential was
-            // revoked, between the read and the write; say which.
+            // Someone else decided it, it expired, or its credential or
+            // account went away, between the read and the write; say which.
             let current = self.pending_request(request_id).await?;
-            if self.request_credential(&current).await?.revoked {
-                return Err(ApprovalError::RequesterGone { request_id });
-            }
+            self.ensure_not_requester(&current, approver_id).await?;
             return Err(ApprovalError::NotPending {
                 request_id,
                 status: ApprovalStatus::Pending.as_str().to_string(),
             });
+        }
+        // Checked again now that nobody else can decide the request, right
+        // before it runs: a role removed since the check above stops it.
+        if let Err(error) = self.ensure_requester_still_permitted(&row).await {
+            self.withdraw_claimed(request_id, &error).await?;
+            return Err(error);
         }
         tracing::info!(
             request_id,
@@ -586,7 +685,7 @@ impl ApprovalService {
 
         let approved = ApprovedChange::new(request_id, row.action.clone())
             .with_precondition(row.precondition.clone());
-        let outcome = match tokio::time::timeout(
+        let mut outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
         )
@@ -594,12 +693,13 @@ impl ApprovalService {
         {
             Ok(outcome) => outcome,
             Err(_) => ReplayOutcome {
-                status: axum::http::StatusCode::GATEWAY_TIMEOUT,
+                status: None,
                 error: Some(format!(
-                    "The change did not finish within {} minutes; check its outcome before \
-                     asking again",
+                    "The change did not answer within {} minutes, so it may or may not have \
+                     taken effect. Check the target before asking again.",
                     RUN_TIMEOUT.as_secs() / 60
                 )),
+                issued: None,
             },
         };
         self.record_outcome(request_id, &row.action, &outcome)
@@ -609,7 +709,9 @@ impl ApprovalService {
             .one(self.db.as_ref())
             .await?
             .ok_or(ApprovalError::NotFound { request_id })?;
-        self.view(row).await
+        let mut view = self.view(row).await?;
+        view.issued_credential = outcome.issued.take();
+        Ok(view)
     }
 
     /// Reject `request_id`. Takes a browser session and someone other than
@@ -663,6 +765,10 @@ impl ApprovalService {
             .col_expr(approval_requests::Column::DecidedAt, Expr::value(now))
             .col_expr(approval_requests::Column::FinishedAt, Expr::value(now))
             .col_expr(approval_requests::Column::DecisionNote, Expr::value(note))
+            .col_expr(
+                approval_requests::Column::AuditDueAt,
+                Expr::value(now + Duration::minutes(AUDIT_RETRY_MINUTES)),
+            )
             .filter(approval_requests::Column::Id.eq(request_id))
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
             .exec(self.db.as_ref())
@@ -714,8 +820,11 @@ impl ApprovalService {
     }
 
     /// Mark what time has settled: pending requests past their expiry, and
-    /// runs a restart cut off. Both are single statements over rows found by
-    /// the status index, so this costs nothing when there is nothing to do.
+    /// runs a restart cut off. Such a run may have changed its target before
+    /// the server stopped, so it is `interrupted`, never `failed`, and its
+    /// audit event is due at once: nobody was left to write it. Both are
+    /// single statements over rows found by the status index, so this costs
+    /// nothing when there is nothing to do.
     pub async fn settle_overdue(&self) -> Result<(), ApprovalError> {
         let now = Utc::now();
         approval_requests::Entity::update_many()
@@ -731,14 +840,15 @@ impl ApprovalService {
         approval_requests::Entity::update_many()
             .col_expr(
                 approval_requests::Column::Status,
-                Expr::value(ApprovalStatus::Failed.as_str()),
+                Expr::value(ApprovalStatus::Interrupted.as_str()),
             )
             .col_expr(approval_requests::Column::FinishedAt, Expr::value(now))
+            .col_expr(approval_requests::Column::AuditDueAt, Expr::value(now))
             .col_expr(
                 approval_requests::Column::Error,
                 Expr::value(
-                    "The server stopped while this change was running; its outcome was not \
-                     recorded. Check the target before asking again.",
+                    "The server stopped while this change was running, so it may or may not \
+                     have taken effect. Check the target before asking again.",
                 ),
             )
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executing.as_str()))
@@ -748,6 +858,109 @@ impl ApprovalService {
             )
             .exec(self.db.as_ref())
             .await?;
+        Ok(())
+    }
+
+    // -- the audit event of a decision --------------------------------------
+
+    /// Write the audit event naming the requester, the approver and how the
+    /// decided request `row` ended, and mark it written. A failure is logged
+    /// and leaves the event due, so [`Self::deliver_due_audits`] writes it
+    /// later: the decision itself already stands.
+    pub async fn audit_decision(
+        &self,
+        audit: &dyn AuditLogger,
+        context: AuditContext,
+        row: &approval_requests::Model,
+    ) {
+        let request_id = row.id;
+        let written = if row.status == ApprovalStatus::Rejected.as_str() {
+            audit
+                .create_audit_log(&ApprovalRejectedAudit {
+                    context,
+                    request_id,
+                    action: row.action.clone(),
+                    requested_by: row.requested_by,
+                    note: row.decision_note.clone(),
+                    decided_at: row.decided_at,
+                })
+                .await
+        } else {
+            audit
+                .create_audit_log(&ApprovalGrantedAudit {
+                    context,
+                    request_id,
+                    action: row.action.clone(),
+                    requested_by: row.requested_by,
+                    project_id: row.project_id,
+                    environment_id: row.environment_id,
+                    outcome: row.status.clone(),
+                    result_status: row.result_status,
+                    decided_at: row.decided_at,
+                })
+                .await
+        };
+        if let Err(error) = written {
+            tracing::error!(
+                request_id,
+                status = %row.status,
+                %error,
+                "Failed to write the audit event of an approval decision; it will be retried"
+            );
+            return;
+        }
+        let cleared = approval_requests::Entity::update_many()
+            .col_expr(
+                approval_requests::Column::AuditDueAt,
+                Expr::value(None::<chrono::DateTime<Utc>>),
+            )
+            .filter(approval_requests::Column::Id.eq(request_id))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(error) = cleared {
+            tracing::warn!(
+                request_id,
+                %error,
+                "Wrote the audit event of an approval decision but could not mark it written; \
+                 it may be written twice"
+            );
+        }
+    }
+
+    /// Write the audit events of decisions whose event is overdue: the write
+    /// failed, or the server stopped before it. Each is leased by moving its
+    /// due time first, so concurrent sweeps do not write one twice and a
+    /// sweep that is cut off leaves it due again. At least once: a crash
+    /// between the event and its mark repeats it, under the same request id.
+    pub async fn deliver_due_audits(&self, audit: &dyn AuditLogger) -> Result<(), ApprovalError> {
+        let now = Utc::now();
+        let due = approval_requests::Entity::find()
+            .filter(approval_requests::Column::AuditDueAt.lte(now))
+            .order_by_asc(approval_requests::Column::AuditDueAt)
+            .limit(AUDIT_SWEEP_LIMIT)
+            .all(self.db.as_ref())
+            .await?;
+        for row in due {
+            let leased = approval_requests::Entity::update_many()
+                .col_expr(
+                    approval_requests::Column::AuditDueAt,
+                    Expr::value(now + Duration::minutes(AUDIT_RETRY_MINUTES)),
+                )
+                .filter(approval_requests::Column::Id.eq(row.id))
+                .filter(approval_requests::Column::AuditDueAt.lte(now))
+                .exec(self.db.as_ref())
+                .await?;
+            if leased.rows_affected == 0 {
+                continue;
+            }
+            // The approver's address and browser went with their request.
+            let context = AuditContext {
+                user_id: row.decided_by.unwrap_or_default(),
+                ip_address: None,
+                user_agent: AUDIT_SWEEP_USER_AGENT.to_string(),
+            };
+            self.audit_decision(audit, context, &row).await;
+        }
         Ok(())
     }
 
@@ -828,6 +1041,194 @@ impl ApprovalService {
         }
     }
 
+    /// The approver is not the person the change is about, and was not
+    /// handed the password the requesting account signs in with. Either
+    /// would let one person act as both.
+    async fn ensure_not_in_control_of_requester(
+        &self,
+        row: &approval_requests::Model,
+        approver_id: i32,
+    ) -> Result<(), ApprovalError> {
+        let request_id = row.id;
+        if row.target_user_id == Some(approver_id) {
+            return Err(ApprovalError::ApproverIsTarget {
+                request_id,
+                user_id: approver_id,
+            });
+        }
+        let Some(requested_by) = row.requested_by else {
+            return Ok(());
+        };
+        // Whoever approves a password reset is shown the new password. The
+        // latest reset decides: it replaced every password before it.
+        let reset = approval_requests::Entity::find()
+            .filter(
+                approval_requests::Column::Action.eq(SensitiveAction::ResetUserPassword {
+                    user_id: requested_by,
+                }
+                .as_str()),
+            )
+            .filter(approval_requests::Column::TargetUserId.eq(requested_by))
+            .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executed.as_str()))
+            .order_by_desc(approval_requests::Column::DecidedAt)
+            .one(self.db.as_ref())
+            .await?;
+        match reset {
+            Some(reset) if reset.decided_by == Some(approver_id) => {
+                Err(ApprovalError::ApproverHoldsRequesterPassword {
+                    request_id,
+                    user_id: approver_id,
+                    requester_id: requested_by,
+                    reset_request_id: reset.id,
+                })
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// The requester still holds the permission the request needs, by the
+    /// role their account has now and, for an API key, what the key grants
+    /// under it; and still reaches the project it is about.
+    async fn ensure_requester_still_permitted(
+        &self,
+        row: &approval_requests::Model,
+    ) -> Result<(), ApprovalError> {
+        let Some(user_id) = row.requested_by else {
+            // No account to ask about; who may ask that way is decided when
+            // the request is made.
+            return Ok(());
+        };
+        let lost = || ApprovalError::RequesterLostPermission {
+            request_id: row.id,
+            user_id,
+            permission: row.required_permission.clone(),
+        };
+        let Some(permission) = Permission::from_str(&row.required_permission) else {
+            return Err(lost());
+        };
+        let role = crate::user_service::current_session_role(self.db.as_ref(), user_id).await?;
+        let holds = match self.asking_key(row).await? {
+            Some(key) => key_grants(&key, &role, &permission),
+            None => role.has_permission(&permission),
+        };
+        if !holds {
+            return Err(lost());
+        }
+        // An administrator is not restricted by team membership.
+        let (Some(project_id), Some(checker)) = (row.project_id, self.project_access.get()) else {
+            return Ok(());
+        };
+        if role == Role::Admin {
+            return Ok(());
+        }
+        let unavailable =
+            |error: Box<dyn std::error::Error + Send + Sync>| ApprovalError::ProjectAccessCheck {
+                request_id: row.id,
+                project_id,
+                reason: error.to_string(),
+            };
+        let allowed = match checker
+            .effective_project_permissions(user_id, project_id)
+            .await
+            .map_err(unavailable)?
+        {
+            Some(permissions) => permissions.contains(&row.required_permission),
+            None => checker
+                .user_can_access_project(user_id, project_id)
+                .await
+                .map_err(unavailable)?,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(lost())
+        }
+    }
+
+    /// The API key `row` was asked with, directly or through a plugin.
+    async fn asking_key(
+        &self,
+        row: &approval_requests::Model,
+    ) -> Result<Option<api_keys::Model>, ApprovalError> {
+        let Some(key_id) = row.requester_credential_id else {
+            return Ok(None);
+        };
+        if !asked_with_api_key(row) {
+            return Ok(None);
+        }
+        let key = api_keys::Entity::find_by_id(key_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(ApprovalError::RequesterGone { request_id: row.id })?;
+        Ok(Some(key))
+    }
+
+    /// An administrator promoted less than the configured age ago cannot
+    /// approve, so an account made or promoted for the purpose has to wait
+    /// where others can see it.
+    async fn ensure_not_just_promoted(
+        &self,
+        request_id: i32,
+        approver_id: i32,
+    ) -> Result<(), ApprovalError> {
+        let promoted = user_roles::Entity::find()
+            .inner_join(roles::Entity)
+            .filter(user_roles::Column::UserId.eq(approver_id))
+            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .order_by_asc(user_roles::Column::CreatedAt)
+            .one(self.db.as_ref())
+            .await?;
+        let Some(promoted) = promoted else {
+            return Err(ApprovalError::MissingPermission {
+                request_id,
+                permission: Permission::ApprovalsWrite.to_string(),
+            });
+        };
+        let settings = load_approval_settings(self.db.as_ref()).await?;
+        let eligible_at =
+            promoted.created_at + Duration::hours(i64::from(settings.approver_mfa_min_age_hours));
+        if eligible_at > Utc::now() {
+            return Err(ApprovalError::ApproverRoleTooRecent {
+                request_id,
+                user_id: approver_id,
+                eligible_at,
+            });
+        }
+        Ok(())
+    }
+
+    /// Withdraw a request that was claimed but has not run, because `reason`
+    /// says it may no longer.
+    async fn withdraw_claimed(
+        &self,
+        request_id: i32,
+        reason: &ApprovalError,
+    ) -> Result<(), ApprovalError> {
+        tracing::warn!(
+            request_id,
+            %reason,
+            "Approval request withdrawn before it ran"
+        );
+        approval_requests::Entity::update_many()
+            .col_expr(
+                approval_requests::Column::Status,
+                Expr::value(ApprovalStatus::Cancelled.as_str()),
+            )
+            .col_expr(
+                approval_requests::Column::FinishedAt,
+                Expr::value(Utc::now()),
+            )
+            .col_expr(
+                approval_requests::Column::Error,
+                Expr::value(format!("Withdrawn before it ran: {reason}")),
+            )
+            .filter(approval_requests::Column::Id.eq(request_id))
+            .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executing.as_str()))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
     async fn request_credential(
         &self,
         row: &approval_requests::Model,
@@ -853,7 +1254,10 @@ impl ApprovalService {
                 .collect()
         };
         let tokens = credential_of(ChangeRequesterKind::DeploymentToken);
-        let keys = credential_of(ChangeRequesterKind::ApiKey);
+        let mut keys = credential_of(ChangeRequesterKind::ApiKey);
+        // A plugin called with an API key: the key stands behind it.
+        keys.extend(credential_of(ChangeRequesterKind::Unattended));
+        let browser = credential_of(ChangeRequesterKind::UserSession);
         let now = Utc::now();
         let mut found: HashMap<i32, RequestCredential> = HashMap::new();
         if !tokens.is_empty() {
@@ -895,6 +1299,30 @@ impl ApprovalService {
                 .collect();
             found.extend(keys.iter().map(|(request_id, key_id)| {
                 (*request_id, current.get(key_id).copied().unwrap_or(GONE))
+            }));
+        }
+        if !browser.is_empty() {
+            // Signing out, or an administrator ending a session, deletes it.
+            let current: HashMap<i32, RequestCredential> = sessions::Entity::find()
+                .filter(sessions::Column::Id.is_in(browser.iter().map(|(_, id)| *id)))
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|session| {
+                    let credential = RequestCredential {
+                        // Whoever signed in is the requester: `requested_by`.
+                        created_by: None,
+                        revoked: session.expires_at <= now || session.mfa_pending,
+                        unattributed: false,
+                    };
+                    (session.id, credential)
+                })
+                .collect();
+            found.extend(browser.iter().map(|(request_id, session_id)| {
+                (
+                    *request_id,
+                    current.get(session_id).copied().unwrap_or(GONE),
+                )
             }));
         }
         Ok(found)
@@ -966,20 +1394,23 @@ impl ApprovalService {
         action: &str,
         outcome: &ReplayOutcome,
     ) -> Result<(), ApprovalError> {
-        let status = if outcome.succeeded() {
-            ApprovalStatus::Executed
-        } else {
-            ApprovalStatus::Failed
+        let status = match outcome.status {
+            Some(status) if status.is_success() => ApprovalStatus::Executed,
+            Some(_) => ApprovalStatus::Failed,
+            // It never answered; it may have changed its target all the same.
+            None => ApprovalStatus::Interrupted,
         };
+        let result_status = outcome.status.map(|status| i32::from(status.as_u16()));
+        let now = Utc::now();
         if outcome.succeeded() {
             tracing::info!(request_id, action, "Approved change ran");
         } else {
             tracing::warn!(
                 request_id,
                 action,
-                http_status = outcome.status.as_u16(),
+                http_status = ?result_status,
                 error = outcome.error.as_deref().unwrap_or_default(),
-                "Approved change failed"
+                "Approved change did not succeed"
             );
         }
         approval_requests::Entity::update_many()
@@ -989,15 +1420,16 @@ impl ApprovalService {
             )
             .col_expr(
                 approval_requests::Column::ResultStatus,
-                Expr::value(i32::from(outcome.status.as_u16())),
+                Expr::value(result_status),
             )
             .col_expr(
                 approval_requests::Column::Error,
                 Expr::value(outcome.error.clone()),
             )
+            .col_expr(approval_requests::Column::FinishedAt, Expr::value(now))
             .col_expr(
-                approval_requests::Column::FinishedAt,
-                Expr::value(Utc::now()),
+                approval_requests::Column::AuditDueAt,
+                Expr::value(now + Duration::minutes(AUDIT_RETRY_MINUTES)),
             )
             .filter(approval_requests::Column::Id.eq(request_id))
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executing.as_str()))
@@ -1077,6 +1509,8 @@ impl ApprovalService {
                 requester: row.requested_by.and_then(|id| people.get(&id).cloned()),
                 decided_by: row.decided_by.and_then(|id| people.get(&id).cloned()),
                 credential: credentials.get(&row.id).copied().unwrap_or_default(),
+                request_fields: None,
+                issued_credential: None,
                 request: row,
             })
             .collect())
@@ -1121,7 +1555,7 @@ fn credential_still_valid(row: &approval_requests::Model, now: chrono::DateTime<
     let Some(credential_id) = row.requester_credential_id else {
         return Condition::all();
     };
-    let active = if row.requester_kind == ChangeRequesterKind::ApiKey.as_str() {
+    let active = if asked_with_api_key(row) {
         Query::select()
             .expr(Expr::val(1))
             .from(api_keys::Entity)
@@ -1145,10 +1579,76 @@ fn credential_still_valid(row: &approval_requests::Model, now: chrono::DateTime<
                     .add(deployment_tokens::Column::ExpiresAt.gt(now)),
             )
             .to_owned()
+    } else if row.requester_kind == ChangeRequesterKind::UserSession.as_str() {
+        Query::select()
+            .expr(Expr::val(1))
+            .from(sessions::Entity)
+            .and_where(sessions::Column::Id.eq(credential_id))
+            .and_where(sessions::Column::MfaPending.eq(false))
+            .and_where(sessions::Column::ExpiresAt.gt(now))
+            .to_owned()
     } else {
         return Condition::all();
     };
     Condition::all().add(Expr::exists(active))
+}
+
+/// Whether the credential on `row` is an API key: one that asked itself, or
+/// one a plugin was called with.
+fn asked_with_api_key(row: &approval_requests::Model) -> bool {
+    row.requester_kind == ChangeRequesterKind::ApiKey.as_str()
+        || row.requester_kind == ChangeRequesterKind::Unattended.as_str()
+}
+
+/// Whether `key` grants `permission` while its owner has `owner_role`: what
+/// authenticating with it now would allow.
+fn key_grants(key: &api_keys::Model, owner_role: &Role, permission: &Permission) -> bool {
+    let granted = key
+        .permissions
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| Permission::from_str(name))
+                .collect()
+        });
+    let role = if key.role_type == "custom" {
+        None
+    } else {
+        match Role::from_str(&key.role_type) {
+            Some(role) => Some(role),
+            None => return false,
+        }
+    };
+    let (role, permissions) = crate::apikey_service::cap_api_key_grant(role, granted, owner_role);
+    match role {
+        Some(role) => role.has_permission(permission),
+        None => permissions.is_some_and(|permissions| permissions.contains(permission)),
+    }
+}
+
+fn keys_created_by(user_id: i32) -> sea_orm::sea_query::SelectStatement {
+    sea_orm::sea_query::Query::select()
+        .column(api_keys::Column::Id)
+        .from(api_keys::Entity)
+        .and_where(api_keys::Column::CreatedByUserId.eq(user_id))
+        .to_owned()
+}
+
+/// The claim's condition that the account behind `row` still exists; always
+/// true for a request asked without one.
+fn requester_still_exists(row: &approval_requests::Model) -> Condition {
+    let Some(user_id) = row.requested_by else {
+        return Condition::all();
+    };
+    let account = sea_orm::sea_query::Query::select()
+        .expr(Expr::val(1))
+        .from(users::Entity)
+        .and_where(users::Column::Id.eq(user_id))
+        .and_where(users::Column::DeletedAt.is_null())
+        .to_owned();
+    Condition::all().add(Expr::exists(account))
 }
 
 /// Requests asked with a credential of `kind` among `credential_ids`. The
@@ -1217,8 +1717,53 @@ fn ticket(row: &approval_requests::Model) -> ChangeRequestTicket {
     }
 }
 
+/// A detail whose value is stored encrypted: its place in the stored list.
+#[derive(Serialize, Deserialize)]
+struct SealedDetail {
+    index: usize,
+    value: String,
+}
+
+/// `details` as they are stored: the plain list, and the values of the sealed
+/// ones apart. Sealed values are kept whole; a plain one is cut to its limit
+/// and says so, and so does a list that is longer than the limit.
+fn stored_details(details: &[ApprovalDetail]) -> (Vec<serde_json::Value>, Vec<SealedDetail>) {
+    let line = |label: &str, value: &str| {
+        serde_json::json!({
+            "label": truncate(&visible(label), MAX_DETAIL_LABEL_CHARS),
+            "value": truncate(&visible(value), MAX_DETAIL_VALUE_CHARS),
+        })
+    };
+    let mut plain = Vec::new();
+    let mut sealed = Vec::new();
+    for (index, detail) in details.iter().take(MAX_DETAILS).enumerate() {
+        if detail.sealed {
+            plain.push(line(&detail.label, SEALED_VALUE));
+            sealed.push(SealedDetail {
+                index,
+                value: visible(&detail.value),
+            });
+        } else {
+            plain.push(line(&detail.label, &detail.value));
+        }
+    }
+    if let Some(more) = details.len().checked_sub(MAX_DETAILS).filter(|n| *n > 0) {
+        plain.push(line(
+            "More",
+            &format!("{more} further details are not listed here"),
+        ));
+    }
+    (plain, sealed)
+}
+
+/// `text`, cut to `max_chars` characters with a note of how many are missing.
 fn truncate(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
+    let length = text.chars().count();
+    if length <= max_chars {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max_chars).collect();
+    format!("{kept}… (cut, {} more characters)", length - max_chars)
 }
 
 #[cfg(test)]

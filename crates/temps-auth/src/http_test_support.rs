@@ -59,6 +59,11 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
     }
 }
 
+/// A notification service that sends nothing.
+pub(crate) fn notifications() -> temps_core::notifications::DynNotificationService {
+    Arc::new(NoopNotifications)
+}
+
 /// Auth state over `db` with no-op audit, notification and telemetry sinks.
 pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
     Arc::new(AuthState::new(

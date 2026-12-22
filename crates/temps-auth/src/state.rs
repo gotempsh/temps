@@ -29,6 +29,9 @@ pub struct AuthState {
     pub step_up_service: Arc<crate::StepUpService>,
     /// Final sensitive-action policy used by every auth-owned credential path.
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// Holds account and sign-in changes for a second person while approvals
+    /// are on (ADR-136).
+    pub approval_gate: crate::ApprovalGate,
     /// Per-session limiter layered on top of the route's IP limiter.
     pub step_up_rate_limiter: crate::rate_limit::AuthRateLimiter,
     /// Cookie crypto service
@@ -61,6 +64,13 @@ impl AuthState {
         let step_up_service = Arc::new(crate::StepUpService::new(db.clone(), user_service.clone()));
         let sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer> =
             Arc::new(crate::DefaultSensitiveActionAuthorizer::new(db.clone()));
+        // Records nothing until the plugin supplies the registered service:
+        // while approvals are off that is never asked for.
+        let approval_gate = crate::ApprovalGate::new(
+            sensitive_action_authorizer.clone(),
+            Arc::new(temps_core::NoChangeApprovals),
+            audit_service.clone(),
+        );
         let deployment_token_service = Arc::new(DeploymentTokenValidationService::new(db.clone()));
         let oidc_service = Arc::new(crate::oidc_service::OidcService::new(
             db.clone(),
@@ -76,6 +86,7 @@ impl AuthState {
             user_service,
             step_up_service,
             sensitive_action_authorizer,
+            approval_gate,
             step_up_rate_limiter: crate::rate_limit::AuthRateLimiter::new(
                 crate::rate_limit::AuthRateLimitConfig::default(),
             ),
@@ -92,7 +103,16 @@ impl AuthState {
         mut self,
         sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
     ) -> Self {
+        self.approval_gate = self
+            .approval_gate
+            .with_authorizer(sensitive_action_authorizer.clone());
         self.sensitive_action_authorizer = sensitive_action_authorizer;
+        self
+    }
+
+    /// Hold account and sign-in changes through `approval_gate`.
+    pub fn with_approval_gate(mut self, approval_gate: crate::ApprovalGate) -> Self {
+        self.approval_gate = approval_gate;
         self
     }
 }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -16,10 +17,7 @@ use temps_core::{ApprovalDetail, ApprovedChange, RequestMetadata, SensitiveActio
 use tracing::error;
 use utoipa::OpenApi;
 
-use super::audit::{
-    ApprovalCancelledAudit, ApprovalGrantedAudit, ApprovalRejectedAudit,
-    ApprovalSettingsUpdatedAudit, AuditContext,
-};
+use super::audit::{ApprovalCancelledAudit, ApprovalSettingsUpdatedAudit, AuditContext};
 use super::error::ApprovalError;
 use super::gate::{ApprovalSubmission, HeldJson};
 use super::service::ApprovalViewer;
@@ -52,6 +50,8 @@ use temps_authz::second_person::verification_required_problem;
         ApprovalListStatus,
         ApprovalPersonResponse,
         ApprovalDetailResponse,
+        ApprovalRequestFieldResponse,
+        IssuedCredentialResponse,
         RejectApprovalRequest,
     )),
     tags((name = "Approvals", description = "Second-person approval of sensitive changes"))
@@ -113,6 +113,40 @@ impl From<ApprovalError> for Problem {
                 .detail(detail)
                 .value("error_code", "APPROVER_IS_REQUESTER")
                 .build(),
+            ApprovalError::ApproverIsTarget { .. } => forbidden()
+                .title("Someone Else Must Approve")
+                .detail(detail)
+                .value("error_code", "APPROVER_IS_TARGET")
+                .build(),
+            ApprovalError::ApproverHoldsRequesterPassword { .. } => forbidden()
+                .title("Someone Else Must Approve")
+                .detail(detail)
+                .value("error_code", "APPROVER_HOLDS_REQUESTER_PASSWORD")
+                .build(),
+            ApprovalError::ApproverRoleTooRecent { eligible_at, .. } => forbidden()
+                .title("Became An Administrator Too Recently")
+                .detail(detail)
+                .value("error_code", "APPROVER_ROLE_TOO_RECENT")
+                .value(
+                    "eligible_at",
+                    eligible_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+                .build(),
+            ApprovalError::RequesterLostPermission { .. } => conflict()
+                .title("Requester No Longer Has Permission")
+                .detail(detail)
+                .value("error_code", "APPROVAL_REQUESTER_LOST_PERMISSION")
+                .build(),
+            ApprovalError::ProjectAccessCheck { request_id, .. } => {
+                error!(request_id, error = %detail, "Requester's project access could not be checked");
+                internal_server_error()
+                    .title("Project Access Check Failed")
+                    .detail(format!(
+                        "Could not check whether the requester of approval request \
+                         {request_id} still reaches its project; try again"
+                    ))
+                    .build()
+            }
             ApprovalError::SessionRequired { .. } => forbidden()
                 .title("Browser Session Required")
                 .detail(detail)
@@ -293,7 +327,7 @@ pub async fn get_approval_settings(
     let settings = state.settings.get().await?;
     let others = state
         .settings
-        .other_eligible_approvers(auth.user_id())
+        .other_eligible_approvers(auth.user_id(), settings)
         .await?;
     Ok(Json(ApprovalSettingsResponse::new(
         settings,
@@ -304,9 +338,11 @@ pub async fn get_approval_settings(
 
 /// Change the approval settings
 ///
-/// Turning approvals on needs another administrator with a second factor
-/// enrolled. While approvals are on, any change here, turning them off
-/// included, is itself held for a second person's approval.
+/// A save that leaves approvals on needs another administrator who could
+/// approve under it: their second factor and their administrator role are at
+/// least `approver_mfa_min_age_hours` old. While approvals are on, any change
+/// here, turning them off included, is itself held for a second person's
+/// approval.
 #[utoipa::path(
     tag = "Approvals",
     put,
@@ -317,7 +353,7 @@ pub async fn get_approval_settings(
         (status = 400, description = "A value is out of range"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"),
-        (status = 409, description = "Approvals cannot be turned on: no other administrator has a second factor enrolled (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
+        (status = 409, description = "Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -361,7 +397,7 @@ pub async fn update_approval_settings(
                     details: vec![
                         ApprovalDetail::new("Approvals", if wanted.enabled { "On" } else { "Off" }),
                         ApprovalDetail::new(
-                            "Second factor must be enrolled for",
+                            "An approver needs their second factor and administrator role for",
                             format!(
                                 "{} hours (now {})",
                                 wanted.approver_mfa_min_age_hours,
@@ -410,7 +446,7 @@ pub async fn update_approval_settings(
     }
     let others = state
         .settings
-        .other_eligible_approvers(auth.user_id())
+        .other_eligible_approvers(auth.user_id(), change.current)
         .await?;
     Ok(Json(ApprovalSettingsResponse::new(
         change.current,
@@ -457,6 +493,9 @@ pub async fn list_approval_requests(
 }
 
 /// Get an approval request
+///
+/// Someone who can decide it also gets `request_fields`: everything the held
+/// request sets, with the values of secrets hidden.
 #[utoipa::path(
     tag = "Approvals",
     get,
@@ -475,11 +514,16 @@ pub async fn get_approval_request(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ApprovalsState>>,
     Path(id): Path<i32>,
-) -> Result<Json<ApprovalRequestResponse>, Problem> {
+) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApprovalsRead);
     let viewer = ApprovalViewer::from_auth(&auth);
     let view = state.approvals.get(id, viewer).await?;
-    Ok(Json(ApprovalRequestResponse::new(view, viewer)))
+    // For someone who can decide it, the answer shows what the encrypted
+    // request sets.
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApprovalRequestResponse::new(view, viewer)),
+    ))
 }
 
 /// Approve a request and run it
@@ -488,6 +532,10 @@ pub async fn get_approval_request(
 /// holds the permission the change itself needs, and has verified a second
 /// factor that was enrolled in Temps long enough ago. The stored request then
 /// runs unchanged; the answer carries its outcome (`executed` or `failed`).
+///
+/// When the change made a credential, such as the temporary password of a
+/// password reset, `issued_credential` holds it: once, in this answer only,
+/// for the approver to pass on. It is not stored.
 #[utoipa::path(
     tag = "Approvals",
     post,
@@ -496,9 +544,9 @@ pub async fn get_approval_request(
     responses(
         (status = 200, description = "Approved; `status` is `executed`, or `failed` with `error`", body = ApprovalRequestResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "The caller cannot approve this request: they asked for it, are not on a browser session, lack a permission, or their second factor is missing or too recent"),
+        (status = 403, description = "The caller cannot approve this request: they asked for it, are not on a browser session, lack a permission, are the account it changes, hold a password they reset for the requester, or their second factor or administrator role is missing or too recent"),
         (status = 404, description = "Approval request not found"),
-        (status = 409, description = "The request was already decided, expired, or its requester no longer exists"),
+        (status = 409, description = "The request was already decided, expired, or its requester no longer exists or no longer holds the permission it needs"),
         (status = 428, description = "Verify the second factor in this session, then retry"),
         (status = 503, description = "The server is still starting; retry shortly"),
         (status = 500, description = "Internal server error")
@@ -510,32 +558,24 @@ pub async fn approve_approval_request(
     State(state): State<Arc<ApprovalsState>>,
     Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
-) -> Result<Json<ApprovalRequestResponse>, Problem> {
+) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApprovalsWrite);
     let viewer = ApprovalViewer::from_auth(&auth);
     let context = audit_context(&auth, &metadata);
     let view = run_to_completion("approval", id, async move {
         let view = state.approvals.approve(id, &auth).await?;
-        let audit = ApprovalGrantedAudit {
-            context,
-            request_id: id,
-            action: view.request.action.clone(),
-            requested_by: view.request.requested_by,
-            project_id: view.request.project_id,
-            environment_id: view.request.environment_id,
-            outcome: view.request.status.clone(),
-            result_status: view.request.result_status,
-        };
-        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-            error!(
-                request_id = id,
-                "Failed to create audit log for approval: {}", e
-            );
-        }
+        state
+            .approvals
+            .audit_decision(state.audit_service.as_ref(), context, &view.request)
+            .await;
         Ok(view)
     })
     .await?;
-    Ok(Json(ApprovalRequestResponse::new(view, viewer)))
+    // The answer may carry a credential the change just made.
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApprovalRequestResponse::new(view, viewer)),
+    ))
 }
 
 /// Reject a request
@@ -566,19 +606,14 @@ pub async fn reject_approval_request(
     permission_guard!(auth, ApprovalsWrite);
     let viewer = ApprovalViewer::from_auth(&auth);
     let view = state.approvals.reject(id, &auth, request.note).await?;
-    let audit = ApprovalRejectedAudit {
-        context: audit_context(&auth, &metadata),
-        request_id: id,
-        action: view.request.action.clone(),
-        requested_by: view.request.requested_by,
-        note: view.request.decision_note.clone(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!(
-            request_id = id,
-            "Failed to create audit log for approval rejection: {}", e
-        );
-    }
+    state
+        .approvals
+        .audit_decision(
+            state.audit_service.as_ref(),
+            audit_context(&auth, &metadata),
+            &view.request,
+        )
+        .await;
     Ok(Json(ApprovalRequestResponse::new(view, viewer)))
 }
 

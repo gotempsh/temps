@@ -157,6 +157,7 @@ pub async fn clear_mfa_enrollment<C: sea_orm::ConnectionTrait>(
         .filter(temps_entities::sessions::Column::UserId.eq(user_id))
         .exec(conn)
         .await?;
+    crate::approvals::withdraw::withdraw_requests_of(conn, user_id).await?;
 
     Ok(ClearedMfaEnrollment {
         user,
@@ -557,6 +558,10 @@ pub(crate) struct RevokedAccess {
 /// spared; that browser signs in to the environment again through the same
 /// redirect. Run it inside the caller's transaction so the sweep and the
 /// change that warranted it commit together.
+///
+/// With no session kept, what the account asked a second person to approve is
+/// withdrawn as well (ADR-136): it may have been asked by whoever the sweep
+/// shuts out.
 pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     conn: &C,
     user_id: i32,
@@ -569,6 +574,9 @@ pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     }
     let sessions = query.exec(conn).await?.rows_affected;
     let ingress_grants = crate::ingress_grants::revoke_for_user(conn, user_id).await?;
+    if keep.is_none() {
+        crate::approvals::withdraw::withdraw_requests_of(conn, user_id).await?;
+    }
     Ok(RevokedAccess {
         sessions,
         ingress_grants,
@@ -1071,6 +1079,7 @@ impl UserService {
                 operation: "deleting the user",
                 reason: e.to_string(),
             })?;
+        crate::approvals::withdraw::withdraw_requests_of(&transaction, user_id).await?;
         transaction.commit().await?;
 
         info!(
@@ -1333,6 +1342,7 @@ impl UserService {
                 operation: "resetting the password",
                 reason: e.to_string(),
             })?;
+        crate::approvals::withdraw::withdraw_requests_of(&transaction, user_id).await?;
 
         transaction.commit().await?;
 
@@ -1391,10 +1401,47 @@ impl UserService {
     /// changes nothing: the other account keeps its address. An administrator
     /// can give the deleted user a different email and restore again.
     pub async fn restore_user(&self, user_id: i32) -> Result<UserWithRoles, UserServiceError> {
+        Self::restore_deleted_user(self.db.as_ref(), user_id).await
+    }
+
+    /// The deleted accounts that held `email` when they were deleted, for an
+    /// operator on the host who knows the address and not the ID.
+    pub async fn deleted_users_with_email(
+        db: &DatabaseConnection,
+        email: &str,
+    ) -> Result<Vec<temps_entities::users::Model>, UserServiceError> {
+        let Some(email) = normalize_user_email(email) else {
+            return Ok(Vec::new());
+        };
+        // The stored address carries the moment of the delete in front, so
+        // the query narrows by its end and each row is then decoded.
+        let candidates = temps_entities::users::Entity::find()
+            .filter(temps_entities::users::Column::DeletedAt.is_not_null())
+            .filter(temps_entities::users::Column::Email.ends_with(email.as_str()))
+            .order_by_asc(temps_entities::users::Column::Id)
+            .all(db)
+            .await?;
+        Ok(candidates
+            .into_iter()
+            .filter(|user| {
+                user.deleted_at
+                    .and_then(|deleted_at| {
+                        original_email_of_deleted_user(&user.email, deleted_at.timestamp())
+                    })
+                    .is_some_and(|original| original == email)
+            })
+            .collect())
+    }
+
+    /// [`Self::restore_user`] without a running server, for a host command.
+    pub async fn restore_deleted_user(
+        db: &DatabaseConnection,
+        user_id: i32,
+    ) -> Result<UserWithRoles, UserServiceError> {
         // The row lock serializes this with a concurrent delete or restore of
         // the same user; the unique index on `users.email` settles a race
         // with another account claiming the address.
-        let transaction = self.db.begin().await?;
+        let transaction = db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&transaction)

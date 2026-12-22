@@ -10,6 +10,7 @@
 //! Status lifecycle:
 //!   `pending` → `executing` → `executed`
 //!                           ↘ `failed`
+//!                           ↘ `interrupted` (it may or may not have run)
 //!             → `rejected`   (an approver said no)
 //!             → `cancelled`  (the requester withdrew it)
 //!             → `expired`    (nobody decided before `expires_at`)
@@ -36,12 +37,16 @@ pub struct Model {
     /// The account that asked, or the account behind the machine credential.
     /// `None` only for a credential with no account (a deployment token).
     pub requested_by: Option<i32>,
-    /// The API key or deployment token id the request came from.
+    /// The browser session, API key or deployment token the request came
+    /// from, or the API key a plugin was called with; it cannot be approved once that is revoked or expired.
     pub requester_credential_id: Option<i32>,
     /// The project the change targets, when it has one.
     pub project_id: Option<i32>,
     /// The environment the change targets, when it has one.
     pub environment_id: Option<i32>,
+    /// The account the change is about, when it changes who can use one (a
+    /// role, a password reset). Its holder may not approve it.
+    pub target_user_id: Option<i32>,
     /// Permission the approver must hold as well, in `domain:verb` form.
     pub required_permission: String,
     /// One sentence naming the change.
@@ -50,6 +55,10 @@ pub struct Model {
     /// counts only; never a secret value.
     #[sea_orm(column_type = "JsonBinary")]
     pub details: serde_json::Value,
+    /// The details whose values may hold a secret, such as a command, as
+    /// `[{"index": .., "value": ..}]` over `details`, encrypted with
+    /// `EncryptionService`. Shown only to a person who can decide.
+    pub sealed_details_encrypted: Option<String>,
     /// HTTP method of the stored request.
     pub request_method: String,
     /// Path and query of the stored request.
@@ -69,7 +78,7 @@ pub struct Model {
     pub decision_note: Option<String>,
     /// HTTP status the stored request answered with when it ran.
     pub result_status: Option<i32>,
-    /// Why the run failed, when `status = "failed"`.
+    /// Why the run failed or its outcome is unknown.
     pub error: Option<String>,
     /// A pending request past this moment can no longer be approved.
     pub expires_at: DBDateTime,
@@ -77,6 +86,9 @@ pub struct Model {
     pub decided_at: Option<DBDateTime>,
     /// When the run ended, successfully or not.
     pub finished_at: Option<DBDateTime>,
+    /// Set with the decision's outcome, cleared once its audit event is
+    /// written: past this moment the event is written again.
+    pub audit_due_at: Option<DBDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

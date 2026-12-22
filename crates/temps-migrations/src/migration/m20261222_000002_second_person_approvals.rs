@@ -63,9 +63,11 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     requester_credential_id integer,
     project_id integer REFERENCES projects(id) ON DELETE CASCADE,
     environment_id integer,
+    target_user_id integer REFERENCES users(id) ON DELETE CASCADE,
     required_permission text NOT NULL,
     summary text NOT NULL,
     details jsonb NOT NULL DEFAULT '[]'::jsonb,
+    sealed_details_encrypted text,
     request_method text NOT NULL,
     request_uri text NOT NULL,
     request_digest text NOT NULL,
@@ -79,8 +81,10 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     created_at timestamptz NOT NULL DEFAULT now(),
     decided_at timestamptz,
     finished_at timestamptz,
+    audit_due_at timestamptz,
     CONSTRAINT approval_requests_status CHECK (
-        status IN ('pending', 'executing', 'executed', 'failed', 'rejected', 'cancelled', 'expired')
+        status IN ('pending', 'executing', 'executed', 'failed', 'interrupted', 'rejected',
+                   'cancelled', 'expired')
     )
 );
 CREATE INDEX IF NOT EXISTS approval_requests_status_created_idx
@@ -89,6 +93,10 @@ CREATE INDEX IF NOT EXISTS approval_requests_requested_by_idx
     ON approval_requests (requested_by, status);
 CREATE INDEX IF NOT EXISTS approval_requests_project_idx
     ON approval_requests (project_id, status);
+CREATE INDEX IF NOT EXISTS approval_requests_target_user_idx
+    ON approval_requests (target_user_id, decided_at DESC) WHERE target_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS approval_requests_audit_due_idx
+    ON approval_requests (audit_due_at) WHERE audit_due_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS user_mfa_enrollments (
     user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

@@ -14,9 +14,12 @@
 //! - [`service`]: the request record, the approver rules and the replay.
 //! - [`settings`]: the instance setting and its guard against turning
 //!   approvals on with nobody able to approve.
+//! - [`disclosure`]: every field of a held request, for its approver.
 //! - [`handlers`]: the `/approvals` API the console uses.
+//! - [`withdraw`]: dropping what an account asked for when its access ends.
 
 pub mod audit;
+pub(crate) mod disclosure;
 pub mod error;
 pub mod gate;
 pub mod handlers;
@@ -26,11 +29,15 @@ pub mod settings;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod types;
+pub(crate) mod withdraw;
 
+pub use disclosure::RequestField;
 pub use error::ApprovalError;
 pub use gate::{approval_required_problem, ApprovalGate, ApprovalSubmission, HeldJson, HeldTarget};
 pub use handlers::{configure_routes, ApprovalsApiDoc};
 pub use replay::ApprovalReplayHandle;
-pub use service::{ApprovalService, ApprovalViewer};
-pub use settings::{load_approval_settings, ApprovalSettings, ApprovalSettingsService};
+pub use service::{ApprovalService, ApprovalViewer, SWEEP_INTERVAL};
+pub use settings::{
+    disable_approvals_from_host, load_approval_settings, ApprovalSettings, ApprovalSettingsService,
+};
 pub use types::ApprovalsState;

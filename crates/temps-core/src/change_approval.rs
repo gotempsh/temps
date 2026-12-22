@@ -56,12 +56,29 @@ pub fn state_fingerprint(state: &impl serde::Serialize) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// One line of what a change will do, shown to the approver. Never a secret:
-/// the handler writes names and counts, not values.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One line of what a change will do, shown to the approver.
+///
+/// A plain detail is stored as it is and listed, so it is never a secret: the
+/// handler writes names and counts, not values. A
+/// [`sealed`](Self::sealed) one may be a value that decides what runs and
+/// could hold a secret, such as a command line: it is stored encrypted and
+/// shown only to a person who can decide the request.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalDetail {
     pub label: String,
     pub value: String,
+    pub sealed: bool,
+}
+
+impl std::fmt::Debug for ApprovalDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if self.sealed { "***" } else { &self.value };
+        f.debug_struct("ApprovalDetail")
+            .field("label", &self.label)
+            .field("value", &value)
+            .field("sealed", &self.sealed)
+            .finish()
+    }
 }
 
 impl ApprovalDetail {
@@ -69,6 +86,15 @@ impl ApprovalDetail {
         Self {
             label: label.into(),
             value: value.into(),
+            sealed: false,
+        }
+    }
+
+    /// A detail whose value only a person who can decide the request sees.
+    pub fn sealed(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            sealed: true,
+            ..Self::new(label, value)
         }
     }
 }
@@ -101,23 +127,32 @@ impl ChangeRequesterKind {
 pub struct ChangeRequester {
     pub kind: ChangeRequesterKind,
     pub user_id: Option<i32>,
-    /// The API key or deployment token id, for the record.
+    /// The browser session, API key or deployment token that asked, or the
+    /// API key a plugin was called with. The request stands only while it
+    /// does.
     pub credential_id: Option<i32>,
 }
 
 impl From<&SensitiveActionPrincipal> for ChangeRequester {
     fn from(principal: &SensitiveActionPrincipal) -> Self {
         match principal {
-            SensitiveActionPrincipal::UserSession { user_id, .. } => Self {
+            SensitiveActionPrincipal::UserSession {
+                user_id,
+                session_id,
+                ..
+            } => Self {
                 kind: ChangeRequesterKind::UserSession,
                 user_id: Some(*user_id),
-                credential_id: None,
+                credential_id: Some(*session_id),
             },
             SensitiveActionPrincipal::ApiKey { user_id, key_id } => Self {
                 kind: ChangeRequesterKind::ApiKey,
                 user_id: Some(*user_id),
                 credential_id: Some(*key_id),
             },
+            // Work the server runs for an account with no session behind it
+            // (`temps login` mints an API key, not one of these). There is no
+            // token to revoke: it stands as long as the account does.
             SensitiveActionPrincipal::CliToken { user_id } => Self {
                 kind: ChangeRequesterKind::CliToken,
                 user_id: Some(*user_id),
@@ -128,10 +163,10 @@ impl From<&SensitiveActionPrincipal> for ChangeRequester {
                 user_id: None,
                 credential_id: Some(*token_id),
             },
-            SensitiveActionPrincipal::Unattended { user_id } => Self {
+            SensitiveActionPrincipal::Unattended { user_id, key_id } => Self {
                 kind: ChangeRequesterKind::Unattended,
                 user_id: *user_id,
-                credential_id: None,
+                credential_id: *key_id,
             },
         }
     }
@@ -145,6 +180,9 @@ pub struct NewChangeRequest {
     pub requester: ChangeRequester,
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// The account the change is about, when it changes who can use one
+    /// ([`SensitiveAction::target_user_id`](crate::SensitiveAction::target_user_id)).
+    pub target_user_id: Option<i32>,
     /// Permission the approver must hold as well, in its `domain:verb` form:
     /// the one the handler itself required of the requester.
     pub required_permission: String,
@@ -223,6 +261,26 @@ impl ChangeApprovals for NoChangeApprovals {
             action: request.action,
             reason: "no approvals service is available to record the request".to_string(),
         })
+    }
+}
+
+/// A credential an approved change made while it ran, such as a temporary
+/// password. The handler attaches it to its response's extensions; the
+/// approvals service hands it to the approver in the answer to the approval,
+/// once. It is never stored, logged or audited.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuedCredential {
+    /// What it is, as the approver reads it.
+    pub label: &'static str,
+    pub secret: crate::secret_string::SecretString,
+}
+
+impl std::fmt::Debug for IssuedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedCredential")
+            .field("label", &self.label)
+            .field("secret", &"***")
+            .finish()
     }
 }
 
@@ -351,5 +409,27 @@ mod tests {
         assert_eq!(token.user_id, None);
         assert_eq!(token.credential_id, Some(3));
         assert_eq!(token.kind.as_str(), "deployment_token");
+    }
+
+    #[test]
+    fn a_plugins_request_keeps_the_api_key_it_was_called_with() {
+        let requester = ChangeRequester::from(&SensitiveActionPrincipal::Unattended {
+            user_id: Some(4),
+            key_id: Some(9),
+        });
+        assert_eq!(requester.kind, ChangeRequesterKind::Unattended);
+        assert_eq!(requester.user_id, Some(4));
+        assert_eq!(requester.credential_id, Some(9));
+    }
+
+    #[test]
+    fn an_issued_credential_does_not_print_its_secret() {
+        let issued = IssuedCredential {
+            label: "Temporary password",
+            secret: crate::secret_string::SecretString::new("correct-horse".to_string()),
+        };
+        let printed = format!("{issued:?}");
+        assert!(printed.contains("Temporary password"), "{printed}");
+        assert!(!printed.contains("correct-horse"), "{printed}");
     }
 }

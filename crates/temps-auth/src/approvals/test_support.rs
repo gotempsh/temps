@@ -186,3 +186,109 @@ impl AuditLogger for RecordingAudit {
         Ok(())
     }
 }
+
+/// Auth routes over a mock database, behind an approval gate that answers
+/// `decision` and keeps what it holds in memory.
+pub(crate) struct GatedRoutes {
+    router: axum::Router,
+    db: Arc<sea_orm::DatabaseConnection>,
+    pub(crate) held: Arc<MemoryApprovals>,
+    pub(crate) authorizer: Arc<ScriptedAuthorizer>,
+    pub(crate) audit: Arc<RecordingAudit>,
+}
+
+impl GatedRoutes {
+    pub(crate) fn new(
+        routes: axum::Router<Arc<crate::state::AuthState>>,
+        db: sea_orm::MockDatabase,
+        decision: SensitiveActionDecision,
+    ) -> Self {
+        let db = Arc::new(db.into_connection());
+        let held = Arc::new(MemoryApprovals::default());
+        let authorizer = ScriptedAuthorizer::new(decision);
+        let audit = Arc::new(RecordingAudit::default());
+        let state = crate::state::AuthState::new(
+            db.clone(),
+            audit.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "gated-routes-test",
+            )),
+            Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
+            crate::http_test_support::notifications(),
+            Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+        )
+        .with_approval_gate(crate::ApprovalGate::new(
+            authorizer.clone(),
+            held.clone(),
+            audit.clone(),
+        ));
+        Self {
+            router: routes
+                .with_state(Arc::new(state))
+                .layer(axum::middleware::from_fn(
+                    crate::http_test_support::insert_request_metadata,
+                )),
+            db,
+            held,
+            authorizer,
+            audit,
+        }
+    }
+
+    /// Send one request as `auth`, as the replay of `approved` when given.
+    pub(crate) async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        auth: AuthContext,
+        approved: Option<temps_core::ApprovedChange>,
+        body: Option<serde_json::Value>,
+    ) -> axum::response::Response {
+        use tower::ServiceExt as _;
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            request = request.header("content-type", "application/json");
+        }
+        let mut request = request
+            .body(body.map_or_else(axum::body::Body::empty, |body| {
+                axum::body::Body::from(body.to_string())
+            }))
+            .expect("a valid request");
+        request.extensions_mut().insert(auth);
+        if let Some(approved) = approved {
+            request.extensions_mut().insert(approved);
+        }
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers")
+    }
+
+    /// Every statement run so far, as text.
+    pub(crate) fn statements(self) -> String {
+        drop(self.router);
+        Arc::try_unwrap(self.db)
+            .expect("the router held the only other handle")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| format!("{} -- {:?}", statement.sql, statement.values))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The status and JSON body of `response`.
+pub(crate) async fn read_json(
+    response: axum::response::Response,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the body reads");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}

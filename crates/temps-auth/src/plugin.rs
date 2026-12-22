@@ -90,6 +90,31 @@ impl TempsPlugin for AuthPlugin {
                 approval_replay,
             ));
             context.register_service(approval_service.clone());
+
+            // Settles requests nobody is reading (expired, or cut off by a
+            // restart) and writes decision audit events that failed the first
+            // time. Three indexed statements when there is nothing to do.
+            let approvals_sweep = approval_service.clone();
+            let approvals_audit = audit_service.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(crate::approvals::SWEEP_INTERVAL);
+                // The first tick fires at once; skip it, as start-up is busy.
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let swept = match approvals_sweep.settle_overdue().await {
+                        Ok(()) => {
+                            approvals_sweep
+                                .deliver_due_audits(approvals_audit.as_ref())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = swept {
+                        tracing::warn!(%error, "The approvals sweep failed; it will be retried");
+                    }
+                }
+            });
             let change_approvals: Arc<dyn temps_core::ChangeApprovals> = approval_service;
             context.register_service(change_approvals);
             context.register_service(Arc::new(crate::approvals::ApprovalSettingsService::new(
@@ -165,12 +190,20 @@ impl TempsPlugin for AuthPlugin {
                 .clone()
                 .with_sensitive_action_authorizer(
                     context.require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
-                ),
+                )
+                .with_approval_gate(crate::approvals::ApprovalGate::from_context(context)),
         );
 
         let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+        let approvals = context.require_service::<crate::approvals::ApprovalService>();
+        // Lets an approval notice that the requester lost access to the
+        // project meanwhile. Registered by the teams plugin; without it,
+        // project access follows from the role alone, which is checked anyway.
+        if let Some(checker) = context.get_service::<dyn temps_core::ProjectAccessChecker>() {
+            approvals.set_project_access(checker);
+        }
         let approvals_state = Arc::new(crate::approvals::ApprovalsState {
-            approvals: context.require_service::<crate::approvals::ApprovalService>(),
+            approvals,
             settings: context.require_service::<crate::approvals::ApprovalSettingsService>(),
             gate: crate::approvals::ApprovalGate::from_context(context),
             audit_service,

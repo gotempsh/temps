@@ -580,6 +580,7 @@ impl OidcService {
         // counterpart here).
         let grants_revoked =
             crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id).await?;
+        crate::approvals::withdraw::withdraw_requests_of_provider(conn, provider_id).await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
@@ -1067,6 +1068,19 @@ impl OidcService {
         Ok(role_mapping_to_response(&mapping))
     }
 
+    /// A role mapping and the provider it belongs to.
+    pub async fn role_mapping(
+        &self,
+        mapping_id: i32,
+    ) -> Result<(oidc_providers::Model, oidc_role_mappings::Model), OidcError> {
+        let mapping = oidc_role_mappings::Entity::find_by_id(mapping_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(OidcError::RoleMappingNotFound { mapping_id })?;
+        let provider = self.get_provider(mapping.provider_id).await?;
+        Ok((provider, mapping))
+    }
+
     pub async fn delete_role_mapping(&self, mapping_id: i32) -> Result<(), OidcError> {
         // Resolve the owning provider first: deleting the managed provider's
         // `owner -> admin` / `admin -> admin` rows would leave only the
@@ -1074,11 +1088,7 @@ impl OidcService {
         // the console — the mirror image of the escalation
         // `create_role_mapping` refuses, and just as much a change to a
         // Cloud-owned configuration.
-        let mapping = oidc_role_mappings::Entity::find_by_id(mapping_id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(OidcError::RoleMappingNotFound { mapping_id })?;
-        let provider = self.get_provider(mapping.provider_id).await?;
+        let (provider, _) = self.role_mapping(mapping_id).await?;
         Self::reject_managed_cloud_mapping_change(&provider)?;
 
         let deleted = oidc_role_mappings::Entity::delete_by_id(mapping_id)

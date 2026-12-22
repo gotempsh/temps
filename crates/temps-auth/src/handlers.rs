@@ -13,7 +13,7 @@ use crate::avatar::generate_avatar_data_url;
 use crate::context::AuthContext;
 use crate::permissions::Permission;
 use crate::user_service::{normalize_user_email, UserServiceError};
-use crate::{permission_guard, RequireAuth};
+use crate::{permission_guard, HeldJson, HeldTarget, RequireAuth};
 use axum::extract::Path;
 use axum::http::header::SET_COOKIE;
 use axum::routing::{delete, get, patch, post};
@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 pub use temps_core::AuditContext;
-use temps_core::RequestMetadata;
+use temps_core::{ApprovalDetail, RequestMetadata};
 use temps_entities::types::RoleType;
 use tracing::{debug, error, info, warn};
 use utoipa::{OpenApi, ToSchema};
@@ -45,6 +45,7 @@ use crate::types::{
 };
 use temps_core::problemdetails::{new as problem_new, Problem};
 
+mod account_approval;
 mod user_problem;
 
 const MAX_LOGIN_EMAIL_BYTES: usize = 254;
@@ -1995,7 +1996,7 @@ fn authorize_role_assignment(
         (status = 200, description = "Role assigned; the user and all of its roles", body = RouteUserWithRoles),
         (status = 400, description = "Invalid role type, or a deprecated body user_id that differs from the path"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Admin role required or self-modification forbidden"),
+        (status = 403, description = "Admin role required, self-modification forbidden, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User or role not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -2011,8 +2012,12 @@ async fn assign_role(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
     Path(user_id): Path<i32>,
-    Json(assign_req): Json<AssignRoleRequest>,
+    HeldJson {
+        value: assign_req,
+        request: held,
+    }: HeldJson<AssignRoleRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     info!(
         "Assigning role {} to user {}",
@@ -2044,13 +2049,6 @@ async fn assign_role(
             }
         })?;
 
-    crate::require_sensitive_action(
-        app_state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        temps_core::SensitiveAction::AssignRole { user_id },
-    )
-    .await?;
-
     // Verify role type is valid
     let role_type = match RoleType::from_str(&assign_req.role_type) {
         Ok(rt) => rt,
@@ -2066,6 +2064,23 @@ async fn assign_role(
         .user_service
         .get_user_by_id(target_user_id)
         .await?;
+
+    account_approval::require_second_person(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        temps_core::SensitiveAction::AssignRole {
+            user_id: target_user_id,
+        },
+        &user_to_update,
+        format!("Give {} the {role_type} role", user_to_update.name),
+        vec![ApprovalDetail::new("Role", role_type.to_string())],
+    )
+    .await?;
 
     // The grant and the read-back of the user's roles commit together, so
     // the response, the stored roles and the audit record agree.
@@ -2106,6 +2121,7 @@ async fn assign_role(
     responses(
         (status = 201, description = "User created successfully", body = RouteUserWithRoles),
         (status = 400, description = "Invalid input"),
+        (status = 403, description = "users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`); with a `password` it cannot wait and is refused (`APPROVAL_NOT_AVAILABLE`)"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2117,7 +2133,11 @@ async fn create_user(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(create_req): Json<CreateUserRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    HeldJson {
+        value: create_req,
+        request: held,
+    }: HeldJson<CreateUserRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     // Creating a user (and assigning its roles) is gated on `users:manage`, not
     // the broader `UsersWrite`: the latter is also held by `PlatformAdmin`, which
@@ -2142,6 +2162,19 @@ async fn create_user(
     // Reject the entire request if any role is unknown. Silently discarding a
     // role can create a different account than the administrator approved.
     let roles = parse_user_roles(&create_req.roles)?;
+
+    account_approval::require_for_new_account(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        &create_req,
+        &roles,
+    )
+    .await?;
 
     let user = app_state
         .user_service
@@ -2365,12 +2398,14 @@ async fn update_self(
     // notification email. Require a step-up challenge when the request
     // contains a new email address. Name-only edits are safe without it.
     if update_req.email.is_some() {
-        crate::require_sensitive_action(
-            app_state.sensitive_action_authorizer.as_ref(),
-            &auth,
-            temps_core::SensitiveAction::UpdateAccountEmail,
-        )
-        .await?;
+        app_state
+            .approval_gate
+            .require_unheld(
+                &auth,
+                temps_core::SensitiveAction::UpdateAccountEmail,
+                account_approval::OWN_EMAIL_FROM_CONSOLE,
+            )
+            .await?;
     }
 
     let updated_user = app_state
@@ -2417,7 +2452,7 @@ async fn update_self(
     responses(
         (status = 200, description = "User updated successfully", body = RouteUserWithRoles),
         (status = 404, description = "User not found"),
-        (status = 403, description = "Forbidden - Non-admin attempt"),
+        (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve a new email address first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Invalid input, including an email that is not a valid address"),
         (status = 409, description = "Another account already uses that email address"),
@@ -2435,8 +2470,12 @@ async fn update_user(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
     Path(user_id): Path<i32>,
-    Json(update_req): Json<UpdateUserRequest>,
+    HeldJson {
+        value: update_req,
+        request: held,
+    }: HeldJson<UpdateUserRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     // Editing another user's account is gated on `users:manage` (+ no
     // self-modification via authorize_admin_target); callers use PATCH /users/me
@@ -2465,6 +2504,28 @@ async fn update_user(
         return Err(temps_core::error_builder::bad_request()
             .detail("No fields to update")
             .build());
+    }
+
+    // Whoever receives an account's mail can reset its password.
+    if let Some(email) = &update_req.email {
+        let mut changes = vec![ApprovalDetail::new("New email", email.clone())];
+        if let Some(username) = &username {
+            changes.push(ApprovalDetail::new("New name", username.clone()));
+        }
+        account_approval::require_if_gated(
+            account_approval::Call {
+                gate: &app_state.approval_gate,
+                auth: &auth,
+                metadata: &metadata,
+                approved: approved.as_deref(),
+                held,
+            },
+            temps_core::SensitiveAction::ChangeUserEmail { user_id },
+            app_state.user_service.get_user_by_id(user_id),
+            |user| format!("Change the email address of {}", user.name),
+            changes,
+        )
+        .await?;
     }
 
     let updated_user = app_state
@@ -2506,7 +2567,7 @@ async fn update_user(
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
         (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered"),
-        (status = 403, description = "Forbidden - Non-admin attempt"),
+        (status = 403, description = "Forbidden - Non-admin attempt, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
     ),
@@ -2521,7 +2582,9 @@ async fn restore_user(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
     Path(user_id): Path<i32>,
+    held: HeldTarget,
 ) -> Result<impl IntoResponse, Problem> {
     // Restoring a soft-deleted user is gated on `users:manage`, matching
     // delete_user/remove_role. UsersWrite alone (held by PlatformAdmin) is not
@@ -2537,6 +2600,21 @@ async fn restore_user(
     }
 
     info!("Request to restore user {}", user_id);
+
+    account_approval::require_if_gated(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held: held.without_body(),
+        },
+        temps_core::SensitiveAction::RestoreUser { user_id },
+        app_state.user_service.get_user_by_id(user_id),
+        |user| format!("Restore the deleted account {}", user.name),
+        Vec::new(),
+    )
+    .await?;
 
     let restored_user = app_state.user_service.restore_user(user_id).await?;
     info!("Successfully restored user {}", user_id);
@@ -2574,6 +2652,9 @@ async fn restore_user(
 /// Any `users:manage` principal may reset any other user, including another
 /// admin. That is the existing trust model for this permission (it can already
 /// delete users and change their roles); only resetting yourself is refused.
+///
+/// While second-person approvals are on, the reset waits for somebody else
+/// and the temporary password is shown to whoever approves it.
 #[utoipa::path(
     tag = "Users",
     post,
@@ -2581,7 +2662,7 @@ async fn restore_user(
     responses(
         (status = 200, description = "Password reset; the temporary password is returned once", body = ResetUserPasswordResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "users:manage required, or attempted to reset your own password (use POST /users/me/password)"),
+        (status = 403, description = "users:manage required, or attempted to reset your own password (use POST /users/me/password), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
         (status = 409, description = "User is deleted"),
         (status = 428, description = "Recent identity verification (step-up) required"),
@@ -2598,7 +2679,9 @@ async fn reset_user_password(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
     Path(user_id): Path<i32>,
+    held: HeldTarget,
 ) -> Result<impl IntoResponse, Problem> {
     // `users:manage` gate (+ no self-target) lives in authorize_admin_target.
     // Callers change their own password via POST /users/me/password, which
@@ -2613,10 +2696,22 @@ async fn reset_user_password(
         return Err(temps_core::error_builder::forbidden().build());
     }
 
-    crate::require_sensitive_action(
-        app_state.sensitive_action_authorizer.as_ref(),
-        &auth,
+    let target = app_state.user_service.get_user_by_id(user_id).await?;
+    account_approval::require_second_person(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held: held.without_body(),
+        },
         temps_core::SensitiveAction::ResetUserPassword { user_id },
+        &target,
+        format!("Reset the password of {}", target.name),
+        vec![ApprovalDetail::new(
+            "Temporary password",
+            "Shown once to whoever approves this, to pass on to the account's owner",
+        )],
     )
     .await?;
 
@@ -2641,15 +2736,25 @@ async fn reset_user_password(
         error!("Failed to create audit log: {}", e);
     }
 
+    // Run as an approved change, nobody reads this response: the approver
+    // receives the password in the answer to their approval.
+    let issued = approved.map(|_| temps_core::IssuedCredential {
+        label: "Temporary password",
+        secret: temporary_password.clone().into(),
+    });
     // The body carries a credential: keep it out of every cache.
-    Ok((
+    let mut response = (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(ResetUserPasswordResponse {
             temporary_password,
             must_change_password: user.must_change_password,
         }),
     )
-        .into_response())
+        .into_response();
+    if let Some(issued) = issued {
+        response.extensions_mut().insert(issued);
+    }
+    Ok(response)
 }
 
 /// Remove another user's second factor (admin only).
@@ -2672,7 +2777,7 @@ async fn reset_user_password(
     responses(
         (status = 200, description = "MFA removed and the user's sessions revoked", body = ResetUserMfaResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa)"),
+        (status = 403, description = "users:manage required, or attempted to reset your own MFA (use DELETE /users/me/mfa), or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found"),
         (status = 409, description = "User is deleted, or has no MFA enrolled"),
         (status = 428, description = "Recent identity verification (step-up) required"),
@@ -2689,7 +2794,9 @@ async fn reset_user_mfa(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
     Path(user_id): Path<i32>,
+    held: HeldTarget,
 ) -> Result<impl IntoResponse, Problem> {
     // `users:manage` gate (+ no self-target) lives in authorize_admin_target.
     // Removing your own factor goes through DELETE /users/me/mfa, which
@@ -2705,10 +2812,19 @@ async fn reset_user_mfa(
         return Err(temps_core::error_builder::forbidden().build());
     }
 
-    crate::require_sensitive_action(
-        app_state.sensitive_action_authorizer.as_ref(),
-        &auth,
+    let target = app_state.user_service.get_user_by_id(user_id).await?;
+    account_approval::require_second_person(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held: held.without_body(),
+        },
         temps_core::SensitiveAction::ResetUserMfa { user_id },
+        &target,
+        format!("Remove the second factor of {}", target.name),
+        Vec::new(),
     )
     .await?;
 
@@ -3087,7 +3203,7 @@ mod tests {
     use crate::state::AuthState;
     use crate::types::MfaVerificationRequest;
     use crate::user_service::UserServiceError;
-    use crate::RequireAuth;
+    use crate::{HeldJson, HeldTarget, RequireAuth};
     use async_trait::async_trait;
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
@@ -3302,6 +3418,27 @@ mod tests {
             scheme: "https".to_string(),
             host: "temps.test".to_string(),
             is_secure: true,
+        }
+    }
+
+    /// A request body as the held-request extractor hands it to a handler.
+    fn held_json<T>(value: T) -> HeldJson<T> {
+        HeldJson {
+            value,
+            request: temps_core::ReplayableRequest {
+                method: axum::http::Method::POST,
+                uri: "/users".to_string(),
+                body: axum::body::Bytes::new(),
+            },
+        }
+    }
+
+    async fn held_target() -> HeldTarget {
+        use axum::extract::FromRequestParts as _;
+        let (mut parts, _) = axum::http::Request::new(()).into_parts();
+        match HeldTarget::from_request_parts(&mut parts, &()).await {
+            Ok(target) => target,
+            Err(_) => panic!("a request always has a target"),
         }
     }
 
@@ -3758,8 +3895,9 @@ mod tests {
             State(admin_owner_state()),
             RequireAuth(api_key_auth(Some(Role::PlatformAdmin), None)),
             Extension(request_metadata()),
+            None,
             Path(2),
-            Json(AssignRoleRequest {
+            held_json(AssignRoleRequest {
                 user_id: None,
                 role_type: "admin".to_string(),
             }),
@@ -3778,8 +3916,9 @@ mod tests {
             State(admin_owner_state()),
             RequireAuth(api_key_auth(None, Some(vec![Permission::UsersWrite]))),
             Extension(request_metadata()),
+            None,
             Path(2),
-            Json(AssignRoleRequest {
+            held_json(AssignRoleRequest {
                 user_id: None,
                 role_type: "admin".to_string(),
             }),
@@ -3798,8 +3937,9 @@ mod tests {
             State(admin_owner_state()),
             RequireAuth(session_auth(Role::Admin)),
             Extension(request_metadata()),
+            None,
             Path(2),
-            Json(AssignRoleRequest {
+            held_json(AssignRoleRequest {
                 user_id: Some(3),
                 role_type: "user".to_string(),
             }),
@@ -3864,7 +4004,8 @@ mod tests {
                 State(admin_owner_state()),
                 RequireAuth(auth),
                 Extension(request_metadata()),
-                Json(CreateUserRequest {
+                None,
+                held_json(CreateUserRequest {
                     username: "provisioned-user".to_string(),
                     email: Some("provisioned@example.com".to_string()),
                     password: Some("a-valid-passphrase".to_string()),
@@ -3893,8 +4034,9 @@ mod tests {
                 State(admin_owner_state()),
                 RequireAuth(auth),
                 Extension(request_metadata()),
+                None,
                 Path(2),
-                Json(UpdateUserRequest {
+                held_json(UpdateUserRequest {
                     email: Some("changed@example.com".to_string()),
                     username: None,
                     name: None,
@@ -3919,7 +4061,9 @@ mod tests {
                 State(admin_owner_state()),
                 RequireAuth(auth),
                 Extension(request_metadata()),
+                None,
                 Path(2),
+                held_target().await,
             )
             .await;
 
@@ -4064,8 +4208,8 @@ mod tests {
             let mut enabled = pending.clone();
             enabled.mfa_enabled = true;
             // Lock the user, read the (empty) guard, upsert it, persist
-            // `mfa_enabled`, then revoke the user's other sessions and their
-            // ingress login grants.
+            // `mfa_enabled`, then revoke the user's other sessions, their
+            // ingress login grants and what the account asked approval for.
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![pending]])
                 .append_query_results([Vec::<temps_entities::user_mfa_guards::Model>::new()])
@@ -4082,6 +4226,10 @@ mod tests {
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
+                    },
+                    sea_orm::MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 0,
                     },
                 ])
                 .into_connection();
@@ -4197,7 +4345,9 @@ mod tests {
                 State(admin_owner_state()),
                 RequireAuth(session()),
                 Extension(request_metadata()),
+                None,
                 Path(2),
+                held_target().await,
             )
             .await;
             assert_problem_status(
@@ -4209,8 +4359,9 @@ mod tests {
                 State(admin_owner_state()),
                 RequireAuth(session()),
                 Extension(request_metadata()),
+                None,
                 Path(2),
-                Json(UpdateUserRequest {
+                held_json(UpdateUserRequest {
                     email: Some("changed@example.com".to_string()),
                     username: None,
                     name: None,

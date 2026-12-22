@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use sea_orm::{
     sea_query::OnConflict, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, JoinType, PaginatorTrait, QueryFilter, QuerySelect, RelationTrait, Set, Statement,
@@ -107,17 +107,23 @@ impl ApprovalSettingsService {
         Ok(load_approval_settings(self.db.as_ref()).await?)
     }
 
-    /// How many administrators other than `user_id` have a second factor
-    /// enrolled, and so could approve that user's requests now or once their
-    /// factor is old enough.
-    pub async fn other_eligible_approvers(&self, user_id: i32) -> Result<u64, ApprovalError> {
-        count_other_eligible_approvers(self.db.as_ref(), user_id).await
+    /// How many administrators other than `user_id` could approve that
+    /// user's requests now, under `settings`: their second factor and their
+    /// administrator role are both at least as old as those ask.
+    pub async fn other_eligible_approvers(
+        &self,
+        user_id: i32,
+        settings: ApprovalSettings,
+    ) -> Result<u64, ApprovalError> {
+        count_other_eligible_approvers(self.db.as_ref(), user_id, settings).await
     }
 
     /// Save the settings as `actor_id`, over the settings `checked_against`.
     ///
-    /// Turning approvals on is refused when nobody else could approve: the
-    /// only way back would then be a second person who does not exist.
+    /// A save that leaves approvals on is refused when nobody else could
+    /// approve under the settings being saved: a minimum age no other
+    /// administrator meets would hold every change, turning approvals back
+    /// off included, until one does. Turning them off is never refused here.
     /// Turning them off, or changing them while on, is a gated action; the
     /// handler asks the authorizer before calling this, deciding from
     /// `checked_against`. The write is refused when the settings are no
@@ -131,13 +137,7 @@ impl ApprovalSettingsService {
     ) -> Result<ApprovalSettingsChange, ApprovalError> {
         wanted.validate()?;
         let txn = self.db.begin().await?;
-        // The row may not exist yet, so a row lock could not cover the first
-        // save: every save takes this lock instead.
-        txn.execute(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT pg_advisory_xact_lock(hashtextextended('approval-settings', 0))",
-        ))
-        .await?;
+        lock_settings(&txn).await?;
         let previous = load_approval_settings(&txn).await?;
         if previous != checked_against {
             return Err(ApprovalError::SettingsChanged {
@@ -145,11 +145,11 @@ impl ApprovalSettingsService {
                 current: previous,
             });
         }
-        if wanted.enabled
-            && !previous.enabled
-            && count_other_eligible_approvers(&txn, actor_id).await? == 0
-        {
-            return Err(ApprovalError::NoEligibleApprover { user_id: actor_id });
+        if wanted.enabled && count_other_eligible_approvers(&txn, actor_id, wanted).await? == 0 {
+            return Err(ApprovalError::NoEligibleApprover {
+                user_id: actor_id,
+                min_age_hours: wanted.approver_mfa_min_age_hours,
+            });
         }
 
         let now = Utc::now();
@@ -185,15 +185,64 @@ impl ApprovalSettingsService {
     }
 }
 
+/// Turn approvals off with nobody's approval, for an operator with access to
+/// the host (`temps approvals disable`): the way out when no second person is
+/// left who could approve it. Everything else in the settings stays. Returns
+/// whether approvals were on.
+///
+/// Not reachable over the API: whoever can run this can already read and
+/// write the database.
+pub async fn disable_approvals_from_host(db: &DatabaseConnection) -> Result<bool, ApprovalError> {
+    let txn = db.begin().await?;
+    lock_settings(&txn).await?;
+    let disabled = approval_settings::Entity::update_many()
+        .col_expr(
+            approval_settings::Column::Enabled,
+            sea_orm::sea_query::Expr::value(false),
+        )
+        .col_expr(
+            approval_settings::Column::UpdatedBy,
+            sea_orm::sea_query::Expr::value(Option::<i32>::None),
+        )
+        .col_expr(
+            approval_settings::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now()),
+        )
+        .filter(approval_settings::Column::Id.eq(SETTINGS_ROW_ID))
+        .filter(approval_settings::Column::Enabled.eq(true))
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(disabled.rows_affected > 0)
+}
+
+/// The row may not exist yet, so a row lock could not cover the first save:
+/// every save takes this lock instead.
+async fn lock_settings<C: ConnectionTrait>(conn: &C) -> Result<(), sea_orm::DbErr> {
+    conn.execute(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended('approval-settings', 0))",
+    ))
+    .await
+    .map(|_| ())
+}
+
 /// [`ApprovalSettingsService::other_eligible_approvers`] on `conn`: a save
 /// counts inside its own transaction, so it never waits for a second pooled
 /// connection while it holds the settings lock.
 async fn count_other_eligible_approvers<C: ConnectionTrait>(
     conn: &C,
     user_id: i32,
+    settings: ApprovalSettings,
 ) -> Result<u64, ApprovalError> {
-    use temps_entities::{roles, user_roles, users};
+    use temps_entities::{roles, user_mfa_enrollments, user_roles, users};
 
+    let old_enough = Utc::now() - Duration::hours(i64::from(settings.approver_mfa_min_age_hours));
+    let enrolled = sea_orm::sea_query::Query::select()
+        .column(user_mfa_enrollments::Column::UserId)
+        .from(user_mfa_enrollments::Entity)
+        .and_where(user_mfa_enrollments::Column::EnrolledAt.lte(old_enough))
+        .to_owned();
     Ok(users::Entity::find()
         .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
         .join(JoinType::InnerJoin, user_roles::Relation::Role.def())
@@ -201,6 +250,8 @@ async fn count_other_eligible_approvers<C: ConnectionTrait>(
         .filter(users::Column::Id.ne(user_id))
         .filter(users::Column::DeletedAt.is_null())
         .filter(users::Column::MfaEnabled.eq(true))
+        .filter(users::Column::Id.in_subquery(enrolled))
+        .filter(user_roles::Column::CreatedAt.lte(old_enough))
         .select_only()
         .column(users::Column::Id)
         .distinct()

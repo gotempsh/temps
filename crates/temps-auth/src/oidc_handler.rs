@@ -18,7 +18,7 @@ use cookie::Cookie;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, CookieCrypto, RequestMetadata, SensitiveAction};
+use temps_core::{ApprovedChange, AuditContext, CookieCrypto, RequestMetadata, SensitiveAction};
 use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
@@ -36,7 +36,9 @@ use crate::oidc_types::{
 };
 use crate::permission_guard;
 use crate::state::AuthState;
-use crate::RequireAuth;
+use crate::{HeldJson, HeldTarget, RequireAuth};
+
+mod approval;
 
 /// No `Debug`: the query carries the authorization code and the issuer's
 /// free-text `error_description`, neither of which belongs in a log line.
@@ -887,6 +889,7 @@ fn redirect_login_error(reason: &str) -> Response {
     request_body = CreateOidcProviderRequest,
     responses(
         (status = 201, description = "OIDC provider created", body = OidcProviderResponse),
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
         (status = 409, description = "Another OIDC provider already uses that name")
     ),
     tag = "Authentication",
@@ -896,15 +899,23 @@ pub async fn create_oidc_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<CreateOidcProviderRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<CreateOidcProviderRequest>,
 ) -> Result<(StatusCode, Json<OidcProviderResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::CreateOidcProvider,
-    )
-    .await?;
+    state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::CreateOidcProvider,
+            || approval::create_provider(&request, held.clone()),
+        )
+        .await?;
     let provider = state.oidc_service.create_provider(request).await?;
 
     if let Err(e) = state
@@ -995,7 +1006,8 @@ pub async fn get_oidc_provider(
     path = "/admin/oidc/providers/{provider_id}",
     request_body = UpdateOidcProviderRequest,
     responses(
-        (status = 200, description = "OIDC provider updated", body = OidcProviderResponse)
+        (status = 200, description = "OIDC provider updated", body = OidcProviderResponse),
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1004,16 +1016,25 @@ pub async fn update_oidc_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(provider_id): Path<i32>,
-    Json(request): Json<UpdateOidcProviderRequest>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<UpdateOidcProviderRequest>,
 ) -> Result<Json<OidcProviderResponse>, Problem> {
     permission_guard!(auth, SettingsWrite);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::UpdateOidcProvider { provider_id },
-    )
-    .await?;
+    let current = state.oidc_service.get_provider(provider_id).await?;
+    state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::UpdateOidcProvider { provider_id },
+            || approval::update_provider(&current, &request, held.clone()),
+        )
+        .await?;
 
     // Capture which fields the PATCH touched *before* moving the
     // request into the service. The audit row is most useful when an
@@ -1228,7 +1249,8 @@ pub async fn list_oidc_role_mappings(
     path = "/admin/oidc/providers/{provider_id}/role-mappings",
     request_body = CreateOidcRoleMappingRequest,
     responses(
-        (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse)
+        (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse),
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1237,16 +1259,25 @@ pub async fn create_oidc_role_mapping(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(provider_id): Path<i32>,
-    Json(request): Json<CreateOidcRoleMappingRequest>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<CreateOidcRoleMappingRequest>,
 ) -> Result<(StatusCode, Json<OidcRoleMappingResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::CreateOidcRoleMapping { provider_id },
-    )
-    .await?;
+    let provider = state.oidc_service.get_provider(provider_id).await?;
+    state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::CreateOidcRoleMapping { provider_id },
+            || approval::create_mapping(&provider, &request, held.clone()),
+        )
+        .await?;
     let mapping = state
         .oidc_service
         .create_role_mapping(provider_id, request)
@@ -1277,7 +1308,10 @@ pub async fn create_oidc_role_mapping(
 #[utoipa::path(
     delete,
     path = "/admin/oidc/role-mappings/{mapping_id}",
-    responses((status = 204, description = "Role mapping deleted")),
+    responses(
+        (status = 204, description = "Role mapping deleted"),
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
+    ),
     tag = "Authentication",
     security(("bearer_auth" = []))
 )]
@@ -1285,15 +1319,22 @@ pub async fn delete_oidc_role_mapping(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(mapping_id): Path<i32>,
+    held: HeldTarget,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, SettingsWrite);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::DeleteOidcRoleMapping { mapping_id },
-    )
-    .await?;
+    let (provider, mapping) = state.oidc_service.role_mapping(mapping_id).await?;
+    state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::DeleteOidcRoleMapping { mapping_id },
+            || approval::delete_mapping(&provider, &mapping, held.clone().without_body()),
+        )
+        .await?;
     state.oidc_service.delete_role_mapping(mapping_id).await?;
 
     if let Err(e) = state

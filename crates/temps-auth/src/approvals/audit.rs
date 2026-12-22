@@ -6,6 +6,7 @@
 //! None carries the stored request's body: it can hold secret values. Each
 //! names the request by id, the action and the people involved.
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 pub use temps_core::AuditContext;
 use temps_core::AuditOperation;
@@ -49,7 +50,7 @@ pub struct ApprovalRequestedAudit {
     pub summary: String,
 }
 
-/// A second person approved a request and the stored request ran.
+/// A second person approved a request, and how the stored request ended.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApprovalGrantedAudit {
     pub context: AuditContext,
@@ -58,9 +59,12 @@ pub struct ApprovalGrantedAudit {
     pub requested_by: Option<i32>,
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
-    /// `executed` or `failed`.
+    /// `executed`, `failed`, or `interrupted` when it is not known whether the
+    /// change took effect.
     pub outcome: String,
     pub result_status: Option<i32>,
+    /// When it was approved; the event itself may be written later.
+    pub decided_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +74,7 @@ pub struct ApprovalRejectedAudit {
     pub action: String,
     pub requested_by: Option<i32>,
     pub note: Option<String>,
+    pub decided_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

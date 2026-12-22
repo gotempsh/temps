@@ -9,7 +9,9 @@ use axum::http::{header, Method, Request};
 use chrono::{Duration, Utc};
 use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult, Value};
 use temps_core::{ChangeRequesterKind, EncryptionService, SensitiveActionDecision};
-use temps_entities::{approval_requests, approval_settings, sessions, user_mfa_enrollments};
+use temps_entities::{
+    approval_requests, approval_settings, sessions, user_mfa_enrollments, user_roles,
+};
 use tower::ServiceExt as _;
 
 use super::*;
@@ -136,9 +138,11 @@ fn request_row(id: i32, requested_by: i32, status: &str) -> approval_requests::M
         requester_credential_id: None,
         project_id: None,
         environment_id: None,
+        target_user_id: None,
         required_permission: "projects:create".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: serde_json::json!([{ "label": "Name", "value": "shop" }]),
+        sealed_details_encrypted: None,
         request_method: "POST".to_string(),
         request_uri: "/api/projects?source=console".to_string(),
         request_digest: "digest".to_string(),
@@ -156,6 +160,18 @@ fn request_row(id: i32, requested_by: i32, status: &str) -> approval_requests::M
         created_at: now,
         decided_at: None,
         finished_at: None,
+        audit_due_at: None,
+    }
+}
+
+fn administrator(user_id: i32) -> user_roles::Model {
+    let promoted = Utc::now() - Duration::days(30);
+    user_roles::Model {
+        id: 1,
+        user_id,
+        role_id: 1,
+        created_at: promoted,
+        updated_at: promoted,
     }
 }
 
@@ -575,6 +591,8 @@ async fn saving_the_settings_unchanged_while_on_is_not_held() {
     let db = mock()
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![settings_row(true)]])
+        // Who else could approve: for the save, then for the answer.
+        .append_query_results([count(1)])
         .append_exec_results([wrote(1), wrote(1)])
         .append_query_results([count(1)]);
     let app = app_with(db, SensitiveActionDecision::RequireApproval);
@@ -795,6 +813,9 @@ async fn approving_runs_the_stored_request_and_audits_the_outcome() {
     let db = mock()
         .append_query_results([vec![request_row(41, REQUESTER, "pending")]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        // No password reset of theirs was approved; they are an administrator.
+        .append_query_results([Vec::<approval_requests::Model>::new()])
+        .append_query_results([count(1)])
         .append_query_results([vec![user(ADMIN, true)]])
         .append_query_results([vec![user_mfa_enrollments::Model {
             user_id: ADMIN,
@@ -802,7 +823,12 @@ async fn approving_runs_the_stored_request_and_audits_the_outcome() {
         }]])
         .append_query_results([vec![settings_row(true)]])
         .append_query_results([vec![verified_session(ADMIN)]])
-        .append_exec_results([wrote(1), wrote(1)])
+        .append_query_results([vec![administrator(ADMIN)]])
+        .append_query_results([vec![settings_row(true)]])
+        // The claim, the outcome, and the audit event marked as written.
+        .append_exec_results([wrote(1), wrote(1), wrote(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count(1)])
         .append_query_results([vec![executed]])
         .append_query_results([vec![user(REQUESTER, false), user(ADMIN, true)]]);
     let app = app(db);
@@ -884,6 +910,9 @@ async fn an_approver_who_has_not_verified_in_this_session_gets_the_step_up_respo
     let db = mock()
         .append_query_results([vec![request_row(41, REQUESTER, "pending")]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        // No password reset of theirs was approved; they are an administrator.
+        .append_query_results([Vec::<approval_requests::Model>::new()])
+        .append_query_results([count(1)])
         .append_query_results([vec![user(ADMIN, true)]])
         .append_query_results([vec![user_mfa_enrollments::Model {
             user_id: ADMIN,
@@ -1115,7 +1144,10 @@ fn every_approval_error_maps_to_its_status_and_code() {
             None,
         ),
         (
-            ApprovalError::NoEligibleApprover { user_id: 2 },
+            ApprovalError::NoEligibleApprover {
+                user_id: 2,
+                min_age_hours: 24,
+            },
             StatusCode::CONFLICT,
             Some("APPROVALS_NO_ELIGIBLE_APPROVER"),
         ),

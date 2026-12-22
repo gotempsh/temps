@@ -88,6 +88,28 @@ pub enum SensitiveAction {
     ResetUserMfa {
         user_id: i32,
     },
+    /// Create an account with one or more roles.
+    CreateUser,
+    /// Bring a deleted account back, with the password, second factor and
+    /// roles it had.
+    RestoreUser {
+        user_id: i32,
+    },
+    /// Change another account's email address, which is where its password
+    /// reset links go and what an identity provider links it by.
+    ChangeUserEmail {
+        user_id: i32,
+    },
+    /// Let administrators of the linked Temps Cloud organization sign in to
+    /// this console as administrators.
+    EnableCloudConsoleAccess,
+    /// Create or change a mail server that delivers password reset links:
+    /// whoever runs it can read them.
+    ChangeAccountMailServer,
+    /// Change the address of this installation that password reset links
+    /// point at: whoever answers there receives the reset token.
+    ChangeExternalUrl,
+    /// Change the email address of the account that is signed in.
     UpdateAccountEmail,
     RotateClusterCa,
     RestoreExternalService {
@@ -252,6 +274,12 @@ impl SensitiveAction {
             Self::AssignRole { .. } => "assign_role",
             Self::ResetUserPassword { .. } => "reset_user_password",
             Self::ResetUserMfa { .. } => "reset_user_mfa",
+            Self::CreateUser => "create_user",
+            Self::RestoreUser { .. } => "restore_user",
+            Self::ChangeUserEmail { .. } => "change_user_email",
+            Self::EnableCloudConsoleAccess => "enable_cloud_console_access",
+            Self::ChangeAccountMailServer => "change_account_mail_server",
+            Self::ChangeExternalUrl => "change_external_url",
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::RestoreExternalService { .. } => "restore_external_service",
@@ -284,6 +312,19 @@ impl SensitiveAction {
             Self::UnprotectEnvironment { .. } => "unprotect_environment",
         }
     }
+
+    /// The existing account this action changes who can use, when it names
+    /// one.
+    pub fn target_user_id(&self) -> Option<i32> {
+        match self {
+            Self::AssignRole { user_id }
+            | Self::ResetUserPassword { user_id }
+            | Self::ResetUserMfa { user_id }
+            | Self::RestoreUser { user_id }
+            | Self::ChangeUserEmail { user_id } => Some(*user_id),
+            _ => None,
+        }
+    }
 }
 
 /// Authentication principal requesting a sensitive operation.
@@ -310,6 +351,9 @@ pub enum SensitiveActionPrincipal {
     /// refused for it; it can ask for an approval like any machine credential.
     Unattended {
         user_id: Option<i32>,
+        /// The API key the plugin was called with, when there is one: whoever
+        /// issued it stands behind what the plugin asks for.
+        key_id: Option<i32>,
     },
 }
 

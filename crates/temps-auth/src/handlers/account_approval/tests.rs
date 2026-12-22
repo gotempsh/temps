@@ -1,0 +1,259 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! One administrator cannot make, or take over, the account that approves.
+
+use axum::http::StatusCode;
+use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+use serde_json::json;
+use temps_core::{ApprovedChange, IssuedCredential, SensitiveActionDecision};
+
+use crate::approvals::test_support::{read_json, session_of, user, GatedRoutes};
+use crate::context::AuthContext;
+use crate::permissions::Role;
+
+const ADMIN: i32 = 7;
+const TARGET: i32 = 8;
+
+fn mock() -> MockDatabase {
+    MockDatabase::new(DatabaseBackend::Postgres)
+}
+
+/// A database that knows the account under change and nothing else: a write
+/// would fail instead of passing unseen.
+fn knows_target() -> MockDatabase {
+    mock().append_query_results([vec![user(TARGET, true)]])
+}
+
+fn gated(db: MockDatabase, decision: SensitiveActionDecision) -> GatedRoutes {
+    GatedRoutes::new(crate::handlers::configure_routes(), db, decision)
+}
+
+fn administrator() -> AuthContext {
+    session_of(ADMIN, Role::Admin)
+}
+
+/// An API key skips step-up; it must not skip a second person.
+fn administrators_key() -> AuthContext {
+    AuthContext::new_api_key(
+        user(ADMIN, true),
+        Some(Role::Admin),
+        None,
+        "automation".to_string(),
+        5,
+    )
+}
+
+#[tokio::test]
+async fn every_way_to_gain_an_account_waits_for_a_second_person() {
+    let cases = [
+        (
+            "POST",
+            "/users",
+            Some(json!({ "username": "Sam Doe", "email": "sam@example.com", "roles": ["admin"] })),
+            "create_user",
+            None,
+        ),
+        (
+            "POST",
+            "/users/8/roles",
+            Some(json!({ "role_type": "admin" })),
+            "assign_role",
+            Some(TARGET),
+        ),
+        (
+            "PATCH",
+            "/users/8",
+            Some(json!({ "email": "elsewhere@example.com" })),
+            "change_user_email",
+            Some(TARGET),
+        ),
+        (
+            "POST",
+            "/users/8/restore",
+            None,
+            "restore_user",
+            Some(TARGET),
+        ),
+        (
+            "POST",
+            "/users/8/password",
+            None,
+            "reset_user_password",
+            Some(TARGET),
+        ),
+        (
+            "DELETE",
+            "/users/8/mfa",
+            None,
+            "reset_user_mfa",
+            Some(TARGET),
+        ),
+    ];
+    for (method, uri, body, action, target) in cases {
+        for auth in [administrator(), administrators_key()] {
+            let db = if target.is_some() {
+                knows_target()
+            } else {
+                mock()
+            };
+            let app = gated(db, SensitiveActionDecision::RequireApproval);
+
+            let (status, problem) =
+                read_json(app.send(method, uri, auth, None, body.clone()).await).await;
+
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {problem}");
+            assert_eq!(problem["error_code"], "APPROVAL_REQUIRED", "{action}");
+            let held = app.held.recorded();
+            assert_eq!(held.len(), 1, "{action}");
+            assert_eq!(held[0].action, action);
+            // Nobody approves a change to their own account.
+            assert_eq!(held[0].target_user_id, target, "{action}");
+            assert_eq!(held[0].required_permission, "users:manage", "{action}");
+            assert_eq!(held[0].request.method.as_str(), method);
+            assert_eq!(held[0].request.uri, uri);
+            assert!(app
+                .audit
+                .events()
+                .iter()
+                .all(|event| event.operation_type.starts_with("APPROVAL_")));
+            let statements = app.statements();
+            assert!(
+                !statements.contains("INSERT") && !statements.contains("UPDATE"),
+                "{action} wrote: {statements}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_user_with_a_chosen_password_is_refused_and_the_password_is_kept_nowhere() {
+    // Held, the password would be stored with the request, and whoever chose
+    // it could sign in as the account somebody else approved.
+    let app = gated(mock(), SensitiveActionDecision::RequireApproval);
+
+    let (status, problem) = read_json(
+        app.send(
+            "POST",
+            "/users",
+            administrator(),
+            None,
+            Some(json!({
+                "username": "Sam Doe",
+                "email": "sam@example.com",
+                "roles": ["admin"],
+                "password": "chosen-by-the-requester",
+            })),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(problem["error_code"], "APPROVAL_NOT_AVAILABLE");
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("Leave the password out"), "{problem}");
+    assert!(!problem.to_string().contains("chosen-by-the-requester"));
+    assert!(app.held.recorded().is_empty());
+    assert_eq!(app.statements(), "");
+}
+
+#[tokio::test]
+async fn renaming_an_account_asks_nobody() {
+    let app = gated(mock(), SensitiveActionDecision::RequireApproval);
+    // The rename itself fails: this database holds no account.
+    let _ = app
+        .send(
+            "PATCH",
+            "/users/8",
+            administrator(),
+            None,
+            Some(json!({ "username": "New Name" })),
+        )
+        .await;
+    assert!(app.authorizer.asked().is_empty());
+    assert!(app.held.recorded().is_empty());
+}
+
+fn wrote() -> MockExecResult {
+    MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }
+}
+
+#[tokio::test]
+async fn an_approved_password_reset_hands_the_password_to_the_approver_only() {
+    let target = user(TARGET, true);
+    let db = mock()
+        // The handler's read, the locked one, and the row as updated.
+        .append_query_results([vec![target.clone()]])
+        .append_query_results([vec![target.clone()]])
+        .append_query_results([vec![target.clone()]])
+        // Sessions, ingress grants, and what the account had asked for.
+        .append_exec_results([wrote(), wrote(), wrote()]);
+    let app = gated(db, SensitiveActionDecision::RequireApproval);
+    let approved = ApprovedChange::new(41, "reset_user_password")
+        .with_precondition(Some(super::owner_fingerprint(&target)));
+
+    let mut response = app
+        .send(
+            "POST",
+            "/users/8/password",
+            administrator(),
+            Some(approved.clone()),
+            None,
+        )
+        .await;
+
+    assert!(approved.was_claimed());
+    let issued = response
+        .extensions_mut()
+        .remove::<IssuedCredential>()
+        .expect("the approvals service is handed the password");
+    let (status, body) = read_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let password = issued.secret.into_exposed();
+    assert_eq!(body["temporary_password"], password);
+    for event in app.audit.events() {
+        assert!(!event.data.to_string().contains(&password));
+    }
+    let statements = app.statements();
+    assert!(!statements.contains(&password), "stored in plain text");
+    // A reset assumes the account's credentials are in other hands, so what
+    // it asked for is withdrawn with its sessions.
+    assert!(
+        statements.contains(r#"UPDATE "approval_requests""#),
+        "{statements}"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_is_for_the_person_it_named_not_for_whoever_has_the_account_now() {
+    let approved_for = user(TARGET, true);
+    let mut now = approved_for.clone();
+    now.email = "someone-else@example.com".to_string();
+    let app = gated(
+        mock().append_query_results([vec![now]]),
+        SensitiveActionDecision::RequireApproval,
+    );
+    let approved = ApprovedChange::new(41, "assign_role")
+        .with_precondition(Some(super::owner_fingerprint(&approved_for)));
+
+    let (status, problem) = read_json(
+        app.send(
+            "POST",
+            "/users/8/roles",
+            administrator(),
+            Some(approved.clone()),
+            Some(json!({ "role_type": "admin" })),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE");
+    assert!(!approved.was_claimed());
+    assert!(!app.statements().contains("INSERT"));
+}

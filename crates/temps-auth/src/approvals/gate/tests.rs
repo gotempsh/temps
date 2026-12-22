@@ -716,7 +716,7 @@ async fn an_approved_request_runs_with_its_stored_parameters_not_later_ones() {
 
     assert_eq!(
         outcome.status,
-        StatusCode::NO_CONTENT,
+        Some(StatusCode::NO_CONTENT),
         "{:?}",
         outcome.error
     );

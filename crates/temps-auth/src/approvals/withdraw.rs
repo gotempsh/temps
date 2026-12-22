@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Withdrawing what an account asked for when its access is ended.
+//!
+//! Ending every session of an account says its credentials may be in other
+//! hands. What it asked for while they were must not run on an approval
+//! given later, whichever of its credentials asked.
+
+use chrono::Utc;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use temps_entities::approval_requests;
+
+use super::service::ApprovalStatus;
+
+const WITHDRAWN: &str =
+    "Withdrawn: every session of the account that asked was ended. Ask again if it is still wanted.";
+
+/// Withdraw every pending request `user_id` asked for. Run it in the
+/// transaction that ends the account's sessions, so neither happens without
+/// the other.
+pub(crate) async fn withdraw_requests_of<C: ConnectionTrait>(
+    conn: &C,
+    user_id: i32,
+) -> Result<u64, DbErr> {
+    withdraw(conn, approval_requests::Column::RequestedBy.eq(user_id)).await
+}
+
+/// The same for every account linked to an identity provider whose sessions
+/// were ended together.
+pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
+    conn: &C,
+    provider_id: i32,
+) -> Result<u64, DbErr> {
+    use sea_orm::sea_query::Query;
+    use temps_entities::users;
+    let linked = Query::select()
+        .column(users::Column::Id)
+        .from(users::Entity)
+        .and_where(users::Column::OidcProviderId.eq(provider_id))
+        .and_where(users::Column::DeletedAt.is_null())
+        .to_owned();
+    withdraw(
+        conn,
+        approval_requests::Column::RequestedBy.in_subquery(linked),
+    )
+    .await
+}
+
+async fn withdraw<C: ConnectionTrait>(
+    conn: &C,
+    asked_by: sea_orm::sea_query::SimpleExpr,
+) -> Result<u64, DbErr> {
+    let withdrawn = approval_requests::Entity::update_many()
+        .col_expr(
+            approval_requests::Column::Status,
+            Expr::value(ApprovalStatus::Cancelled.as_str()),
+        )
+        .col_expr(
+            approval_requests::Column::FinishedAt,
+            Expr::value(Utc::now()),
+        )
+        .col_expr(approval_requests::Column::Error, Expr::value(WITHDRAWN))
+        .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
+        .filter(asked_by)
+        .exec(conn)
+        .await?
+        .rows_affected;
+    if withdrawn > 0 {
+        tracing::info!(
+            withdrawn,
+            "Withdrew approval requests of accounts whose sessions were ended"
+        );
+    }
+    Ok(withdrawn)
+}

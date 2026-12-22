@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use sea_orm::{DatabaseBackend, DbErr, MockDatabase, MockExecResult, Value};
 use temps_core::{ApprovalDetail, ChangeRequester};
-use temps_entities::approval_settings;
+use temps_entities::{approval_settings, user_roles};
 
 use super::*;
 use crate::permissions::Role;
@@ -62,9 +62,11 @@ fn request_row(
         requester_credential_id: None,
         project_id: None,
         environment_id: None,
+        target_user_id: None,
         required_permission: "projects:create".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: serde_json::json!([{ "label": "Name", "value": "shop" }]),
+        sealed_details_encrypted: None,
         request_method: "POST".to_string(),
         request_uri: "/api/projects?source=console".to_string(),
         request_digest: "digest".to_string(),
@@ -80,6 +82,7 @@ fn request_row(
         created_at: now - Duration::minutes(5),
         decided_at: None,
         finished_at: None,
+        audit_due_at: None,
     }
 }
 
@@ -140,6 +143,7 @@ fn api_key(id: i32, user_id: i32, created_by: Option<i32>) -> temps_entities::ap
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     }
 }
 
@@ -178,6 +182,25 @@ fn session(step_up_expires_at: Option<chrono::DateTime<Utc>>) -> sessions::Model
         mfa_pending_origin: None,
         mfa_failed_attempts: 0,
     }
+}
+
+/// The browser session a request was asked in.
+const REQUESTER_SESSION: i32 = 31;
+
+fn requester_session() -> sessions::Model {
+    sessions::Model {
+        id: REQUESTER_SESSION,
+        user_id: REQUESTER,
+        ..session(None)
+    }
+}
+
+fn asked_in_session(session_id: i32) -> approval_requests::Model {
+    asked_with(
+        ChangeRequesterKind::UserSession,
+        Some(REQUESTER),
+        session_id,
+    )
 }
 
 fn verified_session() -> sessions::Model {
@@ -296,15 +319,50 @@ fn mock() -> MockDatabase {
     MockDatabase::new(DatabaseBackend::Postgres)
 }
 
+/// The administrator role as `user_id` holds it since `hours_ago`.
+fn administrator(user_id: i32, hours_ago: i64) -> user_roles::Model {
+    let promoted = Utc::now() - Duration::hours(hours_ago);
+    user_roles::Model {
+        id: 1,
+        user_id,
+        role_id: 1,
+        created_at: promoted,
+        updated_at: promoted,
+    }
+}
+
+/// The reads about a requester who passes every rule: their account exists,
+/// no password reset of theirs was approved, and they are an administrator
+/// (`current_session_role` counts the grants).
+fn permitted_requester(db: MockDatabase) -> MockDatabase {
+    db.append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
+}
+
+/// The reads about an approver who passes every rule, with a factor and an
+/// administrator role that are `hours_ago` old, under `settings`.
+fn qualified_approver(
+    db: MockDatabase,
+    hours_ago: i64,
+    settings: approval_settings::Model,
+) -> MockDatabase {
+    db.append_query_results([vec![user(APPROVER, true)]])
+        .append_query_results([vec![enrollment(APPROVER, hours_ago)]])
+        .append_query_results([vec![settings.clone()]])
+        .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![administrator(APPROVER, hours_ago)]])
+        .append_query_results([vec![settings]])
+}
+
 /// The reads an approval makes for an approver who passes every rule, up to
 /// the compare-and-set.
 fn eligible_approver(db: MockDatabase, request: approval_requests::Model) -> MockDatabase {
-    db.append_query_results([vec![request]])
-        .append_query_results([vec![user(REQUESTER, false)]])
-        .append_query_results([vec![user(APPROVER, true)]])
-        .append_query_results([vec![enrollment(APPROVER, 48)]])
-        .append_query_results([vec![settings_row(true, 24, 24)]])
-        .append_query_results([vec![verified_session()]])
+    qualified_approver(
+        permitted_requester(db.append_query_results([vec![request]])),
+        48,
+        settings_row(true, 24, 24),
+    )
 }
 
 fn new_request(body: &'static [u8]) -> NewChangeRequest {
@@ -317,6 +375,7 @@ fn new_request(body: &'static [u8]) -> NewChangeRequest {
         },
         project_id: None,
         environment_id: None,
+        target_user_id: None,
         required_permission: "projects:create".to_string(),
         summary: "Creating project 'shop'".to_string(),
         details: vec![ApprovalDetail::new("Name", "shop")],
@@ -533,6 +592,8 @@ async fn an_approval_runs_the_stored_request_unchanged_as_the_approver() {
     executed.result_status = Some(200);
     let db = eligible_approver(mock(), pending(41))
         .append_exec_results([updated(1), updated(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count_row(1)])
         .append_query_results([vec![executed]])
         .append_query_results([vec![user(REQUESTER, false), user(APPROVER, true)]]);
     let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
@@ -582,6 +643,8 @@ async fn an_approval_hands_the_handler_the_state_the_request_was_held_against() 
     executed.decided_by = Some(APPROVER);
     let db = eligible_approver(mock(), held)
         .append_exec_results([updated(1), updated(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count_row(1)])
         .append_query_results([vec![executed]])
         .append_query_results([vec![user(REQUESTER, false), user(APPROVER, true)]]);
     let (service, _db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
@@ -602,6 +665,8 @@ async fn a_run_that_fails_is_recorded_as_failed_with_the_reason() {
     failed.error = Some("Project slug is taken".to_string());
     let db = eligible_approver(mock(), pending(41))
         .append_exec_results([updated(1), updated(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count_row(1)])
         .append_query_results([vec![failed]])
         .append_query_results([vec![user(REQUESTER, false)]]);
     let router = recording_router(
@@ -622,6 +687,155 @@ async fn a_run_that_fails_is_recorded_as_failed_with_the_reason() {
     assert!(log.contains("failed"), "{log}");
     assert!(log.contains("Project slug is taken"), "{log}");
     assert!(log.contains("409"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_never_answers_is_recorded_as_interrupted_not_failed() {
+    let mut interrupted = pending(41);
+    interrupted.status = ApprovalStatus::Interrupted.as_str().to_string();
+    let db = eligible_approver(mock(), pending(41))
+        .append_exec_results([updated(1), updated(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![interrupted]])
+        .append_query_results([vec![user(REQUESTER, false)]]);
+    let never = Router::new().fallback(|| async {
+        std::future::pending::<()>().await;
+        StatusCode::OK
+    });
+    let (service, db) = service_with(db, Some(never));
+
+    service.approve(41, &approver()).await.expect("answered");
+
+    let log = statements(service, db);
+    assert!(log.contains("interrupted"), "{log}");
+    assert!(log.contains("may or may not have"), "{log}");
+    assert!(!log.contains(r#""failed""#), "{log}");
+}
+
+// -- the audit event of a decision ---------------------------------------------
+
+/// An audit log that is down until told otherwise.
+#[derive(Default)]
+struct FlakyAudit {
+    up: std::sync::atomic::AtomicBool,
+    written: Mutex<Vec<serde_json::Value>>,
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for FlakyAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(temps_core::AuditError::Write {
+                operation: operation.operation_type(),
+                source: "the audit log is down".into(),
+            });
+        }
+        let mut event: serde_json::Value =
+            serde_json::from_str(&temps_core::AuditOperation::serialize(operation)?)
+                .expect("an audit event is JSON");
+        event["operation"] = operation.operation_type().into();
+        event["acting_user"] = operation.user_id().into();
+        self.written.lock().expect("audit lock").push(event);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_audit_event_that_could_not_be_written_is_written_later() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "asked@example.test").await;
+    let approver = real_requester(db.as_ref(), "approved@example.test").await;
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    // Two approvals: one ran and its event is being written; the other was
+    // cut off by a restart, so nobody was left to write its event.
+    let insert = |status: ApprovalStatus, digest: &str, decided_at| {
+        let mut row: approval_requests::ActiveModel =
+            request_row(0, Some(requester), status).into();
+        row.id = sea_orm::ActiveValue::NotSet;
+        row.request_digest = Set(digest.to_string());
+        row.decided_by = Set(Some(approver));
+        row.decided_at = Set(Some(decided_at));
+        row.audit_due_at = Set((status == ApprovalStatus::Executed).then(Utc::now));
+        let db = db.clone();
+        async move { row.insert(db.as_ref()).await.expect("insert request") }
+    };
+    let executed = insert(ApprovalStatus::Executed, "ran", Utc::now()).await;
+    let cut_off = insert(
+        ApprovalStatus::Executing,
+        "cut-off",
+        Utc::now() - Duration::hours(2),
+    )
+    .await;
+    let audit = FlakyAudit::default();
+    let context = temps_core::AuditContext {
+        user_id: approver,
+        ip_address: None,
+        user_agent: "browser".to_string(),
+    };
+    let due = |id: i32| {
+        let db = db.clone();
+        async move {
+            approval_requests::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .expect("read request")
+                .expect("the request exists")
+                .audit_due_at
+        }
+    };
+
+    service.audit_decision(&audit, context, &executed).await;
+    assert!(due(executed.id).await.is_some(), "still owed");
+
+    service.settle_overdue().await.expect("settled");
+    audit.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    service.deliver_due_audits(&audit).await.expect("delivered");
+    // Delivered once: nothing is due any more.
+    service.deliver_due_audits(&audit).await.expect("delivered");
+
+    let mut written = audit.written.lock().expect("audit lock").clone();
+    written.sort_by_key(|event| event["request_id"].as_i64());
+    let seen: Vec<_> = written
+        .iter()
+        .map(|event| {
+            (
+                event["request_id"].as_i64(),
+                event["operation"].as_str(),
+                event["requested_by"].as_i64(),
+                event["acting_user"].as_i64(),
+                event["outcome"].as_str(),
+            )
+        })
+        .collect();
+    let link = |id: i32, outcome| {
+        (
+            Some(i64::from(id)),
+            Some("APPROVAL_GRANTED"),
+            Some(i64::from(requester)),
+            Some(i64::from(approver)),
+            Some(outcome),
+        )
+    };
+    assert_eq!(
+        seen,
+        vec![
+            link(executed.id, "executed"),
+            link(cut_off.id, "interrupted")
+        ]
+    );
+    assert_eq!(due(executed.id).await, None);
+    assert_eq!(due(cut_off.id).await, None);
 }
 
 /// The rule under test refused the approval: nothing ran and nothing was
@@ -699,7 +913,9 @@ async fn an_approver_without_the_actions_own_permission_is_refused() {
     let recorder = Recorder::default();
     let db = mock()
         .append_query_results([vec![pending(41)]])
-        .append_query_results([vec![user(REQUESTER, false)]]);
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)]);
     let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
     let reader = AuthContext::new_persisted_session(user(APPROVER, true), Role::Reader, SESSION);
 
@@ -718,6 +934,8 @@ async fn an_approver_without_a_second_factor_is_refused() {
     let db = mock()
         .append_query_results([vec![pending(41)]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
         // Read fresh: the factor was removed since the session started.
         .append_query_results([vec![user(APPROVER, false)]]);
     let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
@@ -740,6 +958,8 @@ async fn an_approver_whose_enrolment_time_is_unknown_is_refused() {
     let db = mock()
         .append_query_results([vec![pending(41)]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([none::<user_mfa_enrollments::Model>()]);
     let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
@@ -763,6 +983,8 @@ async fn a_second_factor_enrolled_too_recently_cannot_approve() {
     let db = mock()
         .append_query_results([vec![pending(41)]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([vec![recent.clone()]])
         .append_query_results([vec![settings_row(true, 24, 24)]]);
@@ -788,11 +1010,17 @@ async fn the_minimum_enrolment_age_is_the_configured_one() {
     let db = mock()
         .append_query_results([vec![pending(41)]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([vec![enrollment(APPROVER, 2)]])
         .append_query_results([vec![settings_row(true, 1, 24)]])
         .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![administrator(APPROVER, 2)]])
+        .append_query_results([vec![settings_row(true, 1, 24)]])
         .append_exec_results([updated(1), updated(1)])
+        // The requester's role again, right before the change runs.
+        .append_query_results([count_row(1)])
         .append_query_results([vec![request_row(
             41,
             Some(REQUESTER),
@@ -824,6 +1052,8 @@ async fn an_approver_who_has_not_verified_the_second_factor_in_this_session_is_a
         let db = mock()
             .append_query_results([vec![pending(41)]])
             .append_query_results([vec![user(REQUESTER, false)]])
+            .append_query_results([none::<approval_requests::Model>()])
+            .append_query_results([count_row(1)])
             .append_query_results([vec![user(APPROVER, true)]])
             .append_query_results([vec![enrollment(APPROVER, 48)]])
             .append_query_results([vec![settings_row(true, 24, 24)]])
@@ -883,6 +1113,8 @@ async fn an_unattended_request_without_an_account_can_be_approved() {
         .append_query_results([vec![enrollment(APPROVER, 48)]])
         .append_query_results([vec![settings_row(true, 24, 24)]])
         .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![administrator(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
         .append_exec_results([updated(1), updated(1)])
         .append_query_results([vec![unattended]]);
     let (service, _db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
@@ -1129,14 +1361,30 @@ async fn a_request_from_a_revoked_expired_or_deleted_credential_cannot_be_approv
         key.is_active = false;
         db.append_query_results([vec![key]])
     }
+    // Signing out, or ending a session, deletes its row.
+    fn ended_session(db: MockDatabase) -> MockDatabase {
+        db.append_query_results([none::<sessions::Model>()])
+    }
+    fn expired_session(db: MockDatabase) -> MockDatabase {
+        let mut expired = requester_session();
+        expired.expires_at = Utc::now() - Duration::minutes(1);
+        db.append_query_results([vec![expired]])
+    }
     let token_request = || asked_with(ChangeRequesterKind::DeploymentToken, None, 9);
     let key_request = || asked_with(ChangeRequesterKind::ApiKey, Some(REQUESTER), 5);
+    let session_request = || asked_in_session(REQUESTER_SESSION);
     type WithCredential = fn(MockDatabase) -> MockDatabase;
-    let cases: [(&str, approval_requests::Model, WithCredential); 4] = [
+    let cases: [(&str, approval_requests::Model, WithCredential); 6] = [
         ("a deactivated token", token_request(), deactivated_token),
         ("an expired token", token_request(), expired_token),
         ("a deleted token", token_request(), deleted_token),
         ("a deactivated API key", key_request(), deactivated_key),
+        ("an ended browser session", session_request(), ended_session),
+        (
+            "an expired browser session",
+            session_request(),
+            expired_session,
+        ),
     ];
     for (what, row, credential) in cases {
         let recorder = Recorder::default();
@@ -1166,10 +1414,15 @@ async fn a_key_revoked_after_the_checks_but_before_the_claim_stops_the_approval(
         .append_query_results([vec![key_request.clone()]])
         .append_query_results([vec![api_key(5, REQUESTER, None)]])
         .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![api_key(5, REQUESTER, None)]])
         .append_query_results([vec![user(APPROVER, true)]])
         .append_query_results([vec![enrollment(APPROVER, 48)]])
         .append_query_results([vec![settings_row(true, 24, 24)]])
         .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![administrator(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
         // The claim finds nothing to move: the key is no longer active.
         .append_exec_results([updated(0)])
         .append_query_results([vec![key_request]])
@@ -1194,6 +1447,61 @@ async fn a_key_revoked_after_the_checks_but_before_the_claim_stops_the_approval(
     assert!(log.contains(r#""api_keys"."is_active" = $"#), "{log}");
 }
 
+#[tokio::test]
+async fn a_session_ended_after_the_checks_but_before_the_claim_stops_the_approval() {
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_in_session(REQUESTER_SESSION)]])
+        .append_query_results([vec![requester_session()]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![user(APPROVER, true)]])
+        .append_query_results([vec![enrollment(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
+        .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![administrator(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
+        // The claim finds nothing to move: the session is gone.
+        .append_exec_results([updated(0)])
+        .append_query_results([vec![asked_in_session(REQUESTER_SESSION)]])
+        .append_query_results([none::<sessions::Model>()]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service
+        .approve(41, &approver())
+        .await
+        .expect_err("the ended session stops it");
+
+    assert!(
+        matches!(error, ApprovalError::RequesterGone { request_id: 41 }),
+        "{error:?}"
+    );
+    assert!(recorder.seen().is_empty(), "the stored request ran");
+    let log = statements(service, db);
+    assert!(
+        log.contains(r#"FROM "sessions" WHERE "sessions"."id" = $"#),
+        "{log}"
+    );
+    assert!(log.contains(r#""sessions"."expires_at" > $"#), "{log}");
+    // The account is checked in the same statement.
+    assert!(
+        log.contains(r#"FROM "users" WHERE "users"."id" = $"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_request_asked_in_a_browser_session_records_that_session() {
+    // Recorded without it, ending the session could not withdraw the request.
+    let requester = ChangeRequester::from(&temps_core::SensitiveActionPrincipal::UserSession {
+        user_id: REQUESTER,
+        session_id: REQUESTER_SESSION,
+        mfa_enabled: true,
+    });
+    assert_eq!(requester.credential_id, Some(REQUESTER_SESSION));
+}
+
 #[test]
 fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
     let viewer = ApprovalViewer {
@@ -1205,6 +1513,8 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
         requester: None,
         decided_by: None,
         credential,
+        request_fields: None,
+        issued_credential: None,
     };
     // (may decide, i.e. reject; may also approve)
     let offered = |view: ApprovalRequestView| {
@@ -1254,6 +1564,459 @@ fn whoever_stands_behind_a_request_is_not_offered_to_decide_it() {
             }
         )),
         (true, false)
+    );
+}
+
+// -- one person must not be both people ----------------------------------------
+
+#[tokio::test]
+async fn the_account_a_change_is_about_cannot_approve_it() {
+    // Someone asks to reset the approver's own password: approving it, the
+    // approver would decide who controls their account.
+    let recorder = Recorder::default();
+    let mut about_the_approver = pending(41);
+    about_the_approver.target_user_id = Some(APPROVER);
+    let db = mock()
+        .append_query_results([vec![about_the_approver]])
+        .append_query_results([vec![user(REQUESTER, false)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverIsTarget {
+                request_id: 41,
+                user_id: APPROVER
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn whoever_was_shown_the_requesters_password_cannot_approve_for_them() {
+    // Approving a password reset shows the new password. With it, that
+    // person signs in as the requester, asks, and would approve as themselves.
+    let recorder = Recorder::default();
+    let mut reset = request_row(30, Some(99), ApprovalStatus::Executed);
+    reset.action = "reset_user_password".to_string();
+    reset.target_user_id = Some(REQUESTER);
+    reset.decided_by = Some(APPROVER);
+    let db = mock()
+        .append_query_results([vec![pending(41)]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([vec![reset]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverHoldsRequesterPassword {
+                request_id: 41,
+                user_id: APPROVER,
+                requester_id: REQUESTER,
+                reset_request_id: 30,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn an_administrator_promoted_too_recently_cannot_approve() {
+    // The second factor is old enough; the role is two hours old. Counting
+    // only the factor, an account promoted for the purpose approves at once.
+    let recorder = Recorder::default();
+    let recent = administrator(APPROVER, 2);
+    let eligible = recent.created_at + Duration::hours(24);
+    let db = permitted_requester(mock().append_query_results([vec![pending(41)]]))
+        .append_query_results([vec![user(APPROVER, true)]])
+        .append_query_results([vec![enrollment(APPROVER, 48)]])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
+        .append_query_results([vec![verified_session()]])
+        .append_query_results([vec![recent]])
+        .append_query_results([vec![settings_row(true, 24, 24)]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    match error {
+        ApprovalError::ApproverRoleTooRecent {
+            request_id: 41,
+            user_id: APPROVER,
+            eligible_at,
+        } => assert_eq!(eligible_at, eligible),
+        other => panic!("expected ApproverRoleTooRecent, got {other:?}"),
+    }
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_requester_who_lost_the_permission_cannot_have_the_change_approved() {
+    // Asked as an administrator, demoted since: they could not ask today.
+    let recorder = Recorder::default();
+    let mut needs_admin = pending(41);
+    needs_admin.required_permission = "users:manage".to_string();
+    let db = mock()
+        .append_query_results([vec![needs_admin]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            &error,
+            ApprovalError::RequesterLostPermission {
+                request_id: 41,
+                user_id: REQUESTER,
+                permission,
+            } if permission == "users:manage"
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_requester_demoted_between_the_check_and_the_run_stops_the_change() {
+    // The role is there when the rules are checked and gone once the request
+    // is claimed: the demotion landed in between.
+    let recorder = Recorder::default();
+    let mut needs_admin = pending(41);
+    needs_admin.required_permission = "users:manage".to_string();
+    let db = eligible_approver(mock(), needs_admin)
+        // The claim, then the withdrawal.
+        .append_exec_results([updated(1), updated(1)])
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service
+        .approve(41, &approver())
+        .await
+        .expect_err("the demotion stops it");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterLostPermission { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert!(recorder.seen().is_empty(), "the stored request ran");
+    let log = statements(service, db);
+    assert!(log.contains("cancelled"), "{log}");
+    assert!(log.contains("Withdrawn before it ran"), "{log}");
+}
+
+#[tokio::test]
+async fn a_key_that_does_not_grant_the_permission_does_not_count_as_holding_it() {
+    // The account is an administrator, but the key that asked is limited to
+    // reading, so the key could not ask for this.
+    let recorder = Recorder::default();
+    let mut limited = api_key(5, REQUESTER, None);
+    limited.role_type = "custom".to_string();
+    limited.permissions = Some(r#"["projects:read"]"#.to_string());
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::ApiKey,
+            Some(REQUESTER),
+            5,
+        )]])
+        .append_query_results([vec![limited.clone()]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![limited]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterLostPermission { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn whoever_issued_the_key_a_plugin_was_called_with_cannot_approve() {
+    let recorder = Recorder::default();
+    let db = mock()
+        .append_query_results([vec![asked_with(
+            ChangeRequesterKind::Unattended,
+            Some(REQUESTER),
+            5,
+        )]])
+        .append_query_results([vec![api_key(5, REQUESTER, Some(APPROVER))]]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::ApproverCreatedCredential {
+                request_id: 41,
+                user_id: APPROVER
+            }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+/// Team access that lets nobody in.
+struct NoProjectAccess;
+
+#[async_trait::async_trait]
+impl temps_core::ProjectAccessChecker for NoProjectAccess {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn a_requester_removed_from_the_project_cannot_have_its_change_approved() {
+    let recorder = Recorder::default();
+    let mut about_project = pending(41);
+    about_project.project_id = Some(5);
+    let db = mock()
+        .append_query_results([vec![about_project]])
+        .append_query_results([vec![user(REQUESTER, false)]])
+        .append_query_results([none::<approval_requests::Model>()])
+        // A user, not an administrator: team access applies to them.
+        .append_query_results([count_row(0)]);
+    let (service, db) = service_with(db, Some(recording_router(&recorder, StatusCode::OK, "{}")));
+    service.set_project_access(Arc::new(NoProjectAccess));
+
+    let error = service.approve(41, &approver()).await.expect_err("refused");
+
+    assert!(
+        matches!(
+            error,
+            ApprovalError::RequesterLostPermission { request_id: 41, .. }
+        ),
+        "{error:?}"
+    );
+    assert_nothing_ran(&recorder, service, db);
+}
+
+#[tokio::test]
+async fn a_credential_the_change_made_is_handed_back_once_and_stored_nowhere() {
+    let mut executed = pending(41);
+    executed.status = ApprovalStatus::Executed.as_str().to_string();
+    let db = eligible_approver(mock(), pending(41))
+        .append_exec_results([updated(1), updated(1)])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![executed]])
+        .append_query_results([vec![user(REQUESTER, false)]]);
+    let router = Router::new().fallback(|| async {
+        let mut response = axum::response::IntoResponse::into_response(StatusCode::OK);
+        response.extensions_mut().insert(IssuedCredential {
+            label: "Temporary password",
+            secret: temps_core::secret_string::SecretString::new("one-time-value"),
+        });
+        response
+    });
+    let (service, db) = service_with(db, Some(router));
+
+    let view = service.approve(41, &approver()).await.expect("approved");
+
+    let issued = view.issued_credential.clone().expect("handed back");
+    assert!(!format!("{view:?}").contains("one-time-value"));
+    assert_eq!(issued.secret.into_exposed(), "one-time-value");
+    assert!(!statements(service, db).contains("one-time-value"));
+}
+
+#[test]
+fn someone_a_change_is_about_may_reject_it_but_not_approve_it() {
+    let mut request = pending(41);
+    request.target_user_id = Some(APPROVER);
+    let view = ApprovalRequestView {
+        request,
+        requester: None,
+        decided_by: None,
+        credential: RequestCredential::default(),
+        request_fields: None,
+        issued_credential: None,
+    };
+    let response = crate::approvals::types::ApprovalRequestResponse::new(
+        view,
+        ApprovalViewer {
+            user_id: Some(APPROVER),
+            can_decide: true,
+        },
+    );
+    assert_eq!((response.can_decide, response.can_approve), (true, false));
+}
+
+// -- what the approver is shown --------------------------------------------------
+
+const DECIDER: ApprovalViewer = ApprovalViewer {
+    user_id: Some(APPROVER),
+    can_decide: true,
+};
+
+/// A held deployment whose command was sealed and whose body has a secret.
+fn sealed_request() -> approval_requests::Model {
+    let command = format!("[\"sh\",\"-c\",\"{}last-step\"]", "step && ".repeat(100));
+    let (plain, sealed) = stored_details(&[
+        ApprovalDetail::new("Image", "registry.example/app:1"),
+        ApprovalDetail::sealed("Command", command),
+    ]);
+    let mut row = pending(41);
+    row.details = serde_json::Value::Array(plain);
+    row.sealed_details_encrypted = Some(
+        encryption()
+            .encrypt(&serde_json::to_vec(&sealed).expect("sealed details serialize"))
+            .expect("test details encrypt"),
+    );
+    row.request_body_encrypted = encryption()
+        .encrypt(
+            br#"{"image_ref":"registry.example/app:1","environment_variables":{"API_TOKEN":"s3cret"}}"#,
+        )
+        .expect("test body encrypts");
+    row
+}
+
+async fn opened_by(viewer: ApprovalViewer, row: approval_requests::Model) -> ApprovalRequestView {
+    let db = mock()
+        .append_exec_results([updated(0), updated(0)])
+        .append_query_results([vec![row]])
+        .append_query_results([vec![user(REQUESTER, false)]]);
+    let (service, _db) = service_with(db, None);
+    service.get(41, viewer).await.expect("read")
+}
+
+#[tokio::test]
+async fn opening_a_request_shows_its_decider_the_whole_command_and_every_field() {
+    let view = opened_by(DECIDER, sealed_request()).await;
+
+    // Far longer than a plain detail may be, and whole to its last word.
+    let shown = view.request.details[1]["value"]
+        .as_str()
+        .expect("a value")
+        .to_string();
+    assert!(
+        shown.chars().count() > MAX_DETAIL_VALUE_CHARS,
+        "cut: {shown}"
+    );
+    assert!(shown.ends_with("last-step\"]"), "{shown}");
+    let fields = view.request_fields.expect("the fields are listed");
+    assert!(fields
+        .iter()
+        .any(|field| field.name == "image_ref" && field.value == "registry.example/app:1"));
+    let secret = fields
+        .iter()
+        .find(|field| field.name.contains("API_TOKEN"))
+        .expect("the variable's name shows");
+    assert!(secret.masked);
+    assert!(!format!("{fields:?}").contains("s3cret"));
+}
+
+#[tokio::test]
+async fn nobody_else_is_shown_what_a_request_sets() {
+    let requester = ApprovalViewer {
+        user_id: Some(REQUESTER),
+        // Even an administrator: it is their own request.
+        can_decide: true,
+    };
+    let mut decided = sealed_request();
+    decided.status = ApprovalStatus::Rejected.as_str().to_string();
+    for (what, view) in [
+        (
+            "its requester",
+            opened_by(requester, sealed_request()).await,
+        ),
+        ("anyone, once decided", opened_by(DECIDER, decided).await),
+    ] {
+        assert_eq!(view.request_fields, None, "{what}");
+        assert_eq!(view.request.details[1]["value"], SEALED_VALUE, "{what}");
+        assert!(
+            !view.request.details.to_string().contains("last-step"),
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_list_never_opens_a_request() {
+    let db = mock()
+        .append_exec_results([updated(0), updated(0)])
+        .append_query_results([count_row(1)])
+        .append_query_results([vec![sealed_request()]])
+        .append_query_results([vec![user(REQUESTER, false)]]);
+    let (service, _db) = service_with(db, None);
+
+    let page = service
+        .list(DECIDER, ApprovalListFilter::Pending, None, None, None)
+        .await
+        .expect("listed");
+
+    assert_eq!(page.items[0].request_fields, None);
+    assert_eq!(page.items[0].request.details[1]["value"], SEALED_VALUE);
+}
+
+#[tokio::test]
+async fn a_sealed_detail_is_recorded_encrypted_only() {
+    let mut request = new_request(STORED_BODY);
+    request.details = vec![
+        ApprovalDetail::new("Image", "registry.example/app:1"),
+        ApprovalDetail::sealed("Command", "deploy --with sealed-argument"),
+    ];
+    let db = locked(mock())
+        .append_query_results([none::<approval_requests::Model>()])
+        .append_query_results([count_row(0)])
+        .append_query_results([vec![settings_row(true, 24, 24)]])
+        .append_query_results([vec![pending(41)]]);
+    let (service, db) = service_with(db, None);
+
+    service
+        .request_approval(request.clone())
+        .await
+        .expect("recorded");
+
+    let log = statements(service, db);
+    assert!(log.contains("registry.example/app:1"), "{log}");
+    assert!(log.contains(SEALED_VALUE), "{log}");
+    assert!(!log.contains("sealed-argument"), "{log}");
+    assert!(!format!("{request:?}").contains("sealed-argument"));
+}
+
+#[test]
+fn a_detail_that_was_cut_says_so() {
+    let (plain, sealed) = stored_details(&[ApprovalDetail::new(
+        "Note",
+        "n".repeat(MAX_DETAIL_VALUE_CHARS + 25),
+    )]);
+    assert!(sealed.is_empty());
+    let shown = plain[0]["value"].as_str().expect("a value");
+    assert!(shown.ends_with("… (cut, 25 more characters)"), "{shown}");
+
+    let many: Vec<_> = (0..MAX_DETAILS + 3)
+        .map(|n| ApprovalDetail::new(format!("Field {n}"), "x"))
+        .collect();
+    let (plain, _) = stored_details(&many);
+    assert_eq!(plain.len(), MAX_DETAILS + 1);
+    assert_eq!(
+        plain[MAX_DETAILS]["value"],
+        "3 further details are not listed here"
     );
 }
 
@@ -1575,7 +2338,7 @@ async fn a_decided_request_cannot_be_withdrawn() {
 // -- expiry and reading ------------------------------------------------------
 
 #[tokio::test]
-async fn settling_expires_overdue_requests_and_fails_interrupted_runs() {
+async fn settling_expires_overdue_requests_and_marks_interrupted_runs_as_unknown() {
     let db = mock().append_exec_results([updated(2), updated(1)]);
     let (service, db) = service_with(db, None);
 
@@ -1584,10 +2347,12 @@ async fn settling_expires_overdue_requests_and_fails_interrupted_runs() {
     let log = statements(service, db);
     assert!(log.contains("expired"), "{log}");
     assert!(log.contains(r#""expires_at" <="#), "{log}");
-    assert!(
-        log.contains("The server stopped while this change was running"),
-        "{log}"
-    );
+    assert!(log.contains("it may or may not have taken effect"), "{log}");
+    // The run may have committed: never recorded as failed, and its audit
+    // event, which nobody was left to write, is due.
+    assert!(log.contains("interrupted"), "{log}");
+    assert!(!log.contains("failed"), "{log}");
+    assert!(log.contains(r#""audit_due_at" = $"#), "{log}");
     assert!(log.contains(r#""decided_at" <"#), "{log}");
 }
 
@@ -2044,7 +2809,167 @@ async fn the_badge_leaves_out_what_was_asked_with_a_key_the_viewer_issued() {
     );
 }
 
-// -- the settings save on a one-connection pool (real database) ------------------
+// -- the settings save (real database) -------------------------------------------
+
+/// An administrator whose second factor and role are as old as given, in hours.
+async fn real_administrator(
+    db: &DatabaseConnection,
+    email: &str,
+    factor_hours: i64,
+    role_hours: i64,
+) -> i32 {
+    let id = real_requester(db, email).await;
+    let mut row: users::ActiveModel = users::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .expect("read user")
+        .expect("the user exists")
+        .into();
+    row.mfa_enabled = Set(true);
+    row.update(db).await.expect("enrol a factor");
+    // The table's trigger recorded the factor as enrolled now.
+    let recorded = user_mfa_enrollments::Entity::update_many()
+        .col_expr(
+            user_mfa_enrollments::Column::EnrolledAt,
+            Expr::value(Utc::now() - Duration::hours(factor_hours)),
+        )
+        .filter(user_mfa_enrollments::Column::UserId.eq(id))
+        .exec(db)
+        .await
+        .expect("age the factor");
+    assert_eq!(recorded.rows_affected, 1);
+    // Migrations do not seed roles; the first boot does.
+    let existing = temps_entities::roles::Entity::find()
+        .filter(
+            temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()),
+        )
+        .one(db)
+        .await
+        .expect("read roles");
+    let role = match existing {
+        Some(role) => role,
+        None => temps_entities::roles::ActiveModel {
+            name: Set(temps_entities::types::RoleType::Admin.as_str().to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("create the admin role"),
+    };
+    let granted = user_roles::ActiveModel {
+        user_id: Set(id),
+        role_id: Set(role.id),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("make them an administrator");
+    // Inserting stamps the time itself.
+    user_roles::Entity::update_many()
+        .col_expr(
+            user_roles::Column::CreatedAt,
+            Expr::value(Utc::now() - Duration::hours(role_hours)),
+        )
+        .filter(user_roles::Column::Id.eq(granted.id))
+        .exec(db)
+        .await
+        .expect("age the role");
+    id
+}
+
+#[tokio::test]
+async fn approvals_stay_on_only_under_settings_somebody_else_meets() {
+    // A minimum age nobody else meets would hold every later change, turning
+    // approvals back off included.
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let actor = real_administrator(db.as_ref(), "actor@example.test", 900, 900).await;
+    // One was promoted, the other enrolled, too recently for 24 hours.
+    real_administrator(db.as_ref(), "new-role@example.test", 900, 2).await;
+    real_administrator(db.as_ref(), "new-factor@example.test", 2, 900).await;
+    let settings = crate::approvals::ApprovalSettingsService::new(db.clone());
+    let off = settings.get().await.expect("read settings");
+    let wanted = |hours| crate::approvals::ApprovalSettings {
+        enabled: true,
+        approver_mfa_min_age_hours: hours,
+        ..off
+    };
+    let refused = |result: Result<_, ApprovalError>, hours: i32| {
+        let error = result.map(|_| ()).expect_err("nobody else meets it");
+        assert!(
+            matches!(
+                error,
+                ApprovalError::NoEligibleApprover { user_id, min_age_hours }
+                    if user_id == actor && min_age_hours == hours
+            ),
+            "{error:?}"
+        );
+    };
+
+    refused(settings.update(actor, off, wanted(24)).await, 24);
+    assert_eq!(settings.get().await.expect("read settings"), off);
+
+    real_administrator(db.as_ref(), "settled@example.test", 48, 48).await;
+    settings
+        .update(actor, off, wanted(24))
+        .await
+        .expect("one other administrator meets 24 hours");
+    // Raised while on: nobody else is that old, so it is refused too.
+    refused(settings.update(actor, wanted(24), wanted(72)).await, 72);
+    // Turning them off is never refused for want of an approver.
+    settings
+        .update(actor, wanted(24), off)
+        .await
+        .expect("turned off");
+}
+
+#[tokio::test]
+async fn ending_every_session_of_an_account_withdraws_what_it_asked_for() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let suspected = real_requester(db.as_ref(), "suspected@example.test").await;
+    let other = real_requester(db.as_ref(), "other@example.test").await;
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    // Asked with no session at all, so only the withdrawal can stop it.
+    let withdrawn = service
+        .request_approval(from_requester(suspected, STORED_BODY.to_vec()))
+        .await
+        .expect("recorded");
+    let kept = service
+        .request_approval(from_requester(other, STORED_BODY.to_vec()))
+        .await
+        .expect("recorded");
+    let status = |id: i32| {
+        let db = db.clone();
+        async move {
+            approval_requests::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .expect("read request")
+                .expect("the request exists")
+                .status
+        }
+    };
+
+    crate::user_service::revoke_sessions_except(db.as_ref(), suspected, None)
+        .await
+        .expect("sessions ended");
+
+    assert_eq!(status(withdrawn.id).await, "cancelled");
+    assert_eq!(status(kept.id).await, "pending");
+}
 
 #[tokio::test]
 async fn turning_approvals_on_needs_only_one_pooled_connection() {
@@ -2056,45 +2981,7 @@ async fn turning_approvals_on_needs_only_one_pooled_connection() {
     };
     let setup = database.connection_arc();
     let actor = real_requester(setup.as_ref(), "enabler@example.test").await;
-    let other = real_requester(setup.as_ref(), "second-admin@example.test").await;
-    let mut admin: users::ActiveModel = users::Entity::find_by_id(other)
-        .one(setup.as_ref())
-        .await
-        .expect("read user")
-        .expect("the user exists")
-        .into();
-    admin.mfa_enabled = Set(true);
-    admin.update(setup.as_ref()).await.expect("enrol a factor");
-    // Migrations do not seed roles; the first boot does.
-    let existing = temps_entities::roles::Entity::find()
-        .filter(
-            temps_entities::roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()),
-        )
-        .one(setup.as_ref())
-        .await
-        .expect("read roles");
-    let role = match existing {
-        Some(role) => role,
-        None => temps_entities::roles::ActiveModel {
-            name: Set(temps_entities::types::RoleType::Admin.as_str().to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        }
-        .insert(setup.as_ref())
-        .await
-        .expect("create the admin role"),
-    };
-    temps_entities::user_roles::ActiveModel {
-        user_id: Set(other),
-        role_id: Set(role.id),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .insert(setup.as_ref())
-    .await
-    .expect("make them an administrator");
+    real_administrator(setup.as_ref(), "second-admin@example.test", 48, 48).await;
 
     let mut options = temps_database::connect_options(database.database_url.clone());
     options
@@ -2124,4 +3011,58 @@ async fn turning_approvals_on_needs_only_one_pooled_connection() {
     .expect("the save finished instead of waiting for a second connection")
     .expect("approvals turned on");
     assert!(change.current.enabled);
+}
+
+#[tokio::test]
+async fn ending_the_browser_session_that_asked_withdraws_the_request() {
+    let Some(database) = real_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let requester = real_requester(db.as_ref(), "signs-out@example.test").await;
+    let mut row: sessions::ActiveModel = requester_session().into();
+    row.id = sea_orm::ActiveValue::NotSet;
+    row.user_id = Set(requester);
+    row.session_token = Set("asked-from-here".to_string());
+    let session = row.insert(db.as_ref()).await.expect("insert session");
+    let service = ApprovalService::new(
+        db.clone(),
+        encryption(),
+        Arc::new(ApprovalReplayHandle::new()),
+    );
+    let mut request = from_requester(requester, STORED_BODY.to_vec());
+    request.requester.credential_id = Some(session.id);
+    let ticket = service.request_approval(request).await.expect("recorded");
+    let viewer = ApprovalViewer {
+        user_id: Some(requester + 1),
+        can_decide: true,
+    };
+    let revoked = |view: ApprovalRequestView| view.credential.revoked;
+    // Counted by the claim's own condition, as well as shown.
+    let claimable = || async {
+        let row = approval_requests::Entity::find_by_id(ticket.id)
+            .one(db.as_ref())
+            .await
+            .expect("read request")
+            .expect("the request exists");
+        approval_requests::Entity::find()
+            .filter(credential_still_valid(&row, Utc::now()))
+            .filter(requester_still_exists(&row))
+            .count(db.as_ref())
+            .await
+            .expect("count")
+    };
+
+    assert!(!revoked(
+        service.get(ticket.id, viewer).await.expect("read")
+    ));
+    assert_eq!(claimable().await, 1);
+
+    sessions::Entity::delete_by_id(session.id)
+        .exec(db.as_ref())
+        .await
+        .expect("sign out");
+
+    assert!(revoked(service.get(ticket.id, viewer).await.expect("read")));
+    assert_eq!(claimable().await, 0);
 }

@@ -100,6 +100,20 @@ impl DefaultSensitiveActionAuthorizer {
     pub fn new(db: Arc<sea_orm::DatabaseConnection>) -> Self {
         Self { db }
     }
+
+    /// Whether second-person approvals are on: one primary-key read.
+    async fn approvals_on(
+        &self,
+        action: &SensitiveAction,
+    ) -> Result<bool, SensitiveActionAuthorizationError> {
+        crate::approvals::load_approval_settings(self.db.as_ref())
+            .await
+            .map(|settings| settings.enabled)
+            .map_err(|error| SensitiveActionAuthorizationError {
+                action: action.as_str(),
+                reason: format!("failed to read the approval settings: {error}"),
+            })
+    }
 }
 
 #[async_trait]
@@ -112,19 +126,35 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
         match action_assurance(action) {
             ActionAssurance::StepUp => {}
             ActionAssurance::SecondPerson => {
-                // One primary-key read. Off, which is the default, answers
-                // exactly as before these actions were routed here.
-                let settings = crate::approvals::load_approval_settings(self.db.as_ref())
-                    .await
-                    .map_err(|error| SensitiveActionAuthorizationError {
-                        action: action.as_str(),
-                        reason: format!("failed to read the approval settings: {error}"),
-                    })?;
-                return Ok(if settings.enabled {
+                // Off, which is the default, answers exactly as before these
+                // actions were routed here.
+                return Ok(if self.approvals_on(action).await? {
                     SensitiveActionDecision::RequireApproval
                 } else {
                     SensitiveActionDecision::Allow
                 });
+            }
+            ActionAssurance::SecondPersonElseStepUp => {
+                // An unattended caller stays refused either way, below.
+                if !matches!(principal, SensitiveActionPrincipal::Unattended { .. })
+                    && self.approvals_on(action).await?
+                {
+                    return Ok(SensitiveActionDecision::RequireApproval);
+                }
+            }
+            ActionAssurance::StepUpInPerson => {
+                // Whoever issued a key to someone else could otherwise use it
+                // to point that account's recovery mail at themselves, and
+                // become the second person.
+                if matches!(
+                    principal,
+                    SensitiveActionPrincipal::ApiKey { .. }
+                        | SensitiveActionPrincipal::CliToken { .. }
+                        | SensitiveActionPrincipal::DeploymentToken { .. }
+                ) && self.approvals_on(action).await?
+                {
+                    return Ok(SensitiveActionDecision::RequireApproval);
+                }
             }
         }
 
@@ -176,7 +206,7 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
             // Nobody is there to verify, and unlike a machine credential
             // this caller was refused these actions before it had a
             // principal of its own; it still is.
-            SensitiveActionPrincipal::Unattended { user_id } => {
+            SensitiveActionPrincipal::Unattended { user_id, .. } => {
                 return Ok(SensitiveActionDecision::Deny {
                     reason: format!(
                         "an unattended caller (user {user_id:?}) cannot verify a second factor"
@@ -247,6 +277,14 @@ enum ActionAssurance {
     /// they are off, which is the default, it is allowed as it always was.
     /// These actions were never challenged with step-up, and are not now.
     SecondPerson,
+    /// A second person approves it while approvals are on, whichever
+    /// credential asks: it lets an administrator obtain or control another
+    /// account, which could then be the second person. While approvals are
+    /// off it is [`StepUp`](Self::StepUp), as it always was.
+    SecondPersonElseStepUp,
+    /// [`StepUp`](Self::StepUp) for the account's own browser session. While
+    /// approvals are on, a machine credential is refused.
+    StepUpInPerson,
 }
 
 /// The default policy's answer for every action. No wildcard: a new action
@@ -269,14 +307,6 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeClusterComputePool
         | SensitiveAction::ChangeClusterNetworkId
         | SensitiveAction::EvictNodeSandboxes { .. }
-        | SensitiveAction::CreateOidcProvider
-        | SensitiveAction::UpdateOidcProvider { .. }
-        | SensitiveAction::CreateOidcRoleMapping { .. }
-        | SensitiveAction::DeleteOidcRoleMapping { .. }
-        | SensitiveAction::AssignRole { .. }
-        | SensitiveAction::ResetUserPassword { .. }
-        | SensitiveAction::ResetUserMfa { .. }
-        | SensitiveAction::UpdateAccountEmail
         | SensitiveAction::RotateClusterCa
         | SensitiveAction::RestoreExternalService { .. }
         | SensitiveAction::ReplaceServiceDatabase { .. }
@@ -298,6 +328,14 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
+        SensitiveAction::CreateOidcProvider
+        | SensitiveAction::UpdateOidcProvider { .. }
+        | SensitiveAction::CreateOidcRoleMapping { .. }
+        | SensitiveAction::DeleteOidcRoleMapping { .. }
+        | SensitiveAction::AssignRole { .. }
+        | SensitiveAction::ResetUserPassword { .. }
+        | SensitiveAction::ResetUserMfa { .. } => ActionAssurance::SecondPersonElseStepUp,
+        SensitiveAction::UpdateAccountEmail => ActionAssurance::StepUpInPerson,
         SensitiveAction::UpdateComposeSecurityPolicy { .. }
         | SensitiveAction::CreateProject
         | SensitiveAction::ChangeProjectSource { .. }
@@ -305,7 +343,13 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::DeployToProtectedEnvironment { .. }
         | SensitiveAction::PromoteToProtectedEnvironment { .. }
         | SensitiveAction::RollbackProtectedEnvironment { .. }
-        | SensitiveAction::UnprotectEnvironment { .. } => ActionAssurance::SecondPerson,
+        | SensitiveAction::UnprotectEnvironment { .. }
+        | SensitiveAction::CreateUser
+        | SensitiveAction::RestoreUser { .. }
+        | SensitiveAction::ChangeUserEmail { .. }
+        | SensitiveAction::EnableCloudConsoleAccess
+        | SensitiveAction::ChangeAccountMailServer
+        | SensitiveAction::ChangeExternalUrl => ActionAssurance::SecondPerson,
     }
 }
 
@@ -761,7 +805,34 @@ mod tests {
                 project_id: 3,
                 environment_id: 4,
             },
+            SensitiveAction::CreateUser,
+            SensitiveAction::RestoreUser { user_id: 8 },
+            SensitiveAction::ChangeUserEmail { user_id: 8 },
+            SensitiveAction::EnableCloudConsoleAccess,
+            SensitiveAction::ChangeAccountMailServer,
+            SensitiveAction::ChangeExternalUrl,
         ]
+    }
+
+    /// The actions that give an administrator another account, or control of
+    /// one: held while approvals are on, step-up otherwise.
+    fn account_control_actions() -> Vec<SensitiveAction> {
+        vec![
+            SensitiveAction::AssignRole { user_id: 8 },
+            SensitiveAction::ResetUserPassword { user_id: 8 },
+            SensitiveAction::ResetUserMfa { user_id: 8 },
+            SensitiveAction::CreateOidcProvider,
+            SensitiveAction::UpdateOidcProvider { provider_id: 2 },
+            SensitiveAction::CreateOidcRoleMapping { provider_id: 2 },
+            SensitiveAction::DeleteOidcRoleMapping { mapping_id: 5 },
+        ]
+    }
+
+    fn attended_principals() -> Vec<SensitiveActionPrincipal> {
+        every_principal()
+            .into_iter()
+            .filter(|principal| !matches!(principal, SensitiveActionPrincipal::Unattended { .. }))
+            .collect()
     }
 
     fn every_principal() -> Vec<SensitiveActionPrincipal> {
@@ -774,8 +845,14 @@ mod tests {
             },
             SensitiveActionPrincipal::CliToken { user_id: 7 },
             SensitiveActionPrincipal::DeploymentToken { token_id: 9 },
-            SensitiveActionPrincipal::Unattended { user_id: Some(7) },
-            SensitiveActionPrincipal::Unattended { user_id: None },
+            SensitiveActionPrincipal::Unattended {
+                user_id: Some(7),
+                key_id: Some(9),
+            },
+            SensitiveActionPrincipal::Unattended {
+                user_id: None,
+                key_id: None,
+            },
         ]
     }
 
@@ -851,6 +928,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_control_needs_a_second_person_from_every_credential_while_approvals_are_on() {
+        // An API key skips step-up; it must not skip this. Otherwise one
+        // administrator makes, or takes over, the account that approves.
+        let asks = account_control_actions().len() * attended_principals().len();
+        let authorizer = authorizer_with_approval_settings(Some(true), asks);
+        for action in account_control_actions() {
+            for principal in attended_principals() {
+                assert_eq!(
+                    authorizer.authorize(&action, &principal).await.unwrap(),
+                    SensitiveActionDecision::RequireApproval,
+                    "{} by {principal:?}",
+                    action.as_str()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn account_control_keeps_its_step_up_while_approvals_are_off() {
+        for settings in [None, Some(false)] {
+            for action in account_control_actions() {
+                let settings_row = || {
+                    settings
+                        .map(approval_settings_row)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                };
+                // An enrolled browser session is challenged, as before.
+                let db = MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([settings_row()])
+                    .append_query_results([vec![session(None)]])
+                    .into_connection();
+                assert_eq!(
+                    DefaultSensitiveActionAuthorizer::new(Arc::new(db))
+                        .authorize(&action, &browser_principal(true))
+                        .await
+                        .unwrap(),
+                    SensitiveActionDecision::RequireVerification {
+                        mfa_setup_required: false
+                    },
+                    "{}",
+                    action.as_str()
+                );
+                // Everyone with nothing to verify passes, as before.
+                let authorizer = authorizer_with_approval_settings(settings, 4);
+                for principal in attended_principals().into_iter().skip(1) {
+                    assert_eq!(
+                        authorizer.authorize(&action, &principal).await.unwrap(),
+                        SensitiveActionDecision::Allow,
+                        "{} by {principal:?}",
+                        action.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_email_is_not_changed_with_a_key_while_approvals_are_on() {
+        // A key names its owner, but whoever issued it holds it too.
+        let machines = || attended_principals().into_iter().skip(2);
+        let authorizer = authorizer_with_approval_settings(Some(true), 3);
+        for principal in machines() {
+            assert_eq!(
+                authorizer
+                    .authorize(&SensitiveAction::UpdateAccountEmail, &principal)
+                    .await
+                    .unwrap(),
+                SensitiveActionDecision::RequireApproval,
+                "{principal:?}"
+            );
+        }
+        let authorizer = authorizer_with_approval_settings(Some(false), 3);
+        for principal in machines() {
+            assert_eq!(
+                authorizer
+                    .authorize(&SensitiveAction::UpdateAccountEmail, &principal)
+                    .await
+                    .unwrap(),
+                SensitiveActionDecision::Allow,
+                "{principal:?}"
+            );
+        }
+        // The owner's own session verifies their factor and reads no setting.
+        let authorizer = authorizer_with_sessions(vec![session(None)]);
+        assert_eq!(
+            authorizer
+                .authorize(
+                    &SensitiveAction::UpdateAccountEmail,
+                    &browser_principal(true)
+                )
+                .await
+                .unwrap(),
+            SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn unreadable_approval_settings_fail_the_check_instead_of_allowing() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
@@ -894,7 +1071,10 @@ mod tests {
                         project_id: 3,
                         environment_id: 4,
                     },
-                    &SensitiveActionPrincipal::Unattended { user_id },
+                    &SensitiveActionPrincipal::Unattended {
+                        user_id,
+                        key_id: None,
+                    },
                 )
                 .await
                 .unwrap();
