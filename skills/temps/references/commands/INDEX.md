@@ -46,6 +46,7 @@ syntax may have changed.
 - [`facets`](facets.md)
 - [`ingress`](ingress.md)
 - [`otel-forward`](otel-forward.md)
+- [`vault`](vault.md)
 - [`otel`](otel.md)
 - [`kv`](kv.md)
 - [`flags`](flags.md)
@@ -108,4 +109,3 @@ syntax may have changed.
 - [`stop`](stop.md)
 - [`agents`](agents.md)
 - [`shield`](shield.md)
-- [`vault`](vault.md)

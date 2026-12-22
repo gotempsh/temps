@@ -30,6 +30,9 @@ pub struct Model {
     /// Immutable resource confinement; absent on legacy account-wide keys.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// Vault bundle an agent key (`tkv_`, role `vault_launcher`) may start
+    /// access sessions from (ADR-132). Exclusive with every other scope.
+    pub bundle_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

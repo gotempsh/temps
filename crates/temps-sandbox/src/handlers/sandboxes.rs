@@ -273,6 +273,11 @@ impl From<SandboxError> for Problem {
                     .with_title("Project Repository Unavailable")
                     .with_detail(error.caller_detail())
             }
+            SandboxError::GitConnectionInactive { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Git Connection Inactive")
+                    .with_detail(error.to_string())
+            }
             SandboxError::Timeout { .. } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
                 .with_title("Sandbox Operation Timed Out")
                 .with_detail(error.to_string()),
@@ -3830,6 +3835,22 @@ mod tests {
         // own; it stays in the server log, not the response.
         assert!(!detail.contains("git.example.test"), "{detail}");
         assert!(!detail.contains("installation 99"), "{detail}");
+    }
+
+    #[test]
+    fn inactive_git_connection_problem_is_a_bad_request_naming_the_connection_and_the_fix() {
+        let problem = Problem::from(SandboxError::GitConnectionInactive { connection_id: 11 });
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.body["title"], "Git Connection Inactive");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Git connection 11"), "{detail}");
+        assert!(detail.contains("deactivated"), "{detail}");
+        // The detail says how to recover, not only what failed.
+        assert!(detail.contains("reactivate it"), "{detail}");
+        assert!(
+            detail.contains("link the project to an active connection"),
+            "{detail}"
+        );
     }
 
     #[test]

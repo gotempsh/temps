@@ -87,7 +87,7 @@ pub async fn create_access_service_general(
         &auth,
         metadata,
         row.project_id,
-        super::audit::AuditResource::service(&row.id, row.version),
+        super::audit::AuditResource::saved_service(&row.id, row.version, row.policy.log_path),
         row.version,
         "CREATE_ACCESS_SERVICE",
     )
@@ -126,7 +126,7 @@ pub async fn update_access_service_general(
         &auth,
         metadata,
         row.project_id,
-        super::audit::AuditResource::service(&row.id, row.version),
+        super::audit::AuditResource::saved_service(&row.id, row.version, row.policy.log_path),
         row.version,
         "UPDATE_ACCESS_SERVICE",
     )
