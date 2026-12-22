@@ -57,6 +57,17 @@ pub enum CloudServiceError {
     ConsoleOidcProvisioning(#[from] temps_auth::oidc_errors::OidcError),
     #[error("Managed console-access OIDC provisioning is not configured on this instance")]
     ConsoleOidcUnavailable,
+    #[error("Cloud console access was turned on while this installation was being linked, so the link was left as it was; turn console access off and link again")]
+    ConsoleAccessTurnedOn,
+}
+
+/// Which Temps Cloud organization this installation is linked to. Its
+/// administrators are who console access lets in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LinkedOrganization {
+    pub address: Option<String>,
+    pub tenant_id: Option<Uuid>,
+    pub account_email: Option<String>,
 }
 
 /// Outcome of attempting to provision a Cloud-managed backup source as part
@@ -814,6 +825,23 @@ impl CloudService {
         self.link.feature_switches()
     }
 
+    /// The organization this installation is linked to, or `None` while it
+    /// is not linked.
+    pub fn linked_organization(&self) -> Option<LinkedOrganization> {
+        self.link.is_linked().then(|| LinkedOrganization {
+            address: self.link.base_url(),
+            tenant_id: self.link.tenant_id(),
+            account_email: self.link.account_email(),
+        })
+    }
+
+    /// Keep any enrollment from replacing the link while the guard is held.
+    /// Turning console access on decides who gets in by the organization the
+    /// link names, so nothing may change it between the two.
+    pub async fn pin_link(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.enrollment_lock.lock().await
+    }
+
     /// Tell the link whether a Cloud-managed backup destination exists locally.
     ///
     /// The backup mirror keys off this rather than off the export consent
@@ -1292,8 +1320,11 @@ impl CloudService {
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
+        console_access_allowed: bool,
     ) -> Result<(CloudStatus, ManagedBackupOutcome, EnrollmentKind), CloudServiceError> {
-        let enrollment = self.enroll_link(code, authority).await?;
+        let enrollment = self
+            .enroll_link(code, authority, console_access_allowed)
+            .await?;
         let backup_outcome = self
             .provision_managed_backups_after_enrollment(authority)
             .await;
@@ -1315,12 +1346,21 @@ impl CloudService {
     /// `cloud.backend_url`, pointing the link at it, and redeeming the code --
     /// so a concurrent `TEMPS_CLOUD_BACKEND_URL` bootstrap cannot repoint the
     /// settings row at a different backend halfway through.
+    ///
+    /// `console_access_allowed` is whether the caller has been let through to
+    /// link while console access is on. One that saw it off passes `false`:
+    /// if it has been turned on since, for the organization linked then, this
+    /// refuses before it redeems the code.
     pub async fn enroll_link(
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
+        console_access_allowed: bool,
     ) -> Result<EnrollmentKind, CloudServiceError> {
         let _enrollment = self.enrollment_lock.lock().await;
+        if !console_access_allowed && self.feature_switches().console_access {
+            return Err(CloudServiceError::ConsoleAccessTurnedOn);
+        }
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         self.configure_link_for_enrollment(authority).await?;
         self.link
@@ -2446,6 +2486,42 @@ mod tests {
         ));
         let encryption = Arc::new(EncryptionService::new_from_password("cloud-service-test"));
         (temp, CloudService::new(link, config, db, encryption, true))
+    }
+
+    #[tokio::test]
+    async fn linking_waits_for_a_pinned_link_and_stops_if_console_access_was_turned_on() {
+        // An approver's replay holds the link while it turns console access
+        // on. An enrollment that saw it off waits, then must not replace the
+        // organization that was approved.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let (_dir, service) = linked_cloud_service(db);
+        let before = service.linked_organization();
+        assert!(before.is_some());
+        let pinned = service.pin_link().await;
+        let enrollment = service.enroll_link("CODE", BackupScheduleAuthority::InstanceAdmin, false);
+        tokio::pin!(enrollment);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut enrollment)
+                .await
+                .is_err(),
+            "an enrollment ran while the link was pinned"
+        );
+        service
+            .link
+            .set_feature_switches(CloudFeatureSwitches {
+                console_access: true,
+                ..service.feature_switches()
+            })
+            .expect("the switch is stored");
+        drop(pinned);
+
+        assert!(matches!(
+            enrollment.await,
+            Err(CloudServiceError::ConsoleAccessTurnedOn)
+        ));
+        assert_eq!(service.linked_organization(), before);
     }
 
     #[tokio::test]
@@ -3932,7 +4008,7 @@ mod bootstrap_backend_url_tests {
                 true,
             );
             let result = service
-                .enroll_link("test-enrollment", BackupScheduleAuthority::Scoped)
+                .enroll_link("test-enrollment", BackupScheduleAuthority::Scoped, false)
                 .await;
             if existing || enabled {
                 assert!(matches!(
@@ -4027,7 +4103,11 @@ mod bootstrap_backend_url_tests {
             let service = Arc::clone(&service);
             async move {
                 service
-                    .enroll_link("SLOW-operator-code", BackupScheduleAuthority::InstanceAdmin)
+                    .enroll_link(
+                        "SLOW-operator-code",
+                        BackupScheduleAuthority::InstanceAdmin,
+                        false,
+                    )
                     .await
             }
         });

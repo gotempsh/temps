@@ -23,8 +23,8 @@ use utoipa::{OpenApi, ToSchema};
 
 use crate::{
     CloudAiCapability, CloudCapability, CloudService, CloudServiceError, CloudStatus, ConsentTrace,
-    ConsoleAccessConsent, ManagedBackupOutcome, ManagedBackupSetup, ManagedBackupSetupAction,
-    ManagedBackupSetupStatus,
+    ConsoleAccessConsent, LinkedOrganization, ManagedBackupOutcome, ManagedBackupSetup,
+    ManagedBackupSetupAction, ManagedBackupSetupStatus,
 };
 use temps_cloud_client::CloudFeatureSwitches;
 
@@ -228,6 +228,7 @@ fn problem(error: CloudServiceError) -> Problem {
             | temps_core::ManagedBackupScheduleError::Create { .. }
             | temps_core::ManagedBackupScheduleError::Release { .. },
         ) => StatusCode::CONFLICT,
+        CloudServiceError::ConsoleAccessTurnedOn => StatusCode::CONFLICT,
         CloudServiceError::ManagedBackupAdminRequired
         | CloudServiceError::ManagedBackupSchedule(
             temps_core::ManagedBackupScheduleError::NotAuthorized { .. },
@@ -323,8 +324,14 @@ async fn update_cloud_features(
         permission_guard!(auth, NotificationProvidersWrite);
         permission_guard!(auth, NotificationProvidersCreate);
     }
-    let previous = state.service.feature_switches();
     let approved = approved.as_deref();
+    // Held until the switch is written, so the organization the gate looks
+    // at is the one that is let in.
+    let _link = match approved.is_some() || request.console_access_enabled == Some(true) {
+        true => Some(state.service.pin_link().await),
+        false => None,
+    };
+    let previous = state.service.feature_switches();
     if approved.is_some()
         || (request.console_access_enabled == Some(true) && !previous.console_access)
     {
@@ -335,19 +342,22 @@ async fn update_cloud_features(
                 &metadata,
                 approved,
                 SensitiveAction::EnableCloudConsoleAccess,
-                || ApprovalSubmission {
-                    project_id: None,
-                    environment_id: None,
-                    required_permission: temps_auth::Permission::SettingsWrite,
-                    summary: "Letting the linked Temps Cloud organization sign in to this console"
-                        .to_string(),
-                    details: vec![ApprovalDetail::new(
-                        "Who gets in",
-                        "The administrators of the linked Temps Cloud organization, as \
-                         administrators of this installation",
-                    )],
-                    precondition: None,
-                    request: held,
+                || {
+                    let organization = state.service.linked_organization();
+                    ApprovalSubmission {
+                        project_id: None,
+                        environment_id: None,
+                        required_permission: temps_auth::Permission::SettingsWrite,
+                        summary:
+                            "Letting the linked Temps Cloud organization sign in to this console"
+                                .to_string(),
+                        details: console_access_details(organization.as_ref()),
+                        // Linking another organization is not gated while
+                        // console access is off, so the approval is for the
+                        // one that was linked when it was asked for.
+                        precondition: Some(temps_core::state_fingerprint(&organization)),
+                        request: held,
+                    }
                 },
             )
             .await?;
@@ -376,11 +386,46 @@ async fn update_cloud_features(
     Ok(Json(result))
 }
 
+/// Who console access lets in, as the approver reads it.
+fn console_access_details(organization: Option<&LinkedOrganization>) -> Vec<ApprovalDetail> {
+    let mut details = vec![ApprovalDetail::new(
+        "Who gets in",
+        "The administrators of the linked Temps Cloud organization, as administrators of this \
+         installation",
+    )];
+    let Some(organization) = organization else {
+        details.push(ApprovalDetail::new(
+            "Linked organization",
+            "None: this installation is not linked to Temps Cloud",
+        ));
+        return details;
+    };
+    let not_reported = || "not reported by Temps Cloud".to_string();
+    details.push(ApprovalDetail::new(
+        "Linked by the account",
+        organization
+            .account_email
+            .clone()
+            .unwrap_or_else(not_reported),
+    ));
+    details.push(ApprovalDetail::new(
+        "Organization ID",
+        organization
+            .tenant_id
+            .map_or_else(not_reported, |tenant_id| tenant_id.to_string()),
+    ));
+    if let Some(address) = &organization.address {
+        details.push(ApprovalDetail::new("Temps Cloud address", address.clone()));
+    }
+    details
+}
+
 #[utoipa::path(post, path = "/cloud/enroll", tag = "Cloud", request_body = EnrollCloudRequest, responses(
     (status = 200, body = CloudStatus),
     (status = 400, description = "The enrollment code is empty"),
     (status = 401, description = "Not authenticated"),
-    (status = 403, description = "Missing permission, or `APPROVAL_NOT_AVAILABLE`: Cloud console access is on and approvals are on, so linking another organization would let its administrators in without a second person's approval")
+    (status = 403, description = "Missing permission, or `APPROVAL_NOT_AVAILABLE`: Cloud console access is on and approvals are on, so linking another organization would let its administrators in without a second person's approval"),
+    (status = 409, description = "Cloud console access was turned on while this installation was being linked; the link was left as it was")
 ), security(("bearer_auth" = [])))]
 async fn enroll_cloud(
     RequireAuth(auth): RequireAuth,
@@ -397,7 +442,8 @@ async fn enroll_cloud(
     // Whoever the instance is linked to can sign in while console access is
     // on, so linking it anew decides who those people are. The code works
     // once and expires, so the request cannot wait for an approval.
-    if state.service.feature_switches().console_access {
+    let console_access = state.service.feature_switches().console_access;
+    if console_access {
         state
             .gate
             .require_unheld(
@@ -410,7 +456,11 @@ async fn enroll_cloud(
     }
     let (result, backup_outcome, enrollment) = state
         .service
-        .enroll(&request.enrollment_code, enrollment_backup_authority(&auth))
+        .enroll(
+            &request.enrollment_code,
+            enrollment_backup_authority(&auth),
+            console_access,
+        )
         .await
         .map_err(problem)?;
     record_enrollment_audit(
@@ -2107,7 +2157,10 @@ mod tests {
         use tower::ServiceExt;
 
         fn cloud_service() -> (tempfile::TempDir, Arc<CloudService>) {
-            let temp = tempfile::tempdir().expect("cloud-link state dir");
+            cloud_service_in(tempfile::tempdir().expect("cloud-link state dir"))
+        }
+
+        fn cloud_service_in(temp: tempfile::TempDir) -> (tempfile::TempDir, Arc<CloudService>) {
             let db = Arc::new(
                 sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
             );
@@ -2209,6 +2262,18 @@ mod tests {
             body: Option<serde_json::Value>,
             auth: Option<temps_auth::AuthContext>,
         ) -> (StatusCode, Option<String>, serde_json::Value, Vec<String>) {
+            send_approved(service, gate, method, uri, body, auth, None).await
+        }
+
+        async fn send_approved(
+            service: Arc<CloudService>,
+            gate: ApprovalGate,
+            method: Method,
+            uri: &str,
+            body: Option<serde_json::Value>,
+            auth: Option<temps_auth::AuthContext>,
+            approved: Option<ApprovedChange>,
+        ) -> (StatusCode, Option<String>, serde_json::Value, Vec<String>) {
             let audit = RecordingAudit::new(false);
             let app = cloud_routes(service, audit.clone(), gate, None);
             let mut request = Request::builder()
@@ -2233,6 +2298,9 @@ mod tests {
             });
             if let Some(auth) = auth {
                 request.extensions_mut().insert(auth);
+            }
+            if let Some(approved) = approved {
+                request.extensions_mut().insert(approved);
             }
             let response = app.oneshot(request).await.expect("router answers");
             let status = response.status();
@@ -2360,6 +2428,121 @@ mod tests {
             )
             .await;
             assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+        }
+
+        const LINKED_TENANT: &str = "6f1c2a34-5b6d-4e7f-8a90-1b2c3d4e5f60";
+
+        /// The service, linked to the organization `tenant_id`.
+        fn linked_service(tenant_id: &str) -> (tempfile::TempDir, Arc<CloudService>) {
+            let temp = tempfile::tempdir().expect("cloud-link state dir");
+            let state_dir = temp.path().join("cloud-link");
+            std::fs::create_dir_all(&state_dir).expect("state dir");
+            std::fs::write(
+                state_dir.join("state.json"),
+                serde_json::json!({
+                    "instance_id": "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+                    "base_url": "http://127.0.0.1:9/",
+                    "allow_loopback_development": true,
+                    "token": "test-link-token",
+                    "tenant_id": tenant_id,
+                    "account_email": "owner@example.invalid",
+                })
+                .to_string(),
+            )
+            .expect("state file");
+            cloud_service_in(temp)
+        }
+
+        #[derive(Default)]
+        struct Captured(Mutex<Vec<temps_core::NewChangeRequest>>);
+
+        #[async_trait::async_trait]
+        impl temps_core::ChangeApprovals for Captured {
+            async fn request_approval(
+                &self,
+                request: temps_core::NewChangeRequest,
+            ) -> Result<temps_core::ChangeRequestTicket, temps_core::ChangeApprovalError>
+            {
+                self.0.lock().expect("captured").push(request.clone());
+                Ok(temps_core::ChangeRequestTicket {
+                    id: 6,
+                    action: request.action.to_string(),
+                    summary: request.summary,
+                    expires_at: chrono::Utc::now(),
+                })
+            }
+        }
+
+        /// Console access lets in the administrators of whatever organization
+        /// is linked, and linking another one is not gated while it is off. An
+        /// approval is for the organization the approver was shown.
+        #[tokio::test]
+        async fn an_approval_of_console_access_is_for_the_organization_linked_when_asked() {
+            let enable = serde_json::json!({ "console_access_enabled": true });
+            let captured = Arc::new(Captured::default());
+            let (_temp, service) = linked_service(LINKED_TENANT);
+            let (status, ..) = send_to(
+                service,
+                ApprovalGate::new(
+                    Arc::new(Policy(temps_core::SensitiveActionDecision::RequireApproval)),
+                    captured.clone(),
+                    Arc::new(temps_core::NoopAuditLogger),
+                ),
+                Method::PATCH,
+                "/cloud/features",
+                Some(enable.clone()),
+                Some(principal(Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let held = captured.0.lock().expect("captured").remove(0);
+            let shown = held
+                .details
+                .iter()
+                .map(|detail| format!("{}: {}", detail.label, detail.value))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(shown.contains(LINKED_TENANT), "{shown}");
+            assert!(shown.contains("owner@example.invalid"), "{shown}");
+            assert!(shown.contains("http://127.0.0.1:9/"), "{shown}");
+
+            for (tenant_id, stale) in [
+                (LINKED_TENANT, false),
+                ("7e2d3b45-6c7e-4f80-9ba1-2c3d4e5f6071", true),
+            ] {
+                let (_temp, service) = linked_service(tenant_id);
+                let approved = ApprovedChange::new(6, "enable_cloud_console_access")
+                    .with_precondition(held.precondition.clone());
+                let (status, _, body, audited) = send_approved(
+                    service.clone(),
+                    gate(temps_core::SensitiveActionDecision::RequireApproval),
+                    Method::PATCH,
+                    "/cloud/features",
+                    Some(enable.clone()),
+                    Some(principal(Role::Admin)),
+                    Some(approved.clone()),
+                )
+                .await;
+                assert_eq!(approved.was_claimed(), !stale, "{body}");
+                assert_eq!(
+                    body["error_code"] == "APPROVED_CHANGE_STALE",
+                    stale,
+                    "{status} {body}"
+                );
+                if stale {
+                    assert_eq!(status, StatusCode::CONFLICT);
+                    assert!(audited.is_empty(), "nothing changed");
+                    assert!(!service.feature_switches().console_access);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unlinked_installation_says_so_to_the_approver() {
+            let shown = super::super::console_access_details(None);
+            assert!(shown.iter().any(|detail| detail
+                .value
+                .starts_with("None: this installation is not linked")));
         }
 
         /// While console access is on, linking another organization lets its

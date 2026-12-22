@@ -1078,6 +1078,15 @@ impl CloudLink {
             .and_then(|state| state.tenant_id)
     }
 
+    /// The Cloud address this installation is linked to.
+    pub fn base_url(&self) -> Option<String> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|state| state.base_url.clone())
+    }
+
     pub fn account_email(&self) -> Option<String> {
         self.state
             .read()
