@@ -97,7 +97,6 @@ use source_directory::{
     SourceDirectoryTarget,
 };
 pub use templates::{TemplateGithubResponse, TemplateResponse};
-use webhooks::repository_target_changed;
 
 // Placeholder functions - these should be implemented properly or imported from other services
 

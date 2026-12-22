@@ -796,6 +796,138 @@ async fn git_settings_saves_replace_the_github_webhook_only_on_a_repository_chan
     assert!(stored.github_webhook_signing_token.is_some());
 }
 
+/// A save refused at the last check, because the project moved meanwhile or
+/// the connection was taken back, must not have touched the webhook of the
+/// repository the project keeps, or pushes would stop deploying.
+#[tokio::test]
+async fn a_refused_git_save_leaves_the_webhook_alone() {
+    use temps_git::{ConnectionAccess, ConnectionCaller};
+
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let current = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let taken_back = insert_github_connection_taken_back(db.as_ref(), current).await;
+    let secret = test_db_encrypt("secret");
+    let project =
+        insert_project_with_github_hook(db.as_ref(), "refused-save", current, 11, secret.clone())
+            .await;
+    let caller = ConnectionCaller::with_checked_permission(999_999, ConnectionAccess::Read);
+    let keep_source = service
+        .authorize_git_source_change(
+            &caller,
+            Some(project.id),
+            RequestedGitSource {
+                connection_id: Some(current),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    server
+        .mock("GET", mockito::Matcher::Regex("/commits/main$".into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "sha": "0123456789abcdef0123456789abcdef01234567",
+                "commit": {
+                    "message": "main",
+                    "author": {
+                        "name": "Example Author",
+                        "email": "author@example.com",
+                        "date": "2026-01-01T00:00:00Z"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let untouched = forbid_github_hook_calls(&mut server, &["POST", "PATCH", "DELETE"]).await;
+    let save = |connection_id: i32, repo: &str, grant: GitSourceGrant| {
+        service.update_git_settings_as(
+            project.id,
+            Some(connection_id),
+            "main".to_string(),
+            "example-owner".to_string(),
+            repo.to_string(),
+            None,
+            ".".to_string(),
+            None,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            grant,
+        )
+    };
+
+    let withdrawn = save(
+        taken_back,
+        "example-repository",
+        GitSourceGrant::reader(caller),
+    )
+    .await;
+    assert!(
+        matches!(
+            withdrawn,
+            Err(ProjectError::GitConnectionAccess(
+                temps_git::ConnectionAccessError::NotShared { .. }
+            ))
+        ),
+        "attaching a connection taken back must be refused"
+    );
+    let stale = save(current, "another-repository", keep_source).await;
+    assert!(
+        matches!(stale, Err(ProjectError::GitSourceChangedMeanwhile { .. })),
+        "a request allowed to keep the source must not change it"
+    );
+
+    for mock in untouched {
+        mock.assert_async().await;
+    }
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.git_provider_connection_id, Some(current));
+    assert_eq!(stored.repo_name, "example-repository");
+    assert_eq!(stored.github_webhook_id, Some(11));
+    assert_eq!(stored.github_webhook_signing_token, Some(secret));
+}
+
+/// A second connection like `like`, personal to a new user.
+async fn insert_github_connection_taken_back(db: &temps_database::DbConnection, like: i32) -> i32 {
+    use temps_entities::git_provider_connections::{self, GitConnectionScope};
+
+    let owner = temps_entities::users::ActiveModel {
+        name: Set("Connection owner".to_string()),
+        email: Set("connection-owner@example.com".to_string()),
+        email_verified: Set(true),
+        must_change_password: Set(false),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+    let mut copy: git_provider_connections::ActiveModel =
+        git_provider_connections::Entity::find_by_id(like)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    copy.id = sea_orm::ActiveValue::NotSet;
+    copy.user_id = Set(Some(owner.id));
+    copy.scope = Set(GitConnectionScope::Personal);
+    copy.account_name = Set("second-account".to_string());
+    copy.reset_all().insert(db).await.unwrap().id
+}
+
 /// Creating a project on a GitHub PAT connection registers its
 /// repository webhook and stores the hook ID and secret.
 #[tokio::test]

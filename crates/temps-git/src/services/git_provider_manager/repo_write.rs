@@ -77,13 +77,18 @@ impl GitProviderManager {
             .await?;
         // The token is read by connection id, after the check above: an App
         // replaced by someone's own token in between would hand this caller
-        // that person's token. Checked again with the token in hand, a
-        // connection the caller may no longer use is refused before the
-        // token is sent anywhere.
+        // that person's token. The caller must still be allowed now that the
+        // token is in hand, and the credential must be the one they were
+        // first allowed to use: it may have been replaced twice, and the last
+        // one shared, while the token in hand is the one between.
+        let generation = connection.credential_generation;
         let connection = self
-            .authorize(caller, connection.id, super::ConnectionAccess::Write)
+            .authorize(caller, connection_id, super::ConnectionAccess::Write)
             .await?
             .connection;
+        if connection.credential_generation != generation {
+            return Err(GitProviderManagerError::ConnectionGrantReplaced { connection_id });
+        }
         Ok((connection, provider_service, access_token))
     }
 
@@ -967,6 +972,24 @@ mod tests {
                 Err(GitProviderManagerError::ConnectionAccess(
                     crate::services::git_provider_manager::ConnectionAccessError::NotShared { .. }
                 ))
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// The credential was replaced and the connection is still, or again,
+    /// shared. The token in hand may be the one in between, so it is not used.
+    #[tokio::test]
+    async fn a_token_from_another_generation_is_not_used() {
+        let refused =
+            create_repository_through_connection(8, GitConnectionScope::Team, |connection| {
+                connection.credential_generation += 1;
+            })
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(GitProviderManagerError::ConnectionGrantReplaced { connection_id: 11 })
             ),
             "{refused:?}"
         );

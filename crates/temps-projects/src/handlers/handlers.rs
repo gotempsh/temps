@@ -2532,65 +2532,79 @@ pub async fn update_git_settings(
         .await
         .map_err(Problem::from)?;
 
-    let updated_project = state
-        .project_service
-        .update_git_settings_as(
-            project_id,
-            settings.git_provider_connection_id,
-            settings.main_branch.clone(),
-            settings.repo_owner.clone(),
-            settings.repo_name.clone(),
-            settings.preset.clone(),
-            settings.directory.clone(),
-            settings.preset_config.clone(),
-            settings.git_url.clone(),
-            settings.is_public_repo,
-            settings.pull_only_root_directory,
-            // ADR 045: repointing a declared project's repository and pushing
-            // runs the caller's source as host root, without any HTTP deploy
-            // request for the deploy guard to refuse.
-            temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-                auth.is_instance_admin(),
-            ),
-            git_source,
-        )
-        .await
-        .map_err(|e| {
-            error!("Error updating git settings: {:?}", e);
-            Problem::from(e)
-        })?;
+    // On a task of its own: the save commits before its webhooks move at the
+    // provider, and a client that disconnects in between must not leave the
+    // project without one, or the change without its audit entry.
+    let saved = tokio::spawn(async move {
+        let updated_project = state
+            .project_service
+            .update_git_settings_as(
+                project_id,
+                settings.git_provider_connection_id,
+                settings.main_branch.clone(),
+                settings.repo_owner.clone(),
+                settings.repo_name.clone(),
+                settings.preset.clone(),
+                settings.directory.clone(),
+                settings.preset_config.clone(),
+                settings.git_url.clone(),
+                settings.is_public_repo,
+                settings.pull_only_root_directory,
+                // ADR 045: repointing a declared project's repository and pushing
+                // runs the caller's source as host root, without any HTTP deploy
+                // request for the deploy guard to refuse.
+                temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                    auth.is_instance_admin(),
+                ),
+                git_source,
+            )
+            .await
+            .map_err(|e| {
+                error!("Error updating git settings: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    // Create audit event
-    let audit_context = AuditContext {
-        user_id: auth.user_id(),
-        ip_address: Some(metadata.ip_address.to_string()),
-        user_agent: metadata.user_agent,
-    };
+        // Create audit event
+        let audit_context = AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.to_string()),
+            user_agent: metadata.user_agent,
+        };
 
-    let updated_fields = ProjectUpdatedFields {
-        name: None,
-        repo_name: Some(settings.repo_name),
-        repo_owner: Some(settings.repo_owner),
-        directory: Some(settings.directory),
-        main_branch: Some(settings.main_branch),
-        preset: settings.preset,
-        automatic_deploy: None,
-        compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
-        hosting: None,
-    };
+        let updated_fields = ProjectUpdatedFields {
+            name: None,
+            repo_name: Some(settings.repo_name),
+            repo_owner: Some(settings.repo_owner),
+            directory: Some(settings.directory),
+            main_branch: Some(settings.main_branch),
+            preset: settings.preset,
+            automatic_deploy: None,
+            compose_configuration_updated: settings.preset_config.as_ref().map(|_| true),
+            hosting: None,
+        };
 
-    let audit_event = ProjectUpdatedAudit {
-        context: audit_context,
-        project_id: updated_project.id,
-        project_name: updated_project.name.clone(),
-        project_slug: updated_project.slug.clone(),
-        updated_fields,
-    };
+        let audit_event = ProjectUpdatedAudit {
+            context: audit_context,
+            project_id: updated_project.id,
+            project_name: updated_project.name.clone(),
+            project_slug: updated_project.slug.clone(),
+            updated_fields,
+        };
 
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
-    }
+        if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
+            error!("Failed to create audit log: {:?}", e);
+            // Continue with the operation even if audit logging fails
+        }
+        Ok::<_, Problem>(updated_project)
+    });
+    let updated_project = saved.await.map_err(|error| {
+        temps_core::error_builder::internal_server_error()
+            .title("Saving Git Settings Did Not Complete")
+            .detail(format!(
+                "Saving the git settings of project {project_id} stopped unexpectedly: {error}"
+            ))
+            .build()
+    })??;
 
     Ok(Json(ProjectResponse::map_from_project(updated_project)))
 }
