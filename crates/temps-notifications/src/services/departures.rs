@@ -380,7 +380,15 @@ impl NotificationService {
             .iter()
             .any(|destination| destination.provider.provider_type == "email")
         {
-            admin_addresses(&self.db).await
+            security_delivery::administrator_addresses(self.db.as_ref())
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(
+                        error = %error,
+                        "could not read the administrators; only listed recipients are told that a destination was taken away"
+                    );
+                    Vec::new()
+                })
         } else {
             Vec::new()
         };
@@ -623,7 +631,7 @@ impl NotificationService {
 mod tests {
     use super::*;
     use crate::services::tests::{
-        refused_smtp_port, smtp_test_provider, start_recording_smtp_server,
+        refused_smtp_port, smtp_test_provider, start_recording_smtp_server, user_with_email,
     };
     use sea_orm::MockDatabase;
     use temps_test_utils::TestDatabase;
@@ -839,34 +847,8 @@ mod tests {
     /// A service whose database has one administrator, `lead@example.test`,
     /// and answers nothing else.
     fn service_with_one_administrator() -> NotificationService {
-        let now = Utc::now();
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![roles::Model {
-                id: 1,
-                name: RoleType::Admin.as_str().to_string(),
-                created_at: now,
-                updated_at: now,
-            }]])
-            .append_query_results([vec![users::Model {
-                id: 7,
-                name: "Lead".to_string(),
-                email: "lead@example.test".to_string(),
-                password_hash: None,
-                email_verified: true,
-                email_verification_token: None,
-                email_verification_expires: None,
-                password_reset_token: None,
-                password_reset_expires: None,
-                must_change_password: false,
-                deleted_at: None,
-                mfa_secret: None,
-                mfa_enabled: false,
-                mfa_recovery_codes: None,
-                oidc_subject: None,
-                oidc_provider_id: None,
-                created_at: now,
-                updated_at: now,
-            }]]);
+            .append_query_results([vec![user_with_email("lead@example.test")]]);
         NotificationService::new(
             Arc::new(db.into_connection()),
             Arc::new(temps_core::EncryptionService::new_from_password(
@@ -1186,16 +1168,25 @@ mod tests {
     /// An administrator with `email`: every email provider also writes to
     /// them.
     async fn store_admin(db: &DatabaseConnection, email: &str) {
+        store_user(db, email, RoleType::Admin.as_str(), None).await;
+    }
+
+    async fn store_user(
+        db: &DatabaseConnection,
+        email: &str,
+        role: &str,
+        deleted_at: Option<DateTime<Utc>>,
+    ) {
         let now = Utc::now();
         let role = match roles::Entity::find()
-            .filter(roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .filter(roles::Column::Name.eq(role))
             .one(db)
             .await
             .unwrap()
         {
             Some(role) => role,
             None => roles::ActiveModel {
-                name: Set(RoleType::Admin.as_str().to_string()),
+                name: Set(role.to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
                 ..Default::default()
@@ -1210,6 +1201,7 @@ mod tests {
             email_verified: Set(true),
             must_change_password: Set(false),
             mfa_enabled: Set(false),
+            deleted_at: Set(deleted_at),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -1256,6 +1248,10 @@ mod tests {
         // An administrator who is also a listed recipient of a removed
         // provider.
         store_admin(&db, "Kept@example.test").await;
+        store_user(&db, "platform@example.test", "platform_admin", None).await;
+        // Neither administers this instance.
+        store_user(&db, "gone@example.test", "admin", Some(Utc::now())).await;
+        store_user(&db, "user@example.test", "user", None).await;
         let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
         let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
         // Never approved: it is not told of anything.
@@ -1325,7 +1321,8 @@ mod tests {
             vec![
                 "admin@example.test",
                 "kept@example.test",
-                "new@example.test"
+                "new@example.test",
+                "platform@example.test"
             ]
         );
     }

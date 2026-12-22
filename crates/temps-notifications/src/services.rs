@@ -1511,14 +1511,8 @@ impl EmailProvider {
     async fn deliver(&self, notification: &Notification) -> Result<EmailDeliveryReport> {
         // Combine configured addresses and admin emails into a single list
         let mut all_recipients = self.to_addresses.clone();
-        all_recipients.extend(self.admin_emails().await);
+        all_recipients.extend(admin_addresses(&self.db).await);
         self.deliver_to(notification, all_recipients).await
-    }
-
-    /// The email addresses of the administrators, which every notification
-    /// this provider sends also goes to. Empty when they cannot be read.
-    async fn admin_emails(&self) -> Vec<String> {
-        admin_addresses(&self.db).await
     }
 
     /// Send `notification` to exactly `recipients`: not the configured
@@ -2369,7 +2363,7 @@ impl NotificationProvider for WebhookProvider {
 }
 
 /// The email addresses of the administrators, which every email provider
-/// also writes to. Empty when they cannot be read.
+/// also writes ordinary notifications to. Empty when they cannot be read.
 async fn admin_addresses(db: &DatabaseConnection) -> Vec<String> {
     match admin_users(db).await {
         Ok(admin_users) => admin_users
@@ -4909,6 +4903,30 @@ mod tests {
         );
         assert!(!error.contains("http"));
         assert!(!error.contains("token"));
+    }
+
+    pub(super) fn user_with_email(email: &str) -> users::Model {
+        let now = Utc::now();
+        users::Model {
+            id: 7,
+            name: "Lead".to_string(),
+            email: email.to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        }
     }
 
     /// Minimal plaintext SMTP server: accepts every recipient except those

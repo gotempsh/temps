@@ -9,7 +9,8 @@
 use std::collections::{HashSet, VecDeque};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use temps_core::security_events::CloudSecurityDestination;
+use sea_orm::sea_query::{Expr, Query};
+use temps_core::security_events::{CloudSecurityDestination, ADMINISTRATOR_ROLES};
 
 use super::*;
 use crate::security_events::departed::leaving_cloud_notice;
@@ -192,7 +193,11 @@ impl NotificationService {
         let config = self.readable_config(provider)?;
         let email = self.email_from_config(provider.id, &config).await?;
         let mut mailboxes = email.to_addresses.clone();
-        mailboxes.extend(email.admin_emails().await);
+        mailboxes.extend(
+            administrator_addresses(self.db.as_ref())
+                .await
+                .map_err(NotificationError::database("get administrators"))?,
+        );
         // Each sender has a connection pool of its own, so that one given up
         // on takes its connection with it.
         let open = || {
@@ -270,6 +275,36 @@ impl NotificationService {
         }
         Ok(attempt)
     }
+}
+
+/// The email addresses of everyone who holds one of [`ADMINISTRATOR_ROLES`],
+/// which every email provider also writes security notifications to. Ordinary
+/// notifications go to the `admin` role alone (`admin_users`).
+pub(super) async fn administrator_addresses(
+    db: &DatabaseConnection,
+) -> std::result::Result<Vec<String>, sea_orm::DbErr> {
+    let administrators = Query::select()
+        .column((user_roles::Entity, user_roles::Column::UserId))
+        .from(user_roles::Entity)
+        .inner_join(
+            roles::Entity,
+            Expr::col((roles::Entity, roles::Column::Id))
+                .equals((user_roles::Entity, user_roles::Column::RoleId)),
+        )
+        .and_where(
+            Expr::col((roles::Entity, roles::Column::Name))
+                .is_in(ADMINISTRATOR_ROLES.iter().copied()),
+        )
+        .to_owned();
+    Ok(users::Entity::find()
+        .filter(users::Column::Id.in_subquery(administrators))
+        .filter(users::Column::DeletedAt.is_null())
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|user| user.email)
+        .filter(|email| !email.trim().is_empty())
+        .collect())
 }
 
 /// Send through a Cloudflare email provider to its recipients, each message
@@ -570,15 +605,15 @@ mod tests {
             email_provider(&encryption, 2, dead_port, "audit@example.test"),
         ];
         let approvals = vec![approval(1, Some(1)), approval(2, Some(2))];
-        let no_roles = Vec::<roles::Model>::new;
+        let nobody = Vec::<users::Model>::new;
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([approvals.clone()])
             .append_query_results([providers.clone()])
             // Every email provider also looks up the administrators.
-            .append_query_results([no_roles(), no_roles()])
+            .append_query_results([nobody(), nobody()])
             .append_query_results([approvals])
             .append_query_results([providers])
-            .append_query_results([no_roles()]);
+            .append_query_results([nobody()]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 
         let first = service
@@ -616,7 +651,7 @@ mod tests {
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![approval(1, Some(1)), approval(2, Some(2))]])
             .append_query_results([providers])
-            .append_query_results(vec![Vec::<roles::Model>::new(); 2]);
+            .append_query_results(vec![Vec::<users::Model>::new(); 2]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 
         let attempt = service
@@ -647,7 +682,7 @@ mod tests {
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![approval(1, Some(1))]])
             .append_query_results([vec![provider]])
-            .append_query_results([Vec::<roles::Model>::new()]);
+            .append_query_results([Vec::<users::Model>::new()]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
         let attempt = service
             .deliver_security_event(&notice(), &HashSet::new(), within)
@@ -656,6 +691,38 @@ mod tests {
         let mut told = delivered.lock().unwrap().clone();
         told.sort();
         (attempt, told)
+    }
+
+    /// An email provider that lists nobody still reaches everyone with an
+    /// administrator role, platform administrators included, and not an
+    /// account that was deleted.
+    #[tokio::test]
+    async fn every_administrator_role_receives_security_email() {
+        let encryption = encryption();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![approval(1, Some(1))]])
+            .append_query_results([vec![email_provider_to(&encryption, 1, port, &[])]])
+            .append_query_results([vec![crate::services::tests::user_with_email(
+                "platform@example.test",
+            )]]);
+        let db = Arc::new(db.into_connection());
+        let service = NotificationService::new(db.clone(), encryption);
+
+        let attempt = service
+            .deliver_security_event(&notice(), &HashSet::new(), WITHIN)
+            .await
+            .unwrap();
+
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(*delivered.lock().unwrap(), vec!["platform@example.test"]);
+        drop(service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        let query = log.last().unwrap().statements()[0].to_string();
+        for role in ADMINISTRATOR_ROLES {
+            assert!(query.contains(&format!("'{role}'")), "{role}: {query}");
+        }
+        assert!(query.contains(r#""deleted_at" IS NULL"#), "{query}");
     }
 
     /// A mail server that limits the connections of one account, as Exchange
@@ -829,7 +896,7 @@ mod tests {
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([approvals])
             .append_query_results([providers])
-            .append_query_results(vec![Vec::<roles::Model>::new(); 4]);
+            .append_query_results(vec![Vec::<users::Model>::new(); 4]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 
         let within = std::time::Duration::from_secs(3);
