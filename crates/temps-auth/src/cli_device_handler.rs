@@ -56,7 +56,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::apikey_service::{ApiKeyServiceError, CreateApiKeyRequest};
 use crate::audit::{CliDeviceLoginDeniedAudit, LoginAudit};
 pub use crate::cli_device_service::CliDeviceFlowError;
-use crate::cli_device_service::{load_by_user_code, status};
+use crate::cli_device_service::{load_by_user_code, status, DeviceApproval};
 use crate::permission_guard;
 use crate::permissions::Role;
 use crate::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
@@ -550,20 +550,23 @@ pub async fn cli_device_approve(
         })?;
 
     // Flip the row to approved and stash the (encrypted) key for the next poll.
-    let session_id = session.id;
-    let update = temps_entities::cli_login_sessions::ActiveModel {
-        id: Set(session_id),
-        status: Set(status::APPROVED.to_string()),
-        user_id: Set(Some(user.id)),
-        api_key_id: Set(Some(created.id)),
-        api_key_plaintext: Set(Some(encrypted_api_key)),
-        approved_at: Set(Some(now)),
-        ..Default::default()
+    let approval = DeviceApproval {
+        user_id: user.id,
+        api_key_id: created.id,
+        encrypted_api_key,
     };
-    update
-        .update(state.db.as_ref())
-        .await
-        .map_err(CliDeviceFlowError::Database)?;
+    if let Err(error) = state.cli_device_service.approve(&session, approval).await {
+        // Refused or approved by another request since it was read: this key is
+        // for nobody.
+        if let Err(e) = state
+            .api_key_service
+            .delete_api_key(user.id, created.id)
+            .await
+        {
+            error!(api_key_id = created.id, login_session_id = session.id, error = %e, "Failed to delete the API key of a CLI login that was not approved");
+        }
+        return Err(error.into());
+    }
 
     // Audit the approval as a login event — same shape as cli_login does.
     let audit = LoginAudit {
@@ -1489,6 +1492,80 @@ mod tests {
                 assert_eq!(recorded["client_name"], "test-host");
                 assert!(recorded["login_session_id"].is_number(), "{recorded}");
             }
+        }
+
+        /// A refusal that lands while an approval is minting its key wins: the
+        /// login stays refused and the key is withdrawn.
+        #[tokio::test]
+        async fn a_login_denied_during_its_approval_stays_denied_and_gets_no_key() {
+            use sea_orm::{ConnectionTrait, PaginatorTrait};
+            let test_db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    return;
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            };
+            let db = test_db.db.clone();
+            let user = insert_user(&db, "device-race@example.test").await;
+            let audit = Arc::new(RecordingAudit::default());
+            let mut state = (*crate::http_test_support::auth_state(db.clone())).clone();
+            state.audit_service = audit.clone();
+            state.user_service.initialize_roles().await.unwrap();
+            state
+                .user_service
+                .assign_role_by_type(user.id, temps_entities::types::RoleType::User)
+                .await
+                .unwrap();
+            let state = Arc::new(state);
+            let app = router(state.clone(), db.clone());
+            let cookie = session_cookie(&state, user.id).await;
+            let (status, started) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/start",
+                None,
+                Some(serde_json::json!({ "client_name": "test-host" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{started}");
+            // The refusal commits between the approval's read and its write.
+            db.execute_unprepared(
+                "CREATE FUNCTION deny_login() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN UPDATE cli_login_sessions SET status = 'denied'; RETURN NEW; END $$;
+                 CREATE TRIGGER deny_login AFTER INSERT ON api_keys
+                    FOR EACH ROW EXECUTE FUNCTION deny_login();",
+            )
+            .await
+            .unwrap();
+            audit.records.lock().unwrap().clear();
+
+            let (status, body) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/approve",
+                Some(("cookie", &cookie)),
+                Some(serde_json::json!({ "user_code": started["user_code"] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+            let login = temps_entities::cli_login_sessions::Entity::find()
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(login.status, status::DENIED);
+            assert!(login.api_key_plaintext.is_none());
+            let keys = temps_entities::api_keys::Entity::find()
+                .count(db.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(keys, 0, "the minted key must not survive");
+            assert!(audit.records.lock().unwrap().is_empty());
         }
     }
 }

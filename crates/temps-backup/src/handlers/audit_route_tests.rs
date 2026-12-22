@@ -330,6 +330,7 @@ async fn cancelling_a_schedule_run_records_how_many_backups_it_stopped() {
     assert_eq!(json["schedule_id"], schedule_id);
     assert_eq!(json["schedule_run_id"], run.id);
     assert_eq!(json["cancelled_backups"], 2);
+    assert_eq!(json["run_closed"], true);
 }
 
 /// A run cancelled before it started a backup: it is closed, which is a change.
@@ -361,6 +362,66 @@ async fn cancelling_a_run_that_started_no_backup_is_recorded_once() {
         let json = fx.only("BACKUP_SCHEDULE_RUN_CANCELLED");
         assert_eq!(json["schedule_run_id"], run.id);
         assert_eq!(json["cancelled_backups"], 0);
+    }
+}
+
+/// The backup is cancelled but its run cannot be closed, so the record says the
+/// run is open. Asking again cancels nothing and closes the run: that is
+/// recorded too, once.
+#[tokio::test]
+async fn a_run_closed_by_a_repeated_cancellation_is_recorded() {
+    use sea_orm::ConnectionTrait;
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let source = fx.source("stuck-run-target").await;
+    let (status, schedule) = fx
+        .send("POST", "/backups/schedules", &schedule_body(source.id))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    fx.audit.operations.lock().unwrap().clear();
+    let run = temps_entities::schedule_runs::ActiveModel {
+        schedule_id: Set(schedule["id"].as_i64().expect("the schedule's ID") as i32),
+        started_at: Set(chrono::Utc::now()),
+        triggered_by: Set("manual".to_string()),
+        ..Default::default()
+    }
+    .insert(fx.db.as_ref())
+    .await
+    .expect("the run is stored");
+    let backup = fx.backup(source.id, Some(run.id), "running").await;
+    fx.db
+        .execute_unprepared(
+            "CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'the run cannot be closed'; END $$;
+             CREATE TRIGGER refuse_close BEFORE UPDATE ON schedule_runs
+                FOR EACH ROW EXECUTE FUNCTION refuse_close();",
+        )
+        .await
+        .expect("the trigger is created");
+    let uri = format!("/backups/{}/cancel", backup.id);
+
+    let (status, body) = fx.send("POST", &uri, "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let json = fx.only("BACKUP_CANCELLED");
+    assert_eq!(json["backup_id"], backup.id);
+    assert_eq!(json["schedule_run_id"], run.id);
+    assert_eq!(json["run_closed"], false);
+
+    fx.db
+        .execute_unprepared("DROP TRIGGER refuse_close ON schedule_runs")
+        .await
+        .expect("the trigger is dropped");
+    fx.audit.operations.lock().unwrap().clear();
+    for _ in 0..2 {
+        let (status, body) = fx.send("POST", &uri, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["cancelled"], 0);
+        let json = fx.only("BACKUP_SCHEDULE_RUN_CANCELLED");
+        assert_eq!(json["schedule_id"], schedule["id"]);
+        assert_eq!(json["schedule_run_id"], run.id);
+        assert_eq!(json["cancelled_backups"], 0);
+        assert_eq!(json["run_closed"], true);
     }
 }
 

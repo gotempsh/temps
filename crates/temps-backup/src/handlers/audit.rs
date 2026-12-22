@@ -104,15 +104,23 @@ pub struct BackupScheduleDeletedAudit {
 pub struct BackupCancelledAudit {
     pub context: AuditContext,
     pub backup_id: i32,
+    /// The schedule run it belongs to, and whether this cancellation closed
+    /// it: it stays open while another of its backups is live.
+    pub schedule_run_id: Option<i64>,
+    pub run_closed: bool,
 }
 
-/// A schedule run was cancelled with the backups it still had to finish.
+/// A schedule run was cancelled with the backups it still had to finish, or
+/// was left open with none live and is now closed by a cancellation.
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupScheduleRunCancelledAudit {
     pub context: AuditContext,
     pub schedule_id: i32,
     pub schedule_run_id: i64,
     pub cancelled_backups: u64,
+    /// False when a backup could not be cancelled, or the run could not be
+    /// closed: it is then still open.
+    pub run_closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -908,14 +908,14 @@ impl GitProviderManager {
                             connection_id
                         );
                         // Continue to save the token
-                        self.save_updated_connection_token(
-                            new_access_token,
-                            new_refresh_token,
-                            connection_id,
-                            false, // Don't clear installation_id for non-GitHub/GitLab providers
-                        )
-                        .await?;
-                        return Ok(connection);
+                        return self
+                            .save_updated_connection_token(
+                                new_access_token,
+                                new_refresh_token,
+                                connection_id,
+                                false, // Don't clear installation_id for non-GitHub/GitLab providers
+                            )
+                            .await;
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1015,18 +1015,18 @@ impl GitProviderManager {
             connection_id,
             clear_installation_id,
         )
-        .await?;
-        Ok(connection)
+        .await
     }
 
-    /// Helper method to save updated connection token
+    /// Store the new token and return the connection as this write left it:
+    /// the caller's read is older than the validation request made since.
     async fn save_updated_connection_token(
         &self,
         new_access_token: String,
         new_refresh_token: Option<String>,
         connection_id: i32,
         clear_installation_id: bool,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
@@ -1057,26 +1057,26 @@ impl GitProviderManager {
         // caller's read is older than the validation request made since, and a
         // value computed from it could repeat a generation that a refresh has
         // already started from.
-        let result = git_provider_connections::Entity::update_many()
+        let updated = git_provider_connections::Entity::update_many()
             .set(update)
             .col_expr(
                 git_provider_connections::Column::CredentialGeneration,
                 Expr::col(git_provider_connections::Column::CredentialGeneration).add(1),
             )
             .filter(git_provider_connections::Column::Id.eq(connection_id))
-            .exec(self.db.as_ref())
+            .exec_with_returning(self.db.as_ref())
             .await?;
-        if result.rows_affected == 0 {
+        let Some(updated) = updated.into_iter().next() else {
             return Err(GitProviderManagerError::ConnectionNotFound(format!(
                 "no git connection with id {connection_id} to store its new token on"
             )));
-        }
+        };
 
         tracing::info!(
             "Successfully updated and validated access token for connection {}",
             connection_id
         );
-        Ok(())
+        Ok(updated)
     }
 
     /// Mark a connection as expired or not expired

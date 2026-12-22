@@ -45,6 +45,14 @@ pub enum CliDeviceFlowError {
     Database(#[from] sea_orm::DbErr),
 }
 
+/// The key minted for an approved login, as it is stored.
+pub(crate) struct DeviceApproval {
+    pub user_id: i32,
+    pub api_key_id: i32,
+    /// Ciphertext: never the key itself.
+    pub encrypted_api_key: String,
+}
+
 pub struct CliDeviceService {
     db: Arc<DatabaseConnection>,
 }
@@ -69,7 +77,7 @@ impl CliDeviceService {
             });
         }
         if session.status != status::PENDING {
-            return Err(already_resolved(session));
+            return Err(already_resolved(session, "deny"));
         }
 
         let denied = cli_login_sessions::Entity::update_many()
@@ -87,16 +95,47 @@ impl CliDeviceService {
             Some(denied) => Ok(denied),
             None => Err(already_resolved(
                 load_by_user_code(&self.db, user_code).await?,
+                "deny",
             )),
         }
     }
+
+    /// Approve a login that is still pending. One refused, or approved, since
+    /// `session` was read stays as it is: a refusal is final, and the caller
+    /// must withdraw the key it minted.
+    pub(crate) async fn approve(
+        &self,
+        session: &cli_login_sessions::Model,
+        approval: DeviceApproval,
+    ) -> Result<(), CliDeviceFlowError> {
+        let now = Utc::now();
+        let approved = cli_login_sessions::Entity::update_many()
+            .set(cli_login_sessions::ActiveModel {
+                status: Set(status::APPROVED.to_string()),
+                user_id: Set(Some(approval.user_id)),
+                api_key_id: Set(Some(approval.api_key_id)),
+                api_key_plaintext: Set(Some(approval.encrypted_api_key)),
+                approved_at: Set(Some(now)),
+                updated_at: Set(now),
+                ..Default::default()
+            })
+            .filter(cli_login_sessions::Column::Id.eq(session.id))
+            .filter(cli_login_sessions::Column::Status.eq(status::PENDING))
+            .exec(self.db.as_ref())
+            .await?;
+        if approved.rows_affected == 0 {
+            let current = load_by_user_code(&self.db, &session.user_code).await?;
+            return Err(already_resolved(current, "approve"));
+        }
+        Ok(())
+    }
 }
 
-fn already_resolved(session: cli_login_sessions::Model) -> CliDeviceFlowError {
+fn already_resolved(session: cli_login_sessions::Model, action: &str) -> CliDeviceFlowError {
     CliDeviceFlowError::AlreadyResolved {
         user_code: session.user_code,
         status: session.status,
-        action: "deny".to_string(),
+        action: action.to_string(),
     }
 }
 

@@ -2807,12 +2807,13 @@ async fn cancel_backup(
     .await?;
 
     let context = audit_context(&auth, &metadata);
+    let schedule_run_id = scoped_backup.backup.schedule_run_id;
     let cancelled = run_to_completion(format!("cancel backup {id}"), async move {
         let user_id = context.user_id;
         let BackupCancellation {
             cancelled,
+            run_closed,
             failure,
-            ..
         } = app_state
             .backup_service
             .cancel_backup(id, Some(user_id))
@@ -2825,14 +2826,40 @@ async fn cancel_backup(
             user_id,
             "cancel_backup: completed",
         );
-        // Cancelling a backup that had already ended changes nothing.
+        // Cancelling a backup that had already ended changes nothing, unless
+        // its run was left open: that is then closed.
         if cancelled > 0 {
             let audit = BackupCancelledAudit {
                 context,
                 backup_id: id,
+                schedule_run_id,
+                run_closed,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(backup_id = id, error = %e, "Failed to create audit log for a cancelled backup");
+            }
+        } else if let Some(schedule_run_id) = schedule_run_id.filter(|_| run_closed) {
+            match app_state
+                .backup_service
+                .schedule_id_for_run(schedule_run_id)
+                .await
+            {
+                Ok(schedule_id) => {
+                    record_cancelled_schedule_run(
+                        &app_state,
+                        BackupScheduleRunCancelledAudit {
+                            context,
+                            schedule_id,
+                            schedule_run_id,
+                            cancelled_backups: 0,
+                            run_closed,
+                        },
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    error!(schedule_run_id, error = %e, "Failed to read the schedule of a closed backup schedule run for its audit log");
+                }
             }
         }
         // Recorded first: what was cancelled stays cancelled.
@@ -2844,6 +2871,15 @@ async fn cancel_backup(
     .await?;
 
     Ok((StatusCode::OK, Json(CancelBackupResponse { cancelled })).into_response())
+}
+
+async fn record_cancelled_schedule_run(
+    app_state: &BackupAppState,
+    audit: BackupScheduleRunCancelledAudit,
+) {
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(schedule_run_id = audit.schedule_run_id, error = %e, "Failed to create audit log for a cancelled backup schedule run");
+    }
 }
 
 /// Cancel every non-terminal child backup belonging to a schedule run.
@@ -2918,15 +2954,17 @@ async fn cancel_schedule_run(
         // Cancelling a run that had already ended changes nothing. One that
         // had not started a backup yet is closed with none to cancel.
         if cancelled > 0 || run_closed {
-            let audit = BackupScheduleRunCancelledAudit {
-                context,
-                schedule_id,
-                schedule_run_id: id,
-                cancelled_backups: cancelled,
-            };
-            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                error!(schedule_run_id = id, error = %e, "Failed to create audit log for a cancelled backup schedule run");
-            }
+            record_cancelled_schedule_run(
+                &app_state,
+                BackupScheduleRunCancelledAudit {
+                    context,
+                    schedule_id,
+                    schedule_run_id: id,
+                    cancelled_backups: cancelled,
+                    run_closed,
+                },
+            )
+            .await;
         }
         // Recorded first: what was cancelled stays cancelled.
         match failure {

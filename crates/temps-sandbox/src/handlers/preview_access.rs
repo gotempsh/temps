@@ -155,8 +155,9 @@ impl AuditOperation for SandboxPreviewPasswordAudit {
     }
 }
 
-/// Someone was handed the credentials of the services linked to a sandbox's
-/// project. Records which variables, never a value.
+/// The credentials of the services linked to a sandbox's project were issued at
+/// someone's request. Records which variables, never a value. Written before
+/// the response is sent, so it does not prove that the caller received them.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SandboxRuntimeCredentialsIssuedAudit {
     pub(crate) context: AuditContext,

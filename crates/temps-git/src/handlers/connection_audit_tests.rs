@@ -399,6 +399,17 @@ async fn replacing_a_connection_token_records_which_tokens_and_no_value() {
     let Some(git) = Harness::start().await else {
         return;
     };
+    // The account is renamed after the request read the connection.
+    git._database
+        .connection_arc()
+        .execute_unprepared(
+            "CREATE FUNCTION rename_account() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN NEW.account_name := 'renamed-account'; RETURN NEW; END $$;
+             CREATE TRIGGER rename_account BEFORE UPDATE ON git_provider_connections
+                FOR EACH ROW EXECUTE FUNCTION rename_account();",
+        )
+        .await
+        .unwrap();
     let (status, body) = git
         .send(
             "POST",
@@ -413,6 +424,7 @@ async fn replacing_a_connection_token_records_which_tokens_and_no_value() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let record = git.only_record("GIT_CONNECTION_TOKEN_UPDATED");
     assert_eq!(record["connection_id"], CONNECTION);
+    assert_eq!(record["account_name"], "renamed-account");
     assert_eq!(
         record["credentials_set"],
         serde_json::json!(["access_token", "refresh_token"])
