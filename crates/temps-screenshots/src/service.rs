@@ -19,7 +19,7 @@ use temps_file_store::{s3_store::S3FileStore, FileStore};
 
 use crate::error::{ScreenshotError, ScreenshotResult};
 use crate::local_provider::{start_chromium_install, LocalScreenshotProvider};
-use crate::noop_provider::NoopScreenshotProvider;
+use crate::noop_provider::{NoopScreenshotProvider, RefusedLocalScreenshotProvider};
 use crate::provider::ScreenshotProvider;
 use crate::remote_provider::RemoteScreenshotProvider;
 
@@ -31,6 +31,9 @@ pub struct ScreenshotService {
     /// Limits how many captures hold image data at once; shared by every
     /// service in the process (see [`CAPTURE_PERMITS`]).
     capture_permits: Arc<Semaphore>,
+    /// Whether this process runs workloads. When it does not, the local
+    /// provider is refused (see [`ProviderSource::LocalRefused`]).
+    local_workloads: bool,
 }
 
 /// The active provider and the settings it was built from.
@@ -48,6 +51,9 @@ struct ProviderSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderSource {
     Local,
+    /// The local provider is selected on a control plane that runs no
+    /// workloads, where no application page may be opened in a browser.
+    LocalRefused,
     Remote {
         url: String,
     },
@@ -95,8 +101,11 @@ fn plan_screenshot_provider_env_migration(
 }
 
 impl ProviderSource {
-    fn from_settings(settings: &temps_config::AppSettings) -> Self {
-        Self::from_screenshots(&settings.screenshots)
+    fn from_settings(settings: &temps_config::AppSettings, local_workloads: bool) -> Self {
+        match Self::from_screenshots(&settings.screenshots) {
+            Self::Local if !local_workloads => Self::LocalRefused,
+            source => source,
+        }
     }
 
     fn from_screenshots(screenshots: &temps_config::ScreenshotSettings) -> Self {
@@ -131,6 +140,13 @@ impl ProviderSource {
                 info!("Using local headless Chrome screenshot provider");
                 Ok(Arc::new(LocalScreenshotProvider::new()))
             }
+            Self::LocalRefused => {
+                warn!(
+                    "Local screenshots are refused under --profile control-plane; select the \
+                     remote provider in Settings > Screenshots"
+                );
+                Ok(Arc::new(RefusedLocalScreenshotProvider))
+            }
             Self::Disabled => {
                 info!(
                     "Screenshots are disabled (screenshots.provider = noop); using the noop \
@@ -160,15 +176,20 @@ impl ScreenshotService {
     /// `TEMPS_SCREENSHOT_PROVIDER` is persisted into the setting once at
     /// startup (see [`Self::migrate_provider_env`]).
     pub async fn new(config_service: Arc<ConfigService>) -> ScreenshotResult<Self> {
-        Self::new_with_audit(config_service, None).await
+        Self::new_with_audit(config_service, None, true).await
     }
 
     /// [`Self::new`], audit-logging the one-time migration of
     /// `TEMPS_SCREENSHOT_PROVIDER` the way every other migrated variable is.
     /// The plugin passes the server's audit logger; tests pass `None`.
+    ///
+    /// `local_workloads` is whether this process may run workloads
+    /// ([`temps_core::LocalWorkloadPolicy`]); without them the local provider
+    /// is refused rather than opening application pages on this machine.
     pub async fn new_with_audit(
         config_service: Arc<ConfigService>,
         audit: Option<&dyn temps_core::AuditLogger>,
+        local_workloads: bool,
     ) -> ScreenshotResult<Self> {
         let mut settings = config_service
             .get_settings()
@@ -177,7 +198,7 @@ impl ScreenshotService {
 
         settings.screenshots =
             Self::migrate_provider_env(&config_service, settings.screenshots, audit).await;
-        let slot = Self::slot_from_settings(&settings)?;
+        let slot = Self::slot_from_settings(&settings, local_workloads)?;
         let provider = Arc::clone(&slot.provider);
 
         // Spawn a background task so the availability check never blocks plugin
@@ -205,7 +226,9 @@ impl ScreenshotService {
             });
         }
 
-        Self::install_chromium_when_switched_on(config_service.subscribe_screenshots());
+        if local_workloads {
+            Self::install_chromium_when_switched_on(config_service.subscribe_screenshots());
+        }
 
         let instance_id = config_service
             .stateless_instance_id()
@@ -240,6 +263,7 @@ impl ScreenshotService {
             provider: ArcSwap::from_pointee(slot),
             durable_store,
             capture_permits: CAPTURE_PERMITS.clone(),
+            local_workloads,
         })
     }
 
@@ -352,8 +376,11 @@ impl ScreenshotService {
     }
 
     /// Build a provider that follows database settings (no env var override).
-    fn slot_from_settings(settings: &temps_config::AppSettings) -> ScreenshotResult<ProviderSlot> {
-        let source = ProviderSource::from_settings(settings);
+    fn slot_from_settings(
+        settings: &temps_config::AppSettings,
+        local_workloads: bool,
+    ) -> ScreenshotResult<ProviderSlot> {
+        let source = ProviderSource::from_settings(settings, local_workloads);
         Ok(ProviderSlot {
             provider: source.build()?,
             source: Some(source),
@@ -374,7 +401,7 @@ impl ScreenshotService {
                 e
             ))
         })?;
-        let wanted = ProviderSource::from_settings(&settings);
+        let wanted = ProviderSource::from_settings(&settings, self.local_workloads);
         if &wanted == current {
             return Ok(Arc::clone(&slot.provider));
         }
@@ -400,6 +427,8 @@ impl ScreenshotService {
             provider: ArcSwap::from_pointee(ProviderSlot::pinned(provider)),
             durable_store: None,
             capture_permits: CAPTURE_PERMITS.clone(),
+            // A pinned provider is never replaced, so nothing asks this.
+            local_workloads: true,
         }
     }
 
@@ -417,6 +446,8 @@ impl ScreenshotService {
             provider: ArcSwap::from_pointee(ProviderSlot::pinned(provider)),
             durable_store: Some(durable_store),
             capture_permits: CAPTURE_PERMITS.clone(),
+            // A pinned provider is never replaced, so nothing asks this.
+            local_workloads: true,
         }
     }
 
@@ -903,10 +934,11 @@ mod provider_selection_tests {
         ScreenshotService {
             config_service,
             provider: ArcSwap::from_pointee(
-                ScreenshotService::slot_from_settings(initial).expect("initial provider"),
+                ScreenshotService::slot_from_settings(initial, true).expect("initial provider"),
             ),
             durable_store: None,
             capture_permits: Arc::new(Semaphore::new(1)),
+            local_workloads: true,
         }
     }
 
@@ -916,7 +948,7 @@ mod provider_selection_tests {
         for value in ["noop", "disabled", "none", "NOOP"] {
             settings.screenshots.provider = value.to_string();
             assert_eq!(
-                ProviderSource::from_settings(&settings),
+                ProviderSource::from_settings(&settings, true),
                 ProviderSource::Disabled
             );
         }
@@ -967,13 +999,13 @@ mod provider_selection_tests {
         let mut settings = temps_config::AppSettings::default();
         settings.screenshots.provider = "remote".to_string();
         assert_eq!(
-            ProviderSource::from_settings(&settings),
+            ProviderSource::from_settings(&settings, true),
             ProviderSource::Local
         );
 
         settings.screenshots.url = "http://shots.internal:9000".to_string();
         assert_eq!(
-            ProviderSource::from_settings(&settings),
+            ProviderSource::from_settings(&settings, true),
             ProviderSource::Remote {
                 url: "http://shots.internal:9000".to_string()
             }
@@ -981,8 +1013,50 @@ mod provider_selection_tests {
 
         settings.screenshots.provider = "local".to_string();
         assert_eq!(
-            ProviderSource::from_settings(&settings),
+            ProviderSource::from_settings(&settings, true),
             ProviderSource::Local
+        );
+    }
+
+    /// Without local workloads no application page is opened in a browser on
+    /// this machine; a remote provider and `noop` are unaffected, and
+    /// switching to the remote one needs no restart.
+    #[tokio::test]
+    async fn a_control_plane_without_workloads_refuses_the_local_browser() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("local", "")]])
+            .append_query_results(vec![vec![settings_row("remote", "http://127.0.0.1:9")]]);
+        let config = config_service(db);
+        let local = temps_config::AppSettings::default();
+        let service = ScreenshotService {
+            local_workloads: false,
+            provider: ArcSwap::from_pointee(
+                ScreenshotService::slot_from_settings(&local, false).expect("initial provider"),
+            ),
+            ..settings_driven(config.clone(), &local)
+        };
+
+        let provider = service.current_provider().await.expect("provider");
+        let error = provider
+            .capture_screenshot("https://app.example.com")
+            .await
+            .expect_err("the local browser is refused");
+        assert!(
+            matches!(&error, ScreenshotError::LocalBrowserRefused { url } if url == "https://app.example.com"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("Settings > Screenshots"));
+        assert!(provider.check_availability().await.is_err());
+
+        config.invalidate_settings_cache().await;
+        let provider = service.current_provider().await.expect("provider");
+        assert_eq!(provider.provider_name(), "remote-api");
+
+        let mut disabled = temps_config::AppSettings::default();
+        disabled.screenshots.provider = "noop".to_string();
+        assert_eq!(
+            ProviderSource::from_settings(&disabled, false),
+            ProviderSource::Disabled
         );
     }
 

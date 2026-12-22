@@ -47,12 +47,18 @@ impl temps_core::plugin::TempsPlugin for ScreenshotsPlugin {
 
             let config_service = context.require_service::<ConfigService>();
             let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+            // Absent only where no policy was registered (an embedded or test
+            // context), which means "full".
+            let policy = temps_core::policy_or_default(
+                context.get_service::<temps_core::LocalWorkloadPolicy>(),
+            );
 
             // Always create the screenshot service, even if disabled
             // This is required because DeploymentsPlugin depends on it
             let screenshot_service = ScreenshotService::new_with_audit(
                 config_service.clone(),
                 Some(audit_service.as_ref()),
+                policy.local_workloads_enabled(),
             )
             .await
             .map_err(|e| PluginError::PluginRegistrationFailed {

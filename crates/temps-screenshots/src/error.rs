@@ -40,6 +40,13 @@ pub enum ScreenshotError {
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
+    #[error(
+        "Screenshot of {url} was not taken: this control plane runs with --profile control-plane, \
+         and the local provider would run the page in a browser on this machine. Select the \
+         remote provider in Settings > Screenshots."
+    )]
+    LocalBrowserRefused { url: String },
+
     #[error("Screenshot provider not configured")]
     ProviderNotConfigured,
 
