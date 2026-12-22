@@ -38,6 +38,26 @@ pub struct NotificationState {
     notification_preferences_service: Arc<NotificationPreferencesService>,
     digest_service: Arc<DigestService>,
     pub audit_service: Arc<dyn AuditLogger>,
+    sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+}
+
+/// Refuse to add or change a mail server while second-person approvals are
+/// on (ADR-136): password reset links go out through it, so whoever runs it
+/// can take over any account, an approver's included. With approvals off the
+/// policy allows it and nothing changes.
+async fn require_account_mail_authority(
+    state: &NotificationState,
+    auth: &temps_authz::context::AuthContext,
+) -> Result<(), Problem> {
+    temps_authz::second_person::require_unheld(
+        state.sensitive_action_authorizer.as_ref(),
+        auth,
+        temps_core::SensitiveAction::ChangeAccountMailServer,
+        "Password reset links are sent through this mail server. Ask to turn second-person \
+         approvals off with PUT /approvals/settings, which another administrator approves, \
+         change the mail server, then turn approvals on again",
+    )
+    .await
 }
 
 impl NotificationState {
@@ -47,8 +67,10 @@ impl NotificationState {
         notification_preferences_service: Arc<NotificationPreferencesService>,
         digest_service: Arc<DigestService>,
         audit_service: Arc<dyn AuditLogger>,
+        sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
     ) -> Self {
         Self {
+            sensitive_action_authorizer,
             notification_service,
             notification_routing_service,
             notification_preferences_service,
@@ -821,6 +843,9 @@ async fn create_notification_provider(
     Json(request): Json<CreateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    if request.provider_type == "email" {
+        require_account_mail_authority(&app_state, &auth).await?;
+    }
     info!("Creating notification provider {}", request.name);
     match app_state
         .notification_service
@@ -990,6 +1015,24 @@ async fn update_notification_provider(
     Json(request): Json<UpdateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // Only a mail server carries password reset links; its type never
+    // changes after it is created, so this read decides for the write below.
+    if request.config.is_some() || request.enabled == Some(true) {
+        let provider = app_state
+            .notification_service
+            .get_provider(id)
+            .await
+            .map_err(|error| {
+                error!(provider_id = id, %error, "Failed to load notification provider");
+                ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .title("Failed to load notification provider")
+                    .detail(format!("Notification provider {id} could not be read"))
+                    .build()
+            })?;
+        if provider.is_some_and(|provider| provider.provider_type == "email") {
+            require_account_mail_authority(&app_state, &auth).await?;
+        }
+    }
     info!("Updating notification provider {}", id);
     match app_state
         .notification_service
@@ -1253,6 +1296,7 @@ async fn create_notification_email_provider(
     Json(request): Json<CreateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    require_account_mail_authority(&app_state, &auth).await?;
     info!("Creating Email notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
     let config = request.config.into_stored_value();
@@ -1410,6 +1454,10 @@ async fn update_notification_email_provider(
     Json(request): Json<UpdateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // Renaming it, or turning it off, sends no mail anywhere new.
+    if request.config.is_some() || request.enabled == Some(true) {
+        require_account_mail_authority(&app_state, &auth).await?;
+    }
     info!("Updating Email notification provider {}", id);
     let update_request = UpdateProviderRequest {
         name: request.name,
@@ -2827,6 +2875,137 @@ mod tests {
         );
     }
 
+    /// A sensitive-action policy that gives one answer, and keeps what it
+    /// was asked about.
+    struct Policy {
+        decision: temps_core::SensitiveActionDecision,
+        asked: Mutex<Vec<&'static str>>,
+    }
+
+    impl Policy {
+        fn new(decision: temps_core::SensitiveActionDecision) -> Arc<Self> {
+            Arc::new(Self {
+                decision,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<&'static str> {
+            self.asked.lock().expect("not poisoned").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for Policy {
+        async fn authorize(
+            &self,
+            action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            self.asked
+                .lock()
+                .expect("not poisoned")
+                .push(action.as_str());
+            Ok(self.decision.clone())
+        }
+    }
+
+    /// Password reset links go out through an email provider: one
+    /// administrator could point it at a server of their own and take over
+    /// the account that approves their requests.
+    #[tokio::test]
+    async fn a_mail_server_is_not_changed_alone_while_approvals_are_on() {
+        fn state(policy: Arc<Policy>, rows: usize, kind: &str) -> Arc<NotificationState> {
+            let row = notification_providers::Model {
+                id: 9,
+                name: "Ops".to_string(),
+                provider_type: kind.to_string(),
+                config: "unread".to_string(),
+                enabled: true,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let mut db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+            for _ in 0..rows {
+                db = db.append_query_results([vec![row.clone()]]);
+            }
+            let db = Arc::new(db.into_connection());
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password("mail"));
+            let service = Arc::new(NotificationService::new(db.clone(), encryption));
+            Arc::new(NotificationState::new(
+                service.clone(),
+                Arc::new(NotificationRoutingService::new(db.clone())),
+                Arc::new(NotificationPreferencesService::new(db.clone())),
+                Arc::new(DigestService::new(db, service)),
+                Arc::new(RecordingAuditLogger::default()),
+                policy,
+            ))
+        }
+        let smtp = serde_json::json!({
+            "smtp_host": "smtp.example.test", "smtp_port": 587, "username": "u",
+            "password": "p", "from_address": "a@example.test", "to_addresses": ["b@example.test"],
+        });
+        let create = serde_json::json!({
+            "name": "Mail", "provider_type": "email", "config": smtp, "enabled": true,
+        });
+        let update = serde_json::json!({ "config": smtp });
+        let enable = serde_json::json!({ "enabled": true });
+        for (method, uri, body, rows) in [
+            ("POST", "/notification-providers", &create, 0),
+            ("POST", "/notification-providers/email", &create, 0),
+            ("PUT", "/notification-providers/9", &update, 1),
+            ("PUT", "/notification-providers/9", &enable, 1),
+            ("PUT", "/notification-providers/email/9", &update, 0),
+        ] {
+            let policy = Policy::new(temps_core::SensitiveActionDecision::RequireApproval);
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request");
+            request.extensions_mut().insert(test_request_metadata());
+            request.extensions_mut().insert(test_auth_context());
+            let response = configure_routes()
+                .with_state(state(policy.clone(), rows, "email"))
+                .oneshot(request)
+                .await
+                .expect("router answers");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .expect("body");
+            let problem: serde_json::Value = serde_json::from_slice(&bytes).expect("a problem");
+            assert_eq!(problem["error_code"], "APPROVAL_NOT_AVAILABLE", "{problem}");
+            assert_eq!(policy.asked(), ["change_account_mail_server"]);
+        }
+
+        // A chat webhook carries no reset links, and renaming a mail server
+        // or turning it off sends them nowhere new.
+        let rename = serde_json::json!({ "name": "Renamed", "enabled": false });
+        for (kind, body) in [("slack", &update), ("email", &rename)] {
+            let policy = Policy::new(temps_core::SensitiveActionDecision::RequireApproval);
+            let mut request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/notification-providers/9")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request");
+            request.extensions_mut().insert(test_request_metadata());
+            request.extensions_mut().insert(test_auth_context());
+            let response = configure_routes()
+                .with_state(state(policy.clone(), 2, kind))
+                .oneshot(request)
+                .await
+                .expect("router answers");
+            assert_ne!(response.status(), StatusCode::FORBIDDEN, "{kind} {body}");
+            assert!(policy.asked().is_empty(), "{kind} {body}");
+        }
+    }
+
     fn state_over(db: MockDatabase) -> Arc<NotificationState> {
         let db = Arc::new(db.into_connection());
         let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
@@ -2840,6 +3019,7 @@ mod tests {
             Arc::new(NotificationPreferencesService::new(db.clone())),
             Arc::new(DigestService::new(db, notification_service)),
             Arc::new(RecordingAuditLogger::default()),
+            Policy::new(temps_core::SensitiveActionDecision::Allow),
         ))
     }
 
@@ -3025,6 +3205,7 @@ mod tests {
             preferences_service,
             digest_service,
             Arc::new(audit_logger.clone()),
+            Policy::new(temps_core::SensitiveActionDecision::Allow),
         ));
 
         let response = reveal_notification_provider_config(
@@ -3076,6 +3257,7 @@ mod tests {
             preferences_service,
             digest_service,
             Arc::new(audit_logger.clone()),
+            Policy::new(temps_core::SensitiveActionDecision::Allow),
         ));
 
         let request: CreateTelegramProviderRequest = serde_json::from_value(serde_json::json!({
@@ -3194,6 +3376,7 @@ mod tests {
             Arc::new(NotificationPreferencesService::new(db.clone())),
             Arc::new(DigestService::new(db, notification_service)),
             Arc::new(RecordingAuditLogger::default()),
+            Policy::new(temps_core::SensitiveActionDecision::Allow),
         ));
         Some((test_db, state))
     }
@@ -3967,6 +4150,7 @@ mod tests {
                 notification_preferences_service,
                 digest_service,
                 Arc::new(MockAuditLogger) as Arc<dyn temps_core::AuditLogger>,
+                Policy::new(temps_core::SensitiveActionDecision::Allow),
             ));
 
             Ok(TestSetup {

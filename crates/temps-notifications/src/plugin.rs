@@ -67,7 +67,7 @@ impl TempsPlugin for NotificationsPlugin {
 
             let notification_routing_service =
                 Arc::new(NotificationRoutingService::new(db.clone()));
-            context.register_service(notification_routing_service.clone());
+            context.register_service(notification_routing_service);
 
             // Register the notification service as the trait object directly
             // This avoids double-wrapping since the plugin system will wrap it in Arc
@@ -85,19 +85,6 @@ impl TempsPlugin for NotificationsPlugin {
                 Arc::new(DigestService::new(db.clone(), notification_service.clone()));
             context.register_service(digest_service.clone());
 
-            // Get audit service for logging write operations
-            let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
-
-            // Create NotificationState for handlers
-            let notification_state = Arc::new(NotificationState::new(
-                notification_service.clone(),
-                notification_routing_service,
-                notification_preferences_service.clone(),
-                digest_service.clone(),
-                audit_service,
-            ));
-            context.register_service(notification_state);
-
             // Start the weekly digest scheduler
             let mut scheduler = DigestScheduler::new(
                 digest_service.clone(),
@@ -112,8 +99,16 @@ impl TempsPlugin for NotificationsPlugin {
     }
 
     fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
-        // Get the notification state
-        let notification_state = context.require_service::<NotificationState>();
+        // Built here, not while services register: the sensitive-action
+        // policy comes from the auth plugin, which registers after this one.
+        let notification_state = Arc::new(NotificationState::new(
+            context.require_service::<NotificationService>(),
+            context.require_service::<NotificationRoutingService>(),
+            context.require_service::<NotificationPreferencesService>(),
+            context.require_service::<DigestService>(),
+            context.require_service::<dyn temps_core::AuditLogger>(),
+            context.require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
+        ));
 
         // Build notification routes using the existing configure_routes function
         let routes = configure_routes().with_state(notification_state);

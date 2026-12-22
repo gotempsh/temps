@@ -2822,13 +2822,13 @@ mod tests {
         Arc::new(
             db.append_query_results(vec![vec![managed_provider_row()]])
                 // upsert: delete old mappings; revoke: login states, sessions,
-                // ingress grants, mappings, provider.
+                // ingress grants, approval requests, mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    6
+                    7
                 ])
                 .into_connection(),
         )
@@ -3413,13 +3413,14 @@ mod tests {
                     // The provider is gone by the second look.
                     vec![],
                 ])
-                // Login states, sessions, ingress grants, mappings, provider.
+                // Login states, sessions, ingress grants, approval requests,
+                // mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    5
+                    6
                 ])
                 .into_connection(),
         );

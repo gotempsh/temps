@@ -4026,6 +4026,22 @@ async fn update_settings(
     // provider while the other is stored as on is still caught.
     validate_delivery_defaults(&app_state.config_service, &stored_settings, &settings).await?;
 
+    // ADR-136: password reset links point at this address, so whoever answers
+    // there receives the tokens in them. The document is too large and too
+    // often saved to wait for an approval; only a save that moves the address
+    // is refused, and only while approvals are on.
+    if settings.external_url != stored_settings.external_url {
+        temps_auth::second_person::require_unheld(
+            app_state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            temps_core::SensitiveAction::ChangeExternalUrl,
+            "Password reset links point at the external URL. Ask to turn second-person approvals \
+             off with PUT /approvals/settings, which another administrator approves, change the \
+             URL, then turn approvals on again. Every other setting can be saved as usual",
+        )
+        .await?;
+    }
+
     let previous_bulk_guards = BulkActivationGuards::from(&stored_settings.cloud);
     let next_bulk_guards = BulkActivationGuards::from(&settings.cloud);
     authorize_bulk_activation_guard_change(&auth, previous_bulk_guards, next_bulk_guards)?;
@@ -8553,6 +8569,100 @@ mod tests {
             stored.external_url, snapshot.external_url,
             "nothing of the late save landed"
         );
+    }
+
+    /// ADR-136: password reset links point at the external URL. The save is
+    /// refused before anything is written, so the mock only holds the read.
+    #[tokio::test]
+    async fn moving_the_external_url_is_refused_while_approvals_are_on() {
+        use tower::ServiceExt;
+
+        struct Policy;
+
+        #[temps_core::async_trait::async_trait]
+        impl temps_core::SensitiveActionAuthorizer for Policy {
+            async fn authorize(
+                &self,
+                action: &temps_core::SensitiveAction,
+                _principal: &temps_core::SensitiveActionPrincipal,
+            ) -> Result<
+                temps_core::SensitiveActionDecision,
+                temps_core::SensitiveActionAuthorizationError,
+            > {
+                Ok(
+                    if matches!(action, temps_core::SensitiveAction::ChangeExternalUrl) {
+                        temps_core::SensitiveActionDecision::RequireApproval
+                    } else {
+                        temps_core::SensitiveActionDecision::Allow
+                    },
+                )
+            }
+        }
+
+        let stored = AppSettings {
+            external_url: Some("https://console.example.test".into()),
+            ..Default::default()
+        };
+        for (url, refused) in [
+            ("https://elsewhere.example.test", true),
+            ("https://console.example.test", false),
+        ] {
+            let now = chrono::Utc::now();
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![temps_entities::settings::Model {
+                        id: 1,
+                        data: serde_json::to_value(&stored).unwrap(),
+                        created_at: now,
+                        updated_at: now,
+                    }]])
+                    .into_connection(),
+            );
+            let state = Arc::try_unwrap(settings_test_state(db, Arc::new(NoopAuditLogger)))
+                .unwrap_or_else(|_| panic!("one handle"));
+            let state = Arc::new(SettingsState {
+                sensitive_action_authorizer: Arc::new(Policy),
+                ..state
+            });
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(temps_auth::Role::Admin))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "external_url": url }).to_string(),
+                ))
+                .unwrap();
+            let response = configure_routes()
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            assert_eq!(
+                body["error_code"] == "APPROVAL_NOT_AVAILABLE",
+                refused,
+                "{url}: {body}"
+            );
+            if refused {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+        }
     }
 
     #[tokio::test]
