@@ -81,6 +81,8 @@ export type TopologyRoleFacts = {
   status: string
   labels: unknown
   public_ingress_enabled: boolean
+  /** Set while the scheduler passes the node over, such as on a full disk. */
+  placement_block?: { code: string } | null
 }
 
 /**
@@ -93,7 +95,7 @@ export function topologyRoleSignature(
   return nodes
     .map(
       (node) =>
-        `${node.id}:${node.role}:${node.status}:${nodeSchedulingRole(node.labels) ?? ''}:${node.public_ingress_enabled}`
+        `${node.id}:${node.role}:${node.status}:${nodeSchedulingRole(node.labels) ?? ''}:${node.public_ingress_enabled}:${node.placement_block?.code ?? ''}`
     )
     .sort()
     .join('|')

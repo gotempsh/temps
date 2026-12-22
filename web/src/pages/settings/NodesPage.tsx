@@ -1909,8 +1909,8 @@ export function NodesPage() {
   useEffect(() => {
     invalidateCapability()
   }, [nodeCount, invalidateCapability])
-  // Where roles run also changes when a node's role label, state or public
-  // ingress changes without the count changing (an edge relabelled as a
+  // Where roles run also changes when a node's role label, state, public
+  // ingress or placement block changes without the count changing (an edge relabelled as a
   // worker), so it follows every fact the status counts.
   const roleSignature = topologyRoleSignature(nodes)
   useEffect(() => {

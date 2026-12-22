@@ -103,7 +103,7 @@ describe('topologyRoleSignature', () => {
     )
   })
 
-  test('changes when a node is relabelled, changes state or opens ingress', () => {
+  test('changes when a node is relabelled, changes state, opens ingress or is blocked', () => {
     const before = topologyRoleSignature([node(1, { 'temps.sh/role': 'edge' })])
     expect(topologyRoleSignature([node(1, {})])).not.toBe(before)
     expect(
@@ -114,6 +114,14 @@ describe('topologyRoleSignature', () => {
         {
           ...node(1, { 'temps.sh/role': 'edge' }),
           public_ingress_enabled: true,
+        },
+      ])
+    ).not.toBe(before)
+    expect(
+      topologyRoleSignature([
+        {
+          ...node(1, { 'temps.sh/role': 'edge' }),
+          placement_block: { code: 'NodeDiskFull' },
         },
       ])
     ).not.toBe(before)

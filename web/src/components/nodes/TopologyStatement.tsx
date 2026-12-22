@@ -9,9 +9,9 @@ import { problemDetail } from '@/lib/api-problem'
 import { isForbiddenRead } from '@/lib/read-failure'
 
 /**
- * One line saying where applications and builds run relative to the machine
- * that holds the database credentials and the installation key, with a link
- * to the documented layouts. The sentence is the server's (`summary`), so the
+ * Says where applications and builds are placed relative to the machine that
+ * holds the database credentials and the installation key, with a link to the
+ * documented layouts. The wording is the server's (`summary`), so the
  * console and the CLI say the same thing. It is a statement, not a warning: a
  * single host is the default and a supported way to run Temps.
  */
@@ -48,7 +48,7 @@ export function TopologyStatement() {
             rel="noopener noreferrer"
             className="inline-flex shrink-0 items-center gap-1 text-muted-foreground underline underline-offset-4 hover:text-foreground"
           >
-            {query.data.workloads_share_control_plane
+            {query.data.control_plane_workloads === 'placed_here'
               ? 'Hardened layout'
               : 'What this protects'}
             <ExternalLink className="h-3 w-3" aria-hidden="true" />

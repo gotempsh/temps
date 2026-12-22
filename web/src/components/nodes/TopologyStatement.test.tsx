@@ -16,8 +16,8 @@ const DOCS_URL = 'https://temps.sh/docs/multi-node#trust-boundaries'
 const singleHost = {
   layout: 'single_host',
   summary:
-    'Applications and builds run on the same machine as the console, the database credentials and the installation key.',
-  workloads_share_control_plane: true,
+    'Applications and builds are placed on the same machine as the console, the database credentials and the installation key.',
+  control_plane_workloads: 'placed_here',
   profile: 'full',
   control_plane: {
     roles: [
@@ -25,12 +25,11 @@ const singleHost = {
       'public_ingest',
       'key_material',
       'public_proxy',
-      'database',
       'workloads',
       'builds',
     ],
     key_material: 'data_directory',
-    database: 'local_address',
+    database_address: 'local_address',
     public_proxy: 'in_process',
   },
   proxies: [],
@@ -39,6 +38,8 @@ const singleHost = {
     active: 0,
     applications: 0,
     builders: 0,
+    accepting_applications: 0,
+    accepting_builds: 0,
     edges: 0,
     public_ingress: 0,
   },
@@ -69,17 +70,23 @@ test('a single host is stated in one line that links to the hardened layout', as
   expect(view.queryByRole('alert')).toBeNull()
 })
 
-test('separated workloads link to what the layout protects instead', async () => {
+test('a control plane that takes no new workloads links to what that protects, with the server's caveat', async () => {
   const summary =
-    'Applications and builds run on 2 worker nodes, never on the control plane, which holds the database credentials and the installation key.'
+    'New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 2 worker nodes can take them. Containers already running there are not checked.'
   const view = renderStatement(() =>
     jsonResponse({
       ...singleHost,
-      layout: 'separate_workloads',
+      layout: 'workers_only',
       summary,
-      workloads_share_control_plane: false,
+      control_plane_workloads: 'not_placed_existing_unchecked',
       profile: 'control-plane',
-      workers: { ...singleHost.workers, total: 2, active: 2, applications: 2 },
+      workers: {
+        ...singleHost.workers,
+        total: 2,
+        active: 2,
+        applications: 2,
+        accepting_applications: 2,
+      },
     })
   )
   expect(await view.findByText(summary)).toBeTruthy()
