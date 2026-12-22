@@ -407,6 +407,7 @@ fn branch_lookup_problem(
         // variants among these map to 404 elsewhere, which here would claim
         // the branch is missing.
         GitProviderError::ApiError(_)
+        | GitProviderError::WebhookRejected { .. }
         | GitProviderError::NotImplemented
         | GitProviderError::InvalidConfiguration(_)
         | GitProviderError::Other(_)

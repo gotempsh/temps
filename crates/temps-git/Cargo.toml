@@ -11,6 +11,10 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[features]
+# Mock provider servers for the tests of crates that call a provider.
+test-support = []
+
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 mockito = { workspace = true }

@@ -4,11 +4,14 @@
 mod approval_gates;
 pub(crate) mod audit;
 pub mod custom_domains;
+#[cfg(test)]
+mod git_permission_tests;
 #[allow(clippy::module_inception)]
 mod handlers;
 pub mod ingest_setup;
 pub mod operations;
 mod preset_configs;
+mod save_task;
 pub mod templates;
 mod types;
 

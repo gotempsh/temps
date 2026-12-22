@@ -135,6 +135,13 @@ impl TempsPlugin for ProjectsPlugin {
                     .require_service::<crate::services::scoped_routes::ScopedResourceGuard>()
                     .set_access_checker(checker);
             }
+            // Finishes webhook changes at the Git providers that a failed
+            // request or a restart left undone, and reports the ones it cannot.
+            context
+                .require_service::<ProjectService>()
+                .start_webhook_removal(
+                    context.get_service::<dyn temps_core::notifications::NotificationService>(),
+                );
             Ok(())
         })
     }

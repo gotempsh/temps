@@ -116,12 +116,35 @@ impl ProjectService {
     /// `exclude_project_id` lets a project keep -- or re-case -- its own name.
     /// Serialize create/rename writes by normalized display name. Existing
     /// installations need no data-changing uniqueness migration.
+    ///
+    /// `webhook` is saved in the same transaction and finished here.
     pub(super) async fn persist_named_project(
         &self,
         active: projects::ActiveModel,
         inserting: bool,
         checked_source: Option<&super::CheckedSource>,
+        webhook: WebhookChange,
     ) -> Result<projects::Model, ProjectError> {
+        if inserting {
+            return self
+                .write_named_project(active, inserting, checked_source, &webhook)
+                .await
+                .map(|(project, _)| project);
+        }
+        let project_id = active.id.clone().take().unwrap_or_default();
+        let saved = self
+            .write_named_project(active, inserting, checked_source, &webhook)
+            .await;
+        self.webhooks.finish(project_id, webhook, saved).await
+    }
+
+    async fn write_named_project(
+        &self,
+        mut active: projects::ActiveModel,
+        inserting: bool,
+        checked_source: Option<&super::CheckedSource>,
+        webhook: &WebhookChange,
+    ) -> Result<(projects::Model, Vec<webhooks::Registration>), ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
                 ProjectError::InvalidInput("Project name is required".to_string())
@@ -130,6 +153,7 @@ impl ProjectService {
         let slug = active.slug.clone().take().unwrap_or_default();
         let txn = self.db.begin().await?;
         let mut previous_branch = None;
+        let mut retired_webhooks = Vec::new();
         let changing_name = if !inserting {
             let current = projects::Entity::find_by_id(id.ok_or_else(|| {
                 ProjectError::InvalidInput("Project ID is required for an update".to_string())
@@ -140,11 +164,11 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
-            super::source_check::ensure_source_unchanged(
-                checked_source,
-                &current,
-                super::source_check::SourceParts::All,
-            )?;
+            super::source_check::ensure_source_unchanged(checked_source, &current)?;
+            retired_webhooks = self
+                .webhooks
+                .apply(&txn, &current, &mut active, webhook)
+                .await?;
             previous_branch = Some(current.main_branch.clone());
             current.name.to_lowercase() != name.to_lowercase()
         } else {
@@ -187,7 +211,7 @@ impl ProjectService {
             .await?;
         }
         txn.commit().await?;
-        Ok(result)
+        Ok((result, retired_webhooks))
     }
 
     async fn lock_project_name_available(

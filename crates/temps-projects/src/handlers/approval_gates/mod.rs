@@ -415,6 +415,47 @@ where
     Ok(Some(checked))
 }
 
+/// Refuse a save that moves a connected project to another repository or
+/// connection when `granted`, the caller's permission to use Git connections,
+/// refuses it. Such a save registers and deletes webhooks with the
+/// connection's own credential, so writing the project is not enough.
+///
+/// Sending the repository a project already has is no move: clients resend
+/// every field. The source that was decided from is returned, and the write
+/// refuses if the project moved in between. A caller who has the permission
+/// costs no read.
+pub(super) async fn check_repository_move<L, Fut, W>(
+    granted: Result<(), Problem>,
+    load_current: L,
+    wanted: W,
+) -> Result<Option<crate::services::CheckedSource>, Problem>
+where
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<CurrentProject, Problem>>,
+    W: FnOnce(&ProjectSource) -> ProjectSource,
+{
+    let Err(refusal) = granted else {
+        return Ok(None);
+    };
+    let current = load_current().await?.source;
+    let wanted = wanted(&current);
+    let connected =
+        current.git_provider_connection_id.is_some() || wanted.git_provider_connection_id.is_some();
+    let moves = (
+        current.git_provider_connection_id,
+        &current.repo_owner,
+        &current.repo_name,
+    ) != (
+        wanted.git_provider_connection_id,
+        &wanted.repo_owner,
+        &wanted.repo_name,
+    );
+    if connected && moves {
+        return Err(refusal);
+    }
+    Ok(Some(crate::services::CheckedSource::from(&current)))
+}
+
 /// Whether `POST /projects/{id}/settings` asks [`change_project_source`],
 /// which reads the project's source when the policy wants a second person
 /// and hands it to the write; the write refuses under its row lock if the
@@ -533,6 +574,31 @@ pub(super) struct CurrentProject {
 pub(super) use crate::services::project::project_state;
 #[cfg(test)]
 pub(super) use crate::services::project::settings_state;
+
+/// The one source a save is bound to, from what [`check_repository_move`] and
+/// the approval gate each read. They read separately: a source that changed
+/// between the two was cleared by neither check as a whole, so the save is
+/// refused rather than bound to one of them.
+pub(super) fn one_checked_source(
+    project_id: i32,
+    unmoved: Option<crate::services::CheckedSource>,
+    gated: Option<crate::services::CheckedSource>,
+) -> Result<Option<crate::services::CheckedSource>, Problem> {
+    if let (Some(unmoved), Some(gated)) = (&unmoved, &gated) {
+        let same = crate::services::CheckedSource {
+            held_state: unmoved.held_state.clone(),
+            ..gated.clone()
+        } == *unmoved;
+        if !same {
+            return Err(
+                crate::services::types::ProjectError::SourceChangedWhileSaving { project_id }
+                    .into(),
+            );
+        }
+    }
+    // The gate's also carries the state a replayed approval was held against.
+    Ok(gated.or(unmoved))
+}
 
 /// The project's name, source and settings, for [`change_project_source`].
 pub(super) async fn current_source(

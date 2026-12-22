@@ -302,7 +302,7 @@
       "lazy_error_variants": 14,
       "unguarded_require_auth": 5,
       "files_over_3000_lines": 1,
-      "functions_over_300_lines": 4
+      "functions_over_300_lines": 2
     },
     "temps-providers": {
       "handler_db_access": 9,

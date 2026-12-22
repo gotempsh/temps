@@ -45,6 +45,20 @@ impl GitProviderManager {
         Ok(service_arc)
     }
 
+    /// Serve `provider_id` from `service`, for tests whose provider talks to a
+    /// mock server that the provider's own settings cannot name.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn use_provider_service(
+        &self,
+        provider_id: i32,
+        service: Arc<dyn GitProviderService>,
+    ) {
+        self.providers_cache
+            .write()
+            .await
+            .insert(provider_id, service);
+    }
+
     /// Create a new git provider configuration
     #[allow(clippy::too_many_arguments)]
     pub async fn create_provider(

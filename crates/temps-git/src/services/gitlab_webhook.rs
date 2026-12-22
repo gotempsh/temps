@@ -6,10 +6,11 @@
 //! Handles auto-installation and removal of per-project GitLab webhooks.
 //! Used by the project lifecycle (connect/disconnect) and the reinstall endpoint.
 
+use super::git_provider::WebhookDeletion;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 #[derive(Error, Debug)]
 pub enum GitLabWebhookError {
@@ -39,6 +40,44 @@ pub enum GitLabWebhookError {
 
     #[error("GitLab webhook HTTP client for {base_url} is unavailable: {reason}")]
     HttpClientUnavailable { base_url: String, reason: String },
+
+    #[error("GitLab project {project_path} has too many webhooks to look one up by its URL")]
+    TooManyWebhooks { project_path: String },
+}
+
+impl GitLabWebhookError {
+    /// Whether a webhook registration that failed with this error may still
+    /// have created the webhook: it was sent and never answered, or GitLab
+    /// failed while handling it.
+    pub fn webhook_may_exist(&self) -> bool {
+        match self {
+            Self::ApiError { status, .. } => *status >= 500,
+            Self::Http(_) => true,
+            Self::InsufficientPermissions { .. }
+            | Self::ConnectionNotFound { .. }
+            | Self::Json(_)
+            | Self::HttpClientUnavailable { .. }
+            | Self::TooManyWebhooks { .. } => false,
+        }
+    }
+
+    /// The error without GitLab's reply, which can echo a webhook's URL or
+    /// signing token back.
+    pub fn without_reply(&self) -> String {
+        match self {
+            Self::ApiError {
+                project_path,
+                status,
+                ..
+            } => format!("GitLab answered HTTP {status} for project {project_path}"),
+            Self::Http(_)
+            | Self::InsufficientPermissions { .. }
+            | Self::ConnectionNotFound { .. }
+            | Self::Json(_)
+            | Self::HttpClientUnavailable { .. }
+            | Self::TooManyWebhooks { .. } => self.to_string(),
+        }
+    }
 }
 
 // ── API response shapes ──────────────────────────────────────────────────────
@@ -46,6 +85,12 @@ pub enum GitLabWebhookError {
 #[derive(Deserialize)]
 struct HookCreatedResponse {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct ListedHook {
+    id: i64,
+    url: Option<String>,
 }
 
 /// Minimal project info from `GET /projects/:id`
@@ -284,13 +329,63 @@ impl GitLabWebhookClient {
         Ok(created.id)
     }
 
+    /// IDs of the project's webhooks whose URL contains `url_marker`, for one
+    /// whose creation was never answered.
+    pub async fn find_webhooks(
+        &self,
+        owner: &str,
+        repo: &str,
+        url_marker: &str,
+    ) -> Result<Vec<i64>, GitLabWebhookError> {
+        let encoded = Self::encoded_path(owner, repo);
+        let (header_name, header_value) = self.auth_header();
+        let mut found = Vec::new();
+        for page in 1..=super::git_provider::MAX_WEBHOOK_PAGES {
+            let url = format!(
+                "{}/api/v4/projects/{}/hooks?per_page=100&page={}",
+                self.base_url, encoded, page
+            );
+            let response = self
+                .http()?
+                .get(&url)
+                .header(header_name, &header_value)
+                .send()
+                .await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(GitLabWebhookError::ApiError {
+                    project_path: format!("{owner}/{repo}"),
+                    status: status.as_u16(),
+                    body: String::new(),
+                });
+            }
+            let hooks: Vec<ListedHook> = response.json().await?;
+            if hooks.is_empty() {
+                return Ok(found);
+            }
+            found.extend(
+                hooks
+                    .into_iter()
+                    .filter(|hook| {
+                        hook.url
+                            .as_deref()
+                            .is_some_and(|url| url.contains(url_marker))
+                    })
+                    .map(|hook| hook.id),
+            );
+        }
+        Err(GitLabWebhookError::TooManyWebhooks {
+            project_path: format!("{owner}/{repo}"),
+        })
+    }
+
     /// `DELETE /projects/:id/hooks/:hook_id` — idempotent on 404.
     pub async fn delete_webhook(
         &self,
         owner: &str,
         repo: &str,
         hook_id: i64,
-    ) -> Result<(), GitLabWebhookError> {
+    ) -> Result<WebhookDeletion, GitLabWebhookError> {
         let encoded = Self::encoded_path(owner, repo);
         let url = format!(
             "{}/api/v4/projects/{}/hooks/{}",
@@ -307,13 +402,8 @@ impl GitLabWebhookClient {
 
         let status = response.status();
 
-        // 404 → already gone, treat as success (idempotent)
         if status == StatusCode::NOT_FOUND {
-            warn!(
-                "GitLab webhook {} for {}/{} was already absent (404), treating as success",
-                hook_id, owner, repo
-            );
-            return Ok(());
+            return Ok(WebhookDeletion::NotFound);
         }
 
         if !status.is_success() {
@@ -326,7 +416,7 @@ impl GitLabWebhookClient {
         }
 
         info!("Deleted GitLab webhook {} for {}/{}", hook_id, owner, repo);
-        Ok(())
+        Ok(WebhookDeletion::Deleted)
     }
 }
 
@@ -887,7 +977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_webhook_idempotent_on_404() {
+    async fn test_delete_webhook_reports_one_gitlab_does_not_find() {
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("DELETE", "/api/v4/projects/myorg%2Fmyrepo/hooks/77")
@@ -900,11 +990,8 @@ mod tests {
             "test-token".to_string(),
             WebhookAuthMethod::Pat,
         );
-        // Should NOT return an error on 404.
-        client
-            .delete_webhook("myorg", "myrepo", 77)
-            .await
-            .expect("delete on 404 should succeed (idempotent)");
+        let deletion = client.delete_webhook("myorg", "myrepo", 77).await.unwrap();
+        assert_eq!(deletion, WebhookDeletion::NotFound);
 
         mock.assert_async().await;
     }

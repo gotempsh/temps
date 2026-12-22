@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService,
-    GitProviderTag, GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User,
-    WebhookConfig,
+    send_webhook_creation, send_webhook_request, too_many_webhooks, webhook_rejected, AuthMethod,
+    Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
+    GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    WebhookDeletion, MAX_WEBHOOK_PAGES,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -59,8 +60,8 @@ impl BitbucketProvider {
 
     /// A provider talking to a local mock server instead of Bitbucket Cloud.
     /// Test-only, so production keeps the fixed HTTPS base above.
-    #[cfg(test)]
-    fn with_api_base(auth_method: AuthMethod, api_base: impl Into<String>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_api_base(auth_method: AuthMethod, api_base: impl Into<String>) -> Self {
         Self {
             auth_method,
             api_base: api_base.into(),
@@ -415,6 +416,20 @@ struct BitbucketPage<T> {
 #[derive(Deserialize)]
 struct BitbucketHook {
     uuid: String,
+}
+
+#[derive(Deserialize)]
+struct BitbucketListedHook {
+    uuid: String,
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BitbucketHookPage {
+    #[serde(default)]
+    values: Vec<BitbucketListedHook>,
+    /// The next page's URL. The last page has none.
+    next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1212,28 +1227,27 @@ impl GitProviderService for BitbucketProvider {
             ],
         };
 
-        info!(
-            "Registering Bitbucket Cloud webhook for {}/{} → {}",
-            owner, repo, config.url
-        );
+        // The delivery URL carries the token that authenticates deliveries, so
+        // it is never logged.
+        info!("Registering Bitbucket Cloud webhook for {}/{}", owner, repo);
 
-        let response = self
-            .send_with_retry(|| self.apply_auth(client.post(&url)).json(&request))
-            .await?;
+        let response = send_webhook_creation(
+            self.apply_auth(client.post(&url)).json(&request),
+            owner,
+            repo,
+        )
+        .await?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(GitProviderError::ApiError(format!(
-                "Failed to create Bitbucket webhook for {}/{}: {} — {}",
-                owner, repo, status, text
-            )));
+            return Err(webhook_rejected(owner, repo, response.status()));
         }
 
         let hook: BitbucketHook = response.json().await.map_err(|e| {
             GitProviderError::ApiError(format!(
                 "Failed to parse Bitbucket webhook creation response for {}/{}: {}",
-                owner, repo, e
+                owner,
+                repo,
+                e.without_url()
             ))
         })?;
 
@@ -1245,42 +1259,92 @@ impl GitProviderService for BitbucketProvider {
         Ok(hook.uuid)
     }
 
+    async fn find_webhooks(
+        &self,
+        _access_token: &str,
+        owner: &str,
+        repo: &str,
+        url_marker: &str,
+    ) -> Result<Vec<String>, GitProviderError> {
+        let client = self.get_client()?;
+        let mut found = Vec::new();
+        for page in 1..=MAX_WEBHOOK_PAGES {
+            let url = format!(
+                "{}/repositories/{}/{}/hooks?pagelen=100&page={}",
+                self.api_base, owner, repo, page
+            );
+            let response =
+                send_webhook_request(Self::retry_config(), || self.apply_auth(client.get(&url)))
+                    .await?;
+            if !response.status().is_success() {
+                return Err(GitProviderError::ApiError(format!(
+                    "Failed to list the webhooks of {}/{}: HTTP {}",
+                    owner,
+                    repo,
+                    response.status()
+                )));
+            }
+            let hooks: BitbucketHookPage = response
+                .json()
+                .await
+                .map_err(|e| GitProviderError::ApiError(e.without_url().to_string()))?;
+            let last = hooks.next.is_none();
+            found.extend(
+                hooks
+                    .values
+                    .into_iter()
+                    .filter(|hook| {
+                        hook.url
+                            .as_deref()
+                            .is_some_and(|url| url.contains(url_marker))
+                    })
+                    .map(|hook| hook.uuid),
+            );
+            if last {
+                return Ok(found);
+            }
+        }
+        Err(too_many_webhooks(owner, repo))
+    }
+
     /// Delete a previously auto-registered Bitbucket Cloud webhook.
     ///
     /// Calls `DELETE /2.0/repositories/{workspace}/{repo_slug}/hooks/{uuid}`.
-    /// Returns `Ok(())` when the hook is gone (both 204 and 404 are treated as
-    /// success so the operation is idempotent).
     async fn delete_webhook(
         &self,
         _access_token: &str,
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/hooks/{}",
             self.api_base, owner, repo, webhook_id
         );
 
-        let response = self
-            .send_with_retry(|| self.apply_auth(client.delete(&url)))
-            .await?;
+        let response = send_webhook_request(Self::retry_config(), || {
+            self.apply_auth(client.delete(&url))
+        })
+        .await?;
 
         let status = response.status();
-        // 204 No Content = success; 404 = already gone (idempotent).
-        if status.as_u16() == 404 || status.is_success() {
+        if status.as_u16() == 404 {
+            return Ok(WebhookDeletion::NotFound);
+        }
+        if status.is_success() {
             info!(
                 "Bitbucket webhook {} deleted for {}/{} (status {})",
                 webhook_id, owner, repo, status
             );
-            return Ok(());
+            return Ok(WebhookDeletion::Deleted);
         }
 
-        let text = response.text().await.unwrap_or_default();
+        // The reply can echo the delivery URL and its token, so only its
+        // status is kept.
         Err(GitProviderError::ApiError(format!(
-            "Failed to delete Bitbucket webhook {} for {}/{}: {} — {}",
-            webhook_id, owner, repo, status, text
+            "Failed to delete Bitbucket webhook {} for {}/{}: HTTP {}",
+            webhook_id, owner, repo, status
         )))
     }
 
