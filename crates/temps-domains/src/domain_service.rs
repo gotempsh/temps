@@ -326,6 +326,18 @@ pub enum DomainServiceError {
          so that one was kept"
     )]
     NewerCertificateKept { domain: String, domain_id: i32 },
+    /// Another order was placed for the domain while the CA was answering this
+    /// request, so that one was kept.
+    #[error(
+        "Another ACME order ({order_url}) was placed for {domain} (domain ID {domain_id}) after \
+         this one was asked for, so that one was kept. Finalize it, or cancel it and try again"
+    )]
+    NewerOrderKept {
+        domain: String,
+        domain_id: i32,
+        /// The order that was kept.
+        order_url: String,
+    },
     /// The order being finalized is no longer the domain's to finalize: a
     /// newer one replaced it, or it was cancelled or finalized already.
     #[error(
@@ -1098,7 +1110,7 @@ impl DomainService {
                 // published while the CA was answering, moves to the new one,
                 // so cleanup after a successful verification still removes
                 // them.
-                let replaced = Self::order_to_replace(&txn, domain_id, existing_order).await?;
+                let replaced = Self::order_to_replace(&txn, &current, existing_order).await?;
                 if let (Some(receipt), Some(object)) = (
                     replaced.as_ref().and_then(cleanup_receipt_of),
                     order
@@ -1237,7 +1249,7 @@ impl DomainService {
                 // cleanup receipt stays for the handler's cleanup (as after a
                 // normal verification); one without a receipt is just removed.
                 if let Some(old_order) =
-                    Self::order_to_replace(&txn, domain_id, existing_order).await?
+                    Self::order_to_replace(&txn, &domain, existing_order).await?
                 {
                     Self::retire_order_on(
                         &txn,
@@ -2308,7 +2320,11 @@ impl DomainService {
                 // before recording the audit row and returning.
                 let (category, retry_after) = Self::categorize_on_demand_error(&e);
                 let error_chain = error_chain_string(&e);
-                let marked = if matches!(e, DomainServiceError::OrderReplaced { .. }) {
+                let marked = if matches!(
+                    e,
+                    DomainServiceError::OrderReplaced { .. }
+                        | DomainServiceError::NewerOrderKept { .. }
+                ) {
                     // Someone else's order took over, or it was cancelled:
                     // the domain's state is theirs, and nothing failed on it.
                     Ok(None)

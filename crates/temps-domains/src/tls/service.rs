@@ -736,6 +736,7 @@ impl TlsService {
         let overtaken = matches!(
             error,
             crate::DomainServiceError::NewerCertificateKept { .. }
+                | crate::DomainServiceError::NewerOrderKept { .. }
                 | crate::DomainServiceError::OrderReplaced { .. }
         ) || domain_service.replaced_since(cert).await;
         if overtaken {

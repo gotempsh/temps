@@ -2729,16 +2729,26 @@ impl ReachabilityService {
 
     /// Who `host` is for now, as stored: public when it is not attached. An
     /// address attached to another project or environment is that one's
-    /// business: it is refused without saying who it is for.
+    /// business: it is refused without saying who it is for. The address and
+    /// the people it admits are read as of one moment, so an address that
+    /// moves in between is never shown with its new owner's list.
     async fn current_audience(
         &self,
         environment: &environments::Model,
         host: &str,
     ) -> Result<AddressAudience, ReachabilityError> {
-        let db = self.deps.db.as_ref();
+        use sea_orm::TransactionTrait;
+        let snapshot = self
+            .deps
+            .db
+            .begin_with_config(
+                Some(sea_orm::IsolationLevel::RepeatableRead),
+                Some(sea_orm::AccessMode::ReadOnly),
+            )
+            .await?;
         let Some(row) = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
-            .one(db)
+            .one(&snapshot)
             .await?
         else {
             return Ok(AddressAudience::default());
@@ -2749,7 +2759,7 @@ impl ReachabilityService {
                  it is. Plan again to use another address."
             )));
         }
-        Ok(with_principals(db, &row, address_audience_of(&row)).await?)
+        Ok(with_principals(&snapshot, &row, address_audience_of(&row)).await?)
     }
 
     /// The audience change a stored plan's option makes, for the step-up

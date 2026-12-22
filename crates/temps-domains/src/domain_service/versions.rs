@@ -20,13 +20,16 @@ use crate::tls::ChallengeType;
 
 impl DomainServiceError {
     /// Whether the certificate asked for can no longer come from the order it
-    /// was asked with, because that order or its domain is gone, or another
-    /// certificate took its place: trying it again does nothing.
+    /// was asked with, because that order or its domain is gone, the order was
+    /// invalidated, or another certificate or order took its place: trying it
+    /// again does nothing.
     pub(crate) fn leaves_nothing_to_retry(&self) -> bool {
         matches!(
             self,
             Self::NewerCertificateKept { .. }
+                | Self::NewerOrderKept { .. }
                 | Self::OrderReplaced { .. }
+                | Self::ChallengeInvalidated { .. }
                 | Self::NotFound(_)
                 | Self::Superseded { .. }
         )
@@ -228,17 +231,35 @@ impl DomainService {
     /// DNS records published for it while the CA was answering, held until
     /// `txn` ends. One cancelled meanwhile is returned as it was `read`, for
     /// the records published for it are still there.
+    ///
+    /// An open order that was not there when this one was asked for (`read` is
+    /// another, or none) is the newer one, and is refused as
+    /// [`DomainServiceError::NewerOrderKept`]: whoever placed it was already
+    /// told which challenge to answer. Requests of one process wait for each
+    /// other, but the proxy orders for visitors on its own.
     pub(super) async fn order_to_replace(
         txn: &DatabaseTransaction,
-        domain_id: i32,
+        domain: &domains::Model,
         read: Option<AcmeOrder>,
     ) -> Result<Option<AcmeOrder>, DomainServiceError> {
-        Ok(
-            temps_entities::acme_orders::latest_for_update(txn, domain_id)
-                .await?
-                .map(AcmeOrder::from)
-                .or(read),
-        )
+        use temps_entities::acme_orders;
+        let Some(now) = acme_orders::latest_for_update(txn, domain.id)
+            .await?
+            .map(AcmeOrder::from)
+        else {
+            return Ok(read);
+        };
+        // The CA can hand out one order twice, with another challenge.
+        let known =
+            read.is_some_and(|read| read.order_url == now.order_url && read.token == now.token);
+        if !known && acme_orders::is_open(&now.status) {
+            return Err(DomainServiceError::NewerOrderKept {
+                domain: domain.domain.clone(),
+                domain_id: domain.id,
+                order_url: now.order_url,
+            });
+        }
+        Ok(Some(now))
     }
 
     /// The order at `order_url` is done with, in `txn`: it is deleted, or

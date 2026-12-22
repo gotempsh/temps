@@ -1374,6 +1374,8 @@ async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
 enum WhileFinalizing {
     Cancelled,
     Imported,
+    /// The CA rejects the challenge, for good.
+    Invalidated,
     /// The CA cannot be reached; the order stays.
     Unreachable,
 }
@@ -1424,6 +1426,13 @@ impl CertificateProvider for InterruptedProvider {
                     .await
                     .expect("import");
             }
+            WhileFinalizing::Invalidated => {
+                return Err(ProviderError::ChallengeInvalidated {
+                    domain: domain.to_string(),
+                    order_url: "https://acme.test/order/1".to_string(),
+                    detail: "the challenge file was not found".to_string(),
+                })
+            }
             WhileFinalizing::Unreachable => {
                 return Err(ProviderError::Network("connection reset".to_string()))
             }
@@ -1449,8 +1458,8 @@ impl CertificateProvider for InterruptedProvider {
 }
 
 /// `POST /domains/{domain}/renew` answers 202 only while its order can still
-/// be finalized. Once it was cancelled, or another certificate took its
-/// place, there is nothing to wait for: the caller hears so with a 409.
+/// be finalized. Once it was cancelled or invalidated, or another certificate
+/// took its place, there is nothing to wait for: the caller hears so with a 409.
 #[tokio::test]
 async fn a_renewal_overtaken_while_finalizing_is_a_conflict_not_pending() {
     for (then, expected, title) in [
@@ -1463,6 +1472,11 @@ async fn a_renewal_overtaken_while_finalizing_is_a_conflict_not_pending() {
             WhileFinalizing::Imported,
             StatusCode::CONFLICT,
             "Newer Certificate Kept",
+        ),
+        (
+            WhileFinalizing::Invalidated,
+            StatusCode::CONFLICT,
+            "ACME Challenge No Longer Valid",
         ),
         (WhileFinalizing::Unreachable, StatusCode::ACCEPTED, ""),
     ] {

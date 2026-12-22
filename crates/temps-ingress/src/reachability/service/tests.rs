@@ -5184,6 +5184,68 @@ async fn an_address_that_moved_never_tells_whom_its_new_owner_admits() {
     assert_eq!(owners, team);
 }
 
+/// The address moves to another project, which admits its own people, while
+/// the list is being read for the project it was with. The answer is the list
+/// it had then, never the new owner's.
+#[tokio::test]
+async fn an_address_that_moves_while_it_is_read_never_shows_the_new_owners_list() {
+    use crate::reachability::principals;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, Set, TransactionTrait};
+    use temps_core::tailnet::{PrincipalKind, TailnetPrincipal};
+    let Some((test_db, service)) = reachability_service(
+        "an_address_that_moves_while_it_is_read_never_shows_the_new_owners_list",
+    )
+    .await
+    else {
+        return;
+    };
+    let db = test_db.connection();
+    let (mine, my_environment) = seed_environment(db, "list-before").await;
+    let (theirs, their_environment) = seed_environment(db, "list-after").await;
+    let host = "moving.example.com";
+    let person = |login: &str| TailnetPrincipal {
+        kind: PrincipalKind::Login,
+        value: login.to_string(),
+    };
+    let row = seed_custom_domain(db, mine, my_environment, host).await;
+    let address = private_address_id(true, row.id);
+    let mut row = row.into_active_model();
+    row.audience = Set(Audience::TailnetUsers.as_str().to_string());
+    row.private_via = Set(Some("tailscale_serve".into()));
+    let row = row.update(db).await.expect("audience");
+    principals::replace(db, &address, &[person("mine@example.com")])
+        .await
+        .expect("my list");
+    let environment = environments::Entity::find_by_id(my_environment)
+        .one(db)
+        .await
+        .expect("query")
+        .expect("environment");
+
+    // The move holds the lists, so the read stops between the two queries.
+    let moving = db.begin().await.expect("transaction");
+    moving
+        .execute_unprepared("LOCK TABLE address_tailnet_principals IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let read = service.current_audience(&environment, host);
+    let moves = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut row = row.into_active_model();
+        row.project_id = Set(theirs);
+        row.environment_id = Set(their_environment);
+        row.update(&moving).await.expect("move");
+        principals::replace(&moving, &address, &[person("theirs@example.com")])
+            .await
+            .expect("their list");
+        moving.commit().await.expect("commit");
+    };
+    let (read, ()) = tokio::join!(read, moves);
+
+    let admitted = read.expect("it was still mine").principals;
+    assert_eq!(admitted, [person("mine@example.com")]);
+}
+
 /// What was checked has to be about this address, and still true.
 #[test]
 fn only_the_audience_that_was_checked_may_be_changed() {

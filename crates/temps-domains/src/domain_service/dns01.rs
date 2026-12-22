@@ -36,8 +36,9 @@ use super::{
 };
 use crate::dns_provider::DnsPropagationChecker;
 use crate::handlers::domain_handler::{
-    authorize_dns_automation_request, clean_up_dns01_challenge, publish_dns01_challenge,
-    redact_txt_values, supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization,
+    authorize_dns_automation_request, clean_up_dns01_challenge,
+    clean_up_dns01_challenge_without_order, publish_dns01_challenge, redact_txt_values,
+    supports_exact_txt_cleanup, Dns01Cleanup, DnsAutomationAuthorization, DnsCleanupPlan,
 };
 use crate::tls::ChallengeType;
 
@@ -520,6 +521,7 @@ impl DomainService {
             automation,
             start,
             client: OnceLock::new(),
+            published: OnceLock::new(),
         };
         match issue(&steps).await {
             Ok(Dns01Outcome::Manual(reason)) => Ok(self.fall_back(domain_id, reason).await),
@@ -650,6 +652,9 @@ struct LiveSteps<'a> {
     start: Start,
     /// Built by `prepare`, once the change is allowed.
     client: OnceLock<BoundedDnsProvider>,
+    /// What `publish` left in the zone: cancelling the order takes its receipt
+    /// along.
+    published: OnceLock<DnsCleanupPlan>,
 }
 
 impl LiveSteps<'_> {
@@ -681,6 +686,68 @@ impl LiveSteps<'_> {
             domain_id: self.domain_id,
             order_url: order_url.to_string(),
         }
+    }
+
+    /// Remove what `publish` left when the order at `order_url` is gone. A
+    /// newer order that took over its cleanup receipt (`request_challenge`
+    /// moves it) removes the records once it is finalized, and touching them
+    /// here would break its challenge. A cancelled order leaves nobody else.
+    async fn clean_up_without_order(&self, client: &BoundedDnsProvider, order_url: &str) {
+        let Some(published) = self.published.get() else {
+            return;
+        };
+        match clean_up_dns01_challenge_without_order(
+            self.domain,
+            client,
+            self.service.repository.as_ref(),
+            order_url,
+            self.domain_id,
+            published.clone(),
+        )
+        .await
+        {
+            Ok(Dns01Cleanup::Nothing) => info!(
+                "The ACME order {} for {} was replaced; its DNS-01 records are left to the newer \
+                 order's cleanup",
+                order_url, self.domain
+            ),
+            Ok(Dns01Cleanup::Removed(count)) => info!(
+                "The ACME order {} for {} was cancelled; removed its {} DNS-01 challenge \
+                 record(s) from {}",
+                order_url, self.domain, count, self.provider.name
+            ),
+            Ok(Dns01Cleanup::Incomplete(errors)) => {
+                self.report_records_left(order_url, &errors.join("; "))
+                    .await
+            }
+            Ok(Dns01Cleanup::Manual(reason)) => self.report_records_left(order_url, &reason).await,
+            Err(e) => self.report_records_left(order_url, &e.to_string()).await,
+        }
+    }
+
+    /// Nobody follows an unattended run: the renewal history is where the
+    /// operator learns a TXT record may remain, whether the certificate was
+    /// issued or not.
+    async fn report_records_left(&self, order_url: &str, reason: &str) {
+        warn!(
+            "The DNS-01 challenge records for {} at {} need removing by hand: {}",
+            self.domain, self.provider.name, reason
+        );
+        self.service
+            .record_renewal_attempt(
+                self.domain_id,
+                DNS_AUTOMATION_STAGE,
+                "dns-01",
+                "manual",
+                Some(manual_cleanup_message(
+                    &self.provider.name,
+                    order_url,
+                    reason,
+                )),
+                Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
+                false,
+            )
+            .await;
     }
 
     fn client(&self) -> Result<&BoundedDnsProvider, DomainServiceError> {
@@ -910,6 +977,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 return Err(e);
             }
         };
+        let _ = self.published.set(published.receipt);
         if published.created < published.total {
             let error = DomainServiceError::Dns01Provider {
                 domain: self.domain.to_string(),
@@ -973,17 +1041,7 @@ impl Dns01Steps for LiveSteps<'_> {
         };
         let order = match self.this_order(order_url).await {
             Ok(Some(order)) => order,
-            // Replaced: the newer order took over this one's cleanup receipt
-            // (`request_challenge` moves it), so finalizing that order removes
-            // these records. Touching them here would break its challenge.
-            Ok(None) => {
-                info!(
-                    "The ACME order {} for {} was replaced; its DNS-01 records are left to the \
-                     newer order's cleanup",
-                    order_url, self.domain
-                );
-                return;
-            }
+            Ok(None) => return self.clean_up_without_order(client, order_url).await,
             Err(e) => {
                 warn!(
                     "Could not read the ACME order for {} to remove its DNS-01 records: {}",
@@ -992,7 +1050,6 @@ impl Dns01Steps for LiveSteps<'_> {
                 return;
             }
         };
-        let domain_id = order.domain_id;
         match clean_up_dns01_challenge(
             self.domain,
             client,
@@ -1014,30 +1071,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.provider.name,
                 errors.join("; ")
             ),
-            Ok(Dns01Cleanup::Manual(reason)) => {
-                warn!(
-                    "The DNS-01 challenge records for {} at {} need removing by hand: {}",
-                    self.domain, self.provider.name, reason
-                );
-                // Nobody follows an unattended run: the renewal history is
-                // where the operator learns a TXT record may remain, whether
-                // the certificate was issued or not.
-                self.service
-                    .record_renewal_attempt(
-                        domain_id,
-                        DNS_AUTOMATION_STAGE,
-                        "dns-01",
-                        "manual",
-                        Some(manual_cleanup_message(
-                            &self.provider.name,
-                            order_url,
-                            &reason,
-                        )),
-                        Some(MANUAL_DNS_CLEANUP_KIND.to_string()),
-                        false,
-                    )
-                    .await;
-            }
+            Ok(Dns01Cleanup::Manual(reason)) => self.report_records_left(order_url, &reason).await,
             Err(e) => warn!(
                 "Could not remove the DNS-01 challenge records for {}: {}",
                 self.domain, e

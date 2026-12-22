@@ -16,6 +16,10 @@ use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait,
 };
 use temps_dns::errors::DnsError;
+use temps_dns::providers::{
+    DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
+    DnsRecordRequest, DnsRecordType, DnsZone,
+};
 use temps_entities::{dns_providers, domains};
 
 use super::versions::ChallengeRequest;
@@ -146,10 +150,11 @@ impl Fixture {
     async fn new() -> Option<Self> {
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(e) => {
-                println!("Database not available, skipping: {e}");
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                println!("Docker unavailable, skipping: {e}");
                 return None;
             }
+            Err(e) => panic!("failed to create the test database: {e}"),
         };
         let db = test_db.db.clone();
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
@@ -690,4 +695,364 @@ async fn a_dns_renewal_orders_nothing_for_a_recreated_domain() {
     assert_eq!(now.verification_method, "manual");
     assert!(fixture.order(now.id).await.is_none());
     assert!(service.replaced_since(&read).await, "nobody is alerted");
+}
+
+/// A visitor's connection has the proxy ask for a certificate over HTTP, and
+/// an operator orders one over DNS in the console before the CA answers. The
+/// operator was already given the record to publish, so theirs is the order
+/// that stays, whether the CA then sends a challenge or a certificate.
+#[tokio::test]
+async fn an_order_placed_while_another_is_requested_stays() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    // Order URLs are unique, so each round's console numbers its own.
+    for (outright, before) in [(false, 100), (true, 200)] {
+        let name = format!("operators-{outright}.example.com");
+        // The console has its own service, and so its own locks.
+        let console = DomainService::new(
+            fixture.db.clone(),
+            Arc::new(Ca {
+                orders: AtomicUsize::new(before),
+                ..Ca::default()
+            }),
+            fixture.repository.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password("test")),
+        );
+        let placed = Arc::new(Mutex::new(None));
+        let answered = placed.clone();
+        let id = fixture
+            .service
+            .create_domain(&name, "http-01")
+            .await
+            .expect("domain")
+            .id;
+        fixture.ca.issues_outright.store(outright, Ordering::SeqCst);
+        fixture.ca.while_ordering.set(async move {
+            let order = console
+                .request_challenge_with(
+                    DomainLookup::Id(id),
+                    OPS,
+                    ChallengeRequest {
+                        challenge: Some(ChallengeType::Dns01),
+                        ..ChallengeRequest::default()
+                    },
+                )
+                .await
+                .expect("the operator's order");
+            *answered.lock().unwrap() = Some(order);
+        });
+
+        let late = fixture
+            .service
+            .request_challenge_with(
+                DomainLookup::Id(id),
+                OPS,
+                ChallengeRequest {
+                    challenge: Some(ChallengeType::Http01),
+                    ..ChallengeRequest::default()
+                },
+            )
+            .await;
+
+        let placed = placed.lock().unwrap().take().expect("it was placed");
+        let Err(refused) = late else {
+            panic!("{late:?}");
+        };
+        assert!(
+            matches!(&refused, DomainServiceError::NewerOrderKept { order_url, domain_id, .. }
+                if Some(order_url) == placed.order_url.as_ref() && *domain_id == id),
+            "{refused:?}"
+        );
+        assert!(refused.leaves_nothing_to_retry());
+        let now = fixture.order(id).await.expect("the operator's order");
+        assert_eq!(Some(&now.order_url), placed.order_url.as_ref());
+        assert_eq!(now.status, "pending");
+        assert_eq!(now.token.as_ref(), Some(&placed.token));
+        let row = fixture.row(id).await.expect("the domain");
+        assert_eq!(
+            row.dns_challenge_value,
+            Some(format!("value-{}", before + 1))
+        );
+        assert_eq!(row.http_challenge_token, None);
+        assert_eq!(row.certificate, None);
+    }
+}
+
+/// An import ends the order a renewal has just placed. Finalizing it is
+/// refused, and nothing is left for the caller to try again.
+#[tokio::test]
+async fn an_order_an_import_ended_leaves_nothing_to_retry() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let name = "ended.example.com";
+    let service = &fixture.service;
+    let id = service
+        .create_domain(name, "http-01")
+        .await
+        .expect("domain")
+        .id;
+    let order = service
+        .request_challenge_for_id(id, OPS)
+        .await
+        .expect("order");
+    fixture.import(name).await;
+
+    let refused = service.complete_requested(&order, OPS).await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(DomainServiceError::ChallengeInvalidated { .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(refused.is_err_and(|e| e.leaves_nothing_to_retry()));
+    assert_eq!(fixture.ca.finalized.load(Ordering::SeqCst), 0);
+    let now = fixture.live(name).await;
+    assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
+}
+
+/// The zone `example.com` at a provider that gives each TXT value its own ID.
+#[derive(Clone, Default)]
+struct ZoneRecords {
+    records: Arc<Mutex<Vec<DnsRecord>>>,
+    fails_to_delete: bool,
+}
+
+impl ZoneRecords {
+    fn txt(id: &str, name: &str, value: &str) -> DnsRecord {
+        DnsRecord {
+            id: Some(id.to_string()),
+            zone: "example.com".to_string(),
+            name: name.to_string(),
+            fqdn: format!("{name}.example.com"),
+            content: DnsRecordContent::TXT {
+                content: value.to_string(),
+            },
+            ttl: 120,
+            proxied: false,
+            metadata: Default::default(),
+        }
+    }
+
+    fn values(&self) -> Vec<String> {
+        let records = self.records.lock().unwrap();
+        records
+            .iter()
+            .map(|record| record.content.to_value_string())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl DnsProvider for ZoneRecords {
+    fn provider_type(&self) -> DnsProviderType {
+        DnsProviderType::Cloudflare
+    }
+    fn capabilities(&self) -> DnsProviderCapabilities {
+        DnsProviderCapabilities::default()
+    }
+    async fn test_connection(&self) -> Result<bool, DnsError> {
+        Ok(true)
+    }
+    async fn list_zones(&self) -> Result<Vec<DnsZone>, DnsError> {
+        Ok(vec![])
+    }
+    async fn get_zone(&self, _domain: &str) -> Result<Option<DnsZone>, DnsError> {
+        Ok(None)
+    }
+    async fn list_records(&self, _domain: &str) -> Result<Vec<DnsRecord>, DnsError> {
+        Ok(self.records.lock().unwrap().clone())
+    }
+    async fn get_record(
+        &self,
+        domain: &str,
+        name: &str,
+        record_type: DnsRecordType,
+    ) -> Result<Option<DnsRecord>, DnsError> {
+        let records = self.get_records(domain, name, record_type).await?;
+        Ok(records.into_iter().next())
+    }
+    async fn create_record(
+        &self,
+        _domain: &str,
+        request: DnsRecordRequest,
+    ) -> Result<DnsRecord, DnsError> {
+        let value = request.content.to_value_string();
+        let record = Self::txt(&format!("id-of-{value}"), &request.name, &value);
+        self.records.lock().unwrap().push(record.clone());
+        Ok(record)
+    }
+    async fn update_record(
+        &self,
+        _domain: &str,
+        _record_id: &str,
+        _request: DnsRecordRequest,
+    ) -> Result<DnsRecord, DnsError> {
+        Err(DnsError::NotSupported("not used".to_string()))
+    }
+    async fn delete_record(&self, _domain: &str, record_id: &str) -> Result<(), DnsError> {
+        if self.fails_to_delete {
+            return Err(DnsError::ApiError("the zone is locked".to_string()));
+        }
+        let mut records = self.records.lock().unwrap();
+        records.retain(|record| record.id.as_deref() != Some(record_id));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Dns01ProviderSource for ZoneRecords {
+    async fn covering_provider(
+        &self,
+        domain: &str,
+    ) -> Result<Option<(dns_providers::Model, String)>, DnsError> {
+        Zone(Meanwhile::default()).covering_provider(domain).await
+    }
+
+    fn client(&self, _provider: &dns_providers::Model) -> Result<Box<dyn DnsProvider>, DnsError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+struct Propagation(Meanwhile);
+
+#[async_trait]
+impl Dns01PropagationCheck for Propagation {
+    async fn wait_visible(&self, _name: &str, _values: &[String]) -> bool {
+        self.0.happens().await;
+        true
+    }
+}
+
+/// What an operator does while a renewal waits for its DNS records.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Operator {
+    Cancels,
+    CancelsAndTheDeleteFails,
+    CancelsAndOrdersAgain,
+    /// The new order takes over the receipt, and removes them when it is done.
+    OrdersAgain,
+}
+
+/// The operator cancels the order of a renewal over DNS while its records
+/// propagate. The only receipt of those records goes with the order, so the
+/// renewal removes them itself, and only them; what it cannot remove is on
+/// the renewal history.
+#[tokio::test]
+async fn cancelling_a_dns_renewal_while_it_waits_leaves_no_record_unmentioned() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    for (n, operator) in [
+        Operator::Cancels,
+        Operator::CancelsAndTheDeleteFails,
+        Operator::CancelsAndOrdersAgain,
+        Operator::OrdersAgain,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("propagating-{n}.example.com");
+        let id = fixture
+            .service
+            .create_domain(&name, "dns-01")
+            .await
+            .expect("domain")
+            .id;
+        fixture
+            .repository
+            .save_certificate(issued(&name, "old certificate", 10, "dns-01"))
+            .await
+            .expect("the old certificate");
+        let read = fixture
+            .repository
+            .find_certificate(&name)
+            .await
+            .expect("read")
+            .expect("the old certificate");
+        let zone = ZoneRecords {
+            fails_to_delete: operator == Operator::CancelsAndTheDeleteFails,
+            ..ZoneRecords::default()
+        };
+        // Another ACME client's, at the same name.
+        zone.records.lock().unwrap().push(ZoneRecords::txt(
+            "neighbour",
+            &format!("_acme-challenge.propagating-{n}"),
+            "a neighbour's value",
+        ));
+        let propagation = Arc::new(Propagation(Meanwhile::default()));
+        let console = fixture.service.clone();
+        let (published, seen) = (zone.clone(), Arc::new(Mutex::new(Vec::new())));
+        let while_waiting = seen.clone();
+        propagation.0.set(async move {
+            *while_waiting.lock().unwrap() = published.values();
+            if operator != Operator::OrdersAgain {
+                console.cancel_order_for_id(id).await.expect("cancel");
+            }
+            if matches!(
+                operator,
+                Operator::CancelsAndOrdersAgain | Operator::OrdersAgain
+            ) {
+                console
+                    .request_challenge_for_id(id, OPS)
+                    .await
+                    .expect("another order");
+            }
+        });
+        let scheduler = DomainService::new(
+            fixture.db.clone(),
+            fixture.ca.clone(),
+            fixture.repository.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password("test")),
+        )
+        .with_dns01_propagation(propagation);
+
+        let ended = scheduler
+            .renew_dns01_through_provider(
+                &read,
+                OPS,
+                &Dns01Automation {
+                    providers: &zone,
+                    policy: Dns01Policy::Attended,
+                    audit: None,
+                    report_telemetry: false,
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(ended, Err(DomainServiceError::OrderReplaced { .. })),
+            "{operator:?}: {ended:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "it had been published");
+        let left = zone.values();
+        assert!(
+            left.contains(&"a neighbour's value".to_string()),
+            "{left:?}"
+        );
+        let removed = matches!(
+            operator,
+            Operator::Cancels | Operator::CancelsAndOrdersAgain
+        );
+        assert_eq!(left.len(), if removed { 1 } else { 2 }, "{operator:?}");
+        let (attempts, _) = scheduler
+            .list_renewal_attempts(id, 1, 20)
+            .await
+            .expect("history");
+        let told = attempts
+            .iter()
+            .find(|attempt| attempt.error_type.as_deref() == Some("manual_dns_cleanup"));
+        assert_eq!(
+            told.is_some(),
+            operator == Operator::CancelsAndTheDeleteFails,
+            "{operator:?}: {told:?}"
+        );
+        if operator == Operator::OrdersAgain {
+            let order = fixture.order(id).await.expect("the new order");
+            assert!(cleanup_receipt_of(&order).is_some(), "it lists them");
+        }
+    }
 }

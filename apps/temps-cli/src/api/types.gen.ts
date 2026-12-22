@@ -65664,7 +65664,7 @@ export type CreateOrRecreateOrderErrors = {
      */
     404: unknown;
     /**
-     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate was stored for the domain while this order was being placed, and kept
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate or order was stored for the domain while this order was being placed, and kept
      */
     409: ProblemDetails;
     /**
@@ -66008,7 +66008,7 @@ export type RenewDomainErrors = {
      */
     404: unknown;
     /**
-     * The renewal's order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept
+     * The renewal's order was invalidated, or replaced or cancelled by another request, or another certificate or order for the domain was stored meanwhile and kept
      */
     409: ProblemDetails;
     /**

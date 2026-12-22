@@ -2548,18 +2548,22 @@ impl Runner<'_> {
                 // never journaled: undo must not delete what the run did
                 // not create.
                 let mut renew_existing = false;
-                if !self.known(&intent) {
-                    // A worker is never sent a wildcard key: only a row
-                    // named like the address spares it an order.
-                    let listener = input.direct_listener();
-                    match self.ops.certificate_state(&address, listener).await {
-                        Ok(CertificateState::Covered) => {
-                            return Outcome::Skipped("A certificate already covers it.".into())
-                        }
-                        Ok(CertificateState::Recorded) => renew_existing = true,
-                        Ok(CertificateState::Missing) => {}
-                        Err(error) => return Outcome::Failed(error),
+                let resumed = self.known(&intent);
+                // A worker is never sent a wildcard key: only a row named
+                // like the address spares it an order.
+                let listener = input.direct_listener();
+                match self.ops.certificate_state(&address, listener).await {
+                    // Imported, or issued before the interruption, since the
+                    // run made the record: ordering would replace it.
+                    Ok(CertificateState::Covered) if resumed => {
+                        return Outcome::Done(Some("A certificate covers it now.".into()))
                     }
+                    Ok(CertificateState::Covered) => {
+                        return Outcome::Skipped("A certificate already covers it.".into())
+                    }
+                    Ok(CertificateState::Recorded) => renew_existing = !resumed,
+                    Ok(CertificateState::Missing) => {}
+                    Err(error) => return Outcome::Failed(error),
                 }
                 let Some(email) = input.acme_email.clone() else {
                     return Outcome::Failed(
@@ -7235,6 +7239,61 @@ mod tests {
                 ops.calls().contains(&expected.to_string()),
                 "{:?}",
                 ops.calls()
+            );
+        }
+    }
+
+    /// An operator imports a certificate after a run was interrupted while
+    /// Let's Encrypt was validating. The resumed run finds it and orders
+    /// nothing, for that would replace the import; without one it goes on
+    /// with the record it made.
+    #[tokio::test]
+    async fn a_resumed_run_never_replaces_a_certificate_imported_meanwhile() {
+        for (certificate, orders) in [
+            (CertificateState::Covered, false),
+            (CertificateState::Recorded, true),
+        ] {
+            let ops = Fake {
+                reachable: true,
+                certificate,
+                ..Default::default()
+            };
+            let input = RunInput {
+                option: PlanOptionKind::DirectManualDns,
+                steps: steps(&[StepKind::IssueCertificate]),
+                new_tunnel: None,
+                token: None,
+                direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+                direct_on_worker: Some(true),
+                acme_email: Some("ops@example.com".into()),
+                ..token_input()
+            };
+            let domain = "myapp.example.com".to_string();
+            let journal = vec![done(
+                Intent::Certificate {
+                    domain: domain.clone(),
+                },
+                RunResource::Certificate {
+                    domain,
+                    domain_id: Some(FAKE_CERTIFICATE_ROW),
+                },
+            )];
+            let mut interrupted = RunRecord::new(&input.steps);
+            interrupted.state = RunState::Interrupted;
+            interrupted.journal = journal;
+
+            let record = resume(&input, interrupted, &ops, &Saved::default(), timing()).await;
+
+            assert_eq!(record.steps[0].status, RunStepStatus::Done, "{record:?}");
+            let calls = ops.calls();
+            assert_eq!(
+                calls.iter().any(|c| c.starts_with("issue over")),
+                orders,
+                "{calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|c| c.starts_with("challenge ")),
+                "the record was created again: {calls:?}"
             );
         }
     }
