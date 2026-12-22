@@ -91,7 +91,9 @@ describe('projectConnectionFlag', () => {
 
 describe('scopeChanges', () => {
   it('lets the owner share and take back', () => {
-    expect(scopeChanges(connection(), { userId: 1, isAdmin: false })).toEqual({
+    expect(
+      scopeChanges(connection(), { userId: 1, isAdmin: false, canWrite: true })
+    ).toEqual({
       canShare: true,
       canMakePersonal: false,
     })
@@ -99,12 +101,15 @@ describe('scopeChanges', () => {
       scopeChanges(connection({ scope: 'team' }), {
         userId: 1,
         isAdmin: false,
+        canWrite: true,
       })
     ).toEqual({ canShare: false, canMakePersonal: true })
   })
 
   it('lets an admin only take someone else’s connection back', () => {
-    expect(scopeChanges(connection(), { userId: 2, isAdmin: true })).toEqual({
+    expect(
+      scopeChanges(connection(), { userId: 2, isAdmin: true, canWrite: true })
+    ).toEqual({
       canShare: false,
       canMakePersonal: false,
     })
@@ -112,6 +117,7 @@ describe('scopeChanges', () => {
       scopeChanges(connection({ scope: 'team' }), {
         userId: 2,
         isAdmin: true,
+        canWrite: true,
       })
     ).toEqual({ canShare: false, canMakePersonal: true })
   })
@@ -121,6 +127,7 @@ describe('scopeChanges', () => {
       scopeChanges(connection({ scope: 'team', user_id: null }), {
         userId: 2,
         isAdmin: true,
+        canWrite: true,
       })
     ).toEqual({ canShare: false, canMakePersonal: false })
   })
@@ -130,6 +137,7 @@ describe('scopeChanges', () => {
       scopeChanges(connection({ scope: 'team' }), {
         userId: 2,
         isAdmin: false,
+        canWrite: true,
       })
     ).toEqual({ canShare: false, canMakePersonal: false })
   })

@@ -14,6 +14,16 @@ use sea_orm::{DeriveActiveEnum, EnumIter};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// The internal user (`users.id = 0`) that GitHub App installations are stored
+/// under when a webhook creates them. Nobody signs in as it.
+pub const INTERNAL_USER_ID: i32 = 0;
+
+/// The person who owns a connection stored with `user_id`: `None` when it has
+/// no user or belongs to the internal one.
+pub fn person_owner(user_id: Option<i32>) -> Option<i32> {
+    user_id.filter(|id| *id != INTERNAL_USER_ID)
+}
+
 /// Who may use a git connection.
 #[derive(
     Debug,
@@ -44,11 +54,11 @@ pub enum GitConnectionScope {
 
 impl GitConnectionScope {
     /// The scope a new connection starts with: shared when it is a GitHub App
-    /// installation or has no owner, personal otherwise. The migration that
+    /// installation or no person owns it (see [`person_owner`]), personal otherwise. The migration that
     /// added the column applies the same rule to existing rows.
     pub fn default_for(installation_id: Option<&str>, user_id: Option<i32>) -> Self {
         let is_app_installation = installation_id.is_some_and(|value| !value.trim().is_empty());
-        if is_app_installation || user_id.is_none() {
+        if is_app_installation || person_owner(user_id).is_none() {
             Self::Team
         } else {
             Self::Personal
@@ -82,6 +92,11 @@ mod tests {
         assert_eq!(
             GitConnectionScope::default_for(None, None),
             GitConnectionScope::Team
+        );
+        assert_eq!(
+            GitConnectionScope::default_for(None, Some(INTERNAL_USER_ID)),
+            GitConnectionScope::Team,
+            "the internal user is nobody"
         );
     }
 

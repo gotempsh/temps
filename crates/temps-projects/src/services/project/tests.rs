@@ -3685,6 +3685,7 @@ async fn update_project_settings_refuses_a_non_admin_rename_onto_a_granted_slug(
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -3715,6 +3716,7 @@ async fn update_project_settings_refuses_a_non_admin_rename_onto_a_granted_slug(
                 ..Default::default()
             },
             &admin.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an admin may claim the granted slug");
@@ -3764,6 +3766,7 @@ async fn update_project_settings_refuses_a_non_admin_repo_change_on_a_granted_pr
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -3808,6 +3811,7 @@ async fn update_project_settings_refuses_a_non_admin_repo_change_on_a_granted_pr
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an undeclared project's source is writable by any project writer");
@@ -3897,6 +3901,7 @@ async fn update_project_settings_refuses_a_non_admin_connection_change_on_a_gran
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -3928,6 +3933,7 @@ async fn update_project_settings_refuses_a_non_admin_connection_change_on_a_gran
                 ..Default::default()
             },
             &admin.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an instance admin may repoint a granted project's git connection");
@@ -3975,6 +3981,7 @@ async fn update_project_settings_refuses_a_non_admin_enabling_preview_environmen
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -3995,6 +4002,7 @@ async fn update_project_settings_refuses_a_non_admin_enabling_preview_environmen
                 ..Default::default()
             },
             &admin.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an instance admin may enable preview environments on a granted project");
@@ -4174,6 +4182,7 @@ async fn update_project_settings_refuses_a_non_admin_rename_away_from_a_granted_
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -4207,6 +4216,7 @@ async fn update_project_settings_refuses_a_non_admin_rename_away_from_a_granted_
                 ..Default::default()
             },
             &admin.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an admin may rename a granted project away");
@@ -4254,6 +4264,7 @@ async fn update_project_settings_leaves_an_already_granted_project_alone() {
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an unrelated settings change is not a claim");
@@ -4267,6 +4278,7 @@ async fn update_project_settings_leaves_an_already_granted_project_alone() {
                 ..Default::default()
             },
             &writer.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("re-sending the existing slug is not a claim");
@@ -4488,6 +4500,7 @@ async fn releasing_a_granted_slug_challenges_with_its_own_action_name() {
                 ..Default::default()
             },
             &stale.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
     {
@@ -4518,6 +4531,7 @@ async fn releasing_a_granted_slug_challenges_with_its_own_action_name() {
                 ..Default::default()
             },
             &verified.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("a verified admin may release the granted slug");
@@ -4630,6 +4644,7 @@ async fn an_unreserved_slug_never_challenges_anyone() {
                 ..Default::default()
             },
             &stale.caller(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("renaming between two unreserved slugs is not a sensitive action");
@@ -5101,7 +5116,12 @@ async fn hosting_mutations_authorize_the_locked_project_slug() {
                     _ => params.preset = Some("nixpacks".into()),
                 }
                 service
-                    .update_project_settings_as(10, params, &SlugClaimCaller::project_writer())
+                    .update_project_settings_as(
+                        10,
+                        params,
+                        &SlugClaimCaller::project_writer(),
+                        GitSourceGrant::trusted(),
+                    )
                     .await
                     .err()
             }
@@ -5900,7 +5920,7 @@ async fn legacy_duplicate_names_allow_unrelated_updates_and_unchanged_settings()
     };
     assert_eq!(
         service
-            .persist_named_project(update, false)
+            .persist_named_project(update, false, GitSourceGrant::trusted())
             .await
             .unwrap()
             .directory,
@@ -5955,8 +5975,8 @@ async fn concurrent_project_renames_keep_names_unique() {
     a.name = Set("Shared".to_string());
     b.name = Set("shared".to_string());
     let (a, b) = tokio::join!(
-        service.persist_named_project(a, false),
-        service.persist_named_project(b, false)
+        service.persist_named_project(a, false, GitSourceGrant::trusted()),
+        service.persist_named_project(b, false, GitSourceGrant::trusted())
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(
@@ -8925,6 +8945,7 @@ async fn update_project_with_only_a_build_command_keeps_the_stored_build_setting
                 output_dir: None,
             },
             temps_core::docker_socket_grant::DeployCaller::default(),
+            GitSourceGrant::trusted(),
         )
         .await
         .expect("an update with only a build command succeeds");

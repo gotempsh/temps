@@ -10,6 +10,7 @@ import type { ConnectionResponse } from '@/api/client/types.gen'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { canWriteGitConnections } from '@/lib/instance-admin'
 import { scopeChanges, scopeLabel, sharingWarning } from './connection-scope'
 
 /**
@@ -24,12 +25,13 @@ export function ConnectionScopeControl({
   connection: ConnectionResponse
   onChanged: () => void
 }) {
-  const userId = useContext(AuthContext)?.user?.id
+  const user = useContext(AuthContext)?.user
   const isAdmin = useIsInstanceAdmin()
   const [confirmOpen, setConfirmOpen] = useState(false)
   const { canShare, canMakePersonal } = scopeChanges(connection, {
-    userId,
+    userId: user?.id,
     isAdmin,
+    canWrite: canWriteGitConnections(user?.role),
   })
   const warning = sharingWarning(connection)
 

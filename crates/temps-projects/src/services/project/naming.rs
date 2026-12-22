@@ -120,6 +120,7 @@ impl ProjectService {
         &self,
         active: projects::ActiveModel,
         inserting: bool,
+        git_source: GitSourceGrant,
     ) -> Result<projects::Model, ProjectError> {
         let name =
             active.name.clone().take().ok_or_else(|| {
@@ -139,6 +140,20 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
+            // Dropping the transaction on a refusal rolls it back.
+            git_source.check(
+                &current,
+                *active
+                    .git_provider_connection_id
+                    .try_as_ref()
+                    .filter(|_| active.git_provider_connection_id.is_set())
+                    .unwrap_or(&current.git_provider_connection_id),
+                active
+                    .repo_owner
+                    .try_as_ref()
+                    .unwrap_or(&current.repo_owner),
+                active.repo_name.try_as_ref().unwrap_or(&current.repo_name),
+            )?;
             previous_branch = Some(current.main_branch.clone());
             current.name.to_lowercase() != name.to_lowercase()
         } else {

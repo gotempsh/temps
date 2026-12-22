@@ -554,7 +554,10 @@ impl ProjectService {
         // Insert the project. The slug column has a UNIQUE index — if a
         // concurrent request raced us to the same slug, surface a typed
         // SlugConflict (HTTP 409) instead of a generic 500.
-        let project_found_db = match self.persist_named_project(project, true).await {
+        let project_found_db = match self
+            .persist_named_project(project, true, GitSourceGrant::trusted())
+            .await
+        {
             Ok(model) => model,
             Err(ProjectError::SlugConflict { slug }) => {
                 // The token has its own unique index: say so when it is the

@@ -55,7 +55,7 @@ END $$;
         .await?;
         db.execute_unprepared(
             "UPDATE git_provider_connections SET scope = 'team' \
-             WHERE NULLIF(btrim(installation_id), '') IS NOT NULL OR user_id IS NULL",
+             WHERE NULLIF(btrim(installation_id), '') IS NOT NULL OR COALESCE(user_id, 0) = 0",
         )
         .await?;
         Ok(())

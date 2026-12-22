@@ -7,6 +7,7 @@ use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
+use super::git_connection_scope::person_owner;
 pub use super::git_connection_scope::GitConnectionScope;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
@@ -104,6 +105,14 @@ impl Related<super::users::Entity> for Entity {
 impl Related<super::repositories::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Repositories.def()
+    }
+}
+
+impl Model {
+    /// The person who connected it, or `None` for a connection nobody owns: a
+    /// GitHub App installation is stored under the internal user.
+    pub fn owner_id(&self) -> Option<i32> {
+        person_owner(self.user_id)
     }
 }
 

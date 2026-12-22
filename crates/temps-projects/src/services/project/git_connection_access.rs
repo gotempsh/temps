@@ -24,17 +24,73 @@ pub struct RequestedGitSource<'a> {
     pub repo_name: Option<&'a str>,
 }
 
+/// What [`ProjectService::authorize_git_source_change`] allowed, checked again
+/// by the write against the project row it has locked: another request may have
+/// changed the project's connection or repository since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitSourceGrant(Grant);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grant {
+    /// The caller may read through this connection, so with any repository.
+    Connection(i32),
+    /// The caller may only leave the connection and repository as they are, or
+    /// leave the project without a connection.
+    KeepSource,
+    /// Not on behalf of a request: the change was authorized elsewhere.
+    Trusted,
+}
+
+impl GitSourceGrant {
+    /// For writes whose source was authorized by another check, such as a
+    /// group writing its repository to the projects that follow it.
+    pub fn trusted() -> Self {
+        Self(Grant::Trusted)
+    }
+
+    /// Refuse writing `connection_id` and the repository to `locked`, the
+    /// project row as locked by the write, unless this grant covers it.
+    pub(super) fn check(
+        &self,
+        locked: &projects::Model,
+        connection_id: Option<i32>,
+        repo_owner: &str,
+        repo_name: &str,
+    ) -> Result<(), ProjectError> {
+        let Some(connection_id) = connection_id.filter(|id| *id > 0) else {
+            return Ok(());
+        };
+        let keeps_source = locked.git_provider_connection_id == Some(connection_id)
+            && locked.repo_owner == repo_owner
+            && locked.repo_name == repo_name;
+        let allowed = match self.0 {
+            Grant::Trusted => true,
+            Grant::Connection(authorized) => authorized == connection_id || keeps_source,
+            Grant::KeepSource => keeps_source,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ProjectError::GitSourceChangedMeanwhile {
+                project_id: locked.id,
+                connection_id,
+            })
+        }
+    }
+}
+
 impl ProjectService {
     /// Refuse a git source for project `project_id` (`None` while the project
     /// is being created) unless `caller` may read through the connection the
     /// project ends up with. A project left without a connection, or left on
-    /// the connection and repository it already has, needs no check.
+    /// the connection and repository it already has, needs no check. Pass the
+    /// grant to the write, which holds the project to it under its lock.
     pub async fn authorize_git_source_change(
         &self,
         caller: &ConnectionCaller,
         project_id: Option<i32>,
         requested: RequestedGitSource<'_>,
-    ) -> Result<(), ProjectError> {
+    ) -> Result<GitSourceGrant, ProjectError> {
         let current: Option<(Option<i32>, String, String)> = match project_id {
             Some(project_id) => {
                 projects::Entity::find_by_id(project_id)
@@ -54,7 +110,7 @@ impl ProjectService {
             .or(current_connection)
             .filter(|id| *id > 0)
         else {
-            return Ok(());
+            return Ok(GitSourceGrant(Grant::KeepSource));
         };
         let keeps_source = current.is_some_and(|(connection, owner, name)| {
             connection == Some(connection_id)
@@ -62,12 +118,12 @@ impl ProjectService {
                 && requested.repo_name.is_none_or(|wanted| wanted == name)
         });
         if keeps_source {
-            return Ok(());
+            return Ok(GitSourceGrant(Grant::KeepSource));
         }
         self.git_provider_manager
             .authorize(caller, connection_id, ConnectionAccess::Read)
             .await?;
-        Ok(())
+        Ok(GitSourceGrant(Grant::Connection(connection_id)))
     }
 }
 
@@ -75,6 +131,7 @@ impl ProjectService {
 mod tests {
     use super::super::tests::{create_test_services, MockJobQueue};
     use super::*;
+    use crate::services::types::{SlugClaimCaller, UpdateProjectSettingsParams};
     use sea_orm::{ActiveModelTrait, Set};
     use temps_entities::git_provider_connections::GitConnectionScope;
     use temps_git::ConnectionAccessError;
@@ -349,6 +406,70 @@ mod tests {
             )
             .await
             .expect("without a connection there is no credential to protect");
+    }
+
+    /// Two requests by the same teammate: one repeats the current connection
+    /// and is not checked, the other detaches it and picks another
+    /// repository. Written in that order, the first would put the owner's
+    /// token on a repository nobody was allowed to read with it.
+    #[tokio::test]
+    async fn an_overlapping_save_cannot_reattach_a_token_to_another_repository() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                eprintln!("skipping: no test database available: {error}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+        let owner = insert_user(db.as_ref(), OWNER).await;
+        let teammate = insert_user(db.as_ref(), TEAMMATE).await;
+        let personal = insert_connection(db.as_ref(), owner, GitConnectionScope::Personal).await;
+        let project = insert_project(db.as_ref(), "on-a-personal-token", personal).await;
+        let settings = |connection_id, repo_name: Option<&str>| UpdateProjectSettingsParams {
+            git_provider_connection_id: connection_id,
+            repo_name: repo_name.map(str::to_string),
+            ..Default::default()
+        };
+        let caller = SlugClaimCaller::project_writer();
+
+        let stale = service
+            .authorize_git_source_change(&reader(teammate), Some(project), attach(personal))
+            .await
+            .expect("repeating the current connection is not checked");
+        let detach = service
+            .authorize_git_source_change(&reader(teammate), Some(project), attach(0))
+            .await
+            .expect("detaching is not checked");
+        service
+            .update_project_settings_as(
+                project,
+                settings(Some(0), Some("private-repository")),
+                &caller,
+                detach,
+            )
+            .await
+            .expect("the other request is written first");
+
+        let refused = service
+            .update_project_settings_as(project, settings(Some(personal), None), &caller, stale)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProjectError::GitSourceChangedMeanwhile { project_id, connection_id })
+                    if project_id == project && connection_id == personal
+            ),
+            "the stale save must not reattach the token"
+        );
+        let row = projects::Entity::find_by_id(project)
+            .one(db.as_ref())
+            .await
+            .expect("project reads")
+            .expect("project exists");
+        assert_eq!(row.git_provider_connection_id, None);
+        assert_eq!(row.repo_name, "private-repository");
     }
 
     #[tokio::test]

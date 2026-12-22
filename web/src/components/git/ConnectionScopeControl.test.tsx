@@ -129,3 +129,17 @@ test('a teammate sees who shared it and is offered no change', () => {
   screen.getByText('Everyone')
   expect(screen.queryByRole('button')).toBeNull()
 })
+
+test('an owner who can only read, and an app nobody owns, offer no change', () => {
+  renderAs({ id: OWNER_ID, role: 'reader' }, TOKEN_CONNECTION)
+  screen.getByText('Only its owner')
+  expect(screen.queryByRole('button')).toBeNull()
+  cleanup()
+
+  renderAs(
+    { id: 1, role: 'admin' },
+    { ...TOKEN_CONNECTION, user_id: 0, owner_name: null, scope: 'team' }
+  )
+  screen.getByText('Everyone')
+  expect(screen.queryByRole('button')).toBeNull()
+})

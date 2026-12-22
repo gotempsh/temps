@@ -5,6 +5,7 @@
 //! the point, and a local token endpoint standing in for the provider. Each test
 //! skips with a message when no test database can be started.
 
+use super::super::git_provider_connections::GitConnectionScope;
 use super::super::oauth::OAuthCredentials;
 use super::super::test_support::*;
 use super::*;
@@ -1129,7 +1130,7 @@ async fn replacing_the_token_through_update_token_bumps_the_generation() {
     let before = h.row().await;
 
     h.manager
-        .update_connection_token(CONNECTION_ID, "replacement-access".to_string(), None)
+        .update_connection_token(1, CONNECTION_ID, "replacement-access".to_string(), None)
         .await
         .unwrap();
 
@@ -1152,6 +1153,47 @@ async fn replacing_the_token_through_update_token_bumps_the_generation() {
     );
 }
 
+/// An App installation is stored under the internal user. Given a token, it
+/// becomes the connection of the person who entered it: personal, and theirs
+/// to use and share. Rotating a token changes neither.
+#[tokio::test]
+async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    let replacer = h.row().await.user_id.expect("the fixture has an owner");
+    let mut app: git_provider_connections::ActiveModel = h.row().await.into();
+    app.installation_id = Set(Some("4242".to_string()));
+    app.user_id = Set(Some(0));
+    app.scope = Set(GitConnectionScope::Team);
+    app.update(h.db.as_ref()).await.unwrap();
+
+    let replaced = h
+        .manager
+        .update_connection_token(replacer, CONNECTION_ID, "my-token".to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(replaced.previous_scope, GitConnectionScope::Team);
+    assert_eq!(replaced.scope, GitConnectionScope::Personal);
+    let row = h.row().await;
+    assert_eq!(row.scope, GitConnectionScope::Personal);
+    assert_eq!(row.owner_id(), Some(replacer));
+    assert_eq!(row.installation_id, None);
+
+    let mut shared: git_provider_connections::ActiveModel = row.into();
+    shared.scope = Set(GitConnectionScope::Team);
+    shared.update(h.db.as_ref()).await.unwrap();
+    let rotated = h
+        .manager
+        .update_connection_token(replacer + 1, CONNECTION_ID, "rotated".to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous_scope, rotated.scope);
+    let row = h.row().await;
+    assert_eq!(row.scope, GitConnectionScope::Team);
+    assert_eq!(row.owner_id(), Some(replacer), "a rotation keeps the owner");
+}
+
 /// Both updates read the row before their validation request, so they start from
 /// the same generation. The second must still move it past the one a refresh
 /// picked up after the first, or that refresh would overwrite the second token.
@@ -1165,7 +1207,7 @@ async fn token_updates_from_the_same_read_each_move_the_generation() {
 
     let update = |token: &'static str| {
         h.manager
-            .update_connection_token(CONNECTION_ID, token.to_string(), None)
+            .update_connection_token(1, CONNECTION_ID, token.to_string(), None)
     };
     let (first, second, refresh_started_from) =
         tokio::join!(update("first-access"), update("second-access"), async {
@@ -1208,7 +1250,7 @@ async fn a_connection_deleted_during_validation_is_named_in_the_error() {
 
     let (result, ()) = tokio::join!(
         h.manager
-            .update_connection_token(CONNECTION_ID, "orphan-access".to_string(), None),
+            .update_connection_token(1, CONNECTION_ID, "orphan-access".to_string(), None),
         async {
             h.wait_for_user_calls(1).await;
             git_provider_connections::Entity::delete_by_id(CONNECTION_ID)

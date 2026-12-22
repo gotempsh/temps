@@ -545,6 +545,8 @@ pub enum ProjectError {
     /// The caller may not attach this git connection to a project.
     #[error(transparent)]
     GitConnectionAccess(#[from] temps_git::ConnectionAccessError),
+    #[error("The connection or repository of project {project_id} changed while this request was being saved, so git connection {connection_id} was not checked for it. Reload the project and try again")]
+    GitSourceChangedMeanwhile { project_id: i32, connection_id: i32 },
 
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },

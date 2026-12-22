@@ -227,7 +227,10 @@ impl Harness {
     ) -> ImportServiceResult<ExecuteImportResponse> {
         self.orchestrator
             .execute_import(
-                USER,
+                &temps_git::ConnectionCaller::with_checked_permission(
+                    USER,
+                    temps_git::ConnectionAccess::Read,
+                ),
                 session_id.to_string(),
                 project_name.to_string(),
                 "nixpacks".to_string(),
@@ -529,6 +532,56 @@ async fn a_dry_run_without_starting_creates_nothing_and_keeps_the_session() {
 
 /// A failed import is a failure however it was asked to run, and the session
 /// stays for a retry.
+/// The plan was made while the connection was shared, and its owner took it
+/// back before the plan ran.
+#[tokio::test]
+async fn a_plan_cannot_run_through_a_connection_no_longer_shared() {
+    let Some(harness) = Harness::new().await else {
+        return;
+    };
+    let db = harness.test_db.db.as_ref();
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (9701, 'Owner', 'owner-9701@example.com', now(), now()); \
+         INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
+         VALUES (9701, 'Example', 'github', 'pat', '{}', true, false, now(), now()); \
+         INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, scope, is_active, created_at, updated_at) \
+         VALUES (9701, 9701, 9701, 'acme', 'User', 'personal', true, now(), now())",
+    )
+    .await
+    .unwrap();
+    let session_id = harness.plan_session(plan(ImportSource::Vercel, true));
+    {
+        let mut sessions = harness.orchestrator.sessions_write().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.git_provider_connection_id = Some(9701);
+        session.repo_owner = Some("acme".to_string());
+        session.repo_name = Some("private".to_string());
+    }
+
+    let refused = harness
+        .execute(&session_id, "taken-back", false, false)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ImportServiceError::ConnectionAccess(
+                temps_git::ConnectionAccessError::NotShared {
+                    connection_id: 9701,
+                    ..
+                }
+            ))
+        ),
+        "the connection is checked when the plan runs"
+    );
+    let created = projects::Entity::find()
+        .filter(projects::Column::Name.eq("taken-back"))
+        .count(db)
+        .await
+        .unwrap();
+    assert_eq!(created, 0, "nothing was created");
+}
+
 #[tokio::test]
 async fn a_failed_import_without_starting_is_an_error() {
     let Some(harness) = Harness::new().await else {

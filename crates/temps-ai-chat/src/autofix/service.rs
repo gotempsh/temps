@@ -2090,19 +2090,19 @@ impl AutofixService {
                 connection_id,
                 ..
             } => {
-                let connection = git_provider_connections::Entity::find_by_id(*connection_id)
-                    .one(self.db.as_ref())
+                // The clone acts as the incident's owner, through a connection
+                // they connected or one shared with the team. Checked here so
+                // a refusal is the incident's error, before a sandbox exists.
+                let git = self.git.as_ref().ok_or_else(|| AutofixError::Unavailable {
+                    project_id: project.id,
+                    reason: "Git integration is not available on this server".into(),
+                })?;
+                let caller = temps_git::ConnectionCaller::from_auth(
+                    &self.owner_authorization(project.id, owner).await?,
+                );
+                git.authorize(&caller, *connection_id, temps_git::ConnectionAccess::Read)
                     .await
-                    .map_err(AutofixError::db("reading the Git connection"))?;
-                if connection.as_ref().and_then(|c| c.user_id) != Some(owner) {
-                    return Err(AutofixError::step(
-                        id,
-                        "clone the repository",
-                        format!(
-                            "Git connection {connection_id} belongs to another user; the incident owner (user {owner}) must own the project's Git connection to clone it and open the pull request"
-                        ),
-                    ));
-                }
+                    .map_err(|error| AutofixError::step(id, "clone the repository", error))?;
                 (
                     Some(SandboxSource::Git {
                         url: clone_url.clone(),

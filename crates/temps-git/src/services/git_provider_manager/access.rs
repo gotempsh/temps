@@ -175,7 +175,7 @@ pub fn decide_connection_access(
     if !connection.is_active {
         return Err(ConnectionRefusal::Inactive);
     }
-    if connection.user_id == Some(caller.user_id) {
+    if connection.owner_id() == Some(caller.user_id) {
         return Ok(ConnectionGrant::Owner);
     }
     match connection.scope {
@@ -240,10 +240,10 @@ pub fn check_scope_change(
     scope: GitConnectionScope,
 ) -> Result<(), ScopeChangeError> {
     let connection_id = connection.id;
-    if connection.user_id.is_none() && scope == GitConnectionScope::Personal {
+    if connection.owner_id().is_none() && scope == GitConnectionScope::Personal {
         return Err(ScopeChangeError::NoOwner { connection_id });
     }
-    if connection.user_id == Some(changer.user_id) {
+    if connection.owner_id() == Some(changer.user_id) {
         return Ok(());
     }
     match (scope, changer.is_admin) {
@@ -294,7 +294,7 @@ impl GitProviderManager {
                 account_name: connection.account_name,
             }),
             Err(ConnectionRefusal::NotShared) => {
-                let owner = match connection.user_id {
+                let owner = match connection.owner_id() {
                     Some(user_id) => self
                         .user_names(&[user_id])
                         .await
@@ -467,6 +467,30 @@ pub(super) mod tests {
         assert_eq!(
             decide_connection_access(&connection, &reader, ConnectionAccess::Read),
             Err(ConnectionRefusal::NotShared)
+        );
+    }
+
+    /// A GitHub App installed through its webhook is stored under the internal
+    /// user, not `NULL`. Making it personal would lock everyone out for good.
+    #[test]
+    fn a_connection_of_the_internal_user_has_no_owner() {
+        let mut connection = connection_fixture(9, Some(0));
+        connection.scope = GitConnectionScope::Team;
+        let admin = ScopeChanger {
+            user_id: OWNER,
+            is_admin: true,
+        };
+        assert!(matches!(
+            check_scope_change(&connection, admin, GitConnectionScope::Personal),
+            Err(ScopeChangeError::NoOwner { connection_id: 9 })
+        ));
+        assert_eq!(
+            decide_connection_access(
+                &connection,
+                &caller(TEAMMATE, true, false),
+                ConnectionAccess::Read
+            ),
+            Ok(ConnectionGrant::Shared)
         );
     }
 

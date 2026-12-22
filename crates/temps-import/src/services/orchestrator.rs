@@ -668,7 +668,7 @@ impl ImportOrchestrator {
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_import(
         &self,
-        user_id: i32,
+        caller: &temps_git::ConnectionCaller,
         session_id: String,
         project_name: String,
         preset: String,
@@ -692,7 +692,17 @@ impl ImportOrchestrator {
         };
 
         // Verify user owns this session
+        let user_id = caller.user_id();
         check_session_ownership(&session, user_id, &session_id)?;
+
+        // Checked again here: since the plan was made, the connection may
+        // have been taken back to personal, or this caller may be a
+        // credential that cannot read repositories. Nothing exists yet.
+        if let Some(connection_id) = session.git_provider_connection_id {
+            self.git_provider_manager
+                .authorize(caller, connection_id, temps_git::ConnectionAccess::Read)
+                .await?;
+        }
 
         // See clear_session_credentials's doc comment for the full rationale.
         match self.sessions_write() {

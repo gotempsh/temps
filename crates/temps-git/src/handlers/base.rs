@@ -813,7 +813,7 @@ impl ConnectionResponse {
         owner_names: &HashMap<i32, String>,
     ) -> Self {
         let access = summarize_connection_access(&conn, caller);
-        let owner_name = conn.user_id.and_then(|id| owner_names.get(&id).cloned());
+        let owner_name = conn.owner_id().and_then(|id| owner_names.get(&id).cloned());
         let shared_by = match conn.scope {
             GitConnectionScope::Team => owner_name.clone(),
             GitConnectionScope::Personal => None,
@@ -862,7 +862,7 @@ pub(crate) async fn connection_responses(
     connections: Vec<git_provider_connections::Model>,
 ) -> Result<Vec<ConnectionResponse>, Problem> {
     let caller = ConnectionCaller::from_auth(auth);
-    let mut owner_ids: Vec<i32> = connections.iter().filter_map(|c| c.user_id).collect();
+    let mut owner_ids: Vec<i32> = connections.iter().filter_map(|c| c.owner_id()).collect();
     owner_ids.sort_unstable();
     owner_ids.dedup();
     let owner_names = manager.user_names(&owner_ids).await.map_err(|error| {
@@ -877,6 +877,41 @@ pub(crate) async fn connection_responses(
         .into_iter()
         .map(|connection| ConnectionResponse::for_caller(connection, &caller, &owner_names))
         .collect())
+}
+
+/// Record that `auth` changed who may use a connection. Nothing is recorded
+/// when the scope stayed the same.
+async fn audit_scope_change(
+    state: &GitAppState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    connection_id: i32,
+    account_name: &str,
+    previous_scope: GitConnectionScope,
+    scope: GitConnectionScope,
+) {
+    if previous_scope == scope {
+        return;
+    }
+    let audit = GitConnectionScopeChangedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        connection_id,
+        account_name: account_name.to_string(),
+        previous_scope: previous_scope.to_string(),
+        scope: scope.to_string(),
+    };
+    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
+        tracing::error!(
+            connection_id,
+            user_id = auth.user_id(),
+            error = %error,
+            "Failed to create audit log for a git connection scope change"
+        );
+    }
 }
 
 /// One connection as `auth` sees it.
@@ -1366,27 +1401,16 @@ pub async fn update_connection(
                 .git_provider_manager
                 .set_connection_scope(changer, connection_id, scope)
                 .await?;
-            if previous.scope != updated.scope {
-                let audit = GitConnectionScopeChangedAudit {
-                    context: AuditContext {
-                        user_id: auth.user_id(),
-                        ip_address: Some(metadata.ip_address.clone()),
-                        user_agent: metadata.user_agent.clone(),
-                    },
-                    connection_id,
-                    account_name: updated.account_name.clone(),
-                    previous_scope: previous.scope.to_string(),
-                    scope: updated.scope.to_string(),
-                };
-                if let Err(error) = state.audit_service.create_audit_log(&audit).await {
-                    tracing::error!(
-                        connection_id,
-                        user_id = auth.user_id(),
-                        error = %error,
-                        "Failed to create audit log for a git connection scope change"
-                    );
-                }
-            }
+            audit_scope_change(
+                &state,
+                &auth,
+                &metadata,
+                connection_id,
+                &updated.account_name,
+                previous.scope,
+                updated.scope,
+            )
+            .await;
             updated
         }
         None => previous,
@@ -4729,19 +4753,31 @@ pub struct ValidationResponse {
 pub async fn update_connection_token(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<GitAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(connection_id): Path<i32>,
     Json(request): Json<UpdateTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    state
+    let replacement = state
         .git_provider_manager
         .update_connection_token(
+            auth.user_id(),
             connection_id,
             request.access_token.into_exposed(),
             request.refresh_token.map(SecretString::into_exposed),
         )
         .await?;
+    audit_scope_change(
+        &state,
+        &auth,
+        &metadata,
+        connection_id,
+        &replacement.account_name,
+        replacement.previous_scope,
+        replacement.scope,
+    )
+    .await;
     Ok(Json(UpdateTokenResponse {
         connection_id,
         message: "Token updated successfully".to_string(),

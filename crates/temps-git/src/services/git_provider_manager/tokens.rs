@@ -8,6 +8,14 @@ use super::token_refresh::BlockedConnection;
 use super::*;
 use sea_orm::sea_query::Expr;
 
+/// What replacing a connection's token did to who may use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenReplacement {
+    pub previous_scope: git_provider_connections::GitConnectionScope,
+    pub scope: git_provider_connections::GitConnectionScope,
+    pub account_name: String,
+}
+
 impl GitProviderManager {
     fn url_has_origin(url: &str, expected_host: &str) -> bool {
         let Ok(url) = Url::parse(url) else {
@@ -858,12 +866,16 @@ impl GitProviderManager {
 
     /// Update access token for a connection (for when tokens expire or are rotated)
     /// Validates the new token before updating the database
+    ///
+    /// An App installation given a token becomes that token's connection:
+    /// `replaced_by` owns it, and it is personal until they share it.
     pub async fn update_connection_token(
         &self,
+        replaced_by: i32,
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<TokenReplacement, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
@@ -908,14 +920,19 @@ impl GitProviderManager {
                             connection_id
                         );
                         // Continue to save the token
-                        return self
-                            .save_updated_connection_token(
-                                new_access_token,
-                                new_refresh_token,
-                                connection_id,
-                                false, // Don't clear installation_id for non-GitHub/GitLab providers
-                            )
-                            .await;
+                        // Keeps installation_id, so also the scope and owner
+                        self.save_updated_connection_token(
+                            new_access_token,
+                            new_refresh_token,
+                            connection_id,
+                            None,
+                        )
+                        .await?;
+                        return Ok(TokenReplacement {
+                            previous_scope: connection.scope,
+                            scope: connection.scope,
+                            account_name: connection.account_name,
+                        });
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1013,9 +1030,18 @@ impl GitProviderManager {
             new_access_token,
             new_refresh_token,
             connection_id,
-            clear_installation_id,
+            clear_installation_id.then_some(replaced_by),
         )
-        .await
+        .await?;
+        Ok(TokenReplacement {
+            previous_scope: connection.scope,
+            scope: if clear_installation_id {
+                git_provider_connections::GitConnectionScope::Personal
+            } else {
+                connection.scope
+            },
+            account_name: connection.account_name,
+        })
     }
 
     /// Helper method to save updated connection token
@@ -1024,7 +1050,7 @@ impl GitProviderManager {
         new_access_token: String,
         new_refresh_token: Option<String>,
         connection_id: i32,
-        clear_installation_id: bool,
+        app_replaced_by: Option<i32>,
     ) -> Result<(), GitProviderManagerError> {
         // Encrypt the new tokens
         let encrypted_access = self.encrypt_string(&new_access_token).await?;
@@ -1047,10 +1073,12 @@ impl GitProviderManager {
         }
 
         // Clear installation_id if switching from GitHub App to PAT
-        if clear_installation_id {
+        if let Some(owner) = app_replaced_by {
             update.installation_id = Set(None);
-            // The App was shared because it was the organisation's. A token is
-            // someone's own, so sharing it again is its owner's choice.
+            // The App was the organisation's and shared. The token is the
+            // person's who entered it, so sharing it again is their choice.
+            // Without an owner nobody could use or share it.
+            update.user_id = Set(Some(owner));
             update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 

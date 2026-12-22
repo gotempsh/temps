@@ -51,6 +51,8 @@ mod tokens;
 mod types;
 mod validation;
 
+pub use tokens::TokenReplacement;
+
 pub use access::{
     check_scope_change, decide_connection_access, summarize_connection_access,
     AuthorizedConnection, ConnectionAccess, ConnectionAccessError, ConnectionAccessSummary,

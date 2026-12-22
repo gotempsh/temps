@@ -1676,8 +1676,9 @@ pub async fn get_project_by_slug(
         (status = 200, description = "Project updated successfully", body = ProjectResponse),
         (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden, or choosing another repository while the project is on a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects",
@@ -1709,7 +1710,7 @@ pub async fn update_project(
 
     // The project keeps its connection here, so another repository would be
     // read with it.
-    state
+    let git_source = state
         .project_service
         .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
@@ -1766,6 +1767,7 @@ pub async fn update_project(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            git_source,
         )
         .await?;
     // Create audit event
@@ -2274,8 +2276,9 @@ pub async fn delete_project(
     responses(
         (status = 200, description = "Project settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden; switching to a git connection that is someone else's and not shared (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
+        (status = 403, description = "Forbidden; choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
     ),
@@ -2328,7 +2331,7 @@ pub async fn update_project_settings(
 
     // Pointing the project at another git connection, or its connection at
     // another repository, uses that connection; keeping both is not checked.
-    state
+    let git_source = state
         .project_service
         .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
@@ -2354,6 +2357,7 @@ pub async fn update_project_settings(
                 &auth,
                 state.sensitive_action_authorizer.as_ref(),
             ),
+            git_source,
         )
         .await
         .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), Some(project_id)))
@@ -2478,8 +2482,9 @@ pub async fn update_automatic_deploy(
     responses(
         (status = 200, description = "Git settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden, or switching to a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
+        (status = 403, description = "Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -2512,7 +2517,7 @@ pub async fn update_git_settings(
     // another repository, uses that connection. Keeping both (the console
     // sends them with every save) is not checked, so a project on someone
     // else's personal connection stays editable.
-    state
+    let git_source = state
         .project_service
         .authorize_git_source_change(
             &temps_git::ConnectionCaller::from_auth(&auth),
@@ -2528,7 +2533,7 @@ pub async fn update_git_settings(
 
     let updated_project = state
         .project_service
-        .update_git_settings(
+        .update_git_settings_as(
             project_id,
             settings.git_provider_connection_id,
             settings.main_branch.clone(),
@@ -2546,6 +2551,7 @@ pub async fn update_git_settings(
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
+            git_source,
         )
         .await
         .map_err(|e| {

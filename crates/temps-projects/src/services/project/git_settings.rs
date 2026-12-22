@@ -62,6 +62,43 @@ impl ProjectService {
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
+        self.update_git_settings_as(
+            project_id,
+            git_provider_connection_id,
+            main_branch,
+            repo_owner,
+            repo_name,
+            preset,
+            directory,
+            preset_config,
+            git_url,
+            is_public_repo,
+            pull_only_root_directory,
+            caller,
+            GitSourceGrant::trusted(),
+        )
+        .await
+    }
+
+    /// [`Self::update_git_settings`] on behalf of a request, holding the
+    /// project to what the request was authorized for.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_git_settings_as(
+        &self,
+        project_id: i32,
+        git_provider_connection_id: Option<i32>,
+        main_branch: String,
+        repo_owner: String,
+        repo_name: String,
+        preset: Option<String>,
+        directory: String,
+        preset_config: Option<serde_json::Value>,
+        git_url: Option<String>,
+        is_public_repo: Option<bool>,
+        pull_only_root_directory: Option<bool>,
+        caller: DeployCaller,
+        git_source: GitSourceGrant,
+    ) -> Result<Project, ProjectError> {
         // Get the current project (includes the old gitlab_webhook_id / signing_token)
         let project = projects::Entity::find_by_id(project_id)
             .one(self.db.as_ref())
@@ -97,12 +134,9 @@ impl ProjectService {
 
         // Verify git provider connection if provided.
         //
-        // Connections are scoped to the installation (workspace-wide), not to
-        // the user who created them: a GitHub App installation is shared by
-        // design, and PAT connections are intended to be usable by anyone
-        // with write access to the project, not just their creator. Access
-        // control for this endpoint is enforced by `permission_guard!` and
-        // `project_scope_guard!` in the handler, not by connection ownership.
+        // Whether the caller may use it was decided before
+        // (`authorize_git_source_change`) and is checked again under the row
+        // lock below.
         if let Some(connection_id) = git_provider_connection_id {
             if connection_id > 0 {
                 use temps_entities::git_provider_connections;
@@ -515,6 +549,14 @@ impl ProjectService {
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
         self.guard_granted_project_write(&locked_project.slug, "the source repository", caller)?;
+        // An omitted connection is not written, so the one the row holds now is
+        // what the repository would be read with.
+        git_source.check(
+            &locked_project,
+            git_provider_connection_id.or(locked_project.git_provider_connection_id),
+            &repo_owner,
+            &repo_name,
+        )?;
         let previous_public_ports = compose_public_ports(locked_project.preset_config.as_ref());
         if locked_project.project_type == ProjectType::Service {
             return Err(ProjectError::InvalidInput(

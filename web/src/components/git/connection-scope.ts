@@ -57,16 +57,18 @@ export function projectConnectionFlag(
 /** Which scope changes the viewer may make, mirroring the server's rule. */
 export function scopeChanges(
   connection: ScopedConnection,
-  viewer: { userId: number | undefined; isAdmin: boolean }
+  viewer: { userId: number | undefined; isAdmin: boolean; canWrite: boolean }
 ): { canShare: boolean; canMakePersonal: boolean } {
   const isOwner =
     viewer.userId !== undefined && connection.user_id === viewer.userId
   return {
-    canShare: isOwner && connection.scope === 'personal',
-    // A connection nobody owns stays shared: personal would lock everyone out.
+    canShare: viewer.canWrite && isOwner && connection.scope === 'personal',
+    // Nobody owns an app installed from its provider (it is stored under the
+    // internal user 0): personal would lock everyone out.
     canMakePersonal:
+      viewer.canWrite &&
       connection.scope === 'team' &&
-      connection.user_id != null &&
+      !!connection.user_id &&
       (isOwner || viewer.isAdmin),
   }
 }

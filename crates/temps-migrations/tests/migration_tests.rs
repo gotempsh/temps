@@ -15044,13 +15044,16 @@ async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()
     db.execute_unprepared(
         "INSERT INTO users (id, name, email, created_at, updated_at) \
          VALUES (8001, 'Owner', 'owner@example.com', now(), now()); \
+         INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (0, 'System', 'internal@example.com', now(), now()) ON CONFLICT DO NOTHING; \
          INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at) \
          VALUES (8001, 'Example', 'github', 'github_app', '{}', true, false, now(), now()); \
          INSERT INTO git_provider_connections (id, provider_id, user_id, account_name, account_type, installation_id, is_active, created_at, updated_at) VALUES \
          (8001, 8001, 8001, 'app', 'Organization', '4242', true, now(), now()), \
          (8002, 8001, 8001, 'token', 'User', NULL, true, now(), now()), \
          (8003, 8001, NULL, 'ownerless', 'Organization', NULL, true, now(), now()), \
-         (8004, 8001, 8001, 'blank-installation', 'User', '  ', true, now(), now())",
+         (8004, 8001, 8001, 'blank-installation', 'User', '  ', true, now(), now()), \
+         (8006, 8001, 0, 'internal-user', 'User', NULL, true, now(), now())",
     )
     .await?;
 
@@ -15074,6 +15077,11 @@ async fn test_git_connection_scope_backfills_and_reverses() -> anyhow::Result<()
         connection_scope(&db, 8004).await?,
         "personal",
         "a blank installation is no App"
+    );
+    assert_eq!(
+        connection_scope(&db, 8006).await?,
+        "team",
+        "the internal user is nobody, so its connection is ownerless"
     );
 
     db.execute_unprepared(

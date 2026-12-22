@@ -230,7 +230,7 @@ async fn execute_import(
     let result = state
         .import_orchestrator
         .execute_import(
-            auth.user_id(),
+            &temps_git::ConnectionCaller::from_auth(&auth),
             request.session_id,
             request.project_name,
             request.preset,

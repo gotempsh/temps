@@ -83,6 +83,7 @@ impl ProjectService {
             request,
             TopLevelBuildSettings::default(),
             caller,
+            GitSourceGrant::trusted(),
         )
         .await
     }
@@ -98,6 +99,7 @@ impl ProjectService {
         request: CreateProjectRequest,
         build_settings: TopLevelBuildSettings,
         caller: DeployCaller,
+        git_source: GitSourceGrant,
     ) -> Result<Project, ProjectError> {
         refuse_storage_aliases_on_update(project_id, &request.storage_service_env_aliases)?;
         // Find the existing project
@@ -191,7 +193,9 @@ impl ProjectService {
         apply_resolved_preset(&mut active_project, resolved)?;
         active_project.updated_at = Set(chrono::Utc::now());
 
-        let project_found = self.persist_named_project(active_project, false).await?;
+        let project_found = self
+            .persist_named_project(active_project, false, git_source)
+            .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after
         // the commit is a fresh await point, and a cancelled request (client
@@ -222,8 +226,13 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
-        self.update_project_settings_as(project_id, params, &SlugClaimCaller::project_writer())
-            .await
+        self.update_project_settings_as(
+            project_id,
+            params,
+            &SlugClaimCaller::project_writer(),
+            GitSourceGrant::trusted(),
+        )
+        .await
     }
 
     /// [`Self::update_project_settings`] for a caller whose authority is known.
@@ -236,6 +245,7 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
         caller: &SlugClaimCaller<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
         let UpdateProjectSettingsParams {
             name: new_name,
@@ -589,6 +599,13 @@ impl ProjectService {
                 )
                 .await?;
 
+            git_source.check(
+                &project,
+                Some(connection_id),
+                &project.repo_owner,
+                &project.repo_name,
+            )?;
+
             // Verify connection exists and is active if non-zero
             if connection_id > 0 {
                 use temps_entities::git_provider_connections;
@@ -788,6 +805,12 @@ impl ProjectService {
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
                 )
                 .await?;
+            git_source.check(
+                &project,
+                project.git_provider_connection_id,
+                repo_owner.as_deref().unwrap_or(&project.repo_owner),
+                repo_name.as_deref().unwrap_or(&project.repo_name),
+            )?;
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
 
             // `repo_owner`/`repo_name` and `git_url` are read by different
