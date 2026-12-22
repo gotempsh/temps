@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, mock, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -11,6 +11,7 @@ import {
   waitFor,
 } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
+import { toast } from 'sonner'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -37,14 +38,24 @@ const PROVIDER = {
   confirm_privileged_roles: true,
 }
 
-/** Opens the editor; each PATCH that does not accept the unlink is refused. */
-async function openEditor(appWideError = () => {}) {
+/**
+ * Opens the editor; each PATCH that does not accept the unlink is refused,
+ * with `hold` only once `answer` is called.
+ */
+async function openEditor(appWideError = () => {}, hold = false) {
   const bodies: Record<string, unknown>[] = []
+  let answer = () => {}
+  const held = hold
+    ? new Promise<void>((resolve) => {
+        answer = resolve
+      })
+    : undefined
   mockApi({
     'GET /admin/oidc/providers': () => jsonResponse([PROVIDER]),
     'PATCH /admin/oidc/providers/8': async (request) => {
       const body = (await request.json()) as Record<string, unknown>
       bodies.push(body)
+      await held
       return body.unlink_users === true
         ? jsonResponse({ ...PROVIDER, issuer_url: body.issuer_url })
         : jsonResponse(
@@ -95,7 +106,7 @@ async function openEditor(appWideError = () => {}) {
   await act(async () => {
     fireEvent.click(view.getByRole('button', { name: 'Save' }))
   })
-  return { view, bodies }
+  return { view, bodies, answer }
 }
 
 test('an issuer change that unlinks users is saved only once accepted', async () => {
@@ -137,4 +148,22 @@ test('the unlink question is not announced as a failure as well', async () => {
   const { view } = await openEditor(appWideError)
   expect(await view.findByText('Unlink 3 users?')).toBeTruthy()
   expect(appWideError).not.toHaveBeenCalled()
+})
+
+test('a save refused after leaving the page is announced', async () => {
+  const error = spyOn(toast, 'error').mockImplementation(() => '')
+  try {
+    const { view, bodies, answer } = await openEditor(undefined, true)
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(error).not.toHaveBeenCalled()
+    view.unmount()
+    answer()
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1))
+    expect(error.mock.calls[0]).toEqual([
+      'The SSO provider was not saved',
+      { description: 'Nothing was saved.' },
+    ])
+  } finally {
+    error.mockRestore()
+  }
 })

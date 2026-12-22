@@ -73,7 +73,7 @@ import {
   Trash2,
   Users as UsersIcon,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ScrollRegion } from '@/components/ui/scroll-region'
@@ -132,11 +132,25 @@ export function OidcProviderDetailPage() {
 
   const redirectUri = useMemo(() => getOidcRedirectUri(), [])
 
+  const onPage = useRef(false)
+  useEffect(() => {
+    onPage.current = true
+    return () => {
+      onPage.current = false
+    }
+  }, [])
   const updateProvider = useMutation({
     ...updateOidcProviderMutation(),
-    // Each save answers its own refusal: identity verification, the unlink
-    // question or a toast. This replaces the app-wide error toast.
-    onError: () => {},
+    // Replaces the app-wide error toast. On this page each save answers its
+    // own refusal: identity verification, the unlink question or a toast.
+    // Those handlers do not run once the page is left, and nobody is there to
+    // be asked, so then any refusal is announced here.
+    onError: (error) => {
+      if (onPage.current) return
+      toast.error('The SSO provider was not saved', {
+        description: problemMessage(error, 'Open the provider and try again.'),
+      })
+    },
     onSuccess: async () => {
       toast.success('SSO provider saved')
       await queryClient.invalidateQueries({
