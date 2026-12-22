@@ -803,6 +803,59 @@ describe('upload and pull round trip', () => {
     expect(execFileSync('git', ['-C', box, 'ls-files'], { encoding: 'utf8' })).toContain('secret/keep.txt')
   })
 
+  test('an ignored tracked file the agent replaced by a directory does not stop the snapshot', () => {
+    const box = gitRepo()
+    writeFileSync(join(box, '.gitignore'), 'gen*\n')
+    writeFileSync(join(box, 'gen'), 'file\n')
+    writeFileSync(join(box, 'gen kept\nname'), 'kept\n')
+    symlinkSync('src', join(box, 'gen-link'))
+    execFileSync('git', ['-C', box, 'add', '-A', '-f'])
+    execFileSync('git', ['-C', box, 'commit', '-qm', 'gen'])
+    // A submodule, ignored too: moves of its HEAD are still seen.
+    const sub = join(box, 'gen-sub')
+    const commitIn = () =>
+      execFileSync('git', ['-C', sub, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'x'])
+    execFileSync('git', ['init', '-q', sub])
+    commitIn()
+    execFileSync('git', ['-C', box, 'add', '-f', 'gen-sub'], { stdio: 'ignore' })
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    rmSync(join(box, 'gen'))
+    mkdirSync(join(box, 'gen'))
+    writeFileSync(join(box, 'gen', 'inner'), 'ignored\n')
+    writeFileSync(join(box, 'gen kept\nname'), 'kept, edited\n')
+    writeFileSync(join(box, 'a.txt'), 'agent\n')
+    commitIn()
+    const out = pullFrom(box)
+    expect(out.stderr).toBe('')
+    expect(out.code).toBe(0)
+    const names = execFileSync('git', ['-C', box, 'diff', '--name-status', 'refs/temps-run/baseline', out.tree]).toString()
+    expect(names.trim().split('\n').sort()).toEqual(['D\tgen', 'M\t"gen kept\\nname"', 'M\ta.txt', 'M\tgen-sub'])
+  })
+
+  test("the agent's git diff settings do not change the patch that is sent", () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    writeFileSync(join(box, 'a.txt'), 'one\nagent\n')
+    writeFileSync(join(box, 'src', 'b.txt'), 'two\nagent\n')
+    const plain = pullFrom(box).patch.toString()
+    for (const [key, value] of [
+      ['diff.noprefix', 'true'],
+      ['diff.mnemonicPrefix', 'true'],
+      ['diff.context', '0'],
+      ['diff.external', 'false'],
+      ['color.ui', 'always'],
+    ] as const) {
+      execFileSync('git', ['-C', box, 'config', key, value])
+      expect(pullFrom(box).patch.toString()).toBe(plain)
+      execFileSync('git', ['-C', box, 'config', '--unset', key])
+    }
+    expect(applyPatch(root, Buffer.from(plain)).ok).toBe(true)
+  })
+
   test('a synced file the agent starts ignoring is not deleted locally', () => {
     const root = gitRepo()
     writeFileSync(join(root, 'notes.txt'), 'mine\n')
@@ -1538,6 +1591,46 @@ describe('syncOnce', () => {
     const now = readFileSync(join(t.root, 'r.txt'), 'utf8')
     expect(now.split('agent 0').length).toBe(2)
     expect(now).toContain('local 29')
+  })
+
+  test('a chmod made locally after an interrupted chmod-only sync loses neither side', async () => {
+    const t = setup()
+    chmodSync(join(t.box, 'a.txt'), 0o755)
+    leaveApplying(t, false)
+    // The user edits the file and makes it executable on their own: all the
+    // patch would change is there, so settling it as applied is right.
+    writeFileSync(join(t.root, 'a.txt'), 'one\nlocal\n')
+    chmodSync(join(t.root, 'a.txt'), 0o755)
+    writeFileSync(join(t.box, 'later.txt'), 'later\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nlocal\n')
+    expect(statSync(join(t.root, 'a.txt')).mode & 0o100).not.toBe(0)
+    expect(readFileSync(join(t.root, 'later.txt'), 'utf8')).toBe('later\n')
+  })
+
+  test.skipIf(process.getuid?.() === 0)('a sync git stops halfway through keeps its record until the checkout is whole', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    writeFileSync(join(t.box, 'src', 'b.txt'), 'two\nagent\n')
+    const rec = applyingFiles(t.pendingFile)
+    // Passes git's check, then cannot be written.
+    chmodSync(join(t.root, 'src'), 0o555)
+    try {
+      expect(await t.sync()).toBe(false)
+      expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nagent\n')
+      expect(readFileSync(join(t.root, 'src', 'b.txt'), 'utf8')).toBe('two\n')
+      expect(t.logs.join('\n')).toContain('stopped partway')
+      expect(existsSync(rec.tree) && existsSync(rec.patch)).toBe(true)
+      expect(await t.sync()).toBe(false)
+      expect(t.logs.at(-1)).toContain('--mark-synced')
+    } finally {
+      chmodSync(join(t.root, 'src'), 0o755)
+    }
+    // Undone by hand: the same changes come again, whole.
+    writeFileSync(join(t.root, 'a.txt'), 'one\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'src', 'b.txt'), 'utf8')).toBe('two\nagent\n')
+    expect(existsSync(rec.tree) || existsSync(rec.patch)).toBe(false)
   })
 
   test('a patch that does not apply leaves no apply record behind', async () => {

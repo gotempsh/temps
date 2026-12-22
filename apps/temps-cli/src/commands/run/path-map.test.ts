@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { PathRewriter, RewriteChain, sameInJsonString } from './path-map'
+import { PathRewriter, sameInJsonString } from './path-map'
 
 function run(from: string, to: string, chunks: string[]): string {
   const r = new PathRewriter(from, to)
@@ -66,28 +66,39 @@ describe('PathRewriter', () => {
   })
 })
 
-describe('RewriteChain', () => {
-  test('maps both spellings of a symlinked root to the sandbox root', () => {
-    const chain = new RewriteChain([
-      new PathRewriter('/private/tmp/repo', '/w'),
-      new PathRewriter('/tmp/repo', '/w'),
-    ])
-    const text = '{"a":"/tmp/repo/x","b":"/private/tmp/repo/y","c":"/tmp/repo"}'
-    for (let cut = 0; cut <= text.length; cut++) {
-      const c = new RewriteChain([
-        new PathRewriter('/private/tmp/repo', '/w'),
-        new PathRewriter('/tmp/repo', '/w'),
-      ])
-      const out = Buffer.concat([
-        c.push(Buffer.from(text.slice(0, cut))),
-        c.push(Buffer.from(text.slice(cut))),
-        c.flush(),
-      ]).toString()
-      expect(out).toBe('{"a":"/w/x","b":"/w/y","c":"/w"}')
+describe('several spellings of the root', () => {
+  /** `text` cut in two at every position, and byte by byte: all must agree. */
+  function everyCut(roots: string[], to: string, text: string): string {
+    const run = (parts: string[]) => {
+      const r = new PathRewriter(roots, to)
+      return Buffer.concat([...parts.map((p) => r.push(Buffer.from(p))), r.flush()]).toString()
     }
-    expect(Buffer.concat([chain.push(Buffer.from('cd /tmp/repo')), chain.flush()]).toString()).toBe(
-      'cd /w',
+    const whole = run([text])
+    for (let cut = 0; cut <= text.length; cut++) expect(run([text.slice(0, cut), text.slice(cut)])).toBe(whole)
+    expect(run([...text])).toBe(whole)
+    return whole
+  }
+
+  test('maps both spellings of a symlinked root to the sandbox root', () => {
+    const roots = ['/tmp/repo', '/private/tmp/repo']
+    expect(everyCut(roots, '/w', '{"a":"/tmp/repo/x","b":"/private/tmp/repo/y","c":"/tmp/repo"}')).toBe(
+      '{"a":"/w/x","b":"/w/y","c":"/w"}',
     )
+    expect(everyCut(roots, '/w', 'cd /tmp/repo')).toBe('cd /w')
+  })
+
+  test('a replacement is not matched again by another spelling', () => {
+    const roots = ['/mnt/checkouts/repo', '/home/temps']
+    const to = '/home/temps/workspace'
+    expect(everyCut(roots, to, '"/mnt/checkouts/repo/a" "/home/temps/a"')).toBe(
+      '"/home/temps/workspace/a" "/home/temps/workspace/a"',
+    )
+    expect(everyCut(roots, to, 'cd /mnt/checkouts/repo')).toBe('cd /home/temps/workspace')
+  })
+
+  test('the longest root wins, and a shorter one still matches when the longer does not', () => {
+    const roots = ['/r', '/r/deep/er']
+    expect(everyCut(roots, '/w', '/r/deep/er/a /r/deep/x /r/deep')).toBe('/w/a /w/deep/x /w/deep')
   })
 })
 

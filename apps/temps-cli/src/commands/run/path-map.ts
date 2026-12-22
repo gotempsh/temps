@@ -20,59 +20,87 @@
  * until the next chunk (or `flush`).
  */
 export class PathRewriter implements StreamRewriter {
-  private readonly from: Buffer
+  /** Longest first, so the longest root starting at a position wins. */
+  private readonly from: Buffer[]
+  private readonly longest: number
+  private readonly noop: boolean
   private readonly to: Buffer
   private carry: Buffer = Buffer.alloc(0)
   /** Last byte already emitted, for the boundary check before a match. */
   private lastByte = -1
 
-  constructor(from: string, to: string) {
-    this.from = Buffer.from(from, 'utf8')
+  /**
+   * `from`: one root, or every spelling of it. All are matched in one pass
+   * over the original input: what a match was replaced with is never matched
+   * again, even when another spelling is a prefix of `to`.
+   */
+  constructor(from: string | string[], to: string) {
+    this.from = [...new Set([from].flat())]
+      .filter((f) => f !== '')
+      .map((f) => Buffer.from(f, 'utf8'))
+      .sort((x, y) => y.length - x.length)
+    this.longest = this.from[0]?.length ?? 0
     this.to = Buffer.from(to, 'utf8')
+    this.noop = this.from.every((f) => f.equals(this.to))
   }
 
   /** Feed a chunk; returns what can be emitted now. */
   push(chunk: Buffer): Buffer {
-    if (this.from.length === 0 || this.from.equals(this.to)) return chunk
-    const data = this.carry.length ? Buffer.concat([this.carry, chunk]) : chunk
-    const out: Buffer[] = []
-    let start = 0
-    let i = data.indexOf(this.from, start)
-    while (i !== -1) {
-      const end = i + this.from.length
-      if (end >= data.length) break // need the next byte to see the boundary
-      const before = i > 0 ? data[i - 1]! : this.lastByte
-      if (isBoundary(data[end]!) && !isPathByte(before)) {
-        out.push(data.subarray(start, i), this.to)
-        start = end
-        i = data.indexOf(this.from, start)
-      } else {
-        i = data.indexOf(this.from, i + 1)
-      }
-    }
-    // Hold back a tail that could be the start of a match (or a match
-    // waiting for its boundary byte).
-    const keep = Math.min(this.from.length, data.length - start)
-    let holdFrom = data.length
-    for (let k = keep; k > 0; k--) {
-      const tail = data.subarray(data.length - k)
-      if (this.from.subarray(0, k).equals(tail) || (k === this.from.length && tail.equals(this.from))) {
-        holdFrom = data.length - k
-        break
-      }
-    }
-    out.push(data.subarray(start, holdFrom))
-    if (holdFrom > 0) this.lastByte = data[holdFrom - 1]!
-    this.carry = Buffer.from(data.subarray(holdFrom))
-    return Buffer.concat(out)
+    return this.noop ? chunk : this.rewrite(this.carry.length ? Buffer.concat([this.carry, chunk]) : chunk, false)
   }
 
   /** Emit whatever is held back; a full match at the very end counts. */
   flush(): Buffer {
-    const rest = this.carry
-    this.carry = Buffer.alloc(0)
-    const whole = this.from.length > 0 && rest.equals(this.from) && !isPathByte(this.lastByte)
-    return whole ? Buffer.from(this.to) : rest
+    return this.rewrite(this.carry, true)
+  }
+
+  private rewrite(data: Buffer, last: boolean): Buffer {
+    const out: Buffer[] = []
+    const before = (at: number) => (at > 0 ? data[at - 1]! : this.lastByte)
+    const next = this.from.map((f) => data.indexOf(f))
+    let hold = last ? data.length : this.unfinishedAt(data, 0, before)
+    let start = 0
+    let pos = 0
+    for (;;) {
+      let at = -1
+      for (const [n, f] of this.from.entries()) {
+        if (next[n] !== -1 && next[n]! < pos) next[n] = data.indexOf(f, pos)
+        if (next[n] !== -1 && (at === -1 || next[n]! < at)) at = next[n]!
+      }
+      // From `hold` on, more input decides whether (and which) root it is.
+      if (at === -1 || at >= hold) break
+      const hit = isPathByte(before(at))
+        ? undefined
+        : this.from.find((f) => {
+            const end = at + f.length
+            if (end > data.length || !data.subarray(at, end).equals(f)) return false
+            return end === data.length ? last : isBoundary(data[end]!)
+          })
+      if (hit) {
+        out.push(data.subarray(start, at), this.to)
+        start = pos = at + hit.length
+        if (hold < start) hold = this.unfinishedAt(data, start, before)
+      } else {
+        pos = at + 1
+      }
+    }
+    out.push(data.subarray(start, hold))
+    if (hold > 0) this.lastByte = data[hold - 1]!
+    this.carry = Buffer.from(data.subarray(hold))
+    return Buffer.concat(out)
+  }
+
+  /**
+   * Where a tail of `data` starts that could still become a match: the
+   * beginning of a root, or a whole one waiting for its boundary byte.
+   * `data.length` when there is none.
+   */
+  private unfinishedAt(data: Buffer, min: number, before: (at: number) => number): number {
+    for (let k = Math.max(min, data.length - this.longest); k < data.length; k++) {
+      const tail = data.subarray(k)
+      if (!isPathByte(before(k)) && this.from.some((f) => f.subarray(0, tail.length).equals(tail))) return k
+    }
+    return data.length
   }
 }
 
@@ -80,23 +108,6 @@ export class PathRewriter implements StreamRewriter {
 export interface StreamRewriter {
   push(chunk: Buffer): Buffer
   flush(): Buffer
-}
-
-/** Several rewriters applied in order (longest `from` first is the caller's job). */
-export class RewriteChain implements StreamRewriter {
-  constructor(private readonly steps: PathRewriter[]) {}
-
-  push(chunk: Buffer): Buffer {
-    return this.steps.reduce((buf, step) => step.push(buf), chunk)
-  }
-
-  flush(): Buffer {
-    let pending = Buffer.alloc(0)
-    for (const step of this.steps) {
-      pending = Buffer.concat([step.push(pending), step.flush()])
-    }
-    return pending
-  }
 }
 
 /** Bytes that make up path names: a match right after one is mid-path. */

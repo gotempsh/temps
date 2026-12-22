@@ -32,9 +32,9 @@ import { normalizeApiUrl } from '../../lib/api-client.js'
 import { readApiError, SandboxApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
-import { PathRewriter, RewriteChain, sameInJsonString } from './path-map.js'
+import { PathRewriter, sameInJsonString } from './path-map.js'
 import { PIPE_HELPER, pipeHelperFile } from './pipe.js'
-import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
+import { outputLimits, runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
 import { applyingFiles, conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
   advanceScript,
@@ -383,16 +383,23 @@ export async function settleLostCreate(
     `Could not confirm whether the server created the sandbox (create ${creationId}); if \`temps sandbox list\` ` +
     'shows one you did not expect, remove it with `temps sandbox rm <id>`.'
   let last: CreationStatus | undefined
-  for (;;) {
+  // Every request and pause ends by the deadline that applies, so a server
+  // that accepts a lookup and never answers cannot stretch it.
+  const left = () => (last ? deadline : unseenDeadline) - Date.now()
+  while (left() > 0) {
     // api-coverage: GET /v1/sandboxes/creations/{creation_id}
-    const seen = await request<CreationStatus>(a, `/creations/${encodeURIComponent(creationId)}`).then(
+    const seen = await request<CreationStatus>(
+      a,
+      `/creations/${encodeURIComponent(creationId)}`,
+      {},
+      Math.min(DEFAULT_REQUEST_TIMEOUT_MS, left()),
+    ).then(
       (r) => r,
       () => undefined,
     )
     if (seen) last = seen
     if (last && last.status !== 'running') break
-    if (Date.now() >= (last ? deadline : unseenDeadline)) break
-    await new Promise((r) => setTimeout(r, opts.pollMs ?? LOST_CREATE_POLL_MS))
+    await new Promise((r) => setTimeout(r, Math.max(0, Math.min(opts.pollMs ?? LOST_CREATE_POLL_MS, left()))))
   }
   if (!last) return unknown
   if (last.status === 'failed' && !last.sandbox_id) return 'The create failed on the server; no sandbox was left.'
@@ -565,8 +572,9 @@ async function pull(
   {
     quiet = false,
     automatic = false,
+    implicit = false,
     signal,
-  }: { quiet?: boolean; automatic?: boolean; signal?: AbortSignal } = {},
+  }: { quiet?: boolean; automatic?: boolean; implicit?: boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   try {
     const ops: SandboxOps = {
@@ -574,8 +582,9 @@ async function pull(
         exec(a, sbx.id, script, !signal ? undefined : mustFinish ? AbortSignal.timeout(STOP_GRACE_MS) : signal),
       readFile: (path) => readFile(a, sbx.id, path, signal),
     }
-    const sync = () =>
-      syncOnce(ops, {
+    const sync = async () => {
+      if (implicit) requireStillLinked(ws, sbx.id)
+      return syncOnce(ops, {
         ws,
         sandboxId: sbx.id,
         workDir: sbx.cwd,
@@ -587,6 +596,7 @@ async function pull(
         superseded: automatic ? () => supersededBy(ws, sbx.id) : undefined,
         signal,
       })
+    }
     return await withFileLock(pullLockFile(ws.key), sync, {
       timeoutMs: quiet ? 0 : 10 * 60 * 1000,
       onWait: quiet ? undefined : () => log('temps run: waiting for another sync of this workspace to finish…'),
@@ -604,6 +614,20 @@ function linkedTo(ws: WorkspaceIdentity, sandboxId: string): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * For a command that took its sandbox from this directory's link: fails
+ * when the link moved (`temps run --new`) before the command got the sync
+ * lock. Links only change under that lock, so after this it holds.
+ */
+function requireStillLinked(ws: WorkspaceIdentity, sandboxId: string): void {
+  const current = readState()[ws.key]?.sandboxId
+  if (current === sandboxId) return
+  throw new Error(
+    `This directory's sandbox changed from ${sandboxId} to ${current ?? 'none'} meanwhile; nothing was done. ` +
+      `Run the command again, or pass \`--sandbox ${sandboxId}\` for the previous one.`,
+  )
 }
 
 /** The sandbox now linked to `ws` instead of `sandboxId`, or null while it is still the linked one. */
@@ -632,10 +656,9 @@ export function logicalRoot(given: string, gitRoot: string): string {
   return gitRoot
 }
 
-/** Local → sandbox mapping for every spelling of the root, longest first. */
-function inboundPaths(gitRoot: string, logical: string, remote: string): RewriteChain {
-  const roots = [...new Set([gitRoot, logical, real(gitRoot)])].sort((x, y) => y.length - x.length)
-  return new RewriteChain(roots.map((root) => new PathRewriter(root, remote)))
+/** Local → sandbox mapping for every spelling of the root. */
+function inboundPaths(gitRoot: string, logical: string, remote: string): PathRewriter {
+  return new PathRewriter([gitRoot, logical, real(gitRoot)], remote)
 }
 
 /**
@@ -774,6 +797,8 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // periodic sync stops and, if the agent had started, the final one still
   // runs; then the error is reported.
   let sessionError: Error | undefined
+  // Set when a local reader stopped taking the agent's output.
+  let outputPending: ((stallMs: number) => Promise<boolean>) | undefined
   const result = await runAgentSession({
     baseUrl: a.baseUrl,
     apiKey: a.apiKey,
@@ -785,6 +810,9 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     readyMarker: tty ? undefined : READY_MARKER,
     startMarker: tty ? READY_MARKER : undefined,
     onLaunched,
+    onOutputPending: (drained) => {
+      outputPending = drained
+    },
     mapIn: mapPaths ? inboundPaths(ws.root, logicalRoot(cwd, ws.root), sbx.cwd) : undefined,
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
@@ -839,6 +867,15 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     // and a later pull picks up the rest.
     await pull(a, sbx, ws, { automatic: true }).catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
   }
+  // Output still queued for a reader that takes none keeps the process
+  // alive for good. A slow one (a pager) gets time, as long as it progresses.
+  if (outputPending && !(await outputPending(outputLimits.abandonMs))) {
+    if (sessionError) log(`temps run: ${sessionError.message}`)
+    log('temps run: the reader of the output stopped reading; leaving without delivering the rest.')
+    process.exitCode = sessionError ? 1 : result.code
+    processControl.exit(process.exitCode)
+    return
+  }
   if (sessionError) throw sessionError
   process.exitCode = result.code
 }
@@ -856,14 +893,15 @@ export async function pullAction(opts: { sandbox?: string; markSynced?: boolean 
     if (problem) throw new Error(problem)
     id = opts.sandbox
   }
+  const implicit = !opts.sandbox
   if (!id) throw new Error('No sandbox is linked to this directory; run `temps run <agent>` first or pass --sandbox')
   const sbx = await getSandbox(a, id)
   if (!sbx) throw new Error(`Sandbox ${id} not found`)
   if (opts.markSynced) {
-    await markSynced(a, sbx, ws)
+    await markSynced(a, sbx, ws, implicit)
     return
   }
-  if (!(await pull(a, sbx, ws))) process.exitCode = 1
+  if (!(await pull(a, sbx, ws, { implicit }))) process.exitCode = 1
 }
 
 /**
@@ -871,7 +909,7 @@ export async function pullAction(opts: { sandbox?: string; markSynced?: boolean 
  * out of a conflict the user resolved by hand. Changes the sandbox holds that
  * are not in the checkout are not brought back after this.
  */
-async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
+async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, implicit: boolean): Promise<void> {
   let marked: string | null = null
   await withFileLock(pullLockFile(ws.key), async () => {
     // Checked again now that we hold the lock (we may have waited for a
@@ -879,6 +917,7 @@ async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Prom
     // resolution being recorded.
     const moved = branchMismatch(ws, sbx.id)
     if (moved) throw new Error(`${moved.replace(/ Switch back and run .*$/, '')} Switch back and run \`temps sandbox pull --mark-synced\` there.`)
+    if (implicit) requireStillLinked(ws, sbx.id)
     const pending = pendingSyncFile(sbx.id)
     const rec = applyingFiles(pending)
     // After an interrupted apply the user reconciled that patch only: the

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
+import { encodeOutputFrame, FRAME_EXIT, FRAME_STDOUT } from './pipe.js'
 import { applyingFiles } from './sync.js'
 
 import * as contexts from '../../config/contexts.js'
@@ -54,6 +55,8 @@ let createDelayMs = 0
  * answers 400. `creation` is what the creation lookup then reports (null: 404).
  */
 let createFails: 'drop' | 'reject' | undefined
+/** Accept creation lookups and never answer them. */
+let creationHangs = false
 let creation: { sandbox_id: string | null; status: string } | null = null
 let createBodies: Array<Record<string, unknown>> = []
 /** The scripts run through `/exec`. */
@@ -89,6 +92,7 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
     return
   }
   if (req.method === 'GET' && req.url?.startsWith('/v1/sandboxes/creations/')) {
+    if (creationHangs) return
     res.writeHead(creation ? 200 : 404, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(creation ?? { title: 'not found' }))
     return
@@ -131,11 +135,13 @@ let writeBodies: string[] = []
 let envFrames: string[] = []
 /** The tab opens, its command fails before the start marker (say a missing agent) and exits 127. */
 let tabFailsBeforeStart = false
+/** The agent prints this many bytes and exits 7. */
+let agentPrints = 0
 const wss = new WebSocketServer({ noServer: true })
 server.on('upgrade', (req: IncomingMessage, socket, head) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
   upgradeUrls.push(req.url ?? '')
-  if (!launchThenDrop && !tabFailsBeforeStart) {
+  if (!launchThenDrop && !tabFailsBeforeStart && !agentPrints) {
     socket.destroy()
     return
   }
@@ -152,6 +158,15 @@ server.on('upgrade', (req: IncomingMessage, socket, head) => {
       ws.send(JSON.stringify({ type: 'ready', existed: false }))
       // The remote command's start marker: the agent is starting.
       ws.send(Buffer.from(READY_MARKER))
+      if (agentPrints) {
+        const piece = Buffer.alloc(32 * 1024, 'x')
+        let seq = 0
+        for (let sent = 0; sent < agentPrints; sent += piece.length) ws.send(encodeOutputFrame(FRAME_STDOUT, seq++, piece))
+        ws.send(encodeOutputFrame(FRAME_EXIT, seq, Buffer.from('7')))
+        ws.send(JSON.stringify({ type: 'exit', code: 7 }))
+        ws.close()
+        return
+      }
       setTimeout(() => ws.terminate(), 50)
     })
   })
@@ -173,6 +188,8 @@ beforeEach(() => {
   createDelayMs = 0
   launchThenDrop = false
   tabFailsBeforeStart = false
+  agentPrints = 0
+  creationHangs = false
   writeBodies = []
   envFrames = []
   createFails = undefined
@@ -646,6 +663,65 @@ test('a lost create still running past the wait is reported with how to remove i
   expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
 })
 
+test('a lookup the server never answers does not outlast the wait for a lost create', async () => {
+  creationHangs = true
+  const started = Date.now()
+  const msg = await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', {
+    unseenWaitMs: 300,
+    pollMs: 10,
+  })
+  expect(Date.now() - started).toBeLessThan(2000)
+  expect(msg).toContain('Could not confirm whether the server created the sandbox')
+})
+
+test('no lookup starts after the wait for a lost create ended during a pause', async () => {
+  const started = Date.now()
+  await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', { unseenWaitMs: 200, pollMs: 5000 })
+  expect(Date.now() - started).toBeLessThan(1500)
+  expect(calls.filter((c) => c.includes('/creations/'))).toHaveLength(1)
+})
+
+test('temps run exits with the status of the agent when nobody reads its output', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  agentPrints = 4 * 1024 * 1024
+  const script = `
+    const { runAction } = await import(${JSON.stringify(join(import.meta.dir, 'index.ts'))})
+    const { outputLimits } = await import(${JSON.stringify(join(import.meta.dir, 'session.ts'))})
+    outputLimits.settleMs = 200
+    outputLimits.abandonMs = 200
+    await runAction('sh', [], { sandbox: 'sbx_new' })
+  `
+  const run = async (read: boolean) => {
+    const child = spawn(process.execPath, ['-e', script], {
+      cwd: repo,
+      env: { ...process.env, HOME: home, TEMPS_API_URL: `${api.baseUrl}/api`, TEMPS_TOKEN: api.apiKey },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let bytes = 0
+    let stderr = ''
+    child.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+    if (read) child.stdout.on('data', (d: Buffer) => (bytes += d.length))
+    const code = await new Promise<number | string | null>((r) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL')
+        r('hung')
+      }, 8000)
+      child.on('exit', (c) => {
+        clearTimeout(timer)
+        r(c)
+      })
+    })
+    if (read) await new Promise((r) => setTimeout(r, 50))
+    return { code, bytes, stderr }
+  }
+  const [unread, whole] = await Promise.all([run(false), run(true)])
+  expect(unread.code).toBe(7)
+  expect(unread.stderr).toContain('the reader of the output stopped reading')
+  expect(whole.code).toBe(7)
+  expect(whole.bytes).toBe(agentPrints)
+}, 20_000)
+
 test('a create the server turned down is not looked up', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
@@ -734,6 +810,44 @@ test('--mark-synced refuses when the checkout changed branch while it waited for
     if (saved.token === undefined) delete process.env.TEMPS_TOKEN
   }
 })
+
+for (const markSynced of [false, true]) {
+  test(`${markSynced ? '--mark-synced' : 'a pull'} without --sandbox stops when the directory got another sandbox meanwhile`, async () => {
+    const repo = join(home, 'repo')
+    execFileSync('git', ['init', '-q', '-b', 'main', repo])
+    execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'init'])
+    const apiUrl = `${api.baseUrl}/api`
+    const ws = identifyWorkspace(repo, apiUrl)
+    const link = { root: ws.root, branch: 'main', apiUrl, createdAt: '' }
+    writeState({ [ws.key]: { sandboxId: 'sbx_new', ...link } })
+    const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN, cwd: process.cwd() }
+    process.env.TEMPS_API_URL = apiUrl
+    process.env.TEMPS_TOKEN = api.apiKey
+    process.chdir(repo)
+    try {
+      let acting: Promise<{ error?: Error }> | undefined
+      await withFileLock(pullLockFile(ws.key), async () => {
+        acting = quietly(() => pullAction({ markSynced }))
+        await new Promise((r) => setTimeout(r, 300))
+        writeState({ [ws.key]: { sandboxId: 'sbx_next', ...link, previous: ['sbx_new'] } })
+      })
+      const r = await (acting as Promise<{ error?: Error }>)
+      expect(r.error?.message).toContain('changed from sbx_new to sbx_next')
+      expect(execScripts).toEqual([])
+      // Named explicitly, the previous one can still be used.
+      if (markSynced) {
+        expect((await quietly(() => pullAction({ markSynced, sandbox: 'sbx_new' }))).error).toBeUndefined()
+        expect(execScripts.length).toBe(1)
+      }
+    } finally {
+      process.chdir(saved.cwd)
+      process.env.TEMPS_API_URL = saved.url
+      process.env.TEMPS_TOKEN = saved.token
+      if (saved.url === undefined) delete process.env.TEMPS_API_URL
+      if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+    }
+  })
+}
 
 test('--mark-synced after an interrupted apply records only that sync, and drops its record', async () => {
   const repo = join(home, 'repo')

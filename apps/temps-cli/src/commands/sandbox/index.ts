@@ -684,7 +684,7 @@ export function registerSandboxCommands(program: Command): void {
     .option('--sandbox <id>', 'Pull from this sandbox instead of the one linked to this directory')
     .option(
       '--mark-synced',
-      "Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand)",
+      "Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand). After a sync that stopped while applying, record only that sync; later sandbox changes still pull",
     )
     .action(async (options: { sandbox?: string; markSynced?: boolean }) => {
       const { pullAction } = await import('../run/index.js')

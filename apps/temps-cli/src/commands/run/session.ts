@@ -139,6 +139,12 @@ export interface SessionOptions {
   onLaunched?: () => void
   /** Override {@link STOP_GRACE_MS} (tests). */
   stopGraceMs?: number
+  /**
+   * Called before the session settles when a local reader stopped taking
+   * the output, with a way to keep waiting for it (false: still stuck after
+   * that long without progress). The queued output keeps the process alive.
+   */
+  onOutputPending?: (drained: (stallMs: number) => Promise<boolean>) => void
   /** Override {@link READY_TIMEOUT_MS} (tests). */
   readyTimeoutMs?: number
   /** Override {@link OUTPUT_HIGH_WATER} (tests). */
@@ -204,20 +210,27 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     const frames = new FrameDecoder()
 
     // Backpressure: while a local reader is behind, stop reading the
-    // socket (TCP then pushes back on the sandbox) until it drains.
-    let blocked = 0
-    const highWater = opts.outputHighWater ?? OUTPUT_HIGH_WATER
-    const write = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined, buf: Buffer) => {
-      const out = map ? map.push(buf) : buf
-      if (out.length === 0 || stream.write(out) || stream.writableLength < highWater) return
-      if (blocked++ === 0) socket.pause()
-      stream.once('drain', () => {
-        if (--blocked === 0 && !settled) socket.resume()
-      })
+    // socket (TCP then pushes back on the sandbox) until it catches up.
+    const highWater = Math.max(1, opts.outputHighWater ?? OUTPUT_HIGH_WATER)
+    let paused = false
+    const onTaken = () => {
+      if (!paused || stdout.pending >= highWater || stderr.pending >= highWater) return
+      paused = false
+      if (!settled) socket.resume()
     }
-    const flush = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined) => {
+    const stdout = new LocalOutput(process.stdout, onTaken)
+    const stderr = new LocalOutput(process.stderr, onTaken)
+    const write = (output: LocalOutput, map: StreamRewriter | undefined, buf: Buffer) => {
+      const out = map ? map.push(buf) : buf
+      if (out.length === 0) return
+      output.write(out)
+      if (paused || output.pending < highWater) return
+      paused = true
+      socket.pause()
+    }
+    const flush = (output: LocalOutput, map: StreamRewriter | undefined) => {
       const rest = map?.flush()
-      if (rest && rest.length > 0) stream.write(rest)
+      if (rest && rest.length > 0) output.write(rest)
     }
 
     /** Send pieces in order, pausing stdin until the socket has taken them (backpressure). */
@@ -276,8 +289,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         return
       }
       for (const f of decoded) {
-        if (f.type === FRAME_STDOUT) write(process.stdout, opts.mapOut, f.payload)
-        else if (f.type === FRAME_STDERR) write(process.stderr, opts.mapErr, f.payload)
+        if (f.type === FRAME_STDOUT) write(stdout, opts.mapOut, f.payload)
+        else if (f.type === FRAME_STDERR) write(stderr, opts.mapErr, f.payload)
         else if (f.type === FRAME_EXIT) {
           programExited = true
           exitFrameSeen = true
@@ -309,6 +322,40 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }
     })
     let socketGone = false
+    let killing = false
+    /**
+     * Kill the agent and end the stop sequence, within a bound, saying so
+     * when nothing confirmed that it is gone. Once: the grace period running
+     * out and a second signal can both ask for it.
+     */
+    const killAgent = (killedMessage: string) => {
+      if (killing) return
+      killing = true
+      if (stopTimer) clearTimeout(stopTimer)
+      if (stopRetry) clearInterval(stopRetry)
+      let killTimer: ReturnType<typeof setTimeout> | undefined
+      const killed = opts.stopRemote('KILL').then(
+        (r) => r === true,
+        () => false,
+      )
+      const timedOut = new Promise<boolean>((r) => {
+        killTimer = setTimeout(() => r(false), Math.min(KILL_WAIT_MS, opts.stopGraceMs ?? STOP_GRACE_MS))
+      })
+      void Promise.race([killed, timedOut]).then((confirmed) => {
+        clearTimeout(killTimer)
+        // Logged even when the session ended meanwhile: the kill is what
+        // ended it, and the caller should know the agent did not stop.
+        if (confirmed) opts.log(killedMessage)
+        else if (!programExited) {
+          opts.log(
+            `temps run: could not confirm that the agent in sandbox ${opts.sandboxId} stopped (tab ${opts.tab}); ` +
+              'it may still be running there.',
+          )
+        }
+        socket.terminate()
+        endStop()
+      })
+    }
     /**
      * Ask the agent to stop, repeatedly while its tab may still be starting,
      * and kill it if it has not exited after the grace period: a
@@ -327,26 +374,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const grace = opts.stopGraceMs ?? STOP_GRACE_MS
       // A disconnected tab keeps running, so an agent that ignores the
       // request is killed before we leave, and we say whether that worked.
-      stopTimer = setTimeout(() => {
-        if (stopRetry) clearInterval(stopRetry)
-        const killed = opts.stopRemote('KILL').then(
-          (r) => r === true,
-          () => false,
-        )
-        const timedOut = new Promise<boolean>((r) => setTimeout(() => r(false), Math.min(KILL_WAIT_MS, grace)))
-        void Promise.race([killed, timedOut]).then((confirmed) => {
-          // Logged even when the session ended meanwhile: the kill is what
-          // ended it, and the caller should know the agent did not stop.
-          opts.log(
-            confirmed
-              ? `temps run: the agent did not stop within ${Math.round(grace / 1000)}s; killed it.`
-              : `temps run: could not confirm that the agent in sandbox ${opts.sandboxId} stopped (tab ${opts.tab}); ` +
-                  'it may still be running there.',
-          )
-          socket.terminate()
-          endStop()
-        })
-      }, grace)
+      stopTimer = setTimeout(
+        () => killAgent(`temps run: the agent did not stop within ${Math.round(grace / 1000)}s; killed it.`),
+        grace,
+      )
       // The tab may still be starting, before the remote command has written
       // the pid the stop request kills by; ask again until we leave. With the
       // connection gone, no exit event will come: the answer that the agent
@@ -366,12 +397,9 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // The same signal can arrive twice at once (a dependency re-raising
         // it); only a later one is the user insisting.
         if (Date.now() - stoppingSince < SAME_SIGNAL_MS) return
-        // A second signal: stop waiting, and do not leave the agent behind.
-        void opts
-          .stopRemote('KILL')
-          .catch(() => undefined)
-          .finally(endStop)
-        socket.terminate()
+        // A second signal: stop waiting for the agent and kill it. While
+        // connecting there was nothing to stop, so nothing to kill.
+        if (!cancelledBeforeStart) killAgent('temps run: killed the agent.')
         return
       }
       stopping = true
@@ -411,13 +439,16 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         await stopDone
       }
       // What a command that failed before starting the agent printed.
-      if (ttyPre.length > 0) process.stdout.write(ttyPre)
+      if (ttyPre.length > 0) stdout.write(ttyPre)
       ttyPre = Buffer.alloc(0)
-      flush(process.stdout, opts.mapOut)
-      flush(process.stderr, opts.mapErr)
+      flush(stdout, opts.mapOut)
+      flush(stderr, opts.mapErr)
       cleanup()
-      // Everything the agent printed reaches the reader before we report back.
-      await Promise.all([drained(process.stdout), drained(process.stderr)])
+      // Everything the agent printed reaches the reader before we report
+      // back, unless the reader has stopped taking it.
+      const allDrained = async (stallMs: number) =>
+        (await Promise.all([stdout.drained(stallMs), stderr.drained(stallMs)])).every(Boolean)
+      if (!(await allDrained(outputLimits.settleMs))) opts.onOutputPending?.(allDrained)
       if (err) {
         reject(err)
         return
@@ -473,7 +504,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           if (!startMark) markLaunched()
           if (ttyStarted) {
             // Same bound as piped output: a slow terminal pauses the socket.
-            write(process.stdout, undefined, data)
+            write(stdout, undefined, data)
             return
           }
           ttyPre = Buffer.concat([ttyPre, data])
@@ -484,13 +515,13 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
             ttyPre = Buffer.alloc(0)
             ttyStarted = true
             markLaunched()
-            if (before.length > 0) write(process.stdout, undefined, before)
-            if (rest.length > 0) write(process.stdout, undefined, rest)
+            if (before.length > 0) write(stdout, undefined, before)
+            if (rest.length > 0) write(stdout, undefined, rest)
           } else if (ttyPre.length > MAX_PRE_READY_BYTES) {
             // Shell noise, not the marker: show it, keeping a tail that
             // could be the marker's first bytes.
             const keep = (startMark as Buffer).length - 1
-            write(process.stdout, undefined, ttyPre.subarray(0, ttyPre.length - keep))
+            write(stdout, undefined, ttyPre.subarray(0, ttyPre.length - keep))
             ttyPre = Buffer.from(ttyPre.subarray(ttyPre.length - keep))
           }
           return
@@ -544,7 +575,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           // existence is the launch.
           ttyStarted = true
           markLaunched()
-          if (ttyPre.length > 0) write(process.stdout, undefined, ttyPre)
+          if (ttyPre.length > 0) write(stdout, undefined, ttyPre)
           ttyPre = Buffer.alloc(0)
         }
       } else if (event.type === 'exit') {
@@ -598,14 +629,59 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
   })
 }
 
-/** Resolves once `stream` has no queued writes (bounded, so a reader that never drains cannot hold us). */
-function drained(stream: NodeJS.WriteStream, timeoutMs = 10_000): Promise<void> {
-  if (!stream.writableNeedDrain) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs)
-    stream.once('drain', () => {
-      clearTimeout(timer)
-      resolve()
+/** How long to wait for a local reader that takes none of the output; replaced in tests. */
+export const outputLimits = {
+  /** Before the end of the run goes on (the final sync). */
+  settleMs: 10_000,
+  /** Before `temps run` exits without delivering the rest. */
+  abandonMs: 5 * 60_000,
+}
+
+/**
+ * A local output stream and how much written to it its reader has not
+ * taken. Counted with write callbacks: under Bun a stream's
+ * `writableLength` stays 0 and `writableNeedDrain` false however much is
+ * queued.
+ */
+class LocalOutput {
+  pending = 0
+  private readonly waiting = new Set<() => void>()
+
+  constructor(
+    private readonly stream: NodeJS.WriteStream,
+    private readonly onTaken: () => void,
+  ) {}
+
+  write(buf: Buffer): void {
+    this.pending += buf.length
+    // Also called when the write fails (the reader closed the pipe).
+    this.stream.write(buf, () => {
+      this.pending -= buf.length
+      this.onTaken()
+      for (const taken of [...this.waiting]) taken()
     })
-  })
+  }
+
+  /** True once everything was taken; false after `stallMs` in which nothing was. */
+  drained(stallMs: number): Promise<boolean> {
+    if (this.pending === 0) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout>
+      const done = (ok: boolean) => {
+        clearTimeout(timer)
+        this.waiting.delete(taken)
+        resolve(ok)
+      }
+      const arm = () => {
+        timer = setTimeout(() => done(false), stallMs)
+      }
+      const taken = () => {
+        clearTimeout(timer)
+        if (this.pending === 0) done(true)
+        else arm()
+      }
+      this.waiting.add(taken)
+      arm()
+    })
+  }
 }

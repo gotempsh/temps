@@ -961,6 +961,13 @@ const SNAPSHOT_TREE = [
   // go unnoticed and the snapshot would silently miss those files.
   'lst=$(mktemp) || { rm -f "$idx"; exit 4; }',
   'git ls-files -z --cached --ignored --exclude-standard > "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git ls-files failed)" >&2; exit 4; }',
+  // The agent's index can still list a file it replaced by a directory
+  // without staging that; update-index fails on it, and `git add` above has
+  // already recorded the change. A directory with its own `.git` is a
+  // submodule, which update-index does take.
+  'if [ -s "$lst" ]; then',
+  `  xargs -0 sh -c 'for p; do if [ -d "$p" ] && [ ! -L "$p" ] && [ ! -e "$p/.git" ]; then continue; fi; printf "%s\\0" "$p"; done' sh < "$lst" > "$lst.keep" && mv -f "$lst.keep" "$lst" || { rm -f "$idx" "$lst" "$lst.keep"; echo "could not snapshot the sandbox working tree (filtering ignored files failed)" >&2; exit 4; }`,
+  'fi',
   'GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin < "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
   'rm -f "$lst"',
   'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
@@ -1017,7 +1024,11 @@ export function pullScript(dir: string, outDir: string): string {
     `base=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}') || { echo "no sync point: this sandbox was not set up by temps run" >&2; exit 3; }`,
     ...SNAPSHOT_TREE,
     `mkdir -p ${out} || exit 5`,
-    `git diff --binary --full-index --no-renames "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
+    // Every option the transfer format depends on is given here: the agent's
+    // git config (`diff.noprefix`, `diff.context`, an external diff, color)
+    // must not change it.
+    'git diff --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color -U3 ' +
+      `--src-prefix=a/ --dst-prefix=b/ "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
     `size=$(wc -c < ${out}/patch | tr -d ' ') || exit 5`,
     `hash=$(git hash-object --no-filters ${out}/patch) || exit 5`,
     `(cd ${out} && split -b ${PATCH_PART_BYTES} -a 4 patch part. && rm -f patch) || { echo "could not split the patch" >&2; exit 5; }`,
@@ -1277,6 +1288,9 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
     return st.isFile() && (filteredBlobId(root, rel)?.startsWith(want.blob) ?? false)
   }
   const blobOrNull = (b: string | null) => (b !== null && !ZERO_BLOB.test(b) ? b : null)
+  // A mode-only section names no content, and needs none: the mode is all it
+  // changes. Once the file has it, whatever local edits it also holds, the
+  // section is in the checkout and moving the sync point loses nothing.
   /** Expectations per path for each side; `pre` from `first`, `post` from `last` (the same section, or a type change's two). */
   const check = (first: PatchSection, last: PatchSection, side: 'pre' | 'post'): boolean => {
     if (first.unreadable || last.unreadable) return false
@@ -1390,14 +1404,18 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
  * since the sync point, so the latest one replaces any earlier copy, and a
  * copy that is already there unchanged is reported as `repeated`: a
  * periodic sync stuck on one conflict neither fills the disk nor repeats
- * itself.
+ * itself. `partial`: git stopped while writing, and the checkout is neither
+ * as it was nor as the patch leaves it.
  */
 export function applyPatchFile(
   root: string,
   file: string,
   saveTo?: string,
-): { ok: boolean; message: string; repeated?: boolean } {
+): { ok: boolean; message: string; repeated?: boolean; partial?: boolean } {
   if (statSync(file).size === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
+  // Checked first, which writes nothing: a failure after a passed check (a
+  // read-only directory, a full disk) can have written some files already.
+  const fits = spawnSync('git', ['apply', '--binary', '--check', file], { cwd: root, stdio: 'ignore' }).status === 0
   const res = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', file], { cwd: root, encoding: 'utf8' })
   if (res.status === 0) {
     const stat = spawnSync('git', ['apply', '--numstat', file], { cwd: root, encoding: 'utf8' })
@@ -1408,11 +1426,14 @@ export function applyPatchFile(
   // conflict: the checkout has these changes, so the sync can move on.
   const reverse = spawnSync('git', ['apply', '--binary', '--reverse', '--check', file], { cwd: root, encoding: 'utf8' })
   let inCheckout = false
-  if (reverse.status === 0) {
+  let partial = false
+  if (reverse.status === 0 || fits) {
     try {
-      inCheckout = patchCheckoutState(root, file) === 'after'
+      const state = patchCheckoutState(root, file)
+      inCheckout = state === 'after'
+      partial = fits && state === 'neither'
     } catch {
-      inCheckout = false
+      partial = fits
     }
   }
   if (inCheckout) {
@@ -1428,6 +1449,16 @@ export function applyPatchFile(
     // Owner only: a diff can hold private code or secrets.
     chmodSync(tmp, 0o600)
     renameSync(tmp, saved)
+  }
+  if (partial) {
+    return {
+      ok: false,
+      partial,
+      message:
+        `Applying the sandbox's changes stopped partway (${(res.stderr ?? '').trim()}); some files may already have them. ` +
+        `The patch is saved at ${saved}. Fix the cause and finish it by hand, then run ` +
+        '`temps sandbox pull --mark-synced`; or undo the files it changed and pull again.',
+    }
   }
   return {
     ok: false,

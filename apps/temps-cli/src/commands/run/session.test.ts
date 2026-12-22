@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
 
 import { encodeOutputFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pipe.js'
-import { DetachDetector, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
+import { DetachDetector, outputLimits, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
 import { READY_MARKER } from './workspace.js'
 
 /** A stand-in for the terminal endpoint that plays a script once the env frame arrives. */
@@ -40,13 +40,18 @@ async function session(
   const logs: string[] = []
   const realOut = process.stdout.write.bind(process.stdout)
   const realErr = process.stderr.write.bind(process.stderr)
-  process.stdout.write = ((chunk: string | Uint8Array) => {
+  // As real streams do: the callback runs once the reader has taken the data.
+  process.stdout.write = ((chunk: string | Uint8Array, taken?: () => void) => {
     const text = Buffer.from(chunk).toString()
     out.push(text)
-    return extra.stdoutWrite ? extra.stdoutWrite(text) : true
+    const ok = extra.stdoutWrite ? extra.stdoutWrite(text) : true
+    if (ok) taken?.()
+    else if (taken) process.stdout.once('drain', taken)
+    return ok
   }) as typeof process.stdout.write
-  process.stderr.write = ((chunk: string | Uint8Array) => {
+  process.stderr.write = ((chunk: string | Uint8Array, taken?: () => void) => {
     err.push(Buffer.from(chunk).toString())
+    taken?.()
     return true
   }) as typeof process.stderr.write
   let result: SessionResult
@@ -639,6 +644,78 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     )
     expect(r.result.code).toBe(143)
     expect(r.logs.join('\n')).toContain('could not confirm that the agent in sandbox sbx_test stopped')
+  })
+
+  for (const [name, answer] of [
+    ['answers no', async () => false],
+    ['fails', async () => Promise.reject(new Error('unreachable'))],
+    ['never returns', () => new Promise<boolean>(() => undefined)],
+  ] as Array<[string, () => Promise<boolean>]>) {
+    test(`a second signal reports an agent it could not confirm stopped (the kill ${name})`, async () => {
+      const r = await session(
+        (ws) => {
+          ws.send(Buffer.from(READY_MARKER))
+          setTimeout(() => process.emit('SIGINT', 'SIGINT'), 50)
+          setTimeout(() => process.emit('SIGINT', 'SIGINT'), 1200)
+        },
+        { stopGraceMs: 2000, stopRemote: answer },
+      )
+      expect(r.result.code).toBe(130)
+      expect(r.logs.filter((l) => l.includes('could not confirm that the agent'))).toHaveLength(1)
+    })
+  }
+
+  test('a second signal kills the agent without waiting out the grace period', async () => {
+    const started = Date.now()
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM', 'SIGTERM'), 50)
+        setTimeout(() => process.emit('SIGTERM', 'SIGTERM'), 1200)
+      },
+      { stopGraceMs: 20_000, stopRemote: async (signal = 'TERM') => signal === 'KILL' },
+    )
+    expect(r.result.code).toBe(143)
+    expect(Date.now() - started).toBeLessThan(4000)
+    expect(r.logs.join('\n')).toContain('killed the agent')
+    expect(r.logs.join('\n')).not.toContain('could not confirm')
+  })
+
+  test('a reader that takes nothing does not hold the end of the session, one that progresses is waited for', async () => {
+    const saved = outputLimits.settleMs
+    outputLimits.settleMs = 300
+    const run = async (drainAfter: number[]) => {
+      let pending: ((ms: number) => Promise<boolean>) | undefined
+      const r = await session(
+        (ws) => {
+          ws.send(Buffer.from(READY_MARKER))
+          ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('all of it')))
+          ws.send(encodeOutputFrame(FRAME_EXIT, 1, Buffer.from('4')))
+          ws.send(JSON.stringify({ type: 'exit', code: 4 }))
+          ws.close()
+        },
+        {
+          stdoutWrite: () => {
+            for (const ms of drainAfter) setTimeout(() => process.stdout.emit('drain'), ms)
+            return false
+          },
+          onOutputPending: (drained) => {
+            pending = drained
+          },
+        },
+      )
+      expect(r.result.code).toBe(4)
+      return pending
+    }
+    try {
+      const stuck = await run([])
+      expect(await stuck?.(20)).toBe(false)
+      process.stdout.emit('drain')
+      expect(await stuck?.(20)).toBe(true)
+      expect(await run([100])).toBeUndefined()
+    } finally {
+      outputLimits.settleMs = saved
+    }
   })
 
   test('a stop signal leaves after the grace period even if the stop request never returns', async () => {

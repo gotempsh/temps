@@ -233,7 +233,9 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       settleApplying(o)
       throw e
     }
-    if (!applied.ok) {
+    // Partly applied: the record stays, tying the patch to its sync point,
+    // until the checkout is whole again or the user marks it synced.
+    if (!applied.ok && !applied.partial) {
       rmSync(rec.tree, { force: true })
       rmSync(rec.patch, { force: true })
     }
