@@ -14,7 +14,7 @@ use super::diagnostics::{
 };
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposePortBinding,
-    ComposeServiceResult, PreviousStack, COMPOSE_READY_POLL_INTERVAL,
+    ComposeServiceResult, PreviousStack, COMPOSE_PROJECT_LABEL, COMPOSE_READY_POLL_INTERVAL,
     ELEVATED_PERMISSIONS_SETTINGS_PATH, PORT_PROBE_CONNECT_TIMEOUT,
 };
 use tokio::net::TcpStream;
@@ -695,8 +695,9 @@ impl ComposeExecutor {
     ) -> Result<(), ComposeError> {
         let docker = self.require_docker()?;
         let mut failures = Vec::new();
+        let mut providers = HashMap::<String, serde_json::Map<_, _>>::new();
         for container in containers {
-            match docker
+            let labels = match docker
                 .inspect_container(&container.container_id, None)
                 .await
             {
@@ -710,8 +711,8 @@ impl ComposeExecutor {
                     ));
                     continue;
                 }
-                Ok(_) => {}
-            }
+                Ok(found) => found.config.and_then(|config| config.labels),
+            };
 
             if let Err(error) = self
                 .verify_labels(
@@ -725,6 +726,12 @@ impl ComposeExecutor {
                 continue;
             }
 
+            if let Some(labels) = labels {
+                if let Some(project) = labels.get(COMPOSE_PROJECT_LABEL) {
+                    let all = providers.entry(project.clone()).or_default();
+                    all.extend(Self::providers_of(&labels));
+                }
+            }
             match docker
                 .remove_container(
                     &container.container_id,
@@ -744,6 +751,11 @@ impl ComposeExecutor {
                     container.container_id, container.service_name
                 )),
             }
+        }
+
+        // Only now, so that a slow provider does not leave a port open.
+        for (project_name, providers) in providers {
+            self.stop_providers(&project_name, providers).await;
         }
 
         if failures.is_empty() {

@@ -1112,6 +1112,10 @@ pub async fn stop(
     permission_guard!(auth, DeploymentsCreate);
     validate_stack_request(&request)?;
     let executor = state.executor()?;
+    // Compose finds what to stop by name, so nothing may take its place.
+    let _lock = executor
+        .acquire_project_lifecycle_lock(&request.project_name)
+        .await;
     executor
         .stop(&request.project_name)
         .await
@@ -1693,6 +1697,53 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// A stop finds its containers by project name, so it must not run while
+    /// a replacement of that project does.
+    #[tokio::test]
+    async fn a_stop_waits_for_a_replacement_of_the_stack() {
+        let data = tempfile::tempdir().unwrap();
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let state = Arc::new(ComposeHostState::new(
+            Some(docker),
+            data.path().to_path_buf(),
+            Arc::new(std::sync::RwLock::new("10.20.0.5".to_string())),
+        ));
+        let project = format!("temps-stop-{}", uuid::Uuid::new_v4().simple());
+        let replacing = state
+            .executor()
+            .unwrap()
+            .acquire_project_lifecycle_lock(&project)
+            .await;
+        let app = axum::Router::new()
+            .route("/stop", axum::routing::post(stop))
+            .layer(Extension(Arc::new(crate::auth::AgentAuth::new("token"))))
+            .layer(Extension(state));
+        let request = axum::extract::Request::builder()
+            .method("POST")
+            .uri("/stop")
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(format!(
+                r#"{{"project_name":"{project}"}}"#
+            )))
+            .unwrap();
+        let mut stopping = Box::pin(answer(app, request));
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), &mut stopping).await;
+        assert!(waited.is_err(), "the stop did not wait: {waited:?}");
+
+        drop(replacing);
+        // Whether Compose is installed here or not, the stop now runs.
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(60), stopping)
+            .await
+            .expect("the stop runs once the replacement is over");
+        assert!(status == 200 || status == 500, "{status}: {body}");
     }
 
     /// Valid JSON but not a valid spec: reaching this error proves the spec

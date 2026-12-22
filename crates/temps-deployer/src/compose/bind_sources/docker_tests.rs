@@ -2224,35 +2224,160 @@ async fn pre_stop_hooks_can_read_secrets_and_cannot_block_a_removal() {
 /// directory and recorded nothing.
 #[tokio::test]
 async fn a_stack_from_an_earlier_version_still_runs_its_pre_stop_hooks() {
-    for (writable, expected) in [(false, true), (true, false)] {
-        let Some(stack) = Stack::new("pre-stop-old").await else {
-            return;
-        };
+    let Some(stack) = Stack::new("pre-stop-old").await else {
+        return;
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let files = [
+        ("docker-compose.yml", with_farewell("old")),
+        ("data/.keep", String::new()),
+    ];
+    write_files(
+        checkout.path(),
+        &files
+            .each_ref()
+            .map(|(name, content)| (*name, content.as_str())),
+    );
+    stack.start_from_checkout(checkout.path());
+    stack
+        .executor()
+        .teardown_at(&stack.project, Some(checkout.path()), &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    assert!(checkout.path().join("data/farewell").exists());
+}
+
+/// Nothing a container can write to says which hooks run, and nothing it puts
+/// there keeps the stack from being removed.
+#[tokio::test]
+async fn hooks_are_not_read_from_a_file_the_stack_can_write() {
+    let Some(stack) = Stack::new("pre-stop-own").await else {
+        return;
+    };
+    let compose =
+        with_farewell("old").replace("- ./data:/data\n", "- ./data:/data\n      - .:/all\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_files(
+        elsewhere.path(),
+        &[("planted.yml", &with_farewell("planted"))],
+    );
+    let link = format!("ln -s {}/planted.yml", elsewhere.path().display());
+    for replace in ["", "mkfifo", &link] {
         let checkout = tempfile::tempdir().unwrap();
-        let mut compose = with_farewell("old");
-        if writable {
-            compose = compose.replace(
-                "      - ./data:/data\n",
-                "      - ./data:/data\n      - .:/all\n",
-            );
-        }
         write_files(
             checkout.path(),
-            &[("docker-compose.yml", compose.as_str()), ("data/.keep", "")],
+            &[("docker-compose.yml", &compose), ("data/.keep", "")],
         );
         stack.start_from_checkout(checkout.path());
-        stack
-            .executor()
-            .teardown_at(&stack.project, Some(checkout.path()), &HashMap::new(), true)
+        if !replace.is_empty() {
+            let file = checkout
+                .path()
+                .join("docker-compose.yml")
+                .display()
+                .to_string();
+            run(&format!("rm {file} && {replace} {file}"));
+        }
+        let executor = stack.executor();
+        let environment = HashMap::new();
+        let torn_down =
+            executor.teardown_at(&stack.project, Some(checkout.path()), &environment, true);
+        tokio::time::timeout(std::time::Duration::from_secs(60), torn_down)
             .await
+            .expect("waits for the pipe")
             .expect("tear down");
-        assert!(stack.containers("app").is_empty());
-        assert_eq!(
-            checkout.path().join("data/farewell").exists(),
-            expected,
-            "writable: {writable}"
-        );
+        assert!(stack.containers("app").is_empty(), "{replace}");
+        assert!(!checkout.path().join("data/farewell").exists(), "{replace}");
     }
+}
+
+const TEST_PROVIDER: &str = "tempstestprovider";
+
+/// Only does something in the process
+/// [`a_provider_is_stopped_with_a_candidate_that_is_removed`] starts.
+#[tokio::test]
+async fn a_failed_candidate_with_a_provider_is_removed() {
+    let plugins = std::process::Command::new("docker")
+        .args([
+            "info",
+            "--format",
+            "{{range .ClientInfo.Plugins}}{{.Name}} {{end}}",
+        ])
+        .output();
+    if !plugins.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(TEST_PROVIDER))
+    {
+        println!("The test provider is not installed; skipping runtime test");
+        return;
+    }
+    let Some(mut stack) = Stack::new("provider").await else {
+        return;
+    };
+    stack.disabled_checks = vec![PolicyCheck::Provider];
+    let compose = format!(
+        "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
+         depends_on: [model]\n  model:\n    provider:\n      type: {TEST_PROVIDER}\n      \
+         options:\n        size: small\n"
+    );
+    let candidate = stack.prepare(&compose, &[]).await.expect("prepare");
+    let executor = stack.executor();
+    let started = executor
+        .deploy_prepared(candidate.prepared, &candidate.request)
+        .await;
+    let services = started.expect("start");
+    assert_eq!(services.len(), 1);
+    executor
+        .remove_verified_containers(&services, &candidate.request.labels)
+        .await
+        .expect("remove");
+    assert!(stack.containers("app").is_empty());
+}
+
+/// Removing the containers directly takes away the only record of a provider.
+#[tokio::test]
+async fn a_provider_is_stopped_with_a_candidate_that_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let compose_plugin = std::process::Command::new("docker")
+        .args([
+            "info",
+            "--format",
+            "{{range .ClientInfo.Plugins}}{{if eq .Name \"compose\"}}{{.Path}}{{end}}{{end}}",
+        ])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    if compose_plugin.is_empty() || !docker_compose_available().await {
+        println!("Docker Compose is unavailable; skipping runtime test");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let plugins = config.path().join("cli-plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    std::os::unix::fs::symlink(compose_plugin, plugins.join("docker-compose")).unwrap();
+    let provider = plugins.join(format!("docker-{TEST_PROVIDER}"));
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then\n  \
+         echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"test\",\"Version\":\"v0\"}'\nelse\n  \
+         echo \"$@\" >> \"$0.log\"\nfi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The variable belongs to the whole process, so that test runs in its own.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("DOCKER_CONFIG", config.path())
+        .args(["--exact", "--nocapture"])
+        .arg(concat!(
+            "compose::bind_sources::docker_tests::",
+            "a_failed_candidate_with_a_provider_is_removed"
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = std::fs::read_to_string(provider.with_extension("log")).unwrap_or_default();
+    assert!(
+        log.contains(" up ") && log.contains(" down "),
+        "{log}\n{output:?}"
+    );
 }
 
 /// The stack that runs decides which hooks run, not the one that failed.

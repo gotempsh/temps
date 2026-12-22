@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -154,6 +154,62 @@ pub(super) fn host_path(source: &str) -> PathBuf {
         Ok(path) => Path::new("/").join(path),
         Err(_) => PathBuf::from(source),
     }
+}
+
+/// Every path looked at to open `path`, with the links on the way, each in its
+/// real directory. `None` when there are too many.
+fn resolution_steps(path: &Path) -> Option<Vec<PathBuf>> {
+    let reversed = |path: &Path| -> Vec<PathBuf> {
+        let components = path.components().rev();
+        components
+            .map(|one| PathBuf::from(one.as_os_str()))
+            .collect()
+    };
+    let mut steps = Vec::new();
+    let mut links = 0;
+    let mut current = PathBuf::from("/");
+    let mut left = reversed(path);
+    while let Some(component) = left.pop() {
+        match component.components().next() {
+            Some(Component::Normal(name)) => {
+                let next = current.join(name);
+                match std::fs::read_link(&next) {
+                    Ok(target) => {
+                        links += 1;
+                        if links > 40 {
+                            return None;
+                        }
+                        left.extend(reversed(&target));
+                    }
+                    Err(_) => current.clone_from(&next),
+                }
+                steps.push(next);
+            }
+            Some(Component::ParentDir) => {
+                current.pop();
+            }
+            Some(Component::RootDir) => current = PathBuf::from("/"),
+            _ => {}
+        }
+    }
+    Some(steps)
+}
+
+/// Read a regular file of at most `limit` bytes. A link in its place is not
+/// followed, and a pipe does not block.
+pub(in crate::compose) fn read_regular_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("it has no parent directory"));
+    };
+    let mut content = Vec::new();
+    Dir::open(&std::fs::canonicalize(parent)?)?
+        .open_file(name)?
+        .take(limit + 1)
+        .read_to_end(&mut content)?;
+    if content.len() as u64 > limit {
+        return Err(io::Error::other(format!("larger than {limit} bytes")));
+    }
+    Ok(content)
 }
 
 /// The directory or file on this host behind a mount: of a named volume, the
@@ -496,8 +552,9 @@ impl ComposeExecutor {
             .collect())
     }
 
-    /// Whether any container on this host, running or not, mounts `file` or a
-    /// directory it is in writable.
+    /// Whether any container on this host, running or not, can change what
+    /// `file` is: it mounts the file, a directory it is in, or one that a link
+    /// on the way to it is in, writable.
     pub(in crate::compose) async fn a_container_can_write(
         &self,
         file: &Path,
@@ -505,13 +562,17 @@ impl ComposeExecutor {
         let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mounts = self.mounts(true).await?;
         let devices = self.volume_devices(&mounts).await?;
-        let file = real(file);
+        // Too many links to follow.
+        let Some(on_the_way) = resolution_steps(file) else {
+            return Ok(true);
+        };
         Ok(mounts
             .iter()
             // Unknown counts as writable.
             .filter(|mount| mount.rw != Some(false))
             .filter_map(|mount| host_source(mount, &devices))
-            .any(|source| file.starts_with(real(&source))))
+            .map(|source| real(&source))
+            .any(|source| on_the_way.iter().any(|step| step.starts_with(&source))))
     }
 
     /// Mounts from a checkout in the project's current containers.
@@ -879,5 +940,46 @@ impl ComposeExecutor {
                 warn!(%error, "Could not check Compose services for removed checkouts")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn every_link_on_the_way_to_a_file_is_a_step() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        for dir in ["checkout", "shared", "real"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("real/compose.yml"), "").unwrap();
+        // Neither the path nor the file is in `shared`, but whoever can write
+        // there decides which file it is.
+        symlink("../shared/next", root.join("checkout/deploy")).unwrap();
+        symlink(root.join("real"), root.join("shared/next")).unwrap();
+        let steps = resolution_steps(&root.join("checkout/deploy/compose.yml")).unwrap();
+        for step in ["checkout/deploy", "shared/next", "real/compose.yml"] {
+            assert!(steps.contains(&root.join(step)), "{step}: {steps:?}");
+        }
+
+        symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(resolution_steps(&root.join("loop")), None);
+    }
+
+    #[test]
+    fn only_a_regular_file_of_a_bounded_size_is_read() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = |name: &str| scratch.path().join(name);
+        std::fs::write(path("file"), "four").unwrap();
+        assert_eq!(read_regular_file(&path("file"), 4).unwrap(), b"four");
+        assert!(read_regular_file(&path("file"), 3).is_err());
+        symlink("file", path("link")).unwrap();
+        assert!(read_regular_file(&path("link"), 4).is_err());
+        nix::unistd::mkfifo(&path("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Would wait for somebody to write to it.
+        assert!(read_regular_file(&path("pipe"), 4).is_err());
     }
 }

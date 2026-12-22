@@ -19,7 +19,7 @@ use yaml_serde::Value;
 
 const ENV_OVERRIDE: &str = "docker-compose.temps-env.yml";
 const NETWORK_OVERRIDE: &str = "docker-compose.temps-network.yml";
-const USER_OVERRIDE: &str = "docker-compose.temps-override.yml";
+pub(super) const USER_OVERRIDE: &str = "docker-compose.temps-override.yml";
 const LABELS_OVERRIDE: &str = "docker-compose.temps-labels.yml";
 const SECURITY_OVERRIDE: &str = "docker-compose.temps-security.yml";
 

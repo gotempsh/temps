@@ -20,11 +20,12 @@ use std::time::Duration;
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum as State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::io::AsyncReadExt;
 use tracing::warn;
 use yaml_serde::Value as YamlValue;
 
+use super::bind_sources::previous::read_regular_file;
 use super::bind_sources::storage_error;
+use super::files::USER_OVERRIDE;
 use super::inputs::ComposeInputs;
 use super::{ComposeError, ComposeExecutor, MAX_RESOLVED_COMPOSE_CONFIG_BYTES};
 
@@ -113,9 +114,11 @@ pub(super) fn on_stop_labels(
 
 /// A Compose model with only what stopping these containers takes. `None` when
 /// that runs nothing.
-fn stop_model(containers: Vec<(String, bool, OnStop)>) -> Option<Value> {
+fn stop_model(
+    containers: Vec<(String, bool, OnStop)>,
+    mut providers: Map<String, Value>,
+) -> Option<Value> {
     let mut services = Map::new();
-    let mut providers = Map::new();
     for (name, running, on_stop) in containers {
         providers.extend(on_stop.providers);
         let mut service = on_stop.service;
@@ -154,7 +157,11 @@ enum StartedFrom<'a> {
     /// The files of a preparation, which are never in the project directory.
     Prepared,
     /// A version that ran Compose on the project directory itself.
-    ProjectFile(&'a Path),
+    ProjectFile {
+        file: &'a Path,
+        /// With a separate override, which may change the hooks.
+        overridden: bool,
+    },
     Unknown,
 }
 
@@ -168,10 +175,12 @@ fn started_from(labels: &HashMap<String, String>) -> StartedFrom<'_> {
     ) else {
         return StartedFrom::Unknown;
     };
-    // The user's Compose file comes first; hooks are not in the generated ones.
-    let file = Path::new(files.split(',').next().unwrap_or_default());
     if Path::new(files).starts_with(working_dir) {
-        StartedFrom::ProjectFile(file)
+        StartedFrom::ProjectFile {
+            // The user's Compose file comes first.
+            file: Path::new(files.split(',').next().unwrap_or_default()),
+            overridden: files.contains(USER_OVERRIDE),
+        }
     } else {
         StartedFrom::Prepared
     }
@@ -200,9 +209,41 @@ impl ComposeExecutor {
         for container in self.project_containers(project_name).await? {
             containers.extend(self.on_stop_of(project_name, container).await?);
         }
-        let Some(model) = stop_model(containers) else {
+        let Some(model) = stop_model(containers, Map::new()) else {
             return Ok(());
         };
+        self.compose_on_model(project_name, args, &model).await
+    }
+
+    /// The providers of a service with these labels, which `docker compose
+    /// down` stops and which are nowhere else once its container is removed.
+    pub(super) fn providers_of(labels: &HashMap<String, String>) -> Map<String, Value> {
+        match started_from(labels) {
+            StartedFrom::Prepared => labels
+                .get(ON_STOP_LABEL)
+                .and_then(|value| serde_json::from_str::<OnStop>(value).ok())
+                .map(|on_stop| on_stop.providers)
+                .unwrap_or_default(),
+            StartedFrom::ProjectFile { .. } | StartedFrom::Unknown => Map::new(),
+        }
+    }
+
+    /// Stop providers whose containers were removed without Compose.
+    pub(super) async fn stop_providers(&self, project_name: &str, providers: Map<String, Value>) {
+        let Some(model) = stop_model(Vec::new(), providers) else {
+            return;
+        };
+        if let Err(error) = self.compose_on_model(project_name, &["down"], &model).await {
+            warn!(project = %project_name, %error, "Could not stop the providers of a Compose stack");
+        }
+    }
+
+    async fn compose_on_model(
+        &self,
+        project_name: &str,
+        args: &[&str],
+        model: &Value,
+    ) -> Result<(), ComposeError> {
         self.require_compose_v2().await?;
         let inputs = ComposeInputs::new(Path::new("/"), "docker-compose.yml")?;
         inputs.set_compose_file(&model.to_string()).await?;
@@ -249,8 +290,8 @@ impl ComposeExecutor {
                     ))
                 })?,
             },
-            StartedFrom::ProjectFile(file) => self
-                .on_stop_in_project_file(project_name, file)
+            StartedFrom::ProjectFile { file, overridden } => self
+                .on_stop_in_project_file(project_name, file, overridden)
                 .await?
                 .remove(service)
                 .unwrap_or_default(),
@@ -266,43 +307,35 @@ impl ComposeExecutor {
         &self,
         project_name: &str,
         file: &Path,
+        overridden: bool,
     ) -> Result<BTreeMap<String, OnStop>, ComposeError> {
         let refused = |reason: &str| ComposeError::CommandFailed {
             project: project_name.to_string(),
             reason: format!(
-                "the pre_stop hooks in {}, which an earlier version of Temps started the stack \
-                 from, are not run: {reason}. They run again after the next deployment",
+                "pre_stop hooks in {}, which an earlier version of Temps started the stack from, \
+                 are not run: {reason}. They run again after the next deployment",
                 file.display()
             ),
         };
-        let mut content = Vec::new();
-        match tokio::fs::File::open(file).await {
-            Ok(open) => open
-                .take((MAX_RESOLVED_COMPOSE_CONFIG_BYTES + 1) as u64)
-                .read_to_end(&mut content)
-                .await
-                .map_err(|error| storage_error(file, error))?,
-            // A checkout is deleted when its deployment ends.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new())
-            }
-            Err(error) => return Err(storage_error(file, error)),
-        };
-        if content.len() > MAX_RESOLVED_COMPOSE_CONFIG_BYTES {
-            return Err(refused("the file is too large"));
+        // A checkout is deleted when its deployment ends.
+        if !file.exists() {
+            return Ok(BTreeMap::new());
         }
+        // Before it is opened: it could be anything.
+        if self.a_container_can_write(file).await? {
+            return Err(refused("a container can write to the file"));
+        }
+        if overridden {
+            return Err(refused("they may be changed by an override"));
+        }
+        let content = read_regular_file(file, MAX_RESOLVED_COMPOSE_CONFIG_BYTES as u64)
+            .map_err(|error| storage_error(file, error))?;
         let mut model: YamlValue =
             yaml_serde::from_slice(&content).map_err(|error| storage_error(file, error))?;
         model
             .apply_merge()
             .map_err(|error| storage_error(file, error))?;
         let services = on_stop(&model)?;
-        if services.is_empty() {
-            return Ok(services);
-        }
-        if self.a_container_can_write(file).await? {
-            return Err(refused("a container can write to the file"));
-        }
         // It was resolved before it was written, so a variable is not expected,
         // and its value is not known here.
         let unresolved = |value: &Value| value.to_string().replace("$$", "").contains('$');
@@ -334,6 +367,7 @@ mod tests {
                 .iter()
                 .map(|(name, running)| (name.to_string(), *running, labels[*name].clone()))
                 .collect(),
+            Map::new(),
         )
     }
 
@@ -405,9 +439,21 @@ mod tests {
             StartedFrom::Prepared
         ));
         match started_from(&labels("/data/app/compose.yml,/data/app/more.yml")) {
-            StartedFrom::ProjectFile(file) => assert_eq!(file, Path::new("/data/app/compose.yml")),
+            StartedFrom::ProjectFile { file, overridden } => {
+                assert_eq!(file, Path::new("/data/app/compose.yml"));
+                assert!(!overridden);
+            }
             _ => panic!("started from the project directory"),
         }
+        assert!(matches!(
+            started_from(&labels(
+                "/data/app/compose.yml,/data/app/docker-compose.temps-override.yml"
+            )),
+            StartedFrom::ProjectFile {
+                overridden: true,
+                ..
+            }
+        ));
         assert!(matches!(
             started_from(&HashMap::new()),
             StartedFrom::Unknown
