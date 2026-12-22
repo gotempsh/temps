@@ -78,6 +78,7 @@ url = { workspace = true }
 integration = []
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true, features = ["http_wait_plain"] }
 temp-dir = { workspace = true }

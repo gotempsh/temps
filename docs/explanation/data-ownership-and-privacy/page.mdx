@@ -58,8 +58,29 @@ All data lives in one PostgreSQL database:
 - None of **your** data (analytics events, recordings, error reports, logs, backups, user accounts, credentials) is ever sent to `temps.sh` or any Temps-operated server
 - No data is sent to Google, Facebook, or any advertising network
 - No data is shared with analytics aggregators
-- The `temps upgrade` command checks GitHub for new releases (a public API call with no user data)
+- The server checks GitHub for new releases every two hours (a public API call with no user data)
 - The binary sends anonymous product telemetry to `telemetry.temps.sh` — event names, counts, and coarse labels only, detailed in the next section. Turn it off in **Settings › Telemetry** or set `TEMPS_TELEMETRY=0` and nothing is sent.
+
+---
+
+## Outgoing connections and private servers {{ anchor: true, id: 'outgoing-connections' }}
+
+**Settings › Outgoing connections** lists every address Temps contacts: what for, when, on which port, and what stops it. The same list is available from the CLI, and as plain `host` and `ports` lines for a firewall:
+
+```bash
+temps settings outbound
+temps settings outbound --allowlist
+```
+
+Turn on **Private server** there, or run `temps settings outbound --private`, and Temps stops the calls it makes on its own: update checks, anonymous telemetry and failure reports, downloads of the geolocation database, of CDN address ranges, of Shield's lists and of the AI model catalogue, version lookups, the plugin catalogue, the screenshot browser, and public DNS resolvers. It is off by default and every change is recorded in the audit log as `PRIVATE_SERVER_UPDATED`.
+
+- **What you connected keeps working**: Git and DNS providers, certificates, container images, email, S3 storage. Remove the connection to end those calls.
+- **Enter the public address** if DNS checks or automatic records need it, because a private server does not ask a third party which address it has. A private address such as `10.0.0.4` is accepted.
+- **Lists stay as they were last downloaded.** Shield and the CDN ranges keep their last copy and get older until you switch the setting off.
+- **Worker nodes** follow the setting from their next heartbeat, within 30 seconds, and again after an agent restart. An agent older than this feature keeps making its calls until it is upgraded.
+- **Command-line tools ask when you run them.** `temps setup` downloads the geolocation database unless you pass `--skip-geolite2-download`, and `temps upgrade` contacts GitHub.
+
+Your applications' own connections are a different matter: restrict those with network policies.
 
 ---
 

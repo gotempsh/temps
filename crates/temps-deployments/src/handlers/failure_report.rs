@@ -156,6 +156,15 @@ impl From<FailureReportError> for Problem {
                      opt-out). No report was sent. You can still open a GitHub issue from the \
                      deployment's failure view — that path never contacts a Temps server.",
                 ),
+            // Switched off by the operator, like the opt-out above.
+            FailureReportError::PrivateServer(blocked) => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Private Server")
+                    .with_detail(format!(
+                        "{blocked}. No report was sent. You can still open a GitHub issue from \
+                         the deployment's failure view."
+                    ))
+            }
             FailureReportError::EmptyReport => problemdetails::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
             )

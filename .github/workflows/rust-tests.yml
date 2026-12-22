@@ -275,6 +275,14 @@ jobs:
           python3 scripts/test_rule_drift.py
           python3 scripts/rule_drift.py
 
+      # Every internet host the source names is in the list operators use as a
+      # firewall allow-list, and every call Temps makes on its own asks the
+      # private server setting first.
+      - name: Outgoing addresses are declared
+        run: |
+          python3 scripts/test_outbound_addresses.py
+          python3 scripts/outbound_addresses.py
+
       # The generated crate map must match `cargo metadata`; every workspace
       # member needs a Cargo `description` and a layer.
       - name: Crate map is current

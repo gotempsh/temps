@@ -591,6 +591,41 @@ async fn settings_default_until_changed_and_changes_report_their_fields() {
     assert_eq!(reset.effective_source_url, DEFAULT_CATALOG_URL);
 }
 
+/// The public catalog is stopped without a recorded failure; an operator's
+/// own source is still asked (and refused here for its scheme).
+#[tokio::test]
+async fn a_private_server_refreshes_only_from_the_operators_own_source() {
+    let Some(test_db) = test_database().await else {
+        return;
+    };
+    let service = service_on(test_db.connection_arc());
+    let _private = temps_core::outbound::testing::private_server(true);
+
+    let stopped = service
+        .refresh(RefreshTrigger::Scheduled)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stopped, ModelCatalogError::PrivateServer(_)),
+        "{stopped}"
+    );
+    let status = service.status().await.unwrap();
+    assert_eq!(status.last_error, None);
+
+    service
+        .update_settings(ModelCatalogSettingsUpdate {
+            source_url: Some("https://catalog.invalid/api.json".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let asked = service.refresh(RefreshTrigger::Manual).await.unwrap_err();
+    assert!(
+        !matches!(asked, ModelCatalogError::PrivateServer(_)),
+        "{asked}"
+    );
+}
+
 #[tokio::test]
 async fn a_stored_catalog_replaces_the_previous_one_and_survives_a_restart() {
     let Some(test_db) = test_database().await else {

@@ -37,6 +37,7 @@ temps-authz = { path = "../temps-authz" }
 tracing = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 sea-orm = { workspace = true }
 tower = { workspace = true }
 chrono = { workspace = true }

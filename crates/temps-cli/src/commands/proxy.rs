@@ -327,6 +327,8 @@ impl ProxyCommand {
         // Create tokio runtime for database connection since we need async for this
         let rt = tokio::runtime::Runtime::new()?;
         let db = rt.block_on(temps_schema::establish_connection(&database_url))?;
+        // Before anything that refreshes a list or a database starts.
+        rt.block_on(temps_config::private_server::publish_stored(&db))?;
 
         // Services are now available for use
         debug!("Cookie crypto and encryption services initialized");

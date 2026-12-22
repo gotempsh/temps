@@ -97,6 +97,7 @@ impl From<ModelCatalogError> for Problem {
                 (StatusCode::BAD_GATEWAY, "Catalog Too Large")
             }
             ModelCatalogError::RefreshInProgress => (StatusCode::CONFLICT, "Refresh In Progress"),
+            ModelCatalogError::PrivateServer(_) => (StatusCode::CONFLICT, "Private Server"),
             ModelCatalogError::Database(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Model Catalog Error")
             }
@@ -634,6 +635,12 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (ModelCatalogError::RefreshInProgress, StatusCode::CONFLICT),
+            (
+                ModelCatalogError::PrivateServer(temps_core::outbound::OutboundBlocked {
+                    call: temps_core::outbound::OutboundCall::ModelCatalog,
+                }),
+                StatusCode::CONFLICT,
+            ),
             (
                 ModelCatalogError::Database(sea_orm::DbErr::Custom("down".into())),
                 StatusCode::INTERNAL_SERVER_ERROR,

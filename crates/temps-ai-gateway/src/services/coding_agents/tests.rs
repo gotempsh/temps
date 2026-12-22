@@ -293,6 +293,28 @@ async fn the_latest_release_is_read_once_and_a_failure_keeps_the_last_version() 
 }
 
 #[tokio::test]
+async fn a_private_server_does_not_ask_the_registry() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let _private = temps_core::outbound::testing::private_server(true);
+    let error = registry::fetch_latest(
+        &ProviderHttpClient::unrestricted_for_tests(),
+        &Url::parse(&format!("{}/", server.uri())).unwrap(),
+        "opencode-ai",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, CodingAgentError::PrivateServer(_)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn an_oversized_registry_answer_is_refused() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

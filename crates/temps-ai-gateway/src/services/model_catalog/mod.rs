@@ -24,6 +24,7 @@ pub mod source;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use temps_core::outbound::OutboundCall;
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{NullOrdering, OnConflict};
@@ -781,6 +782,10 @@ impl ModelCatalogService {
             .map_err(|_| ModelCatalogError::RefreshInProgress)?;
         let started = Instant::now();
         let row = Self::ensure_settings_row(self.db.as_ref()).await?;
+        // Before the attempt is recorded, so nothing looks like a failure.
+        if row.source_url.is_none() {
+            temps_core::outbound::permit(OutboundCall::ModelCatalog)?;
+        }
         let url = row
             .source_url
             .clone()
@@ -957,6 +962,7 @@ impl ModelCatalogService {
         if refresh_due(&row, now) {
             match self.refresh(RefreshTrigger::Scheduled).await {
                 Ok(_) | Err(ModelCatalogError::RefreshInProgress) => {}
+                Err(ModelCatalogError::PrivateServer(blocked)) => tracing::debug!("{blocked}"),
                 // Already logged and recorded by `refresh`.
                 Err(error) if error.is_source_failure() => {}
                 Err(error) => {

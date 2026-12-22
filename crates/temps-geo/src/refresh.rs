@@ -19,6 +19,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 
 use tracing::{debug, info, warn};
 use url::Url;
@@ -315,6 +316,7 @@ pub async fn fetch_latest_mmdb_bytes_for(
     license_key: Option<&str>,
     http: &reqwest::Client,
 ) -> Result<(Vec<u8>, DbSource), GeoIpError> {
+    temps_core::outbound::permit(OutboundCall::GeoDatabase)?;
     let (url, source) = geo_db_source_url_for(kind, license_key)?;
     let db_source = source.as_str();
 
@@ -1714,6 +1716,18 @@ mod tests {
             !path.exists(),
             "nothing may be downloaded or written without a license key"
         );
+    }
+
+    #[tokio::test]
+    async fn a_private_server_downloads_no_database() {
+        let (_, http, dir) = skip_test_fixture();
+        let path = dir.path().join(CITY_DB_FILENAME);
+        let _private = temps_core::outbound::testing::private_server(true);
+        for key in [None, Some("license")] {
+            let error = ensure_mmdb_present(&path, key, &http).await.unwrap_err();
+            assert!(matches!(error, GeoIpError::PrivateServer(_)), "{error}");
+        }
+        assert!(!path.exists());
     }
 
     #[tokio::test]

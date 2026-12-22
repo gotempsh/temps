@@ -61,6 +61,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 hickory-resolver = { workspace = true }
 temps-workload = { path = "../temps-workload" }
 wiremock = { workspace = true }

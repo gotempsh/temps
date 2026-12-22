@@ -1096,6 +1096,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_feature_maturity",
     "get_geo_database_status",
     "get_telemetry_settings",
+    // Every address Temps contacts itself, why, and what stops it: a
+    // declared list, no credential.
+    "get_outbound_connections",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",

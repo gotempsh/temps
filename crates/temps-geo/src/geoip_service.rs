@@ -299,6 +299,10 @@ pub enum GeoIpError {
         size_bytes: usize,
         reason: String,
     },
+    /// The private server setting stopped the download. Copying the file into
+    /// the data directory is the way to provide it then.
+    #[error("{0}. Copy the geolocation database into the data directory instead")]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
     #[error("Failed to write geo database to '{path}': {reason}")]
     WriteFailed { path: String, reason: String },
     #[error("Failed to load geo database from '{path}' after refresh: {reason}")]

@@ -4,6 +4,7 @@
 import {
   Activity,
   ArrowUpCircle,
+  ArrowUpRight,
   BarChart3,
   Boxes,
   Clock,
@@ -328,6 +329,21 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
           'anonymous',
           'usage data',
           'opt out',
+        ],
+      },
+      {
+        title: 'Outgoing connections',
+        url: '/settings/outbound',
+        icon: ArrowUpRight,
+        description: 'Every address this server contacts, and what stops it.',
+        keywords: [
+          'private server',
+          'firewall',
+          'allow-list',
+          'air gap',
+          'egress',
+          'public address',
+          'update check',
         ],
       },
       {

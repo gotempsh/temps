@@ -74,6 +74,9 @@ impl From<GeoIpError> for Problem {
             GeoIpError::LicenseKey(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("MaxMind License Key Error")
                 .with_detail(error.to_string()),
+            GeoIpError::PrivateServer(_) => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Private Server")
+                .with_detail(error.to_string()),
             GeoIpError::DatabaseError(_)
             | GeoIpError::IoError(_)
             | GeoIpError::Other(_)

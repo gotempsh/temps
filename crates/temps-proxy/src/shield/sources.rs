@@ -31,6 +31,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 
 use chrono::Utc;
 use sea_orm::{
@@ -216,8 +217,14 @@ impl ShieldSources {
         Ok(())
     }
 
-    /// Fetch `feed` if it is due and this plane wins the claim.
+    /// Fetch `feed` if it is due and this plane wins the claim. On a private
+    /// server nothing is due: the stored copies stay in use, and the claim is
+    /// left for the first pass after the setting is switched off.
     pub async fn fetch(&self, feed: &'static Feed) -> Result<Fetched, SourceError> {
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::ShieldFeeds) {
+            debug!(source = feed.name, "{blocked}");
+            return Ok(Fetched::NotDue);
+        }
         let Some(claim) = self.claim(feed).await? else {
             return Ok(Fetched::NotDue);
         };
@@ -1144,6 +1151,12 @@ mod tests {
         ]));
         let sources = ShieldSources::with_feeds(db.clone(), feeds).unwrap();
 
+        // A private server asks nobody and leaves the claim for later.
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            sources.run_once().await;
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
         sources.run_once().await;
         let revision = sources_revision(&db).await;
         assert_eq!(revision, Some(1));

@@ -232,6 +232,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["delete_private_ingress", "put_private_ingress"],
     ),
     (
+        "decides which addresses this server may contact on its own; the operator chooses it in the console or CLI",
+        &["update_private_server"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),

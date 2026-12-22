@@ -55,6 +55,7 @@ fn make_resolver_config(
         // No upstream forwarder in tests — the integration suite only
         // exercises in-zone (`*.temps.local`) lookups.
         upstream_resolvers: vec![],
+        added_public_resolvers: vec![],
         disable_sync: false,
         control_plane_ca_pem: None,
         control_plane_legacy_cert_pem: None,

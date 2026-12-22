@@ -95,6 +95,15 @@ function StatusSection({
         <p className="text-sm text-muted-foreground">{summary.reason}</p>
       </div>
 
+      {status.source === 'private_server' ? (
+        <Callout tone="info" title="Stopped: this server is private">
+          Nothing is sent. Change it under{' '}
+          <Link to="/settings/outbound" className="underline">
+            Outgoing connections
+          </Link>
+          .
+        </Callout>
+      ) : null}
       {status.source === 'environment' ? (
         <Callout tone="info" title={`Forced off by ${status.env_var}`}>
           The server was started with <code>{status.env_var}=0</code> (or{' '}

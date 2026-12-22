@@ -4064,6 +4064,8 @@ async fn update_settings(
             // Anonymous product telemetry consent is owned by the SystemAdmin-only
             // `PATCH /settings/telemetry` endpoint (audit-logged there).
             settings.anonymous_telemetry_enabled = current_settings.anonymous_telemetry_enabled;
+            // Written only by PUT /settings/private-server.
+            settings.private_server = current_settings.private_server.clone();
             // The `cloud` block was already merged, further up: the ADR-042
             // guard authorization depends on the merged value, so it cannot
             // wait until here.
@@ -5798,6 +5800,7 @@ mod tests {
         preserve_omitted_security_fields(&mut merged, stored);
         merged.plugin_installation_reporting_enabled = stored.plugin_installation_reporting_enabled;
         merged.anonymous_telemetry_enabled = stored.anonymous_telemetry_enabled;
+        merged.private_server = stored.private_server.clone();
         preserve_provider_credential_proof(&mut merged, stored);
         merged.geo.preserve_recorded_state(&stored.geo);
         preserve_masked_secrets(&mut merged, stored, node_failover_sent);
@@ -8325,12 +8328,14 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 7] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 8] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
+            // Written only by PUT /settings/private-server.
+            "private_server",
             "shield",
             // Written only by PATCH /vault-agent/proxy.
             "vault_agent_proxy",

@@ -9,6 +9,7 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::{NamedTempFile, TempPath};
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info};
 
 mod release_order;
@@ -1436,12 +1437,18 @@ pub async fn update_notifier_loop(
     tokio::time::sleep(UPDATE_CHECK_STARTUP_DELAY).await;
     loop {
         // Re-read every pass so switching channel in the console takes effect
-        // on the next check instead of requiring a restart.
+        // on the next check instead of requiring a restart. Reading the
+        // settings also publishes the private server setting asked below.
         let configured_channel = config_service
             .get_settings()
             .await
             .ok()
             .and_then(|s| s.self_update().channel);
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::UpdateCheck) {
+            debug!("{blocked}");
+            tokio::time::sleep(interval).await;
+            continue;
+        }
         if let Some(notice) = check_for_newer_release(configured_channel.as_deref()).await {
             tracing::warn!(
                 current_version = %notice.current_version,

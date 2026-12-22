@@ -507,6 +507,9 @@ pub struct HeartbeatResponse {
     /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels_refused: Option<String>,
+    /// The private server setting: the node stops the calls Temps makes on
+    /// its own. Absent from older servers, which have no such setting.
+    pub private_server: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -3024,6 +3027,7 @@ async fn node_heartbeat(
         instances_accepted,
         labels_pending: changes.labels_pending,
         labels_refused: changes.labels_refused,
+        private_server: temps_core::outbound::is_private_server(),
     }))
 }
 

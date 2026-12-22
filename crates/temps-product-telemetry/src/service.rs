@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde::Serialize;
+use temps_core::outbound::OutboundCall;
 use temps_core::telemetry::{TelemetryEvent, TelemetryEventKind, TelemetryReporter};
 use thiserror::Error;
 
@@ -611,6 +612,7 @@ impl TelemetryReporter for TelemetryService {
 
     fn is_enabled(&self) -> bool {
         effective_enabled(self.inner.env_opted_out, self.admin_preference())
+            && temps_core::outbound::permit(OutboundCall::AnonymousTelemetry).is_ok()
     }
 }
 
@@ -1166,6 +1168,26 @@ mod tests {
         // Admin turns it back on: the very next event is sent, no restart.
         svc.apply_admin_preference(Some(true));
         assert!(svc.is_enabled());
+        svc.send_now(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat))
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_private_server_sends_no_event_of_any_kind() {
+        let dir = temp_dir();
+        let (endpoint, hits) = spawn_counting_sink().await;
+        let svc = service_with_endpoint(&dir, &endpoint, false);
+        svc.apply_admin_preference(Some(true));
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            svc.send_now(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat))
+                .await;
+            svc.report(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
         svc.send_now(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat))
             .await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);

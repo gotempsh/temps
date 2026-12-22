@@ -55,6 +55,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info, warn};
 
 /// Bunny CDN edge server IPs — best-effort seed only.
@@ -223,6 +224,11 @@ async fn refresh_loop(ips: Arc<ArcSwap<HashSet<IpAddr>>>) {
         return;
     };
     loop {
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::BunnyRanges) {
+            debug!("{blocked}; keeping the last known Bunny addresses");
+            tokio::time::sleep(RETRY_INTERVAL).await;
+            continue;
+        }
         let delay = match refresh_once(&client, &ips).await {
             Ok(count) => {
                 debug!("Bunny edge IPs refreshed: {count} addresses");

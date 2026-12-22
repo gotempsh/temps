@@ -1,0 +1,733 @@
+{
+  "destinations": [
+    {
+      "id": "update_check",
+      "title": "Look for a newer Temps release",
+      "trigger": "automatic",
+      "hosts": [
+        "api.github.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Shows the upgrade notice in the console. Without it, nobody is told about a new release.",
+      "when": "Shortly after start, then every two hours",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-cli"
+      ]
+    },
+    {
+      "id": "public_ip_lookup",
+      "title": "Find this server's public address",
+      "trigger": "automatic",
+      "hosts": [
+        "api.ipify.org",
+        "ipinfo.io",
+        "api.myip.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Fills in the address DNS records should point at. Without it, enter the address by hand.",
+      "when": "When a console page or a DNS check needs the address (kept for ten minutes), and when `temps setup` or a join through a relay is not given one",
+      "stopped_by": "Settings > Outgoing connections > Private server, or entering the public address there",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-cli",
+        "temps-dns",
+        "temps-infra"
+      ]
+    },
+    {
+      "id": "anonymous_telemetry",
+      "title": "Send anonymous usage events",
+      "trigger": "automatic",
+      "hosts": [
+        "telemetry.temps.sh"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Tells the maintainers which features are used. Nothing on this server depends on it.",
+      "when": "When a counted event happens, such as a first deployment",
+      "stopped_by": "Settings > Outgoing connections > Private server, or Settings > Telemetry",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-product-telemetry"
+      ]
+    },
+    {
+      "id": "failure_report",
+      "title": "Send a failed deployment's report",
+      "trigger": "on_request",
+      "hosts": [
+        "telemetry.temps.sh"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Gives the maintainers the report of a deployment that failed.",
+      "when": "When somebody sends a report from a failed deployment",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-deployments"
+      ]
+    },
+    {
+      "id": "geo_database",
+      "title": "Download the IP geolocation databases",
+      "trigger": "automatic",
+      "hosts": [
+        "raw.githubusercontent.com",
+        "download.maxmind.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Turns visitor addresses into countries, cities and networks. Without it, put the database files in the data directory by hand.",
+      "when": "At start when a database is missing, and on the refresh interval once a MaxMind licence key is set",
+      "stopped_by": "Settings > Outgoing connections > Private server. `temps setup` takes --skip-geolite2-download",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-cli",
+        "temps-geo"
+      ]
+    },
+    {
+      "id": "cloudflare_ranges",
+      "title": "Refresh the list of Cloudflare's addresses",
+      "trigger": "automatic",
+      "hosts": [
+        "api.cloudflare.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Decides which peers may state the visitor's real address. Without it, the list built into this release is used.",
+      "when": "Daily, once a request has come through Cloudflare",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-proxy"
+      ]
+    },
+    {
+      "id": "bunny_ranges",
+      "title": "Refresh the list of Bunny's addresses",
+      "trigger": "automatic",
+      "hosts": [
+        "api.bunny.net"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Decides which peers may state the visitor's real address. The built-in list is short, so without this Bunny visitors are likely to appear with Bunny's address.",
+      "when": "Every six hours, from the first request the proxy serves",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-proxy"
+      ]
+    },
+    {
+      "id": "shield_feeds",
+      "title": "Download lists of known-hostile addresses",
+      "trigger": "automatic",
+      "hosts": [
+        "www.spamhaus.org",
+        "www.team-cymru.org",
+        "feodotracker.abuse.ch",
+        "feeds.dshield.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Feeds the Shield block lists. Without it, the last downloaded lists stay in use.",
+      "when": "When a list is due, checked every few minutes",
+      "stopped_by": "Settings > Outgoing connections > Private server, or switching off each list under Shield",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-shield"
+      ]
+    },
+    {
+      "id": "model_catalog",
+      "title": "Refresh AI model names and prices",
+      "trigger": "automatic",
+      "hosts": [
+        "raw.githubusercontent.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Keeps AI usage costs correct for new models. Without it, the price table built into this release is used.",
+      "when": "Daily",
+      "stopped_by": "Settings > Outgoing connections > Private server, or automatic refresh in the AI model catalogue. A catalogue source of your own is still read",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-ai-gateway"
+      ]
+    },
+    {
+      "id": "coding_agent_versions",
+      "title": "Look up the newest coding agents",
+      "trigger": "automatic",
+      "hosts": [
+        "registry.npmjs.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Shows whether a newer coding agent can be installed in sandboxes.",
+      "when": "When the coding agents are checked for updates",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-ai-gateway"
+      ]
+    },
+    {
+      "id": "plugin_catalog",
+      "title": "List the plugins that can be installed",
+      "trigger": "on_request",
+      "hosts": [
+        "registry.temps.sh",
+        "raw.githubusercontent.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Fills the plugin catalogue, and downloads a plugin somebody installs from it.",
+      "when": "When somebody opens the plugins page or installs a plugin",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-external-plugins"
+      ]
+    },
+    {
+      "id": "screenshot_browser",
+      "title": "Download the browser that takes screenshots",
+      "trigger": "automatic",
+      "hosts": [
+        "storage.googleapis.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Installs Chromium for deployment screenshots. Without it, install Chromium on the host.",
+      "when": "Once, when local screenshots are first used and no browser is installed",
+      "stopped_by": "Settings > Outgoing connections > Private server, or switching off screenshots",
+      "stopped_by_private_server": true,
+      "crates": [
+        "temps-screenshots"
+      ]
+    },
+    {
+      "id": "public_dns_fallback",
+      "title": "Ask public DNS resolvers",
+      "trigger": "automatic",
+      "hosts": [
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8"
+      ],
+      "ports": [
+        "53/udp",
+        "53/tcp"
+      ],
+      "purpose": "Answers name lookups from containers next to the resolvers this host is configured with, so a broken one does not stop applications. On a private server only the host's own resolvers are asked; a host that names none then resolves nothing outside this server.",
+      "when": "Whenever a container looks up a name outside this server and the host's own resolvers are slower or do not answer",
+      "stopped_by": "Settings > Outgoing connections > Private server",
+      "stopped_by_private_server": true,
+      "crates": []
+    },
+    {
+      "id": "certificates",
+      "title": "Request and renew certificates",
+      "trigger": "configured",
+      "hosts": [
+        "acme-v02.api.letsencrypt.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Issues the certificates of the domains served here.",
+      "when": "When a domain gets a certificate, and before it expires",
+      "stopped_by": "Not using automatic certificates",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-cli",
+        "temps-domains"
+      ]
+    },
+    {
+      "id": "temps_cloud",
+      "title": "Temps Cloud connection",
+      "trigger": "configured",
+      "hosts": [
+        "app.temps.sh"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Carries the features of a linked Temps Cloud account.",
+      "when": "Only while this server is linked",
+      "stopped_by": "Unlinking under Settings > Cloud",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-config"
+      ]
+    },
+    {
+      "id": "container_images",
+      "title": "Pull container images",
+      "trigger": "configured",
+      "hosts": [
+        "registry-1.docker.io",
+        "auth.docker.io",
+        "production.cloudflare.docker.com",
+        "docker.io",
+        "index.docker.io",
+        "ghcr.io",
+        "pkg-containers.githubusercontent.com",
+        "quay.io"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Managed services, sandboxes, builds, backups and vulnerability scans run in containers. The Docker daemon makes these calls, and an application's own images come from wherever it names.",
+      "when": "When something that needs an image is created, deployed or updated",
+      "stopped_by": "A registry mirror (Settings > Docker registry), or not using the feature",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-backup",
+        "temps-cli",
+        "temps-config",
+        "temps-core",
+        "temps-deployments",
+        "temps-docker-housekeeping",
+        "temps-docker-util",
+        "temps-kv",
+        "temps-providers",
+        "temps-providers-mariadb",
+        "temps-providers-redis",
+        "temps-providers-s3",
+        "temps-sandbox",
+        "temps-sandbox-providers"
+      ]
+    },
+    {
+      "id": "image_build_tools",
+      "title": "Download build tools into images",
+      "trigger": "configured",
+      "hosts": [
+        "bun.sh",
+        "deb.nodesource.com",
+        "astral.sh",
+        "cli.github.com",
+        "claude.ai",
+        "opencode.ai"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Installs language runtimes and coding agents while an application or a sandbox image is built. What a build itself downloads comes on top.",
+      "when": "During a build that needs the tool",
+      "stopped_by": "Supplying a ready-made image",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-presets",
+        "temps-sandbox-providers"
+      ]
+    },
+    {
+      "id": "vulnerability_database",
+      "title": "Download the vulnerability database",
+      "trigger": "configured",
+      "hosts": [
+        "ghcr.io",
+        "mirror.gcr.io"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "The scanner's container fetches the list of known vulnerabilities.",
+      "when": "When an application with scanning switched on is deployed",
+      "stopped_by": "Switching off vulnerability scanning for the project",
+      "stopped_by_private_server": false,
+      "crates": []
+    },
+    {
+      "id": "git_github",
+      "title": "GitHub",
+      "trigger": "configured",
+      "hosts": [
+        "api.github.com",
+        "github.com",
+        "codeload.github.com"
+      ],
+      "ports": [
+        "443/tcp",
+        "22/tcp"
+      ],
+      "purpose": "Clones repositories, sets statuses and comments on pull requests.",
+      "when": "Only for repositories and connections on GitHub",
+      "stopped_by": "Removing the Git connection",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-ai-agents",
+        "temps-ai-chat",
+        "temps-ci-tokens",
+        "temps-core",
+        "temps-deployer",
+        "temps-external-plugins",
+        "temps-git",
+        "temps-import-coolify",
+        "temps-import-dokploy",
+        "temps-project-groups",
+        "temps-sandbox",
+        "temps-service-access"
+      ]
+    },
+    {
+      "id": "git_gitlab",
+      "title": "GitLab",
+      "trigger": "configured",
+      "hosts": [
+        "gitlab.com"
+      ],
+      "ports": [
+        "443/tcp",
+        "22/tcp"
+      ],
+      "purpose": "Clones repositories, sets statuses and comments on merge requests. A self-hosted GitLab is contacted at its own address instead.",
+      "when": "Only for repositories and connections on GitLab",
+      "stopped_by": "Removing the Git connection",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-ai-chat",
+        "temps-git",
+        "temps-projects",
+        "temps-sandbox",
+        "temps-sandbox-providers"
+      ]
+    },
+    {
+      "id": "git_bitbucket",
+      "title": "Bitbucket",
+      "trigger": "configured",
+      "hosts": [
+        "api.bitbucket.org",
+        "bitbucket.org"
+      ],
+      "ports": [
+        "443/tcp",
+        "22/tcp"
+      ],
+      "purpose": "Clones repositories, sets statuses and comments on pull requests.",
+      "when": "Only for repositories and connections on Bitbucket",
+      "stopped_by": "Removing the Git connection",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-ai-chat",
+        "temps-git",
+        "temps-sandbox"
+      ]
+    },
+    {
+      "id": "dns_providers",
+      "title": "DNS providers",
+      "trigger": "configured",
+      "hosts": [
+        "api.cloudflare.com",
+        "api.bunny.net",
+        "api.digitalocean.com",
+        "api.namecheap.com",
+        "api.sandbox.namecheap.com",
+        "route53.amazonaws.com",
+        "dns.googleapis.com",
+        "oauth2.googleapis.com",
+        "management.azure.com",
+        "login.microsoftonline.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Creates and checks the DNS records of managed domains.",
+      "when": "Only the provider that is connected",
+      "stopped_by": "Removing the DNS provider",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-dns",
+        "temps-ingress"
+      ]
+    },
+    {
+      "id": "ai_providers",
+      "title": "AI providers",
+      "trigger": "configured",
+      "hosts": [
+        "api.anthropic.com",
+        "api.openai.com",
+        "chatgpt.com",
+        "api.x.ai",
+        "openrouter.ai",
+        "api.deepseek.com",
+        "generativelanguage.googleapis.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Answers AI gateway, assistant and coding agent requests.",
+      "when": "Only the providers a key was added for",
+      "stopped_by": "Removing the provider's key",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-ai-agent-cli",
+        "temps-ai-gateway",
+        "temps-service-access"
+      ]
+    },
+    {
+      "id": "email_and_notifications",
+      "title": "Email and notification providers",
+      "trigger": "configured",
+      "hosts": [
+        "api.scaleway.com",
+        "api.cloudflare.com",
+        "api.telegram.org",
+        "hooks.slack.com",
+        "ses.amazonaws.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Delivers mail and alerts. Amazon SES is contacted at its regional address (email.<region>.amazonaws.com), an SMTP server or a webhook at the address given.",
+      "when": "Only for a provider that is set up",
+      "stopped_by": "Removing the provider",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-email",
+        "temps-notifications"
+      ]
+    },
+    {
+      "id": "object_storage",
+      "title": "Object storage for backups and archives",
+      "trigger": "configured",
+      "hosts": [
+        "s3.amazonaws.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Stores backups and archives. Any other S3 storage is contacted at its own address.",
+      "when": "On the backup schedule",
+      "stopped_by": "Removing the storage",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-providers-s3"
+      ]
+    },
+    {
+      "id": "credential_checks",
+      "title": "Check that a stored credential works",
+      "trigger": "on_request",
+      "hosts": [
+        "api.airtable.com",
+        "api.anthropic.com",
+        "api.digitalocean.com",
+        "api.doppler.com",
+        "api.github.com",
+        "api.groq.com",
+        "api.mistral.ai",
+        "api.netlify.com",
+        "api.openai.com",
+        "api.postman.com",
+        "api.readme.com",
+        "api.replicate.com",
+        "api.resend.com",
+        "api.sendgrid.com",
+        "api.stripe.com",
+        "api.typeform.com",
+        "api.vercel.com",
+        "gitlab.com",
+        "huggingface.co",
+        "registry.npmjs.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Asks the service a credential belongs to whether it is still accepted.",
+      "when": "When somebody checks a credential, or switched on the regular check for it",
+      "stopped_by": "Not checking the credential",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-credential-checks"
+      ]
+    },
+    {
+      "id": "private_npm_packages",
+      "title": "Install private npm packages",
+      "trigger": "configured",
+      "hosts": [
+        "registry.npmjs.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Uses an npm token during a build.",
+      "when": "During a build with an npm token",
+      "stopped_by": "Removing the token",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-deployments"
+      ]
+    },
+    {
+      "id": "cloudflared",
+      "title": "Download the Cloudflare tunnel connector",
+      "trigger": "on_request",
+      "hosts": [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "Connects this server or a node to a Cloudflare tunnel.",
+      "when": "When a Cloudflare tunnel is set up",
+      "stopped_by": "Not using a Cloudflare tunnel",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-connector-pins"
+      ]
+    },
+    {
+      "id": "host_commands",
+      "title": "Commands run on the server",
+      "trigger": "on_request",
+      "hosts": [
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "tuf-repo-cdn.sigstore.dev",
+        "temps.sh",
+        "s3.amazonaws.com",
+        "registry-1.docker.io"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "`temps upgrade` (also when started from the console, and to check a release's signature), `temps setup`, `temps doctor`, the Firecracker installer and installing Temps on a new node over SSH.",
+      "when": "While one of those commands runs",
+      "stopped_by": "Not running the command",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-cli",
+        "temps-nodes"
+      ]
+    },
+    {
+      "id": "console_icons",
+      "title": "Service and framework icons",
+      "trigger": "on_request",
+      "hosts": [
+        "cdn.simpleicons.org"
+      ],
+      "ports": [
+        "443/tcp"
+      ],
+      "purpose": "The administrator's browser loads these images, not the server.",
+      "when": "When a console page shows a preset or a service",
+      "stopped_by": "Blocking it in the browser; the icons are then missing",
+      "stopped_by_private_server": false,
+      "crates": [
+        "temps-presets",
+        "temps-providers"
+      ]
+    }
+  ],
+  "references": {
+    "abuse.ch": "Link to a list's publisher or licence",
+    "account.postmarkapp.com": "Link to the page where a credential is created or described",
+    "airtable.com": "Link to the page where a credential is created or described",
+    "aistudio.google.com": "Where a built-in price was read",
+    "api-dashboard.search.brave.com": "Link to the page where a credential is created or described",
+    "api.slack.com": "Link to the page where a credential is created or described",
+    "api.together.ai": "Link to the page where a credential is created or described",
+    "app.asana.com": "Link to the page where a credential is created or described",
+    "app.circleci.com": "Link to the page where a credential is created or described",
+    "app.mailgun.com": "Link to the page where a credential is created or described",
+    "app.posthog.com": "Link to the page where a credential is created or described",
+    "app.sendgrid.com": "Link to the page where a credential is created or described",
+    "app.tavily.com": "Link to the page where a credential is created or described",
+    "claude.ai": "The install command shown to an operator",
+    "cloud.digitalocean.com": "Link to the page where a credential is created or described",
+    "console.anthropic.com": "Link to the page where a credential is created or described",
+    "console.groq.com": "Link to the page where a credential is created or described",
+    "console.mistral.ai": "Link to the page where a credential is created or described",
+    "console.twilio.com": "Link to the page where a credential is created or described",
+    "console.x.ai": "Link to the page where a credential is created or described",
+    "creativecommons.org": "Link to a list's publisher or licence",
+    "dash.cloudflare.com": "Link to the provider's dashboard",
+    "dashboard.cohere.com": "Link to the page where a credential is created or described",
+    "dashboard.heroku.com": "Link to the page where a credential is created or described",
+    "dashboard.stripe.com": "Link to the page where a credential is created or described",
+    "developers.hubspot.com": "Link to the page where a credential is created or described",
+    "developers.openai.com": "Where a built-in price was read",
+    "discord.com": "Link to the page where a credential is created or described",
+    "docs.datadoghq.com": "Link to the page where a credential is created or described",
+    "docs.digitalocean.com": "Link to the page where a credential is created or described",
+    "docs.docker.com": "Link to the installation guide",
+    "docs.doppler.com": "Link to the page where a credential is created or described",
+    "docs.github.com": "Link to the page where a credential is created or described",
+    "docs.gitlab.com": "Link to the page where a credential is created or described",
+    "docs.mistral.ai": "Link to the page where a credential is created or described",
+    "docs.npmjs.com": "Link to the page where a credential is created or described",
+    "docs.readme.com": "Link to the page where a credential is created or described",
+    "docs.stripe.com": "Link to the page where a credential is created or described",
+    "docs.temps.sh": "The `type` of API errors",
+    "docs.x.ai": "Where a built-in price was read",
+    "elevenlabs.io": "Link to the page where a credential is created or described",
+    "gitlab.com": "Link to the page where a credential is created",
+    "huggingface.co": "Link to the page where a credential is created",
+    "id.atlassian.com": "Link to the page where a credential is created or described",
+    "json-schema.org": "Schema identifier",
+    "learning.postman.com": "Link to the page where a credential is created or described",
+    "linear.app": "Link to the page where a credential is created or described",
+    "mailchimp.com": "Link to the page where a credential is created or described",
+    "open-api.netlify.com": "Link to the page where a credential is created or described",
+    "opencode.ai": "The install command shown to an operator",
+    "platform.claude.com": "Where a built-in price was read; link to the credential page",
+    "platform.deepseek.com": "Link to the page where a credential is created or described",
+    "platform.openai.com": "Link to the page where a credential is created or described",
+    "replicate.com": "Link to the page where a credential is created or described",
+    "resend.com": "Link to the page where a credential is created or described",
+    "schemas.openid.net": "Event identifier",
+    "sentry.io": "Shape of a DSN",
+    "supabase.com": "Link to the page where a credential is created or described",
+    "support.pagerduty.com": "Link to the page where a credential is created or described",
+    "temps.sh": "Documentation links and the `type` of API errors",
+    "token.actions.githubusercontent.com": "Issuer name in a release signature",
+    "vercel.com": "Link to the page where a credential is created or described",
+    "www.apple.com": "Document type of a launchd file",
+    "www.figma.com": "Link to the page where a credential is created or described",
+    "www.googleapis.com": "OAuth scope name",
+    "www.gravatar.com": "Link returned by address validation, for the caller to load",
+    "www.maxmind.com": "Link to the manual download",
+    "www.notion.so": "Link to the page where a credential is created or described",
+    "www.npmjs.com": "Link to the page where a credential is created or described",
+    "www.perplexity.ai": "Link to the page where a credential is created or described",
+    "www.team-cymru.com": "Link to a list's publisher or licence",
+    "www.twilio.com": "Link to the page where a credential is created or described",
+    "www.typeform.com": "Link to the page where a credential is created or described",
+    "www.w3.org": "XML namespace"
+  }
+}

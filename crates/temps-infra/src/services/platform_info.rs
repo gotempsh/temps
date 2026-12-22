@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use temps_core::outbound::OutboundCall;
 use temps_core::{DockerHandle, DockerUnavailable};
 use tracing::{debug, error, info};
 
@@ -174,6 +175,16 @@ impl PlatformInfoService {
     }
 
     pub async fn get_public_ip(&self) -> PublicIpInfo {
+        // The address an administrator entered wins over the cache, which may
+        // hold what a third party answered before.
+        if let Some(address) = temps_core::outbound::public_address() {
+            return PublicIpInfo {
+                ip: Some(address.to_string()),
+                source: Some("setting".to_string()),
+                error: None,
+            };
+        }
+
         // Check cache first
         if let Some(cached) = self.get_cached_network_info() {
             if let Some(public_ip) = cached.public_ip {
@@ -183,6 +194,14 @@ impl PlatformInfoService {
                     error: None,
                 };
             }
+        }
+
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::PublicIpLookup) {
+            return PublicIpInfo {
+                ip: None,
+                source: None,
+                error: Some(format!("{blocked}. Enter the public address there")),
+            };
         }
 
         info!("Fetching public IP address from external service");
@@ -712,5 +731,26 @@ mod tests {
             service.get_cached_public_ip().as_deref(),
             Some("203.0.113.6")
         );
+    }
+
+    #[tokio::test]
+    async fn a_private_server_asks_nobody_for_its_public_address() {
+        let service = PlatformInfoService::with_handle(Arc::new(DockerHandle::disabled(
+            temps_core::PROFILE_CONTROL_PLANE,
+            temps_core::CONTROL_PLANE_DOCKER_REASON,
+        )));
+        let _private = temps_core::outbound::testing::private_server(true);
+        let unknown = service.get_public_ip().await;
+        assert_eq!(unknown.ip, None);
+        let error = unknown.error.expect("says why");
+        assert!(error.contains("Outgoing connections"), "{error}");
+
+        // The entered address answers, over one a third party gave before.
+        service.update_cache_public_ip(Some("198.51.100.1".to_string()));
+        let _address =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        let entered = service.get_public_ip().await;
+        assert_eq!(entered.ip.as_deref(), Some("203.0.113.7"));
+        assert_eq!(entered.source.as_deref(), Some("setting"));
     }
 }

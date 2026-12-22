@@ -10,6 +10,8 @@ use temps_core::{
 };
 use utoipa::ToSchema;
 
+use crate::private_server::PrivateServerSettings;
+
 mod env_migration;
 mod error_ingest;
 mod ip_names;
@@ -377,6 +379,12 @@ pub struct AppSettings {
     /// an older client round-tripping the whole document cannot flip it.
     #[serde(default)]
     pub anonymous_telemetry_enabled: Option<bool>,
+
+    /// Whether this server stops the calls it makes on its own, and its public
+    /// address. Owned by `PUT /settings/private-server`, which validates and
+    /// audits it; the generic settings update preserves the stored value.
+    #[serde(default)]
+    pub private_server: PrivateServerSettings,
 
     /// One-click "Update now" from the console. Enabled by default; an admin
     /// can turn it off here to keep upgrades on the CLI/config-management path.
@@ -2719,6 +2727,7 @@ impl Default for AppSettings {
             require_mfa_for_admins: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
+            private_server: PrivateServerSettings::default(),
             self_update: None,
             console_version: None,
         }
@@ -2999,8 +3008,12 @@ impl AppSettings {
                     serde_json::from_value::<VaultAgentProxySettings>(section.clone()).ok()
                 })
                 .unwrap_or_default();
+            // Another section that does not parse must not reopen a server an
+            // administrator made private.
+            let private_server = PrivateServerSettings::from_document(&value);
             Self {
                 anonymous_telemetry_enabled,
+                private_server,
                 expose_platform_identity,
                 clickhouse,
                 on_demand_tls,

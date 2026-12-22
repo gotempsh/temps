@@ -50,6 +50,7 @@ pub async fn anonymous_telemetry_preference(
 /// from `AppSettings`' serde field name.
 const GEO_SETTINGS_KEY: &str = "geo";
 
+use crate::private_server::{PrivateServerSettings, PRIVATE_SERVER_KEY};
 use crate::AgentSandboxSettings;
 use crate::AnalyticsRetentionSettings;
 use crate::AppSettings;
@@ -111,7 +112,8 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
+    PRIVATE_SERVER_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
@@ -309,6 +311,9 @@ pub enum ConfigServiceError {
 
     #[error("Settings section '{section}' is malformed")]
     MalformedSettingsSection { section: &'static str },
+
+    #[error("'{address}' cannot be this server's public address: {reason}")]
+    InvalidPublicAddress { address: String, reason: String },
 
     /// The submitted public ingress hostname was claimed by a status page
     /// while the settings save was in flight (#1412).
@@ -1119,6 +1124,7 @@ fn publish_process_wide_settings(settings: &AppSettings) {
     temps_core::url_validation::set_trusted_private_networks(trusted_networks_from_settings(
         settings,
     ));
+    settings.private_server.publish();
 }
 
 /// Entries are validated on save; one that fails here was written around the
@@ -2244,6 +2250,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
+        // And so has the private server setting (`set_private_server`).
+        settings.private_server = locked_settings.private_server.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic
         // settings saves must neither erase them nor revert a concurrent rotation.
         settings.multi_node.cluster_ca_cert_pem =
@@ -3388,6 +3396,64 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(Some(enabled))
     }
 
+    /// Store the private server setting and return it as it was and as it is.
+    ///
+    /// Only its own key is rewritten, under the row lock, for the reasons
+    /// given on [`Self::set_anonymous_telemetry_enabled`]. This process
+    /// applies it before returning; the others when their settings cache
+    /// hears of the change.
+    pub async fn set_private_server(
+        &self,
+        settings: PrivateServerSettings,
+    ) -> Result<(PrivateServerSettings, PrivateServerSettings), ConfigServiceError> {
+        let after = settings.validated()?;
+        let value = serde_json::to_value(&after).map_err(|_| {
+            ConfigServiceError::MalformedSettingsSection {
+                section: PRIVATE_SERVER_KEY,
+            }
+        })?;
+        let transaction = self.db.begin().await?;
+        let query = settings::Entity::find_by_id(1);
+        let query = if self.is_postgres() {
+            query.lock_exclusive()
+        } else {
+            query
+        };
+        let existing = query.one(&transaction).await?;
+        let now = Utc::now();
+        let mut document = existing
+            .as_ref()
+            .map(|model| model.data.clone())
+            .unwrap_or_else(|| AppSettings::default().to_json());
+        let before = PrivateServerSettings::from_document(&document);
+        let fields =
+            document
+                .as_object_mut()
+                .ok_or(ConfigServiceError::MalformedSettingsSection {
+                    section: "settings",
+                })?;
+        fields.insert(PRIVATE_SERVER_KEY.to_string(), value);
+        if let Some(model) = existing {
+            let mut active: settings::ActiveModel = model.into();
+            active.data = Set(document);
+            active.updated_at = Set(now);
+            active.update(&transaction).await?;
+        } else {
+            settings::ActiveModel {
+                id: Set(1),
+                data: Set(document),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        after.publish();
+        self.invalidate_settings_cache().await;
+        Ok((before, after))
+    }
+
     /// Atomically update only the geolocation section of the shared settings
     /// row.
     ///
@@ -4377,6 +4443,63 @@ mod tests {
         assert!(update_sql.contains("not-an-object"), "{update_sql}");
     }
 
+    #[tokio::test]
+    async fn set_private_server_rewrites_only_its_own_key() {
+        let mut locked = settings_row("kept.example.com");
+        locked.data["rate_limiting"] = serde_json::json!("not-an-object");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked.clone()], vec![locked]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let svc = ConfigService::new(test_config(), db.clone());
+
+        // An address alone: publishing `enabled` would reach other tests.
+        let (before, after) = svc
+            .set_private_server(PrivateServerSettings {
+                enabled: false,
+                public_address: Some(" 203.0.113.7 ".to_string()),
+            })
+            .await
+            .expect("private server setting saved");
+        assert_eq!(before, PrivateServerSettings::default());
+        assert_eq!(after.public_address.as_deref(), Some("203.0.113.7"));
+        drop(svc);
+
+        let update_sql = Arc::try_unwrap(db)
+            .expect("test should release database connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .find(|sql| sql.starts_with("UPDATE "))
+            .expect("settings update statement");
+        assert!(update_sql.contains("203.0.113.7"), "{update_sql}");
+        assert!(update_sql.contains("kept.example.com"), "{update_sql}");
+        assert!(update_sql.contains("not-an-object"), "{update_sql}");
+    }
+
+    #[tokio::test]
+    async fn an_unusable_public_address_is_refused_before_the_database() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Sqlite).into_connection());
+        let svc = ConfigService::new(test_config(), db);
+        let error = svc
+            .set_private_server(PrivateServerSettings {
+                enabled: true,
+                public_address: Some("127.0.0.1".to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConfigServiceError::InvalidPublicAddress { .. }),
+            "{error}"
+        );
+    }
+
     /// The bootstrap marker is read from the raw document: a malformed
     /// unrelated section must not hide it and re-grant a consent the
     /// operator has since withdrawn.
@@ -4724,6 +4847,7 @@ mod tests {
         let mut locked_settings = AppSettings::from_json(locked.data.clone());
         locked_settings.plugin_installation_reporting_enabled = true;
         locked_settings.anonymous_telemetry_enabled = Some(false);
+        locked_settings.private_server.enabled = true;
         locked_settings.agent_sandbox.providers.insert(
             "codex_cli".into(),
             crate::ProviderConfig {
@@ -4766,6 +4890,7 @@ mod tests {
         assert_eq!(cached.preview_domain, "new.example.com");
         assert!(cached.plugin_installation_reporting_enabled);
         assert_eq!(cached.anonymous_telemetry_enabled, Some(false));
+        assert!(cached.private_server.enabled);
         let provider = &cached.agent_sandbox.providers["codex_cli"];
         assert_eq!(provider.auth_type, "subscription");
         assert_eq!(

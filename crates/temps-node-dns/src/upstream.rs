@@ -55,13 +55,51 @@ pub const UPSTREAM_LOOKUP_BUDGET: Duration = Duration::from_millis(2_000);
 /// connection pooling internally.
 pub struct UpstreamResolver {
     resolver: TokioResolver,
+    /// The same pool without the public servers Temps added, for a private
+    /// server. `None` when nothing is left: the lookup is then refused.
+    private: Option<TokioResolver>,
+}
+
+/// Whether the public servers Temps added are to be left out now. Without the
+/// `sync` feature there is no settings source, so they never are.
+fn skip_added_public() -> bool {
+    #[cfg(feature = "sync")]
+    {
+        temps_core::outbound::permit(temps_core::outbound::OutboundCall::PublicDnsFallback).is_err()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        false
+    }
 }
 
 impl UpstreamResolver {
     /// Build a resolver that round-robins across `upstreams`. Returns
     /// `None` if the upstream list is empty (caller should treat this
-    /// as "forwarding disabled" rather than as an error).
-    pub fn new(upstreams: &[SocketAddr]) -> Option<Self> {
+    /// as "forwarding disabled" rather than as an error). While the private
+    /// server setting is on, `added_public` are not asked.
+    pub fn new(upstreams: &[SocketAddr], added_public: &[SocketAddr]) -> Option<Self> {
+        let private: Vec<SocketAddr> = upstreams
+            .iter()
+            .copied()
+            .filter(|addr| !added_public.contains(addr))
+            .collect();
+        Some(Self {
+            resolver: Self::pool(upstreams)?,
+            private: Self::pool(&private),
+        })
+    }
+
+    /// The pool to ask now, chosen per query so the setting applies at once.
+    fn current(&self) -> Option<&TokioResolver> {
+        if skip_added_public() {
+            self.private.as_ref()
+        } else {
+            Some(&self.resolver)
+        }
+    }
+
+    fn pool(upstreams: &[SocketAddr]) -> Option<TokioResolver> {
         if upstreams.is_empty() {
             return None;
         }
@@ -90,12 +128,10 @@ impl UpstreamResolver {
         opts.edns0 = true;
         opts.try_tcp_on_error = true;
 
-        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+        Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)
             .build()
-            .ok()?;
-
-        Some(Self { resolver })
+            .ok()
     }
 
     /// Resolve `request` against the upstream pool and write the
@@ -119,14 +155,26 @@ impl UpstreamResolver {
         let qname: Name = info.query.name().into();
         let qtype = info.query.query_type();
 
-        let lookup_result = tokio::time::timeout(
-            UPSTREAM_LOOKUP_BUDGET,
-            self.resolver.lookup(qname.clone(), qtype),
-        )
-        .await;
+        let lookup_result = match self.current() {
+            Some(resolver) => Some(
+                tokio::time::timeout(
+                    UPSTREAM_LOOKUP_BUDGET,
+                    resolver.lookup(qname.clone(), qtype),
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         let (records, response_code) = match lookup_result {
-            Err(_elapsed) => {
+            None => {
+                debug!(
+                    qname = %qname,
+                    "private server whose host names no DNS server; answering SERVFAIL"
+                );
+                (Vec::new(), ResponseCode::ServFail)
+            }
+            Some(Err(_elapsed)) => {
                 // Out of budget: SERVFAIL now, so Docker's embedded DNS
                 // moves on to the host's own server listed after us instead
                 // of waiting out its own per-server timeout.
@@ -138,7 +186,7 @@ impl UpstreamResolver {
                 );
                 (Vec::new(), ResponseCode::ServFail)
             }
-            Ok(lookup_result) => match lookup_result {
+            Some(Ok(lookup_result)) => match lookup_result {
                 Ok(lookup) => {
                     let recs: Vec<Record> = lookup.answers().to_vec();
                     trace!(qname = %qname, qtype = ?qtype, answers = recs.len(), "upstream answer");
@@ -271,13 +319,30 @@ mod tests {
 
     #[test]
     fn empty_upstream_returns_none() {
-        assert!(UpstreamResolver::new(&[]).is_none());
+        assert!(UpstreamResolver::new(&[], &[]).is_none());
     }
 
     #[test]
     fn single_upstream_constructs() {
-        let upstream = UpstreamResolver::new(&["1.1.1.1:53".parse().unwrap()]);
+        let upstream = UpstreamResolver::new(&["1.1.1.1:53".parse().unwrap()], &[]);
         assert!(upstream.is_some());
+    }
+
+    #[test]
+    fn a_private_server_asks_only_the_hosts_own_servers() {
+        let host: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let public: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let both = UpstreamResolver::new(&[host, public], &[public]).unwrap();
+        let only_public = UpstreamResolver::new(&[public], &[public]).unwrap();
+        {
+            let _private = temps_core::outbound::testing::private_server(true);
+            let private = both.private.as_ref().unwrap();
+            assert!(std::ptr::eq(both.current().unwrap(), private));
+            assert!(only_public.current().is_none());
+        }
+        let _open = temps_core::outbound::testing::private_server(false);
+        assert!(std::ptr::eq(both.current().unwrap(), &both.resolver));
+        assert!(only_public.current().is_some());
     }
 
     #[test]

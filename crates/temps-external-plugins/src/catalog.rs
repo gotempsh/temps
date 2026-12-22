@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -193,6 +194,8 @@ pub enum CatalogError {
     UnsafeUrl { url: String },
     #[error("Failed to create HTTP client for plugin registry {url}: {reason}")]
     Client { url: String, reason: String },
+    #[error(transparent)]
+    PrivateServer(#[from] temps_core::outbound::OutboundBlocked),
     #[error("Failed to fetch plugin registry from {url}: {reason}")]
     Fetch { url: String, reason: String },
     #[error("Plugin registry {url} returned HTTP {status}")]
@@ -237,6 +240,7 @@ impl RegistryClient {
         if let Some(keyset) = &self.config.test_keyset {
             return Ok(keyset.clone());
         }
+        temps_core::outbound::permit(OutboundCall::PluginCatalog)?;
         let response = self
             .client
             .get(&self.config.keys_url)
@@ -275,6 +279,7 @@ impl RegistryClient {
         &self,
         keyset: VerifiedKeyset,
     ) -> Result<VerifiedRegistry, CatalogError> {
+        temps_core::outbound::permit(OutboundCall::PluginCatalog)?;
         let response = self
             .client
             .get(&self.config.url)

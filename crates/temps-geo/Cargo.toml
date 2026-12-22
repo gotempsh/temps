@@ -37,6 +37,7 @@ tokio = { workspace = true, features = ["time", "rt", "fs"] }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 tokio = { workspace = true }
 
 [lints]

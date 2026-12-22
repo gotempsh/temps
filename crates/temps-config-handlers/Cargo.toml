@@ -30,6 +30,7 @@ hex = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-entities = { path = "../temps-entities" }
 temps-test-utils = { path = "../temps-test-utils" }
 tower = { workspace = true }

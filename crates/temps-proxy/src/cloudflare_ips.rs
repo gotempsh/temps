@@ -30,6 +30,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::outbound::OutboundCall;
 use tracing::{debug, info, warn};
 
 /// Cloudflare's published egress ranges (<https://www.cloudflare.com/ips/>),
@@ -139,6 +140,11 @@ async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>) {
         return;
     };
     loop {
+        if let Err(blocked) = temps_core::outbound::permit(OutboundCall::CloudflareRanges) {
+            debug!("{blocked}; keeping the last known Cloudflare ranges");
+            tokio::time::sleep(RETRY_INTERVAL).await;
+            continue;
+        }
         let delay = match refresh_once(&client, &ranges).await {
             Ok(count) => {
                 debug!("Cloudflare IP ranges refreshed: {count} networks");

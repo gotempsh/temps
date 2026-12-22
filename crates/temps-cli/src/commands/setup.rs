@@ -24,6 +24,7 @@ use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopb
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
 use temps_config::AppSettings;
+use temps_core::outbound::OutboundCall;
 use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
     AzureCredentials, CloudflareCredentials, DigitalOceanCredentials, GcpCredentials,
@@ -809,6 +810,10 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
+    if let Some(address) = temps_core::outbound::public_address() {
+        return Ok(address.to_string());
+    }
+    temps_core::outbound::permit(OutboundCall::PublicIpLookup)?;
     let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
@@ -1758,6 +1763,9 @@ impl SetupCommand {
                 print_substep(&format!("{} Database reachable", "✓".bright_green()));
                 print_substep("Running migrations...");
                 print_substep(&format!("{} Migrations applied", "✓".bright_green()));
+                // Running setup again on a private server asks no third party
+                // for its address.
+                rt.block_on(temps_config::private_server::publish_stored(&db))?;
                 db
             }
             Err(e) => {

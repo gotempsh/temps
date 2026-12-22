@@ -354,6 +354,7 @@ mod tests {
             max_backoff: Duration::from_millis(100),
             http_timeout: Duration::from_secs(2),
             upstream_resolvers: vec![],
+            added_public_resolvers: vec![],
             disable_sync: false,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,

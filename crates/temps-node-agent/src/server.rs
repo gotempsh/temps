@@ -628,6 +628,10 @@ struct HeartbeatAck {
     /// Why the labels sent are not kept for approval either.
     #[serde(default)]
     labels_refused: Option<String>,
+    /// The control plane's private server setting. Absent from servers that
+    /// predate it, which have nothing to stop.
+    #[serde(default)]
+    private_server: bool,
 }
 
 /// Put the overlay addresses just listed into heartbeat `body`, with the
@@ -1161,6 +1165,7 @@ fn spawn_heartbeat_loop(
                                     beats_since_addresses_sent = 0;
                                 }
                                 if let Some(ack) = &ack {
+                                    temps_core::outbound::set_private_server(ack.private_server);
                                     if let Some(reason) = &ack.labels_refused {
                                         tracing::warn!(node_id, %reason, "the control plane refuses these labels");
                                     }
@@ -2044,6 +2049,16 @@ pub(crate) mod tests {
             refused(br#"{"labels_pending":false,"labels_refused":"too many"}"#).as_deref(),
             Some("too many")
         );
+    }
+
+    #[test]
+    fn a_node_is_private_only_when_the_server_says_so() {
+        let private = |body: &[u8]| heartbeat_ack(body).map(|ack| ack.private_server);
+        assert_eq!(private(br#"{"private_server":true}"#), Some(true));
+        // A server that predates the setting.
+        assert_eq!(private(br#"{"status":"ok"}"#), Some(false));
+        // Unreadable: the caller keeps what it last heard.
+        assert_eq!(private(b"<html>bad gateway</html>"), None);
     }
 
     #[test]

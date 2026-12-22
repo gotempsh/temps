@@ -37,6 +37,13 @@ pub struct StandbyConfig {
     pub listen_addrs: Vec<SocketAddr>,
     pub snapshot_dir: PathBuf,
     pub upstream_resolvers: Vec<SocketAddr>,
+    /// Those of `upstream_resolvers` that Temps added itself.
+    #[serde(default)]
+    pub added_public_resolvers: Vec<SocketAddr>,
+    /// The agent's private server setting when it armed the standby, which
+    /// has no control plane to hear it from.
+    #[serde(default)]
+    pub private_server: bool,
 }
 
 impl StandbyConfig {
@@ -46,6 +53,8 @@ impl StandbyConfig {
             listen_addrs: config.listen_addrs.clone(),
             snapshot_dir: config.snapshot_dir.clone(),
             upstream_resolvers: config.upstream_resolvers.clone(),
+            added_public_resolvers: config.added_public_resolvers.clone(),
+            private_server: temps_core::outbound::is_private_server(),
         }
     }
 
@@ -60,6 +69,7 @@ impl StandbyConfig {
         let mut config = ResolverConfig::new_local_feed(0, gateway, self.snapshot_dir.clone());
         config.listen_addrs = self.listen_addrs.clone();
         config.upstream_resolvers = self.upstream_resolvers.clone();
+        config.added_public_resolvers = self.added_public_resolvers.clone();
         config.standby = true;
         config.share_address = true;
         config

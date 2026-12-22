@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+import type { OutboundConnectionsResponse } from '@/api/client/types.gen'
+import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { OutboundConnectionsPage } from './OutboundConnectionsPage'
+
+installBrowserWindow()
+afterEach(cleanup)
+
+const open: OutboundConnectionsResponse = {
+  private_server: false,
+  public_address: null,
+  destinations: [
+    {
+      id: 'update_check',
+      title: 'Update check',
+      trigger: 'automatic',
+      hosts: ['api.example.com'],
+      ports: ['443/tcp'],
+      purpose: 'Looks for a newer release.',
+      when: 'Every two hours',
+      stopped_by: 'Settings > Outgoing connections > Private server',
+      stopped_by_private_server: true,
+      stopped: false,
+    },
+  ],
+}
+
+function mount() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <BreadcrumbProvider>
+          <OutboundConnectionsPage />
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('lists the addresses, and saves the setting with the address entered', async () => {
+  const bodies: unknown[] = []
+  mockApi({
+    'GET /settings/outbound-connections': () => jsonResponse(open),
+    'PUT /settings/private-server': async (request) => {
+      const body = await request.json()
+      bodies.push(body)
+      return jsonResponse({
+        ...open,
+        private_server: true,
+        public_address: body.public_address,
+        destinations: open.destinations.map((entry) => ({
+          ...entry,
+          stopped: true,
+        })),
+      })
+    },
+  })
+  const page = mount()
+  await page.findByText('Update check')
+  expect(page.queryByText('Stopped')).toBeNull()
+
+  fireEvent.click(page.getByRole('switch'))
+  // Without an address the page says what stops working.
+  await page.findByText('No public address')
+  fireEvent.change(page.getByLabelText('Public address'), {
+    target: { value: ' 203.0.113.7 ' },
+  })
+  fireEvent.click(page.getByRole('button', { name: 'Save' }))
+
+  await page.findByText('Stopped')
+  expect(bodies).toEqual([{ enabled: true, public_address: '203.0.113.7' }])
+})
+
+test('an address that is not one is refused before it is sent', async () => {
+  const sent: string[] = []
+  mockApi({
+    'GET /settings/outbound-connections': () => jsonResponse(open),
+    'PUT /settings/private-server': () => {
+      sent.push('put')
+      return jsonResponse(open)
+    },
+  })
+  const page = mount()
+  await page.findByText('Update check')
+  fireEvent.change(page.getByLabelText('Public address'), {
+    target: { value: 'console.example.com' },
+  })
+  fireEvent.click(page.getByRole('button', { name: 'Save' }))
+  await page.findByText('Enter an IPv4 or IPv6 address')
+  expect(sent).toEqual([])
+})
+
+test('a failed load says why and offers a retry', async () => {
+  let reads = 0
+  mockApi({
+    'GET /settings/outbound-connections': () =>
+      ++reads === 1
+        ? jsonResponse({ title: 'Broken', detail: 'database is down' }, 500)
+        : jsonResponse(open),
+  })
+  const page = mount()
+  await page.findByText(/database is down/)
+  fireEvent.click(page.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => page.getByText('Update check'))
+})
