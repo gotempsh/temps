@@ -126821,7 +126821,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -126841,7 +126841,7 @@
                 }
               }
             },
-            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started"
+            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was started"
           },
           "500": {
             "content": {
@@ -126909,7 +126909,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -126920,6 +126920,16 @@
               }
             },
             "description": "External service not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked"
           },
           "500": {
             "content": {
@@ -127877,7 +127887,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -127888,6 +127898,16 @@
               }
             },
             "description": "S3 source or service not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked"
           },
           "500": {
             "content": {

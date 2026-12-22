@@ -61159,7 +61159,7 @@ export type RunExternalServiceBackupErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -61167,7 +61167,7 @@ export type RunExternalServiceBackupErrors = {
      */
     404: ProblemDetails;
     /**
-     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started
+     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was started
      */
     409: ProblemDetails;
     /**
@@ -61205,13 +61205,17 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
      * External service not found
      */
     404: ProblemDetails;
+    /**
+     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -61703,13 +61707,17 @@ export type TestS3SourceConnectionErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
      * S3 source or service not found
      */
     404: ProblemDetails;
+    /**
+     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */

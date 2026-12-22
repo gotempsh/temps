@@ -144,6 +144,43 @@ fn cluster_member_node(
 }
 
 impl ExternalServiceManager {
+    /// Push the base backup from `primary`. When it did not happen, `record`
+    /// is marked failed with the reason before the error is returned: a
+    /// refusal (the node's host policy, an older agent) or an unreachable
+    /// agent must not leave it `running`.
+    async fn push_cluster_base_backup(
+        &self,
+        primary: &ServiceMemberInfo,
+        record: external_service_backups::Model,
+    ) -> Result<external_service_backups::Model, ExternalServiceError> {
+        let push = ServiceOperation::PushClusterBaseBackup {};
+        let error = match self.run_operation_in_member(primary, &push).await {
+            Ok((0, _, _)) => return Ok(record),
+            Ok((exit_code, stdout, stderr)) => ExternalServiceError::InternalError {
+                reason: format!(
+                    "wal-g backup-push failed on '{}' (exit {}): {}",
+                    primary.container_name,
+                    exit_code,
+                    if stderr.is_empty() { stdout } else { stderr }.trim()
+                ),
+            },
+            Err(error) => error,
+        };
+        let service_id = record.service_id;
+        let mut update: external_service_backups::ActiveModel = record.into();
+        update.state = Set("failed".to_string());
+        update.error_message = Set(Some(error.to_string()));
+        update.finished_at = Set(Some(Utc::now()));
+        if let Err(update_error) = update.update(self.db.as_ref()).await {
+            warn!(
+                service_id,
+                error = %update_error,
+                "Failed to mark the cluster backup as failed"
+            );
+        }
+        Err(error)
+    }
+
     /// Run a WAL-G basebackup against a Postgres HA cluster.
     ///
     /// Routes the backup to the **current primary** (resolved from
@@ -302,46 +339,9 @@ impl ExternalServiceManager {
             "Running wal-g backup-push on primary"
         );
 
-        let (exit_code, stdout, stderr) = match self
-            .run_operation_in_member(primary, &ServiceOperation::PushClusterBaseBackup {})
-            .await
-        {
-            Ok(output) => output,
-            Err(error) => {
-                // A refusal (the node's host policy, an older agent) or an
-                // unreachable agent: the backup did not happen, and its row
-                // must say why instead of staying `running`.
-                let mut update: external_service_backups::ActiveModel = backup_record.into();
-                update.state = Set("failed".to_string());
-                update.error_message = Set(Some(error.to_string()));
-                update.finished_at = Set(Some(Utc::now()));
-                if let Err(update_error) = update.update(self.db.as_ref()).await {
-                    warn!(
-                        service_id = service.id,
-                        error = %update_error,
-                        "Failed to mark the cluster backup as failed"
-                    );
-                }
-                return Err(error);
-            }
-        };
-
-        if exit_code != 0 {
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            let err_msg = format!(
-                "wal-g backup-push failed on '{}' (exit {}): {}",
-                primary.container_name,
-                exit_code,
-                detail.trim()
-            );
-            // Mark the row failed before returning so the UI shows it.
-            let mut update: external_service_backups::ActiveModel = backup_record.into();
-            update.state = Set("failed".to_string());
-            update.error_message = Set(Some(err_msg.clone()));
-            update.finished_at = Set(Some(Utc::now()));
-            let _ = update.update(self.db.as_ref()).await;
-            return Err(ExternalServiceError::InternalError { reason: err_msg });
-        }
+        let backup_record = self
+            .push_cluster_base_backup(primary, backup_record)
+            .await?;
 
         info!(
             service_id = service.id,
@@ -615,6 +615,63 @@ mod tests {
             secret_access_key: "scoped-secret".to_string(),
             session_token: Some("scoped-session".to_string()),
         }
+    }
+
+    /// A base backup its container never ran leaves a failed row that says
+    /// why, not one that stays `running`.
+    #[tokio::test]
+    async fn a_base_backup_that_could_not_run_marks_its_row_failed() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let record = external_service_backups::Model {
+            id: 41,
+            service_id: 7,
+            backup_id: 5,
+            backup_type: "full".to_string(),
+            state: "running".to_string(),
+            started_at: Utc::now(),
+            finished_at: None,
+            size_bytes: None,
+            s3_location: String::new(),
+            error_message: None,
+            metadata: serde_json::json!({}),
+            checksum: None,
+            compression_type: "lz4".to_string(),
+            created_by: 0,
+            expires_at: None,
+            service_name_snapshot: None,
+            service_type_snapshot: None,
+        };
+        let db = std::sync::Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![record.clone()]])
+                .into_connection(),
+        );
+        // No such container exists (nor, on some machines, a Docker daemon),
+        // so the operation cannot run.
+        let manager = crate::services::test_support::control_plane_manager_with_db(db.clone());
+        let primary =
+            crate::services::test_support::service_member_info(1, "pg-1", "primary", "running");
+        let error = manager
+            .push_cluster_base_backup(&primary, record)
+            .await
+            .expect_err("nothing ran");
+
+        drop(manager);
+        let log = std::sync::Arc::try_unwrap(db)
+            .expect("the manager released the database")
+            .into_transaction_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        let statement = &log[0].statements()[0];
+        assert!(
+            statement
+                .sql
+                .starts_with("UPDATE \"external_service_backups\""),
+            "{}",
+            statement.sql
+        );
+        let values = format!("{:?}", statement.values);
+        assert!(values.contains("failed"), "{values}");
+        assert!(values.contains(&error.to_string()), "{values}");
     }
 
     /// The primary of a cluster runs on a worker: its backup is sent to that
