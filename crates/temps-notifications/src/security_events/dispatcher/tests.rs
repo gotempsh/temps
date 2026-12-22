@@ -19,7 +19,7 @@ use temps_entities::security_notification_settings;
 
 use super::*;
 use crate::security_events::destinations::SecurityDeliveryAttempt;
-use crate::security_events::queue::security_event_queue;
+use crate::security_events::queue::{security_event_queue, Repeats};
 
 /// Values planted in audit payloads that no notification may ever carry.
 const PLANTED_SECRETS: &[&str] = &[
@@ -1166,15 +1166,22 @@ async fn a_destination_that_does_not_answer_is_tried_again_only_while_nobody_was
 
 #[tokio::test]
 async fn a_change_repeated_while_it_waited_says_how_often() {
+    let repeated = |count| {
+        Some(Repeats {
+            count,
+            last_at: "2026-12-20T06:05:00Z".parse().unwrap(),
+            last_audit_log_id: 91,
+        })
+    };
     for (repeats, line) in [
-        (0, None),
+        (None, None),
         (
-            1,
-            Some("Repeated: 1 more time since; the audit log has each"),
+            repeated(1),
+            Some("Repeated: 1 more time, last at 2026-12-20T06:05:00Z (audit log entry 91)"),
         ),
         (
-            7,
-            Some("Repeated: 7 more times since; the audit log has each"),
+            repeated(7),
+            Some("Repeated: 7 more times, last at 2026-12-20T06:05:00Z (audit log entry 91)"),
         ),
     ] {
         let notifier = RecordingNotifier::new(Behaviour::Accept);

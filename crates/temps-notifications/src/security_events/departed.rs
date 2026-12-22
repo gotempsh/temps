@@ -14,11 +14,16 @@
 //! notice built here, with the configuration it had before
 //! ([`crate::services::NotificationService::departed_since`] and
 //! [`crate::services::NotificationService::tell_departed`]).
+//!
+//! Temps Cloud cannot be told afterwards: the link it would be told through
+//! is gone. It is told before the change ([`leaving_cloud_notice`]), which
+//! may still fail, so that notice says what was asked and not what happened.
 
 use chrono::{DateTime, Utc};
 use temps_core::security_events::{
-    describe_account, security_operation, SecurityEventSeverity, NOTIFICATION_CHANNELS_RULE_KEY,
-    NOTIFICATION_SETTINGS_RULE_KEY,
+    describe_account, security_operation, SecurityEventRule, SecurityEventSeverity,
+    CLOUD_CONNECTED_OPERATION, CLOUD_DISCONNECTED_OPERATION, CLOUD_FEATURES_OPERATION,
+    NOTIFICATION_CHANNELS_RULE_KEY, NOTIFICATION_SETTINGS_RULE_KEY,
 };
 use temps_entities::users;
 
@@ -69,6 +74,53 @@ pub fn departed_destination_notice(
             lines.push(format!("{}: {value}", detail.label));
         }
     }
+    push_origin(&mut lines, ip_address, when);
+    lines.push(
+        "The administrators are told of this change through the destinations that still receive security notifications."
+            .to_string(),
+    );
+    Some(notice(rule, rule.label, operation_type, lines, when))
+}
+
+/// The notice for Temps Cloud, sent before `operation_type` is carried out.
+/// `None` for an operation that does not take security notifications away
+/// from it.
+pub fn leaving_cloud_notice(
+    operation_type: &str,
+    who: &str,
+    ip_address: Option<&str>,
+    when: DateTime<Utc>,
+) -> Option<Notification> {
+    let asked = match operation_type {
+        CLOUD_FEATURES_OPERATION => "asked to switch Temps Cloud notifications off",
+        CLOUD_CONNECTED_OPERATION => {
+            "asked to link this instance to Temps Cloud again, perhaps to another account"
+        }
+        CLOUD_DISCONNECTED_OPERATION => "asked to disconnect this instance from Temps Cloud",
+        _ => return None,
+    };
+    let (rule, _) = security_operation(operation_type)?;
+    let mut lines = vec![
+        "This Temps Cloud account may stop receiving security notifications.".to_string(),
+        String::new(),
+        format!("{who} {asked}."),
+        String::new(),
+    ];
+    push_origin(&mut lines, ip_address, when);
+    lines.push(
+        "This was sent before the change, because nothing can be sent here after it. If the change fails, nothing changes here."
+            .to_string(),
+    );
+    Some(notice(
+        rule,
+        "Temps Cloud may stop receiving security notifications",
+        operation_type,
+        lines,
+        when,
+    ))
+}
+
+fn push_origin(lines: &mut Vec<String>, ip_address: Option<&str>, when: DateTime<Utc>) {
     if let Some(ip_address) = ip_address {
         lines.push(format!("From: {}", describe_origin(ip_address, None)));
     }
@@ -76,16 +128,20 @@ pub fn departed_destination_notice(
         "When: {}",
         when.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     ));
-    lines.push(
-        "The administrators are told of this change through the destinations that still receive security notifications."
-            .to_string(),
-    );
+}
 
+fn notice(
+    rule: &SecurityEventRule,
+    title: &str,
+    operation_type: &str,
+    lines: Vec<String>,
+    when: DateTime<Utc>,
+) -> Notification {
     let severity = match rule.severity {
         SecurityEventSeverity::Warning => NotificationSeverity::Warning,
         SecurityEventSeverity::Critical => NotificationSeverity::Critical,
     };
-    let mut notification = Notification::new(rule.label, lines.join("\n"))
+    let mut notification = Notification::new(title, lines.join("\n"))
         .with_severity(severity)
         .with_priority(NotificationPriority::Critical)
         .with_metadata("event_kind", rule.key)
@@ -94,7 +150,7 @@ pub fn departed_destination_notice(
     notification.notification_type = NotificationType::Alert;
     notification.timestamp = when;
     notification.bypass_throttling = true;
-    Some(notification)
+    notification
 }
 
 #[cfg(test)]
@@ -157,6 +213,36 @@ mod tests {
         assert_eq!(
             notice.metadata.get("event_kind").map(String::as_str),
             Some(NOTIFICATION_CHANNELS_RULE_KEY)
+        );
+    }
+
+    /// It is sent before the change, which can still fail.
+    #[test]
+    fn the_notice_for_temps_cloud_says_what_was_asked_not_what_happened() {
+        for (operation, asked) in [
+            (
+                CLOUD_FEATURES_OPERATION,
+                "Ada asked to switch Temps Cloud notifications off.",
+            ),
+            (
+                CLOUD_CONNECTED_OPERATION,
+                "Ada asked to link this instance to Temps Cloud again, perhaps to another account.",
+            ),
+            (
+                CLOUD_DISCONNECTED_OPERATION,
+                "Ada asked to disconnect this instance from Temps Cloud.",
+            ),
+        ] {
+            let notice =
+                leaving_cloud_notice(operation, "Ada", Some("203.0.113.9"), Utc::now()).unwrap();
+            assert!(notice.message.contains(asked), "{}", notice.message);
+            assert!(notice.message.contains("If the change fails"));
+            assert!(!notice.message.contains("no longer receives"));
+            assert_eq!(notice.severity, Some(NotificationSeverity::Critical));
+        }
+        assert!(
+            leaving_cloud_notice("NOTIFICATION_PROVIDER_DELETED", "Ada", None, Utc::now())
+                .is_none()
         );
     }
 

@@ -591,7 +591,7 @@ impl NotificationService {
     }
 
     /// An email provider configured as `config`, ready to send.
-    async fn email_from_config(
+    pub(super) async fn email_from_config(
         &self,
         provider_id: i32,
         config: &serde_json::Value,
@@ -608,7 +608,10 @@ impl NotificationService {
 
     /// A provider's configuration as stored, for comparing two versions of
     /// it: `None` when it cannot be read, which never compares equal.
-    fn stored_config(&self, provider: &notification_providers::Model) -> Option<serde_json::Value> {
+    pub(super) fn stored_config(
+        &self,
+        provider: &notification_providers::Model,
+    ) -> Option<serde_json::Value> {
         self.encryption_service
             .decrypt_string(&provider.config)
             .ok()

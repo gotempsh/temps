@@ -246,6 +246,15 @@ pub struct OidcResolvedUser {
     /// not hold before. `None` when the account already held it, and for a
     /// provisioned account (its role is part of its creation).
     pub granted_role: Option<RoleType>,
+    /// Roles this sign-in took away from an existing account: the role
+    /// mappings give it `role` and no other.
+    pub removed_roles: Vec<RoleType>,
+}
+
+/// What a sign-in changed about the roles of an account.
+struct SyncedRoles {
+    granted: Option<RoleType>,
+    removed: Vec<RoleType>,
 }
 
 pub struct OidcExchangeResult {
@@ -1372,12 +1381,13 @@ impl OidcService {
             .one(self.db.as_ref())
             .await?
         {
-            let granted_role = self.sync_user_sso_role(user.id, role.clone()).await?;
+            let synced = self.sync_user_sso_role(user.id, role.clone()).await?;
             return Ok(OidcResolvedUser {
                 user,
                 provisioned: false,
                 role,
-                granted_role,
+                granted_role: synced.granted,
+                removed_roles: synced.removed,
             });
         }
 
@@ -1439,12 +1449,13 @@ impl OidcService {
                 active.email_verified = Set(true);
             }
             let linked = active.update(self.db.as_ref()).await?;
-            let granted_role = self.sync_user_sso_role(linked.id, role.clone()).await?;
+            let synced = self.sync_user_sso_role(linked.id, role.clone()).await?;
             return Ok(OidcResolvedUser {
                 user: linked,
                 provisioned: false,
                 role,
-                granted_role,
+                granted_role: synced.granted,
+                removed_roles: synced.removed,
             });
         }
 
@@ -1523,6 +1534,7 @@ impl OidcService {
             provisioned: true,
             role,
             granted_role: None,
+            removed_roles: Vec::new(),
         })
     }
 
@@ -1540,11 +1552,14 @@ impl OidcService {
 
     /// Make `role` the account's only role. Returns `Some(role)` when the
     /// account did not hold it before, so the caller can audit the grant.
+    /// Make `role` the only role of an account. It is given before the others
+    /// are taken away, so a failure leaves no change the caller does not
+    /// learn of and audit.
     async fn sync_user_sso_role(
         &self,
         user_id: i32,
         role: RoleType,
-    ) -> Result<Option<RoleType>, OidcError> {
+    ) -> Result<SyncedRoles, OidcError> {
         let user = self
             .user_service
             .get_user_with_roles(user_id)
@@ -1559,28 +1574,42 @@ impl OidcService {
             .iter()
             .any(|existing| existing.name == role.as_str());
 
-        for existing in &user.roles {
-            if let Ok(existing_role) = RoleType::from_str(&existing.name) {
-                if existing_role != role {
-                    let _ = self
-                        .user_service
-                        .remove_role_from_user(user_id, existing_role)
-                        .await;
-                }
-            }
+        if !has_role {
+            self.user_service
+                .assign_role_by_type(user_id, role.clone())
+                .await
+                .map_err(|e| OidcError::DiscoveryFailed {
+                    issuer: "local".into(),
+                    reason: format!("failed to assign SSO role: {e}"),
+                })?;
         }
 
-        if has_role {
-            return Ok(None);
+        let mut removed = Vec::new();
+        for existing in &user.roles {
+            let Ok(existing_role) = RoleType::from_str(&existing.name) else {
+                continue;
+            };
+            if existing_role == role {
+                continue;
+            }
+            match self
+                .user_service
+                .remove_role_from_user(user_id, existing_role.clone())
+                .await
+            {
+                Ok(()) => removed.push(existing_role),
+                Err(error) => tracing::error!(
+                    user_id,
+                    role = existing_role.as_str(),
+                    %error,
+                    "a single sign-on role mapping could not take a role away; the account keeps it"
+                ),
+            }
         }
-        self.user_service
-            .assign_role_by_type(user_id, role.clone())
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: "local".into(),
-                reason: format!("failed to assign SSO role: {e}"),
-            })?;
-        Ok(Some(role))
+        Ok(SyncedRoles {
+            granted: (!has_role).then_some(role),
+            removed,
+        })
     }
 
     pub async fn cleanup_expired_login_states(&self) -> Result<(), OidcError> {
@@ -3850,6 +3879,27 @@ mod tests {
             .unwrap();
         assert!(!raised.provisioned);
         assert_eq!(raised.granted_role, Some(RoleType::Admin));
+        assert!(raised.removed_roles.is_empty());
+
+        // A role the mapping does not give is taken away, and reported.
+        service
+            .user_service
+            .assign_role_by_type(user.id, RoleType::User)
+            .await
+            .unwrap();
+        let narrowed = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert_eq!(narrowed.granted_role, None);
+        assert_eq!(narrowed.removed_roles, vec![RoleType::User]);
+        // An administrator mapped to a lower role loses the administrator one.
+        let lowered = service
+            .sync_user_sso_role(user.id, RoleType::User)
+            .await
+            .unwrap();
+        assert_eq!(lowered.granted, Some(RoleType::User));
+        assert_eq!(lowered.removed, vec![RoleType::Admin]);
         println!("PASS: real Postgres managed Cloud identity requires verified email for new/returning subjects, rejects viewer roles, reuses stable identity and removes the legacy trust exception on reconnect");
     }
     #[tokio::test]

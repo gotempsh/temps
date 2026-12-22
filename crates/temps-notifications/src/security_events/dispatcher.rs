@@ -504,11 +504,15 @@ fn build_notification(
             .recorded_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     ));
-    if queued.repeats > 0 {
+    if let Some(repeats) = queued.repeats {
         lines.push(format!(
-            "Repeated: {} more {} since; the audit log has each",
-            queued.repeats,
-            if queued.repeats == 1 { "time" } else { "times" }
+            "Repeated: {} more {}, last at {} (audit log entry {})",
+            repeats.count,
+            if repeats.count == 1 { "time" } else { "times" },
+            repeats
+                .last_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            repeats.last_audit_log_id
         ));
     }
     lines.push(format!(

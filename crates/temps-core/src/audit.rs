@@ -120,6 +120,9 @@ impl AuditLogger for NoopAuditLogger {
 /// Stable indirection for audit consumers constructed before optional
 /// decorators register. Replacing the target updates every previously-captured
 /// `Arc<dyn AuditLogger>`, so decorators registered later cannot be bypassed.
+/// A record written in the transaction of the change it describes (a security
+/// setting, who receives security notifications) is stored by the audit
+/// service itself and does not pass here.
 pub struct AuditLoggerSlot {
     target: RwLock<Arc<dyn AuditLogger>>,
 }

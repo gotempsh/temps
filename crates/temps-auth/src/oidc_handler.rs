@@ -18,14 +18,14 @@ use cookie::Cookie;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, CookieCrypto, RequestMetadata, SensitiveAction};
+use temps_core::{AuditContext, AuditOperation, CookieCrypto, RequestMetadata, SensitiveAction};
 use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::audit::{
     LoginAudit, OidcProviderCreatedAudit, OidcProviderDeletedAudit, OidcProviderUpdatedAudit,
     OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit, PendingLoginStep, RoleAssignedAudit,
-    UserCreatedAudit,
+    RoleRemovedAudit, UserCreatedAudit,
 };
 use crate::oidc_errors::OidcError;
 use crate::oidc_service::{OidcLoginStart, OidcResolvedUser, OidcService, LOGIN_STATE_TTL_MINUTES};
@@ -893,8 +893,9 @@ pub(crate) const OIDC_SIGN_IN_SOURCE: &str = "oidc_sign_in";
 
 /// The audit rows for what a sign-in changed on the account itself: the
 /// account created on its first sign-in (JIT provisioning), or a role the
-/// provider's role mappings gave an existing account. Either can make the
-/// account an administrator, so neither may happen without a record. The
+/// provider's role mappings gave an existing account or took away from it.
+/// Each can decide whether the account is an administrator, so none may happen
+/// without a record. The
 /// actor is the account signing in: no administrator made the change.
 ///
 /// Written before the session is issued. A failed write is logged and the
@@ -911,40 +912,47 @@ async fn audit_sign_in_account_changes(
         ip_address: Some(metadata.ip_address.to_string()),
         user_agent: metadata.user_agent.as_str().to_string(),
     };
-    let result = if resolved.provisioned {
-        state
-            .audit_service
-            .create_audit_log(&UserCreatedAudit {
-                context,
-                target_user_id: user.id,
-                username: user.name.clone(),
-                assigned_roles: vec![resolved.role.as_str().to_string()],
-                source: Some(OIDC_SIGN_IN_SOURCE.to_string()),
-                provider_name: Some(provider_name.to_string()),
-            })
-            .await
+    let source = Some(OIDC_SIGN_IN_SOURCE.to_string());
+    let provider_name = Some(provider_name.to_string());
+    let mut changes: Vec<Box<dyn AuditOperation>> = Vec::new();
+    if resolved.provisioned {
+        changes.push(Box::new(UserCreatedAudit {
+            context: context.clone(),
+            target_user_id: user.id,
+            username: user.name.clone(),
+            assigned_roles: vec![resolved.role.as_str().to_string()],
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
     } else if let Some(role) = &resolved.granted_role {
-        state
-            .audit_service
-            .create_audit_log(&RoleAssignedAudit {
-                context,
-                username: user.name.clone(),
-                target_user_id: user.id,
-                role: role.as_str().to_string(),
-                source: Some(OIDC_SIGN_IN_SOURCE.to_string()),
-                provider_name: Some(provider_name.to_string()),
-            })
-            .await
-    } else {
-        return;
-    };
-    if let Err(error) = result {
-        error!(
-            user_id = user.id,
-            provisioned = resolved.provisioned,
-            %error,
-            "Failed to audit the account change made by an OIDC sign-in"
-        );
+        changes.push(Box::new(RoleAssignedAudit {
+            context: context.clone(),
+            username: user.name.clone(),
+            target_user_id: user.id,
+            role: role.as_str().to_string(),
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
+    }
+    for role in &resolved.removed_roles {
+        changes.push(Box::new(RoleRemovedAudit {
+            context: context.clone(),
+            username: user.name.clone(),
+            target_user_id: user.id,
+            role: role.as_str().to_string(),
+            source: source.clone(),
+            provider_name: provider_name.clone(),
+        }));
+    }
+    for change in &changes {
+        if let Err(error) = state.audit_service.create_audit_log(change.as_ref()).await {
+            error!(
+                user_id = user.id,
+                operation = %change.operation_type(),
+                %error,
+                "Failed to audit the account change made by an OIDC sign-in"
+            );
+        }
     }
 }
 
@@ -2415,6 +2423,7 @@ mod sign_in_account_audit_tests {
             provisioned: true,
             role: RoleType::Admin,
             granted_role: None,
+            removed_roles: Vec::new(),
         })
         .await;
 
@@ -2436,6 +2445,7 @@ mod sign_in_account_audit_tests {
             provisioned: false,
             role: RoleType::Admin,
             granted_role: Some(RoleType::Admin),
+            removed_roles: Vec::new(),
         })
         .await;
 
@@ -2448,6 +2458,36 @@ mod sign_in_account_audit_tests {
         assert_eq!(payload["provider_name"], "workforce");
     }
 
+    /// A role mapping that lowers an administrator is recorded and notified
+    /// like an administrator doing it.
+    #[tokio::test]
+    async fn an_administrator_role_a_sign_in_takes_away_is_audited_and_notified() {
+        let events = audited(OidcResolvedUser {
+            user: user(),
+            provisioned: false,
+            role: RoleType::User,
+            granted_role: Some(RoleType::User),
+            removed_roles: vec![RoleType::Admin],
+        })
+        .await;
+
+        let operations: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(operations, ["ROLE_ASSIGNED", "ROLE_REMOVED"]);
+        let payload = &events[1].1;
+        assert_eq!(payload["target_user_id"], 7);
+        assert_eq!(payload["role"], "admin");
+        assert_eq!(payload["source"], OIDC_SIGN_IN_SOURCE);
+        assert_eq!(payload["provider_name"], "workforce");
+        let matched = temps_core::security_events::classify_security_event(
+            "ROLE_REMOVED",
+            Some(7),
+            &payload.to_string(),
+        )
+        .unwrap()
+        .expect("losing an administrator is notified");
+        assert_eq!(matched.rule.key, "administrator_account_changed");
+    }
+
     #[tokio::test]
     async fn a_sign_in_that_changes_nothing_on_the_account_audits_nothing_here() {
         let events = audited(OidcResolvedUser {
@@ -2455,6 +2495,7 @@ mod sign_in_account_audit_tests {
             provisioned: false,
             role: RoleType::Admin,
             granted_role: None,
+            removed_roles: Vec::new(),
         })
         .await;
 

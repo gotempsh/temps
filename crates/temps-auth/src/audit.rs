@@ -132,6 +132,12 @@ pub struct RoleRemovedAudit {
     pub username: String,
     pub target_user_id: i32,
     pub role: String,
+    /// See [`RoleAssignedAudit::source`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// See [`RoleAssignedAudit::provider_name`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 // MFA audits

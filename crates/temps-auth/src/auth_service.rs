@@ -1649,17 +1649,30 @@ impl AuthService {
 
     /// Tell an account's previous address that it was replaced; does nothing
     /// without an email provider.
+    ///
+    /// The mail names the instance by its configured URL or not at all, never
+    /// by the address the change was requested through: whoever took the
+    /// account over chooses that one.
     pub async fn tell_previous_address(
         &self,
         previous_email: &str,
-        base_url: &str,
         by_the_account: bool,
     ) -> Result<(), temps_core::notifications::NotificationError> {
         if !self.email_service.is_email_provider_configured().await {
             return Ok(());
         }
+        let external_url = match self.get_settings().await {
+            Ok(settings) => settings.external_url,
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "could not read the instance URL; an account's previous address is told without it"
+                );
+                None
+            }
+        };
         self.email_service
-            .send_email_changed_notice(previous_email, base_url, by_the_account)
+            .send_email_changed_notice(previous_email, external_url.as_deref(), by_the_account)
             .await
     }
 
@@ -2117,6 +2130,48 @@ mod tests {
     }
 
     // Session Management Tests
+
+    /// The mail names the instance by its configured URL. Without one, or
+    /// when it cannot be read, the holder is still told.
+    #[tokio::test]
+    async fn the_previous_address_is_told_with_the_configured_url_or_none() {
+        let settings_row = |data| settings::Model {
+            id: 1,
+            data,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mock = || MockDatabase::new(DatabaseBackend::Postgres);
+        for (db, account) in [
+            (
+                mock().append_query_results([[settings_row(
+                    serde_json::json!({"external_url": "https://temps.example.test"}),
+                )]]),
+                "The email address of your account at https://temps.example.test was changed",
+            ),
+            (
+                mock().append_query_results([[settings_row(serde_json::json!({}))]]),
+                "The email address of your account on a Temps instance was changed",
+            ),
+            (
+                mock().append_query_errors([sea_orm::DbErr::Custom("unavailable".into())]),
+                "The email address of your account on a Temps instance was changed",
+            ),
+        ] {
+            let emails = Arc::new(crate::http_test_support::RecordingEmails::default());
+            AuthService::new(
+                Arc::new(db.into_connection()),
+                emails.clone(),
+                crate::mfa_guard::test_support::encryption(),
+            )
+            .tell_previous_address("old@example.test", false)
+            .await
+            .unwrap();
+            let sent = emails.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].body.starts_with(account), "{}", sent[0].body);
+        }
+    }
 
     #[tokio::test]
     async fn failed_oidc_mfa_provider_check_never_inserts_a_session() {

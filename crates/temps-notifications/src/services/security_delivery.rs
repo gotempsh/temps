@@ -8,10 +8,11 @@
 
 use std::collections::HashSet;
 
+use futures::StreamExt;
 use temps_core::security_events::CloudSecurityDestination;
 
 use super::*;
-use crate::security_events::departed::departed_destination_notice;
+use crate::security_events::departed::leaving_cloud_notice;
 use crate::security_events::destinations::{
     self, ApprovedDestinations, SecurityDeliveryAttempt, SecurityDestinationId,
     SecurityEventDelivery,
@@ -22,13 +23,18 @@ use crate::security_events::destinations::{
 const SECURITY_SEND_CONCURRENCY: usize = 8;
 
 /// Longest one destination may take to accept a security notification once
-/// its turn comes. It holds whatever limits the provider has of its own, and
-/// three attempts of it stay within the time the dispatcher gives one event.
+/// its turn comes. It holds whatever limits the provider has of its own. An
+/// email provider sends one message per recipient, and each has this long;
+/// all of them together have twice as long, so that three attempts stay
+/// within the time the dispatcher gives one event.
 const SECURITY_DESTINATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Longest the last notice through Temps Cloud holds up the change that
 /// switches it off.
 const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Most messages of one email provider in flight at once.
+const SECURITY_EMAIL_CONCURRENCY: usize = 4;
 
 /// What became of one send.
 enum Sent {
@@ -55,7 +61,7 @@ impl NotificationService {
         &self,
     ) -> std::result::Result<ApprovedDestinations, sea_orm::DbErr> {
         let mut approved = destinations::approved(self.db.as_ref()).await?;
-        approved.temps_cloud &= self.cloud_notifications_enabled();
+        approved.temps_cloud &= self.cloud_notifications_available();
         Ok(approved)
     }
 
@@ -91,7 +97,7 @@ impl NotificationService {
                 }
             })
             .collect();
-        let enabled = self.cloud_notifications_enabled();
+        let enabled = self.cloud_notifications_available();
         let approved = approvals.contains(&SecurityDestinationId::TempsCloud);
         if enabled || approved {
             listed.push(SecurityDestination {
@@ -114,12 +120,109 @@ impl NotificationService {
             })
     }
 
-    async fn send_to_provider(
+    /// Send to one destination, `None` for Temps Cloud, in `within`.
+    async fn send_to_destination(
+        &self,
+        id: SecurityDestinationId,
+        provider: Option<&notification_providers::Model>,
+        cloud: Option<&TempsCloudProvider>,
+        notification: &Notification,
+        within: std::time::Duration,
+    ) -> Sent {
+        let send = async {
+            match (provider, cloud) {
+                (Some(provider), _) if provider.provider_type == "email" => {
+                    self.send_to_mailboxes(provider, notification, within).await
+                }
+                (Some(provider), _) => {
+                    let sender = self.load_provider(provider).await?;
+                    sent_within(within, sender.send(notification)).await
+                }
+                (None, Some(cloud)) => sent_within(within, cloud.send(notification)).await,
+                // Never listed without its sender.
+                (None, None) => Ok(Sent::Refused),
+            }
+        };
+        match send.await {
+            Ok(Sent::TimedOut) => {
+                warn!(
+                    destination = %id,
+                    timeout_secs = within.as_secs(),
+                    "a destination did not accept a security notification in time"
+                );
+                Sent::TimedOut
+            }
+            Ok(sent) => sent,
+            Err(error) => {
+                warn!(
+                    destination = %id,
+                    error = %error,
+                    "a destination did not accept a security notification"
+                );
+                Sent::Refused
+            }
+        }
+    }
+
+    /// Send through an email provider to its recipients and the
+    /// administrators, each message with a limit of its own: one the server
+    /// never answers for does not keep the others from theirs. Accepted when
+    /// anyone was reached, since sending again would repeat it to them.
+    async fn send_to_mailboxes(
         &self,
         provider: &notification_providers::Model,
         notification: &Notification,
-    ) -> Result<()> {
-        self.load_provider(provider).await?.send(notification).await
+        within: std::time::Duration,
+    ) -> Result<Sent> {
+        let config =
+            self.stored_config(provider)
+                .ok_or_else(|| NotificationError::ConfigDecryption {
+                    provider_id: Some(provider.id),
+                    reason: "the stored configuration cannot be read".to_string(),
+                })?;
+        let email = self.email_from_config(provider.id, &config).await?;
+        let mut mailboxes = email.to_addresses.clone();
+        mailboxes.extend(email.admin_emails().await);
+        mailboxes.sort();
+        mailboxes.dedup();
+
+        let total = mailboxes.len();
+        let deadline = tokio::time::Instant::now() + within * 2;
+        let email = &email;
+        let mut sending = futures::stream::iter(mailboxes)
+            .map(|mailbox| {
+                tokio::time::timeout(within, email.send_only_to(notification, vec![mailbox]))
+            })
+            .buffer_unordered(SECURITY_EMAIL_CONCURRENCY);
+        let (mut accepted, mut refused) = (0, 0);
+        let mut last_error = None;
+        while let Ok(Some(sent)) = tokio::time::timeout_at(deadline, sending.next()).await {
+            match sent {
+                Ok(Ok(())) => accepted += 1,
+                Ok(Err(error)) => {
+                    refused += 1;
+                    last_error = Some(error);
+                }
+                Err(_) => {}
+            }
+        }
+        let timed_out = total - accepted - refused;
+        if accepted > 0 {
+            if accepted < total {
+                warn!(
+                    provider_id = provider.id,
+                    accepted,
+                    refused,
+                    timed_out,
+                    "an email provider sent a security notification to only some of its recipients"
+                );
+            }
+            return Ok(Sent::Accepted);
+        }
+        if timed_out > 0 {
+            return Ok(Sent::TimedOut);
+        }
+        Err(last_error.unwrap_or(NotificationError::TransactionalUndelivered))
     }
 
     async fn deliver_security_event(
@@ -155,33 +258,10 @@ impl NotificationService {
                 let Ok(_permit) = sending.acquire().await else {
                     return (id, Sent::Refused);
                 };
-                let send = async {
-                    match (provider, cloud) {
-                        (Some(provider), _) => self.send_to_provider(provider, notification).await,
-                        (None, Some(cloud)) => cloud.send(notification).await,
-                        // Never listed without its sender.
-                        (None, None) => Ok(()),
-                    }
-                };
-                match tokio::time::timeout(within, send).await {
-                    Ok(Ok(())) => (id, Sent::Accepted),
-                    Ok(Err(error)) => {
-                        warn!(
-                            destination = %id,
-                            error = %error,
-                            "a destination did not accept a security notification"
-                        );
-                        (id, Sent::Refused)
-                    }
-                    Err(_) => {
-                        warn!(
-                            destination = %id,
-                            timeout_secs = within.as_secs(),
-                            "a destination did not accept a security notification in time"
-                        );
-                        (id, Sent::TimedOut)
-                    }
-                }
+                let sent = self
+                    .send_to_destination(id, provider, cloud, notification, within)
+                    .await;
+                (id, sent)
             }))
             .await;
         let mut attempt = SecurityDeliveryAttempt::default();
@@ -193,6 +273,16 @@ impl NotificationService {
             }
         }
         Ok(attempt)
+    }
+}
+
+async fn sent_within(
+    within: std::time::Duration,
+    send: impl std::future::Future<Output = Result<()>>,
+) -> Result<Sent> {
+    match tokio::time::timeout(within, send).await {
+        Ok(sent) => sent.map(|()| Sent::Accepted),
+        Err(_) => Ok(Sent::TimedOut),
     }
 }
 
@@ -249,9 +339,7 @@ impl CloudSecurityDestination for NotificationService {
                 return;
             }
         }
-        if let Some(notice) =
-            departed_destination_notice(operation, actor, &[], ip_address, Utc::now())
-        {
+        if let Some(notice) = leaving_cloud_notice(operation, actor, ip_address, Utc::now()) {
             self.tell_temps_cloud_departed(&notice, LAST_CLOUD_NOTICE_TIMEOUT)
                 .await;
         }
@@ -261,8 +349,12 @@ impl CloudSecurityDestination for NotificationService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::tests::{refused_smtp_port, start_recording_smtp_server};
+    use crate::services::tests::{
+        refused_smtp_port, service_with_managed_sender, start_recording_smtp_server,
+        MockManagedNotificationSender,
+    };
     use sea_orm::MockDatabase;
+    use temps_core::security_events::CLOUD_DISCONNECTED_OPERATION;
     use temps_entities::security_notification_destinations;
 
     fn approval(id: i32, provider_id: Option<i32>) -> security_notification_destinations::Model {
@@ -280,6 +372,15 @@ mod tests {
         port: u16,
         recipient: &str,
     ) -> notification_providers::Model {
+        email_provider_to(encryption, id, port, &[recipient])
+    }
+
+    fn email_provider_to(
+        encryption: &temps_core::EncryptionService,
+        id: i32,
+        port: u16,
+        recipients: &[&str],
+    ) -> notification_providers::Model {
         let now = Utc::now();
         let config = serde_json::json!({
             "smtp_host": "127.0.0.1",
@@ -288,7 +389,7 @@ mod tests {
             "password": null,
             "from_address": "temps@example.test",
             "from_name": null,
-            "to_addresses": [recipient],
+            "to_addresses": recipients,
             "tls_mode": "None",
             "starttls_required": false,
             "accept_invalid_certs": false,
@@ -373,6 +474,92 @@ mod tests {
         assert!(second.accepted.is_empty(), "{second:?}");
         assert_eq!(second.refused, vec![SecurityDestinationId::Provider(2)]);
         assert_eq!(*delivered.lock().unwrap(), vec!["ops@example.test"]);
+    }
+
+    /// A server that never answers for some recipients: the others are told,
+    /// once, and the provider counts as having accepted it, so nobody is sent
+    /// it again. One that answers for nobody counts as timed out.
+    #[tokio::test]
+    async fn a_recipient_the_server_never_answers_for_does_not_cost_the_others_theirs() {
+        let encryption = encryption();
+        let (port, delivered) = start_recording_smtp_server().await;
+        let providers = vec![
+            email_provider_to(
+                &encryption,
+                1,
+                port,
+                &["ada@example.test", "stall@example.test", "zoe@example.test"],
+            ),
+            email_provider(&encryption, 2, port, "stall@example.test"),
+        ];
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![approval(1, Some(1)), approval(2, Some(2))]])
+            .append_query_results([providers])
+            .append_query_results(vec![Vec::<roles::Model>::new(); 2]);
+        let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
+
+        let attempt = service
+            .deliver_security_event(
+                &notice(),
+                &HashSet::new(),
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(attempt.timed_out, vec![SecurityDestinationId::Provider(2)]);
+        let mut told = delivered.lock().unwrap().clone();
+        told.sort();
+        assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
+    }
+
+    /// Temps Cloud approved, its notifications switched on, and the instance
+    /// linked or not. Disconnecting leaves the switch and the approval as
+    /// they were, but nothing can be sent there.
+    #[tokio::test]
+    async fn temps_cloud_receives_only_while_the_instance_is_linked() {
+        for linked in [true, false] {
+            let cloud = Arc::new(MockManagedNotificationSender::new(true, linked));
+            let approvals = || [vec![approval(1, None)]];
+            let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(approvals())
+                .append_query_results([Vec::<notification_providers::Model>::new()])
+                .append_query_results(approvals())
+                .append_query_results(approvals());
+            let service = service_with_managed_sender(
+                Arc::new(db.into_connection()),
+                encryption(),
+                cloud.clone(),
+            );
+
+            let listed = service.security_destinations().await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].approved);
+            assert_eq!(listed[0].enabled, linked);
+
+            let attempt = service
+                .deliver_security_event(&notice(), &HashSet::new(), WITHIN)
+                .await
+                .unwrap();
+            assert_eq!(attempt.accepted.len(), usize::from(linked));
+            assert!(attempt.refused.is_empty(), "{attempt:?}");
+
+            // Sent before the change, so it must not say the change was made.
+            service
+                .tell_before_leaving(CLOUD_DISCONNECTED_OPERATION, "Ada", None)
+                .await;
+            let requests = cloud.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2 * usize::from(linked));
+            if let Some(last) = requests.last() {
+                assert!(
+                    last.message
+                        .contains("Ada asked to disconnect this instance from Temps Cloud."),
+                    "{}",
+                    last.message
+                );
+            }
+        }
     }
 
     /// Accepts connections and never says a word, like a server that hangs.

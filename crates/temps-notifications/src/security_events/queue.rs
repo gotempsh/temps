@@ -16,12 +16,15 @@
 //! An event that repeats one still waiting (the same change by the same
 //! account, such as a provider saved again and again) takes no place of its
 //! own: it is counted on the waiting one, whose notification says how often
-//! it was repeated.
+//! it was repeated and when last. So a change made, undone and made again
+//! while the first event waits reads as what it was, although the
+//! notification about undoing it comes after.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use chrono::{DateTime, Utc};
 use temps_core::security_events::{
     is_security_operation, security_operation, SecurityEventCondition, SecurityEventSeverity,
 };
@@ -39,13 +42,35 @@ pub const SECURITY_EVENT_QUEUE_CAPACITY: usize = 256;
 #[derive(Debug, Clone)]
 pub struct QueuedSecurityEvent {
     pub event: AuditedEvent,
-    /// How many more times it happened while it waited.
-    pub repeats: u32,
+    /// Set when it happened again while it waited.
+    pub repeats: Option<Repeats>,
+}
+
+/// How often an event happened again while it waited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeats {
+    pub count: u32,
+    /// When the last of them was recorded, and its audit log entry.
+    pub last_at: DateTime<Utc>,
+    pub last_audit_log_id: i32,
+}
+
+impl Repeats {
+    fn with(so_far: Option<Self>, event: &AuditedEvent) -> Self {
+        Self {
+            count: so_far.map_or(0, |repeats| repeats.count).saturating_add(1),
+            last_at: event.recorded_at,
+            last_audit_log_id: event.audit_log_id,
+        }
+    }
 }
 
 impl From<AuditedEvent> for QueuedSecurityEvent {
     fn from(event: AuditedEvent) -> Self {
-        Self { event, repeats: 0 }
+        Self {
+            event,
+            repeats: None,
+        }
     }
 }
 
@@ -80,10 +105,10 @@ impl RepeatKey {
 
 /// The repeats of each event in the queue. No longer than the queue.
 #[derive(Default)]
-struct Waiting(Mutex<HashMap<RepeatKey, u32>>);
+struct Waiting(Mutex<HashMap<RepeatKey, Option<Repeats>>>);
 
 impl Waiting {
-    fn lock(&self) -> MutexGuard<'_, HashMap<RepeatKey, u32>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<RepeatKey, Option<Repeats>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -146,9 +171,7 @@ impl SecurityEventReceiver {
     pub async fn recv(&mut self) -> Option<QueuedSecurityEvent> {
         let (event, key) = self.receiver.recv().await?;
         // From here on a repeat is an event of its own.
-        let repeats = key
-            .and_then(|key| self.waiting.lock().remove(&key))
-            .unwrap_or(0);
+        let repeats = key.and_then(|key| self.waiting.lock().remove(&key).flatten());
         Some(QueuedSecurityEvent { event, repeats })
     }
 }
@@ -200,7 +223,7 @@ impl AuditEventSink for SecurityEventQueue {
         // Held until the event is queued, so offers are judged one at a time.
         let mut waiting = self.waiting.lock();
         if let Some(repeats) = key.as_ref().and_then(|key| waiting.get_mut(key)) {
-            *repeats = repeats.saturating_add(1);
+            *repeats = Some(Repeats::with(*repeats, &event));
             return;
         }
         if !critical && !self.sender.is_closed() && self.sender.capacity() <= self.reserved {
@@ -211,7 +234,7 @@ impl AuditEventSink for SecurityEventQueue {
         match self.sender.try_send((event, key.clone())) {
             Ok(()) => {
                 if let Some(key) = key {
-                    waiting.insert(key, 0);
+                    waiting.insert(key, None);
                 }
                 self.stats.queued.fetch_add(1, Ordering::Relaxed);
             }
@@ -266,6 +289,10 @@ mod tests {
         }
     }
 
+    fn count(queued: &QueuedSecurityEvent) -> u32 {
+        queued.repeats.map_or(0, |repeats| repeats.count)
+    }
+
     #[test]
     fn only_declared_operations_are_accepted() {
         let (queue, _receiver, _stats) = security_event_queue(1);
@@ -308,13 +335,42 @@ mod tests {
         assert_eq!(stats.dropped(), 0);
 
         let first = receiver.recv().await.unwrap();
-        assert_eq!((first.event.audit_log_id, first.repeats), (1, 99));
+        assert_eq!((first.event.audit_log_id, count(&first)), (1, 99));
         queue.offer(provider_saved(102, 4, "agent"));
         let second = receiver.recv().await.unwrap();
-        assert_eq!((second.event.audit_log_id, second.repeats), (101, 0));
+        assert_eq!((second.event.audit_log_id, count(&second)), (101, 0));
         let third = receiver.recv().await.unwrap();
-        assert_eq!((third.event.audit_log_id, third.repeats), (102, 0));
+        assert_eq!((third.event.audit_log_id, count(&third)), (102, 0));
         assert!(queue.waiting.lock().is_empty());
+    }
+
+    /// A role given, taken away and given again while the first event waits:
+    /// the first one says it was given again after it was taken away.
+    #[tokio::test]
+    async fn a_change_undone_and_made_again_says_when_it_last_happened() {
+        let (queue, mut receiver, _stats) = security_event_queue(8);
+        let start = Utc::now();
+        for (id, operation) in [
+            (1, "ROLE_ASSIGNED"),
+            (2, "ROLE_REMOVED"),
+            (3, "ROLE_ASSIGNED"),
+        ] {
+            queue.offer(AuditedEvent {
+                operation_type: operation.to_string(),
+                data: r#"{"target_user_id": 7, "role": "admin"}"#.to_string(),
+                recorded_at: start + chrono::Duration::seconds(id.into()),
+                ..event(id)
+            });
+        }
+
+        let given = receiver.recv().await.unwrap();
+        let taken = receiver.recv().await.unwrap();
+        assert_eq!(given.event.audit_log_id, 1);
+        assert_eq!(taken.event.audit_log_id, 2);
+        assert_eq!(taken.repeats, None);
+        let again = given.repeats.unwrap();
+        assert_eq!((again.count, again.last_audit_log_id), (1, 3));
+        assert!(again.last_at > taken.event.recorded_at);
     }
 
     /// Sign-ins fill the queue only up to the part kept for critical events.
@@ -345,7 +401,7 @@ mod tests {
         queue.offer(sign_in(2, "198.51.100.9"));
         queue.offer(sign_in(3, "203.0.113.9"));
         let first = receiver.recv().await.unwrap();
-        assert_eq!((first.event.audit_log_id, first.repeats), (1, 1));
+        assert_eq!((first.event.audit_log_id, count(&first)), (1, 1));
         assert_eq!(receiver.recv().await.unwrap().event.audit_log_id, 2);
     }
 

@@ -111,13 +111,18 @@ impl AuthEmailService {
 
     /// Tell the previous address of an account that it was replaced: the
     /// holder may not have asked for it, and from now on hears nothing at
-    /// that address. The new address is left out.
+    /// that address. The new address is left out, and so is the instance's
+    /// when `external_url` (its configured one) is `None`.
     pub async fn send_email_changed_notice(
         &self,
         previous_email: &str,
-        base_url: &str,
+        external_url: Option<&str>,
         by_the_account: bool,
     ) -> Result<(), NotificationError> {
+        let account = match external_url {
+            Some(url) => format!("your account at {url}"),
+            None => "your account on a Temps instance".to_string(),
+        };
         let who = if by_the_account {
             "It was changed from the account itself."
         } else {
@@ -127,7 +132,7 @@ impl AuthEmailService {
             to: vec![previous_email.to_string()],
             subject: "Your account's email address was changed".to_string(),
             body: format!(
-                "The email address of your account at {base_url} was changed, and it is no longer \
+                "The email address of {account} was changed, and it is no longer \
                  this one. {who}\n\nIf you did not expect this, contact an administrator of the \
                  instance now: whoever holds the new address can reset the account's password."
             ),
@@ -259,7 +264,11 @@ mod tests {
         ] {
             let mock_service = Arc::new(MockNotificationService::new());
             AuthEmailService::new(mock_service.clone())
-                .send_email_changed_notice("old@example.com", "https://example.com", by_the_account)
+                .send_email_changed_notice(
+                    "old@example.com",
+                    Some("https://example.com"),
+                    by_the_account,
+                )
                 .await
                 .unwrap();
             let sent = mock_service.get_sent_emails().await;

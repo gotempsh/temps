@@ -3613,6 +3613,14 @@ impl NotificationService {
             .is_some_and(|cloud| cloud.notifications_enabled())
     }
 
+    /// Whether a notification can reach Temps Cloud now. Disconnecting the
+    /// instance leaves [`Self::cloud_notifications_enabled`] as it was.
+    pub(crate) fn cloud_notifications_available(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.notifications_available())
+    }
+
     /// Sends a sample notification through one route: once to each provider
     /// assigned to it, at the lowest severity the route matches. Per-provider
     /// failures are reported in the result rather than failing the call, so
@@ -4311,16 +4319,16 @@ mod tests {
         }
     }
 
-    struct MockManagedNotificationSender {
+    pub(super) struct MockManagedNotificationSender {
         enabled: bool,
         available: bool,
         fail_delivery: bool,
         pseudonym_inputs: Mutex<Vec<String>>,
-        requests: Mutex<Vec<ManagedNotificationRequest>>,
+        pub(super) requests: Mutex<Vec<ManagedNotificationRequest>>,
     }
 
     impl MockManagedNotificationSender {
-        fn new(enabled: bool, available: bool) -> Self {
+        pub(super) fn new(enabled: bool, available: bool) -> Self {
             Self {
                 enabled,
                 available,
@@ -4377,7 +4385,7 @@ mod tests {
         }
     }
 
-    fn service_with_managed_sender(
+    pub(super) fn service_with_managed_sender(
         db: Arc<DatabaseConnection>,
         encryption_service: Arc<temps_core::EncryptionService>,
         cloud: Arc<dyn ManagedNotificationSender>,
@@ -4910,7 +4918,8 @@ mod tests {
     }
 
     /// [`start_fake_smtp_server`], also recording every accepted recipient
-    /// of a delivered message, lowercased.
+    /// of a delivered message, lowercased. A recipient starting with `stall`
+    /// is never answered.
     pub(super) async fn start_recording_smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -4938,7 +4947,9 @@ mod tests {
                             }
                         } else {
                             let upper = line.to_ascii_uppercase();
-                            if upper.starts_with("RCPT TO:<REJECT") {
+                            if upper.starts_with("RCPT TO:<STALL") {
+                                std::future::pending::<&[u8]>().await
+                            } else if upper.starts_with("RCPT TO:<REJECT") {
                                 b"550 no such user\r\n"
                             } else if upper.starts_with("RCPT TO:") {
                                 recipients.push(

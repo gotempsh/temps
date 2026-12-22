@@ -2352,6 +2352,8 @@ async fn remove_role(
         target_user_id: user_id,
         role: role_type.to_string(),
         username: user_to_update.name.clone(),
+        source: None,
+        provider_name: None,
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&role_audit).await {
@@ -2380,15 +2382,13 @@ async fn affects_administrator(
 /// own: the update has been saved and must not wait for a mail server.
 fn tell_previous_address(
     app_state: &AuthState,
-    metadata: &RequestMetadata,
     user_id: i32,
     previous_email: String,
     by_the_account: bool,
 ) {
     let auth_service = app_state.auth_service.clone();
-    let base_url = metadata.base_url.clone();
     tokio::spawn(async move {
-        let notice = auth_service.tell_previous_address(&previous_email, &base_url, by_the_account);
+        let notice = auth_service.tell_previous_address(&previous_email, by_the_account);
         match tokio::time::timeout(PREVIOUS_ADDRESS_NOTICE_TIMEOUT, notice).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => warn!(
@@ -2489,7 +2489,7 @@ async fn update_self(
         error!("Failed to create audit log: {}", e);
     }
     if let Some(previous_email) = previous_email {
-        tell_previous_address(&app_state, &metadata, auth.user_id(), previous_email, true);
+        tell_previous_address(&app_state, auth.user_id(), previous_email, true);
     }
 
     info!("Successfully updated user {}", auth.user_id());
@@ -2586,7 +2586,7 @@ async fn update_user(
         error!("Failed to create audit log: {}", e);
     }
     if let Some(previous_email) = previous_email {
-        tell_previous_address(&app_state, &metadata, user_id, previous_email, false);
+        tell_previous_address(&app_state, user_id, previous_email, false);
     }
 
     Ok(Json(RouteUserWithRoles::from(updated_user)).into_response())

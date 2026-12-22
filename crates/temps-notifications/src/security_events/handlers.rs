@@ -317,7 +317,7 @@ fn delivery_gap(destinations: &[SecurityDestination]) -> Option<(&'static str, &
         )
     } else if destinations.iter().any(|destination| destination.approved) {
         (
-            "Every destination approved for security notifications is disabled",
+            "Every destination approved for security notifications is disabled or not connected",
             SECURITY_TAB,
         )
     } else {
@@ -429,7 +429,7 @@ async fn store_update(
     // Approving Temps Cloud while it delivers nothing would decide now where
     // notifications go once somebody turns it on.
     let cloud_key = SecurityDestinationId::TempsCloud.to_string();
-    if !state.notifications.cloud_notifications_enabled()
+    if !state.notifications.cloud_notifications_available()
         && destination_changes
             .iter()
             .any(|change| change.approved && change.key == cloud_key)

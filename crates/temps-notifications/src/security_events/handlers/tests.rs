@@ -474,7 +474,7 @@ async fn a_provider_receives_them_once_an_administrator_approves_it() {
     assert_eq!(body["destinations"], listed(true, false));
     assert_eq!(
         body["reason"],
-        "Every destination approved for security notifications is disabled"
+        "Every destination approved for security notifications is disabled or not connected"
     );
 
     let (status, body) = send(state.clone(), "PUT", Some(approve(&key, false)), admin()).await;
