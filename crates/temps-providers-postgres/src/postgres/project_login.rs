@@ -192,6 +192,15 @@ pub struct ProjectLoginServer<'a> {
     pub admin_database: &'a str,
 }
 
+/// Why no project login may own `database`, when it is one PostgreSQL or Temps
+/// administers the server through.
+pub fn reserved_database_reason(database: &str, admin_database: &str) -> Option<String> {
+    (database == admin_database
+        || matches!(database, "postgres" | "template0" | "template1")
+        || database.starts_with(INITIALIZING_DATABASE_PREFIX))
+    .then(|| format!("Database '{database}' is reserved for PostgreSQL administration"))
+}
+
 pub struct PreparedProjectLogin {
     /// Holds the PostgreSQL advisory lock through the HBA updates and login
     /// activation. Dropping the connection releases the lock on every path.
@@ -215,14 +224,8 @@ impl ProjectLoginServer<'_> {
         adopt_existing: bool,
         expected_identity: &str,
     ) -> Result<PreparedProjectLogin> {
-        if database == self.admin_database
-            || matches!(database, "postgres" | "template0" | "template1")
-            || database.starts_with(INITIALIZING_DATABASE_PREFIX)
-        {
-            return Err(EngineError::conflict(
-                self.service,
-                format!("Database '{database}' is reserved for PostgreSQL administration"),
-            ));
+        if let Some(reason) = reserved_database_reason(database, self.admin_database) {
+            return Err(EngineError::conflict(self.service, reason));
         }
         let bootstrap = self.connect("postgres").await?;
         let version: i32 = bootstrap
@@ -984,6 +987,23 @@ mod tests {
                  host replication {role} all reject"
             )
         );
+    }
+
+    #[test]
+    fn administration_databases_are_reserved() {
+        for reserved in [
+            "postgres",
+            "template0",
+            "template1",
+            "main",
+            "temps_project_init_1",
+        ] {
+            assert!(
+                reserved_database_reason(reserved, "main").is_some_and(|r| r.contains(reserved)),
+                "{reserved}"
+            );
+        }
+        assert_eq!(reserved_database_reason("shop", "main"), None);
     }
 
     #[test]

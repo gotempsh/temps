@@ -4,15 +4,17 @@
 //! What switching a project's PostgreSQL databases to a scoped login would
 //! do, before anything is switched.
 
-use super::project_postgres_login::project_login_applies_to_service;
+use super::project_postgres_login::{can_adopt_database, project_login_applies_to_service};
 use super::restored_databases::{short, LinkedDatabase};
 use crate::services::*;
 use futures::{stream, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
-use temps_entities::{project_postgres_logins, project_services, projects};
+use temps_entities::{
+    project_postgres_login_settings, project_postgres_logins, project_services, projects,
+};
 use temps_providers_postgres::postgres::project_login::{
-    project_login_read_command, ProjectLoginAccess,
+    project_login_read_command, reserved_database_reason, ProjectLoginAccess,
 };
 use temps_providers_postgres::postgres::project_login_preview::{
     database_preview_sql, server_preview_sql, DatabasePreview, ServerPreview,
@@ -75,6 +77,27 @@ struct AdminTarget {
     port: u16,
     user: String,
     password: String,
+    /// The administrator's own database, which no project may take.
+    database: String,
+}
+
+/// What the deployment knows about a project when it prepares a database.
+struct ProjectLinks<'a> {
+    /// Databases another project is linked to as well.
+    shared: &'a BTreeSet<(i32, String)>,
+    /// The settings row, while project logins are switched on.
+    enabled: Option<&'a project_postgres_login_settings::Model>,
+}
+
+impl ProjectLinks<'_> {
+    /// Whether the deployment may take the database over from the
+    /// administrator. Switching logins on records every database linked at
+    /// that moment, so until then all of them qualify; one linked later
+    /// does not.
+    fn may_adopt(&self, service_id: i32, database: &str) -> bool {
+        self.enabled
+            .is_none_or(|settings| can_adopt_database(settings, service_id, database))
+    }
 }
 
 /// The outcome for a database whose owner is known, without reading it.
@@ -83,13 +106,18 @@ fn outcome_from_owner(
     owner: Option<&str>,
     administrator: &str,
     project_role: Option<&str>,
+    may_adopt: bool,
 ) -> Option<(LoginPreviewOutcome, Vec<String>)> {
     match owner {
         None => Some((LoginPreviewOutcome::New, Vec::new())),
         Some(owner) if Some(owner) == project_role => {
             Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         }
-        Some(owner) if owner == administrator => None,
+        Some(owner) if owner == administrator && may_adopt => None,
+        Some(owner) if owner == administrator => Some((
+            LoginPreviewOutcome::Blocked,
+            vec!["The database was linked after this setting was turned on, so it stays with the administrator. Turn the setting off and on again to include it".into()],
+        )),
         Some(owner) => Some((
             LoginPreviewOutcome::Blocked,
             vec![format!(
@@ -175,6 +203,11 @@ impl ExternalServiceManager {
             .into_iter()
             .map(|login| (login.service_id, ProjectLoginAccess::role_name(login.id)))
             .collect();
+        let settings = self.enabled_postgres_login_settings(project_id).await?;
+        let project = ProjectLinks {
+            shared: &shared,
+            enabled: settings.as_ref(),
+        };
 
         let mut own: Vec<_> = links
             .into_iter()
@@ -196,7 +229,7 @@ impl ExternalServiceManager {
                 self.preview_service_databases(
                     service,
                     links,
-                    &shared,
+                    &project,
                     roles.get(&service_id).map(String::as_str),
                 )
                 .await?,
@@ -212,7 +245,7 @@ impl ExternalServiceManager {
         &self,
         service: &external_services::Model,
         links: Vec<LinkedDatabase>,
-        shared: &BTreeSet<(i32, String)>,
+        project: &ProjectLinks<'_>,
         project_role: Option<&str>,
     ) -> Result<Vec<DatabaseLoginPreview>, ExternalServiceError> {
         let all = |outcome: LoginPreviewOutcome, reason: String| {
@@ -240,9 +273,14 @@ impl ExternalServiceManager {
                     &server_preview_sql(&names),
                 )
                 .await?;
-            Ok::<_, ExternalServiceError>((target, server))
+            let blocker = if service.topology == "cluster" {
+                self.postgres_cluster_login_blocker(service.id).await?
+            } else {
+                None
+            };
+            Ok::<_, ExternalServiceError>((target, server, blocker))
         };
-        let (target, server) = match read.await {
+        let (target, server, blocker) = match read.await {
             Ok(read) => read,
             Err(error) => {
                 tracing::warn!(service_id = service.id, %error, "Could not preview PostgreSQL project logins");
@@ -259,20 +297,32 @@ impl ExternalServiceManager {
                     .into(),
             ));
         }
+        if let Some(reason) = blocker {
+            return Ok(all(LoginPreviewOutcome::Blocked, reason));
+        }
         let (target, server) = (&target, &server);
         Ok(stream::iter(links)
             .map(|link| async move {
                 let preview = DatabaseLoginPreview::new(service, &link);
-                if shared.contains(&(service.id, link.database.clone())) {
+                if let Some(reason) = reserved_database_reason(&link.database, &target.database) {
+                    return preview.with(LoginPreviewOutcome::Blocked, vec![reason]);
+                }
+                if project
+                    .shared
+                    .contains(&(service.id, link.database.clone()))
+                {
                     return preview.with(
                         LoginPreviewOutcome::Blocked,
                         vec!["The database is also linked to another project".into()],
                     );
                 }
                 let owner = server.owners.get(&link.database).map(String::as_str);
-                if let Some((outcome, reasons)) =
-                    outcome_from_owner(owner, &target.user, project_role)
-                {
+                if let Some((outcome, reasons)) = outcome_from_owner(
+                    owner,
+                    &target.user,
+                    project_role,
+                    project.may_adopt(service.id, &link.database),
+                ) {
                     return preview.with(outcome, reasons);
                 }
                 let objects: Result<DatabasePreview, _> = self
@@ -317,6 +367,7 @@ impl ExternalServiceManager {
         };
         let user = text("username").unwrap_or_else(|| "postgres".into());
         let password = text("password").unwrap_or_default();
+        let database = text("database").unwrap_or_else(|| "postgres".into());
         if service.topology == "cluster" {
             let primary = self
                 .get_cluster_primary_member(service.id)
@@ -331,6 +382,7 @@ impl ExternalServiceManager {
                 port,
                 user,
                 password,
+                database,
             });
         }
         let container = self
@@ -342,6 +394,7 @@ impl ExternalServiceManager {
             port: STANDALONE_PORT,
             user,
             password,
+            database,
         })
     }
 
@@ -423,18 +476,21 @@ mod tests {
     #[test]
     fn a_missing_database_is_created_and_an_owned_one_stays() {
         assert_eq!(
-            outcome_from_owner(None, "postgres", None),
+            outcome_from_owner(None, "postgres", None, true),
             Some((LoginPreviewOutcome::New, Vec::new()))
         );
         assert_eq!(
-            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE)),
+            outcome_from_owner(Some(ROLE), "postgres", Some(ROLE), true),
             Some((LoginPreviewOutcome::AlreadyScoped, Vec::new()))
         );
     }
 
     #[test]
     fn the_administrators_database_is_decided_by_its_objects() {
-        assert_eq!(outcome_from_owner(Some("postgres"), "postgres", None), None);
+        assert_eq!(
+            outcome_from_owner(Some("postgres"), "postgres", None, true),
+            None
+        );
         assert_eq!(
             outcome_from_objects(&DatabasePreview {
                 transferable: 12,
@@ -445,10 +501,38 @@ mod tests {
     }
 
     #[test]
+    fn a_database_linked_after_the_switch_stays_with_the_administrator() {
+        let settings = project_postgres_login_settings::Model {
+            project_id: 7,
+            enabled: true,
+            legacy_databases: serde_json::json!({"10": ["shop"]}),
+        };
+        let shared = BTreeSet::new();
+        let outcome = |enabled, database| {
+            let project = ProjectLinks {
+                shared: &shared,
+                enabled,
+            };
+            outcome_from_owner(
+                Some("postgres"),
+                "postgres",
+                None,
+                project.may_adopt(10, database),
+            )
+        };
+        assert_eq!(outcome(Some(&settings), "shop"), None);
+        let (blocked, reasons) = outcome(Some(&settings), "orders").unwrap();
+        assert_eq!(blocked, LoginPreviewOutcome::Blocked);
+        assert!(reasons[0].contains("Turn the setting off and on again"));
+        // Turning the setting on records every database linked at that point.
+        assert_eq!(outcome(None, "orders"), None);
+    }
+
+    #[test]
     fn another_projects_login_blocks_the_switch() {
         // A project that has no login yet must not claim one it does not own.
         for own in [None, Some("temps_project_00000000000000000000000000000002")] {
-            let (outcome, reasons) = outcome_from_owner(Some(ROLE), "postgres", own).unwrap();
+            let (outcome, reasons) = outcome_from_owner(Some(ROLE), "postgres", own, true).unwrap();
             assert_eq!(outcome, LoginPreviewOutcome::Blocked);
             assert!(reasons[0].contains(ROLE));
         }

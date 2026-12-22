@@ -216,19 +216,19 @@ The check changes nothing. For each database it reports one of these:
 | New database | Creates the database with the project's login as its owner |
 | In use | Nothing. The database already belongs to the project's login |
 | Not supported | Nothing. The administrator login stays in use |
-| Blocked | Fails, for the reason shown. A database linked to a second project is the usual one: give each project its own database first |
+| Blocked | Fails, for the reason shown. A database linked to a second project is the usual one: give each project its own database first. A database linked after the setting was turned on stays with the administrator: turn the setting off and on again to include it |
 | Not checked | Unknown. Temps could not read the database server |
 
 ### What changes for the app
 
 - **Migrations** keep working. The login owns the database, so the app can create, alter and drop its own tables and schemas.
 - **Extensions** that are already installed keep working, and the app can still install the ones PostgreSQL marks as trusted. Installing or updating any other extension needs the administrator login. The check lists the installed ones this applies to.
-- **Other logins** that could read the app's tables keep that access, including to tables the app creates later.
+- **Other logins** that could read the app's tables keep that access. They reach tables the app creates later only if the administrator's default privileges already granted them that.
 - **Server-wide commands**, such as creating a database or a role, stop working.
 
 ### Switch and switch back
 
-The switch applies at the next deployment, in one transaction: either everything changes owner or nothing does. Containers that are already running keep the administrator login until they are replaced.
+The switch applies at the next deployment, one transaction per database: either everything in a database changes owner or nothing in it does. If one database fails, the deployment fails, and the databases already switched stay switched. Containers that are already running keep the administrator login until they are replaced.
 
 To go back, turn the setting off and redeploy. The app connects as the administrator again, which can reach everything the project's login owns. Temps leaves the ownership as it is, drops nothing, and picks up from there if you turn the setting on again.
 

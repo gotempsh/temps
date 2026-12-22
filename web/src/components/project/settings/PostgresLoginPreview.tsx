@@ -12,17 +12,15 @@ import {
   previewNeedsAttention,
 } from '@/lib/postgres-login-preview'
 import { useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
 
 /** What the next deployment would do to each linked database. */
 export function PostgresLoginPreview({ projectId }: { projectId: number }) {
-  const [requested, setRequested] = useState(false)
   const preview = useQuery({
     ...previewProjectPostgresLoginOptions({ path: { project_id: projectId } }),
-    enabled: requested,
-    // Reads the database servers, so only when asked.
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
+    // Reads the database servers, so only when asked, every time it is asked,
+    // and an answer is not kept for the next visit.
+    enabled: false,
+    gcTime: 0,
     retry: false,
   })
 
@@ -33,14 +31,11 @@ export function PostgresLoginPreview({ projectId }: { projectId: number }) {
         size="sm"
         variant="outline"
         disabled={preview.isFetching}
-        onClick={() => {
-          if (requested) void preview.refetch()
-          else setRequested(true)
-        }}
+        onClick={() => void preview.refetch()}
       >
         Check databases
       </Button>
-      {requested && preview.isPending && <Skeleton className="h-12 w-full" />}
+      {preview.isLoading && <Skeleton className="h-12 w-full" />}
       {preview.isError && (
         <p role="alert" className="text-sm text-destructive">
           {problemDetail(preview.error, 'Could not check the databases.')}
