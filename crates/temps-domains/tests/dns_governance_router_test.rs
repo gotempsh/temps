@@ -1369,6 +1369,180 @@ async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
     );
 }
 
+/// What happens while the CA is asked to finalize a renewal's order.
+#[derive(Clone, Copy, PartialEq)]
+enum WhileFinalizing {
+    Cancelled,
+    Imported,
+    /// The CA cannot be reached; the order stays.
+    Unreachable,
+}
+
+struct InterruptedProvider {
+    then: WhileFinalizing,
+    order: Http01Provider,
+    service: std::sync::OnceLock<Arc<DomainService>>,
+    repository: Arc<DefaultCertificateRepository>,
+}
+
+#[async_trait]
+impl CertificateProvider for InterruptedProvider {
+    async fn provision(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        self.order.provision(domain, challenge, email).await
+    }
+
+    async fn complete_challenge(
+        &self,
+        domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        let certificate = |pem: &str| Certificate {
+            id: 0,
+            domain: domain.to_string(),
+            certificate_pem: pem.to_string(),
+            private_key_pem: format!("{pem} key"),
+            expiration_time: chrono::Utc::now() + chrono::Duration::days(90),
+            last_renewed: Some(chrono::Utc::now()),
+            is_wildcard: false,
+            verification_method: "manual".to_string(),
+            status: temps_domains::tls::CertificateStatus::Active,
+        };
+        match self.then {
+            WhileFinalizing::Cancelled => {
+                let service = self.service.get().expect("the service");
+                service.cancel_order(domain).await.expect("cancel");
+            }
+            WhileFinalizing::Imported => {
+                self.repository
+                    .save_certificate(certificate("imported certificate"))
+                    .await
+                    .expect("import");
+            }
+            WhileFinalizing::Unreachable => {
+                return Err(ProviderError::Network("connection reset".to_string()))
+            }
+        }
+        Ok(certificate("renewed certificate"))
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        self.order.supported_challenges()
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        domain: &str,
+        email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        self.order.validate_prerequisites(domain, email).await
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+/// `POST /domains/{domain}/renew` answers 202 only while its order can still
+/// be finalized. Once it was cancelled, or another certificate took its
+/// place, there is nothing to wait for: the caller hears so with a 409.
+#[tokio::test]
+async fn a_renewal_overtaken_while_finalizing_is_a_conflict_not_pending() {
+    for (then, expected, title) in [
+        (
+            WhileFinalizing::Cancelled,
+            StatusCode::CONFLICT,
+            "ACME Order Replaced",
+        ),
+        (
+            WhileFinalizing::Imported,
+            StatusCode::CONFLICT,
+            "Newer Certificate Kept",
+        ),
+        (WhileFinalizing::Unreachable, StatusCode::ACCEPTED, ""),
+    ] {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping renewal conflict test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.clone();
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+        let repository = Arc::new(DefaultCertificateRepository::new(
+            db.clone(),
+            encryption.clone(),
+        ));
+        let provider = Arc::new(InterruptedProvider {
+            then,
+            order: Http01Provider { reachable: true },
+            service: std::sync::OnceLock::new(),
+            repository: repository.clone(),
+        });
+        let domain_service = Arc::new(DomainService::new(
+            db.clone(),
+            provider.clone(),
+            repository.clone(),
+            encryption,
+        ));
+        assert!(provider.service.set(domain_service.clone()).is_ok());
+        let domain = domain_service
+            .create_domain("app.example.com", "http-01")
+            .await
+            .expect("create domain");
+        let state = Arc::new(DomainAppState {
+            tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+            repository: repository.clone(),
+            domain_service,
+            dns_provider_service: None,
+            audit_service: Arc::new(RecordingAudit::default()),
+            telemetry: Arc::new(RecordingTelemetry::default()),
+            sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+            address_records: unused_address_records(),
+        });
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/domains/app.example.com/renew")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(auth(vec![Permission::DomainsWrite]));
+        request.extensions_mut().insert(metadata());
+
+        let response = temps_domains::configure_routes()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, expected, "{body}");
+        let order = repository
+            .find_acme_order_by_domain(domain.id)
+            .await
+            .expect("read the order");
+        if then == WhileFinalizing::Unreachable {
+            assert_eq!(body["status"], "challenge_requested", "{body}");
+            assert_eq!(order.expect("the order to retry").status, "pending");
+        } else {
+            assert_eq!(body["title"], title, "{body}");
+            assert!(order.is_none_or(|order| order.status == "invalid"));
+        }
+    }
+}
+
 /// Provider that fails order creation immediately, so the HTTP create-domain
 /// path returns its stored row without leaving the test network.
 struct FailingProvisionProvider;

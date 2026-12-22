@@ -2701,6 +2701,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    /// Places another order for the domain while its records propagate.
+    struct ReplacedWhilePropagating {
+        repository: Arc<DefaultCertificateRepository>,
+        domain_id: i32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Dns01PropagationCheck for ReplacedWhilePropagating {
+        async fn wait_visible(&self, _name: &str, _values: &[String]) -> bool {
+            let mut order = self
+                .repository
+                .find_acme_order_by_domain(self.domain_id)
+                .await
+                .expect("read the order")
+                .expect("the renewal's order");
+            order.order_url = "https://acme.test/order/an-operators".to_string();
+            order.created_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+            self.repository
+                .save_acme_order(order)
+                .await
+                .expect("the operator's order");
+            true
+        }
+    }
+
+    /// An operator orders the certificate anew while its scheduled renewal
+    /// waits for DNS. The renewal leaves that order alone and is not a
+    /// failure: nobody has to be alerted.
+    #[tokio::test]
+    #[serial_test::serial(dns_renewal_db)]
+    async fn a_dns_renewal_replaced_while_it_waits_is_no_failure() {
+        let Some(fixture) = DnsAutomationFixture::new("dns01-replaced-renewal").await else {
+            return;
+        };
+        let dns_server = pebble_dns_server().await;
+        fixture.add_zone("example.com", dns_server.uri()).await;
+        let name = "replaced.example.com";
+        let domain_id = fixture
+            .domain_service()
+            .create_domain(name, "dns-01")
+            .await
+            .expect("create domain")
+            .id;
+        fixture.expiring_certificate(domain_id, name).await;
+        let domain_service =
+            fixture
+                .domain_service()
+                .with_dns01_propagation(Arc::new(ReplacedWhilePropagating {
+                    repository: fixture.repository.clone(),
+                    domain_id,
+                }));
+        let service = TlsService::new(
+            fixture.repository.clone(),
+            fixture.certificate_provider.clone(),
+        )
+        .unwrap()
+        .with_config_service(fixture.config_service.clone())
+        .with_domain_service(Arc::new(domain_service))
+        .with_dns_provider_service(fixture.dns_provider_service.clone())
+        .with_dns_automation_gate(default_policy_slot());
+
+        std::env::set_var("TEMPS_ALLOW_PEBBLE_PROVIDER", "1");
+        let report = service.check_and_renew_certificates(30).await;
+        std::env::remove_var("TEMPS_ALLOW_PEBBLE_PROVIDER");
+        let report = report.expect("run scheduled certificate renewal");
+
+        assert_eq!(report.total_checked, 1);
+        assert!(report.renewal_failed.is_empty(), "{report:?}");
+        assert!(report.auto_renewed.is_empty(), "{report:?}");
+        assert!(report.manual_action_needed.is_empty(), "{report:?}");
+        assert_eq!(
+            fixture
+                .certificate_provider
+                .completion_calls
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "the operator's order is not submitted"
+        );
+        assert!(
+            !pebble_calls(&dns_server).await.is_empty(),
+            "the renewal had published its records"
+        );
+        let order = fixture
+            .repository
+            .find_acme_order_by_domain(domain_id)
+            .await
+            .expect("read the order")
+            .expect("the operator's order");
+        assert_eq!(order.order_url, "https://acme.test/order/an-operators");
+        assert_eq!(order.status, "pending");
+    }
+
     /// Regression: a wildcard DNS-01 certificate whose zone a DNS provider
     /// manages was never renewed through it, because the production gate
     /// slot (claimed by no plugin) denied every unattended change. The order

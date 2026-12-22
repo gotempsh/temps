@@ -66496,7 +66496,7 @@ export type CreateOrRecreateOrderErrors = {
      */
     404: unknown;
     /**
-     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate
+     * The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate was stored for the domain while this order was being placed, and kept
      */
     409: ProblemDetails;
     /**
@@ -66546,7 +66546,7 @@ export type FinalizeOrderErrors = {
      */
     404: unknown;
     /**
-     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name
+     * The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**
@@ -66840,10 +66840,16 @@ export type RenewDomainErrors = {
      */
     404: unknown;
     /**
+     * The renewal's order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type RenewDomainError = RenewDomainErrors[keyof RenewDomainErrors];
 
 export type RenewDomainResponses = {
     /**

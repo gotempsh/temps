@@ -513,6 +513,7 @@ impl DomainService {
         let steps = LiveSteps {
             service: self,
             domain: domain_name,
+            domain_id,
             email: user_email,
             provider: &provider,
             zone: &zone,
@@ -639,6 +640,9 @@ async fn issue(steps: &dyn Dns01Steps) -> Result<Dns01Outcome, DomainServiceErro
 struct LiveSteps<'a> {
     service: &'a DomainService,
     domain: &'a str,
+    /// The row this is for: one of the same name created since is another
+    /// domain, with its own certificate and orders.
+    domain_id: i32,
     email: &'a str,
     provider: &'a dns_providers::Model,
     zone: &'a str,
@@ -650,14 +654,10 @@ struct LiveSteps<'a> {
 
 impl LiveSteps<'_> {
     async fn order(&self) -> Result<Option<crate::tls::models::AcmeOrder>, DomainServiceError> {
-        let domain = self
-            .service
-            .find_domain(DomainLookup::Name(self.domain))
-            .await?;
         Ok(self
             .service
             .repository
-            .find_acme_order_by_domain(domain.id)
+            .find_acme_order_by_domain(self.domain_id)
             .await?)
     }
 
@@ -669,12 +669,18 @@ impl LiveSteps<'_> {
         Ok(still_this_order(self.order().await?, order_url))
     }
 
+    /// The order at `order_url` was replaced or cancelled `before` something:
+    /// what was asked for since is left alone.
     fn replaced(&self, order_url: &str, before: &str) -> DomainServiceError {
-        DomainServiceError::Challenge(format!(
-            "The ACME order {order_url} for {} was replaced by a newer one before {before}, so \
-             Temps left the newer order alone. Try again once it has finished.",
-            self.domain
-        ))
+        info!(
+            "The ACME order {} for {} (domain ID {}) was replaced or cancelled before {}",
+            order_url, self.domain, self.domain_id, before
+        );
+        DomainServiceError::OrderReplaced {
+            domain: self.domain.to_string(),
+            domain_id: self.domain_id,
+            order_url: order_url.to_string(),
+        }
     }
 
     fn client(&self) -> Result<&BoundedDnsProvider, DomainServiceError> {
@@ -768,7 +774,7 @@ impl Dns01Steps for LiveSteps<'_> {
         let challenge = self
             .service
             .request_challenge_with(
-                DomainLookup::Name(self.domain),
+                DomainLookup::Id(self.domain_id),
                 self.email,
                 ChallengeRequest {
                     unreported: !self.automation.report_telemetry,
@@ -952,7 +958,7 @@ impl Dns01Steps for LiveSteps<'_> {
         // replacement saved in between must not be validated in its place.
         self.service
             .complete_challenge_with(
-                DomainLookup::Name(self.domain),
+                DomainLookup::Id(self.domain_id),
                 self.email,
                 self.automation.report_telemetry,
                 Some(order_url),

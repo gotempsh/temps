@@ -2368,7 +2368,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::TailscaleServe => {
@@ -2400,7 +2400,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::TailscaleService | PlanOptionKind::TailscaleServiceWithCredential => {
@@ -2456,7 +2456,7 @@ impl ReachabilityService {
                         principals: facts.principals.clone(),
                         ..AddressAudience::default()
                     },
-                    self.current_audience(&address).await?,
+                    self.current_audience(&scope.environment, &address).await?,
                 ));
             }
             PlanOptionKind::DirectManagedDns | PlanOptionKind::DirectManualDns => {
@@ -2515,13 +2515,13 @@ impl ReachabilityService {
             input.access = Some(self.access_run(&facts, &address, &request.answers).await?);
             input.audience = Some((
                 AddressAudience::signed_in(GateKind::CloudflareAccess, None),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         } else if audience == Audience::SignedIn {
             let allow = self.gate_allow(&request.answers).await?;
             input.audience = Some((
                 AddressAudience::signed_in(GateKind::Temps, allow),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         }
 
@@ -2531,7 +2531,7 @@ impl ReachabilityService {
         {
             input.audience = Some((
                 AddressAudience::public(),
-                self.current_audience(&address).await?,
+                self.current_audience(&scope.environment, &address).await?,
             ));
         }
 
@@ -2727,8 +2727,14 @@ impl ReachabilityService {
         Ok(Some(list))
     }
 
-    /// Who `host` is for now, as stored: public when it is not attached.
-    async fn current_audience(&self, host: &str) -> Result<AddressAudience, ReachabilityError> {
+    /// Who `host` is for now, as stored: public when it is not attached. An
+    /// address attached to another project or environment is that one's
+    /// business: it is refused without saying who it is for.
+    async fn current_audience(
+        &self,
+        environment: &environments::Model,
+        host: &str,
+    ) -> Result<AddressAudience, ReachabilityError> {
         let db = self.deps.db.as_ref();
         let Some(row) = project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
@@ -2737,6 +2743,12 @@ impl ReachabilityService {
         else {
             return Ok(AddressAudience::default());
         };
+        if row.project_id != environment.project_id || row.environment_id != environment.id {
+            return Err(ReachabilityError::Conflict(format!(
+                "{host} is attached to another project or environment now, so Temps left it as \
+                 it is. Plan again to use another address."
+            )));
+        }
         Ok(with_principals(db, &row, address_audience_of(&row)).await?)
     }
 
@@ -2776,7 +2788,8 @@ impl ReachabilityService {
         });
         match (changes, address) {
             (true, Some(address)) => {
-                let before = self.current_audience(&address).await?;
+                let environment = self.scope(project_id, environment_id).await?.environment;
+                let before = self.current_audience(&environment, &address).await?;
                 let after = match Audience::parse(&stored.audience) {
                     // ADR 065 D9: which app decides is known once the run
                     // has it; the gate changing is what needs the step-up.

@@ -5076,6 +5076,23 @@ async fn a_plan_never_starts_over_an_audience_nobody_checked() {
         "nothing to confirm"
     );
 
+    // The plan's own address is the one checked, whatever address the
+    // answers name: that is the one an apply changes.
+    let other = seed_custom_domain(db, project_id, environment_id, "other.example.com").await;
+    set(other.id, one_team.clone()).await;
+    let naming_another = service
+        .audience_change(
+            project_id,
+            environment_id,
+            &plan_id,
+            option,
+            &[(FIELD_ADDRESS.to_string(), "other.example.com".into())].into(),
+        )
+        .await
+        .expect("audience");
+    assert_eq!(naming_another.as_ref(), Some(&checked));
+    other.into_active_model().delete(db).await.expect("detach");
+
     set(attached.id, one_team.clone()).await;
     let request = || ApplyRequest {
         plan_id: plan_id.clone(),
@@ -5094,8 +5111,16 @@ async fn a_plan_never_starts_over_an_audience_nobody_checked() {
             "{refused:?}"
         );
     }
+    let environment = environments::Entity::find_by_id(environment_id)
+        .one(db)
+        .await
+        .expect("query")
+        .expect("environment");
     assert_eq!(
-        service.current_audience(host).await.expect("audience"),
+        service
+            .current_audience(&environment, host)
+            .await
+            .expect("audience"),
         one_team
     );
     let runs = reachability_runs::Entity::find()
@@ -5103,6 +5128,60 @@ async fn a_plan_never_starts_over_an_audience_nobody_checked() {
         .await
         .expect("runs");
     assert!(runs.is_empty(), "{runs:?}");
+}
+
+/// Who an address is for is only told to the project and environment it is
+/// attached to. Once it moves to another one, the refusal says that much and
+/// nothing about whom the new owner admits.
+#[tokio::test]
+async fn an_address_that_moved_never_tells_whom_its_new_owner_admits() {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+    use temps_core::gate::GateAllowList;
+    let Some((test_db, service)) =
+        reachability_service("an_address_that_moved_never_tells_whom_its_new_owner_admits").await
+    else {
+        return;
+    };
+    let db = test_db.connection();
+    let (mine, my_environment) = seed_environment(db, "address-before").await;
+    let (theirs, their_environment) = seed_environment(db, "address-after").await;
+    let host = "moved.example.com";
+    let team = AddressAudience::signed_in(
+        GateKind::Temps,
+        Some(GateAllowList {
+            teams: vec![3],
+            ..GateAllowList::default()
+        }),
+    );
+    let row = seed_custom_domain(db, theirs, their_environment, host).await;
+    let current = address_audience_of(&row);
+    let mut row = row.into_active_model();
+    set_address_audience_on(&mut row, &current, &team);
+    row.update(db).await.expect("audience");
+    let environment = |id: i32| async move {
+        environments::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("query")
+            .expect("environment")
+    };
+
+    let refused = service
+        .current_audience(&environment(my_environment).await, host)
+        .await
+        .expect_err("it is another project's");
+    let ReachabilityError::Conflict(why) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("another project or environment"), "{why}");
+    assert!(!why.contains(&team.describe()), "{why}");
+    assert_ne!(mine, theirs);
+
+    let owners = service
+        .current_audience(&environment(their_environment).await, host)
+        .await
+        .expect("its owner");
+    assert_eq!(owners, team);
 }
 
 /// What was checked has to be about this address, and still true.

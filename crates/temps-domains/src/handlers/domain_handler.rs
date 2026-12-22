@@ -274,8 +274,29 @@ enum DnsSetupProgressError {
     OrderEnded {
         order_url: String,
         domain_id: i32,
+        /// It ended by issuing its certificate.
+        issued: bool,
         reason: String,
         records: EndedOrderRecords,
+    },
+    /// A newer order replaced it while its records were being created, and
+    /// lists them for its own cleanup now.
+    #[error(
+        "ACME order {order_url} (domain ID {domain_id}) was replaced while its DNS-01 records \
+         were being created; the order that replaced it removes them"
+    )]
+    OrderReplaced { order_url: String, domain_id: i32 },
+    /// The records were created and the order lists them, but whether it can
+    /// still be finalized is not known.
+    #[error(
+        "the DNS-01 records of ACME order {order_url} (domain ID {domain_id}) were created and \
+         recorded, but the order could not be read again to see whether it is still open: {source}"
+    )]
+    OrderUnread {
+        order_url: String,
+        domain_id: i32,
+        #[source]
+        source: RepositoryError,
     },
 }
 
@@ -310,6 +331,20 @@ impl DnsSetupProgressError {
             Self::OrderEnded {
                 order_url,
                 domain_id,
+                issued: true,
+                records,
+                ..
+            } => DomainServiceError::OrderAlreadyIssued {
+                domain: domain.to_string(),
+                domain_id,
+                order_url,
+                cleanup_left: records != EndedOrderRecords::Removed,
+                records: records.to_string(),
+            },
+            Self::OrderEnded {
+                order_url,
+                domain_id,
+                issued: false,
                 reason,
                 records,
             } => DomainServiceError::ChallengeInvalidated {
@@ -317,6 +352,27 @@ impl DnsSetupProgressError {
                 domain_id,
                 order_url,
                 detail: format!("{reason}; its DNS-01 records {records}"),
+            },
+            Self::OrderReplaced {
+                order_url,
+                domain_id,
+            }
+            | Self::OrderCancelled {
+                order_url,
+                domain_id,
+                left: 0,
+                ..
+            }
+            | Self::IntentSave {
+                source:
+                    ReceiptWriteError::OrderGone {
+                        order_url,
+                        domain_id,
+                    },
+            } => DomainServiceError::OrderReplaced {
+                domain: domain.to_string(),
+                domain_id,
+                order_url,
             },
             other => DomainServiceError::Dns01Receipt {
                 domain: domain.to_string(),
@@ -326,14 +382,37 @@ impl DnsSetupProgressError {
         }
     }
 
-    /// Whether the provider was asked to create an ended order's records.
+    /// Whether the order is over (replaced, cancelled, finalized or ended),
+    /// with nothing of it left that no order lists: the caller is told so,
+    /// not that something failed.
+    fn order_is_over(&self) -> bool {
+        matches!(
+            self,
+            Self::OrderEnded { .. }
+                | Self::OrderReplaced { .. }
+                | Self::OrderCancelled { left: 0, .. }
+                | Self::IntentSave {
+                    source: ReceiptWriteError::OrderGone { .. }
+                }
+        )
+    }
+
+    /// Whether the provider was asked to create the records of an order that
+    /// is over.
     fn changed_dns(&self) -> bool {
-        matches!(self, Self::OrderEnded { records, .. } if *records != EndedOrderRecords::NotCreated)
+        match self {
+            Self::OrderEnded { records, .. } => *records != EndedOrderRecords::NotCreated,
+            Self::OrderReplaced { .. } | Self::OrderCancelled { .. } => true,
+            _ => false,
+        }
     }
 
     fn records_may_have_changed(&self) -> bool {
         match self {
-            Self::ReceiptSerialize { .. } | Self::ReceiptSave { .. } => true,
+            Self::ReceiptSerialize { .. }
+            | Self::ReceiptSave { .. }
+            | Self::OrderReplaced { .. }
+            | Self::OrderUnread { .. } => true,
             Self::OrderCancelled { left, .. } => *left > 0,
             Self::OrderEnded { records, .. } => matches!(records, EndedOrderRecords::Left { .. }),
             Self::ReceiptDecode { .. } | Self::IntentSerialize { .. } | Self::IntentSave { .. } => {
@@ -565,6 +644,12 @@ impl From<DomainServiceError> for Problem {
             error @ DomainServiceError::ChallengeInvalidated { .. } => {
                 ErrorBuilder::new(StatusCode::CONFLICT)
                     .title("ACME Challenge No Longer Valid")
+                    .detail(error.to_string())
+                    .build()
+            }
+            error @ DomainServiceError::OrderAlreadyIssued { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("ACME Order Already Issued")
                     .detail(error.to_string())
                     .build()
             }
@@ -1381,7 +1466,7 @@ fn domain_status_response(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Domain or DNS provider permission denied"),
         (status = 404, description = "Domain or order not found"),
-        (status = 409, description = "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"),
+        (status = 409, description = "The ACME challenge was invalidated and cannot be retried (start a new order with POST /domains/{domain_id}/order), or the order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept, or the certificate was issued but DNS cleanup requires operator action, or the domain is a duplicate of the live domain of its name"),
         (status = 502, description = "Certificate issued but DNS provider cleanup failed"),
         (status = 503, description = "Certificate issued but DNS provider service is unavailable"),
         (status = 500, description = "Internal server error")
@@ -2060,6 +2145,7 @@ async fn list_domains(
         (status = 202, description = "DNS challenge created - manual action required", body = DomainChallengeResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The renewal's order was replaced or cancelled by another request, or another certificate was stored for the domain meanwhile and kept", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2216,7 +2302,7 @@ async fn renew_domain(
     // Accept the challenge and finalize the order. HTTP-01 requires no manual step.
     match app_state
         .domain_service
-        .complete_challenge(&domain, user_email)
+        .complete_requested(&challenge_data, user_email)
         .await
     {
         Ok(renewed) => {
@@ -2242,6 +2328,13 @@ async fn renew_domain(
                 )))),
             )
                 .into_response())
+        }
+        // Another request replaced or cancelled the order, or stored a newer
+        // certificate, while the CA was answering: no order of this renewal is
+        // left to retry.
+        Err(e) if e.leaves_nothing_to_retry() => {
+            warn!("Renewal of {} was overtaken: {}", domain, e);
+            Err(e.into())
         }
         Err(e) => {
             // Validation did not pass on the first attempt. The ACME order is still
@@ -2572,7 +2665,7 @@ async fn get_challenge_token(
         (status = 200, description = "Order created successfully", body = DomainChallengeResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Domain not found"),
-        (status = 409, description = "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "The domain is a duplicate of the live domain of its name; act on the live row or delete this duplicate. Or another certificate was stored for the domain while this order was being placed, and kept", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3053,7 +3146,7 @@ async fn setup_dns_challenge(
     .await
     {
         Ok(outcome) => outcome,
-        Err(source @ DnsSetupProgressError::OrderEnded { .. }) => {
+        Err(source) if source.order_is_over() => {
             warn!(
                 "DNS challenge setup refused for domain {} (ID {}): {}",
                 domain.domain, domain_id, source
@@ -3079,7 +3172,7 @@ async fn setup_dns_challenge(
         }
         Err(source) if source.records_may_have_changed() => {
             error!(
-                "DNS records may have changed for domain {} (ID {}), but exact cleanup receipts could not be saved: {}",
+                "DNS records may have changed for domain {} (ID {}), but the setup could not be confirmed: {}",
                 domain.domain, domain_id, source
             );
             let audit = DomainAudit {
@@ -3096,6 +3189,15 @@ async fn setup_dns_challenge(
                     "Failed to create DNS setup failure audit log: {}",
                     audit_error
                 );
+            }
+            if matches!(source, DnsSetupProgressError::OrderUnread { .. }) {
+                return Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .title("DNS Records Created; Order Not Confirmed")
+                    .detail(format!(
+                        "The DNS challenge records of domain {} (ID {}) were created and recorded for cleanup, but its order could not be read again. Set up the DNS challenge again to see whether the order can still be finalized; the records are not duplicated.",
+                        domain.domain, domain_id
+                    ))
+                    .build());
             }
             return Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("DNS Records Created; Cleanup Receipt Update Failed")
@@ -3426,6 +3528,7 @@ where
     }
     if let Some(reason) = order_ended(&order) {
         return Err(DnsSetupProgressError::OrderEnded {
+            issued: order.status == temps_entities::acme_orders::STATUS_VALID,
             order_url: order.order_url,
             domain_id: order.domain_id,
             reason,
@@ -3472,110 +3575,169 @@ where
     let exact_plan = dns_cleanup_plan(provider_id, zone, outcome.cleanup_records.clone());
     store_dns_cleanup_plan(&mut order, &exact_plan)
         .map_err(|source| DnsSetupProgressError::ReceiptSerialize { source })?;
-    match receipt_store.save_cleanup_order(order.clone(), None).await {
-        Ok(()) => {
-            // Ended while the provider was creating: nothing will ask for
-            // these records any more, so they go again.
-            let ended = receipt_store
-                .current_domain_order(order.domain_id)
-                .await
-                .ok()
-                .flatten()
-                .filter(|current| current.order_url == order.order_url)
-                .and_then(|current| order_ended(&current).map(|reason| (current, reason)));
-            let Some((current, reason)) = ended else {
-                return Ok(outcome);
-            };
-            let order_url = order.order_url;
-            let domain_id = order.domain_id;
-            let records =
-                match execute_dns_cleanup(provider, receipt_store, current, exact_plan).await {
-                    Ok(DnsCleanupResolution::Complete { .. }) => EndedOrderRecords::Removed,
-                    Ok(DnsCleanupResolution::Pending { errors }) => EndedOrderRecords::Left {
-                        why: errors
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join("; "),
-                    },
-                    Ok(DnsCleanupResolution::Manual { reason }) => EndedOrderRecords::Left {
-                        why: reason.to_string(),
-                    },
-                    Err(source) => EndedOrderRecords::Left {
-                        why: source.to_string(),
-                    },
-                };
-            Err(DnsSetupProgressError::OrderEnded {
-                order_url,
-                domain_id,
-                reason,
-                records,
+    let gone = match receipt_store.save_cleanup_order(order.clone(), None).await {
+        Ok(()) => None,
+        Err(source @ ReceiptWriteError::OrderGone { .. }) => Some(source),
+        Err(source) => return Err(DnsSetupProgressError::ReceiptSave { source }),
+    };
+    // The order may be over by now. Only one read again as open is reported
+    // as ready to finalize.
+    let current = match (
+        receipt_store.current_domain_order(order.domain_id).await,
+        gone,
+    ) {
+        (Ok(Some(current)), None) if current.order_url == order.order_url => current,
+        (Ok(current), _) => {
+            return Err(settle_replaced_order(
+                provider,
+                receipt_store,
+                &order,
+                current,
+                dns_cleanup_plan(provider_id, zone, outcome.created),
+            )
+            .await)
+        }
+        // Nothing is deleted on a guess.
+        (Err(_), Some(source)) => return Err(DnsSetupProgressError::ReceiptSave { source }),
+        (Err(source), None) => {
+            return Err(DnsSetupProgressError::OrderUnread {
+                order_url: order.order_url,
+                domain_id: order.domain_id,
+                source,
             })
         }
-        Err(ReceiptWriteError::OrderGone {
-            order_url,
-            domain_id,
-        }) if !receipt_taken_over(
-            receipt_store.current_domain_order(domain_id).await,
-            &outcome.created,
-        ) =>
-        {
-            // Gone while the provider was creating, and no order names what
-            // this run created: it goes again rather than staying in the zone
-            // untracked. Pebble's delete clears every value at the name,
-            // another order's too, so there it stays for manual removal.
-            let created = outcome.created;
-            let (removed, left) =
-                if provider.provider_type() == temps_dns::providers::DnsProviderType::Pebble {
-                    (0, created.len())
-                } else {
-                    match cleanup_dns_txt_records(
-                        provider,
-                        &dns_cleanup_plan(provider_id, zone, created.clone()),
-                    )
+    };
+    let Some(reason) = order_ended(&current) else {
+        return Ok(outcome);
+    };
+    // Ended while the provider was creating: nothing will ask for these
+    // records any more, so they go again.
+    let issued = current.status == temps_entities::acme_orders::STATUS_VALID;
+    let records = match execute_dns_cleanup(provider, receipt_store, current, exact_plan).await {
+        Ok(DnsCleanupResolution::Complete { .. }) => EndedOrderRecords::Removed,
+        Ok(DnsCleanupResolution::Pending { errors }) => EndedOrderRecords::Left {
+            why: errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        },
+        Ok(DnsCleanupResolution::Manual { reason }) => EndedOrderRecords::Left {
+            why: reason.to_string(),
+        },
+        Err(source) => EndedOrderRecords::Left {
+            why: source.to_string(),
+        },
+    };
+    Err(DnsSetupProgressError::OrderEnded {
+        order_url: order.order_url,
+        domain_id: order.domain_id,
+        issued,
+        reason,
+        records,
+    })
+}
+
+/// `order` is no longer its domain's: it was cancelled, or `current` replaced
+/// it, while the records in `created` were being created. Hand them to the
+/// replacement when it took over the receipt that lists them, for a newer
+/// order copies the receipt it finds, maybe before the provider answered with
+/// their IDs. Otherwise no order would ever remove them, so they go again.
+async fn settle_replaced_order<S>(
+    provider: &dyn temps_dns::providers::DnsProvider,
+    receipt_store: &S,
+    order: &crate::tls::models::AcmeOrder,
+    current: Option<crate::tls::models::AcmeOrder>,
+    created: DnsCleanupPlan,
+) -> DnsSetupProgressError
+where
+    S: DnsCleanupReceiptStore + ?Sized,
+{
+    let order_url = order.order_url.clone();
+    let domain_id = order.domain_id;
+    if let Some(mut replacement) = current {
+        let taken_over = match load_dns_cleanup_plan(&replacement) {
+            Ok(plan) => plan.and_then(|listed| {
+                receipt_with_ids(&listed, &created).map(|with_ids| (listed, with_ids))
+            }),
+            Err(source) => return DnsSetupProgressError::ReceiptSerialize { source },
+        };
+        if let Some((listed, with_ids)) = taken_over {
+            if with_ids != listed {
+                let read = replacement.authorizations.clone();
+                if let Err(source) = store_dns_cleanup_plan(&mut replacement, &with_ids) {
+                    return DnsSetupProgressError::ReceiptSerialize { source };
+                }
+                if let Err(source) = receipt_store
+                    .save_cleanup_order(replacement, read.as_ref())
                     .await
-                    {
-                        Ok(removal) => (
-                            removal.deleted,
-                            removal.remaining_records.len() + removal.unconfirmed.len(),
-                        ),
-                        Err(_) => (0, created.len()),
-                    }
-                };
-            Err(DnsSetupProgressError::OrderCancelled {
+                {
+                    return DnsSetupProgressError::ReceiptSave { source };
+                }
+            }
+            return DnsSetupProgressError::OrderReplaced {
                 order_url,
                 domain_id,
-                removed,
-                left,
-            })
+            };
         }
-        Err(source) => Err(DnsSetupProgressError::ReceiptSave { source }),
+    }
+    // Pebble's delete clears every value at the name, another order's too, so
+    // there they stay for manual removal.
+    let count = created.records.len();
+    let (removed, left) =
+        if provider.provider_type() == temps_dns::providers::DnsProviderType::Pebble {
+            (0, count)
+        } else {
+            match cleanup_dns_txt_records(provider, &created).await {
+                Ok(removal) => (
+                    removal.deleted,
+                    removal.remaining_records.len() + removal.unconfirmed.len(),
+                ),
+                Err(_) => (0, count),
+            }
+        };
+    DnsSetupProgressError::OrderCancelled {
+        order_url,
+        domain_id,
+        removed,
+        left,
     }
 }
 
-/// Whether the domain's current order (`current`, as looked up) took over
-/// the receipt of `created`: an order that replaced this one copies the
-/// receipt it read, which names this run's records only if the intent saved
-/// before creating them was there by then. A failed lookup counts as taken
-/// over, so nothing is deleted on a guess.
-fn receipt_taken_over(
-    current: Result<Option<crate::tls::models::AcmeOrder>, RepositoryError>,
-    created: &[DnsCleanupRecord],
-) -> bool {
-    let current = match current {
-        Ok(Some(order)) => order,
-        Ok(None) => return false,
-        Err(_) => return true,
-    };
-    match load_dns_cleanup_plan(&current) {
-        Ok(Some(plan)) => created.iter().all(|record| {
-            plan.records
-                .iter()
-                .any(|named| named.name == record.name && named.value == record.value)
-        }),
-        Ok(None) => false,
-        Err(_) => true,
+/// `listed`, a replacement's receipt, with the provider's IDs of the records
+/// in `created`, when it lists every one of them. It does only when it was
+/// copied after they were first noted down, before they were created.
+fn receipt_with_ids(listed: &DnsCleanupPlan, created: &DnsCleanupPlan) -> Option<DnsCleanupPlan> {
+    if listed.provider_id != created.provider_id || !listed.zone.eq_ignore_ascii_case(&created.zone)
+    {
+        return None;
     }
+    let mut records = listed.records.clone();
+    for record in &created.records {
+        let same =
+            |listed: &DnsCleanupRecord| listed.name == record.name && listed.value == record.value;
+        if !records.iter().any(same) {
+            return None;
+        }
+        if record.record_id.is_empty()
+            || records
+                .iter()
+                .any(|listed| same(listed) && listed.record_id == record.record_id)
+        {
+            continue;
+        }
+        match records
+            .iter_mut()
+            .find(|listed| same(listed) && listed.record_id.is_empty())
+        {
+            Some(unknown) => unknown.record_id = record.record_id.clone(),
+            None => records.push(record.clone()),
+        }
+    }
+    Some(DnsCleanupPlan {
+        records,
+        ..listed.clone()
+    })
 }
 
 /// How a cleanup run whose receipt write was refused ends: a receipt saved
@@ -4668,7 +4830,14 @@ mod tests {
             &self,
             _domain_id: i32,
         ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
-            Ok(self.current_order.clone())
+            let saved = self.saved.lock().unwrap();
+            let gone = self
+                .order_gone_after_saves
+                .is_some_and(|limit| saved.len() >= limit);
+            Ok(self
+                .current_order
+                .clone()
+                .or_else(|| saved.last().filter(|_| !gone).cloned()))
         }
     }
 
@@ -6124,6 +6293,218 @@ mod tests {
             let problem = Problem::from(error.into_domain_error("example.com"));
             assert_eq!(problem.status_code, StatusCode::CONFLICT);
         }
+    }
+
+    /// The database when something happens to the order right after the
+    /// records it was set up with were saved with their IDs.
+    struct AfterSetup {
+        order: Mutex<crate::tls::models::AcmeOrder>,
+        saves: AtomicU32,
+        then: Then,
+    }
+
+    enum Then {
+        Cancelled,
+        /// A newer order took its place, and its receipt.
+        Replaced,
+        /// The same, but before the IDs were saved.
+        ReplacedBeforeIds,
+        Unreadable,
+    }
+
+    impl AfterSetup {
+        /// Whether the order is over once `saves` receipts were saved.
+        fn over(&self, saves: u32) -> bool {
+            let after = match self.then {
+                Then::ReplacedBeforeIds => 1,
+                _ => 2,
+            };
+            saves >= after
+        }
+    }
+
+    const REPLACEMENT: &str = "https://acme.example.test/order/replacement";
+
+    #[async_trait]
+    impl DnsCleanupReceiptStore for AfterSetup {
+        async fn save_cleanup_order(
+            &self,
+            order: crate::tls::models::AcmeOrder,
+            expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            let saves = self.saves.load(Ordering::SeqCst);
+            let mut stored = self.order.lock().unwrap();
+            if order.order_url != REPLACEMENT && self.over(saves) {
+                return Err(ReceiptWriteError::OrderGone {
+                    order_url: order.order_url,
+                    domain_id: order.domain_id,
+                });
+            }
+            if expected.is_some() {
+                assert_eq!(expected, stored.authorizations.as_ref());
+            }
+            stored.authorizations = order.authorizations;
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn delete_cleanup_order(
+            &self,
+            _order: &crate::tls::models::AcmeOrder,
+            _expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            Ok(())
+        }
+
+        async fn current_domain_order(
+            &self,
+            _domain_id: i32,
+        ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
+            let mut order = self.order.lock().unwrap().clone();
+            if !self.over(self.saves.load(Ordering::SeqCst)) {
+                return Ok(Some(order));
+            }
+            match self.then {
+                Then::Cancelled => Ok(None),
+                Then::Replaced | Then::ReplacedBeforeIds => {
+                    order.order_url = REPLACEMENT.to_string();
+                    Ok(Some(order))
+                }
+                Then::Unreadable => Err(RepositoryError::Database("connection reset".to_string())),
+            }
+        }
+    }
+
+    /// Setup only says an order is ready to finalize when it read it again as
+    /// open. One cancelled leaves no records, the records of one replaced are
+    /// the replacement's to remove, with their IDs, and when it cannot be
+    /// read the records and their receipt stay. A neighbour's record at the
+    /// same name always does.
+    #[tokio::test]
+    async fn setup_reports_an_order_ready_only_when_it_is_still_open() {
+        let name = "_acme-challenge.example.com";
+        let records = vec![(name.to_string(), "token-mine".to_string())];
+        for (then, status, kept) in [
+            (Then::Cancelled, StatusCode::CONFLICT, false),
+            (Then::Replaced, StatusCode::CONFLICT, true),
+            (Then::ReplacedBeforeIds, StatusCode::CONFLICT, true),
+            (Then::Unreadable, StatusCode::INTERNAL_SERVER_ERROR, true),
+        ] {
+            let provider = MockDnsProvider::new();
+            let neighbour = vec![(name.to_string(), "token-of-another".to_string())];
+            setup_dns_txt_records_with_cleanup(&provider, "example.com", &neighbour, &[]).await;
+            let store = AfterSetup {
+                order: Mutex::new(test_acme_order(None)),
+                saves: AtomicU32::new(0),
+                then,
+            };
+
+            let error = execute_dns_setup(
+                &provider,
+                &store,
+                test_acme_order(None),
+                42,
+                "example.com",
+                &records,
+            )
+            .await
+            .expect_err("the order is not known to be open");
+
+            let left: Vec<_> = provider
+                .record_names()
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect();
+            let mut expected = vec!["token-of-another".to_string()];
+            if kept {
+                expected.push("token-mine".to_string());
+                let plan = load_dns_cleanup_plan(&store.order.lock().unwrap())
+                    .expect("decode")
+                    .expect("the records are listed");
+                assert_eq!(plan.records.len(), 1, "{plan:?}");
+                assert_eq!(plan.records[0].value, "token-mine");
+                assert!(!plan.records[0].record_id.is_empty(), "{plan:?}");
+            }
+            assert_eq!(left, expected, "{error:?}");
+            assert_eq!(
+                error.order_is_over(),
+                status == StatusCode::CONFLICT,
+                "{error:?}"
+            );
+            assert_eq!(error.changed_dns(), error.order_is_over());
+            let problem = Problem::from(error.into_domain_error("example.com"));
+            assert_eq!(problem.status_code, status);
+        }
+    }
+
+    /// A receipt takes over the IDs of the records it lists without any, and
+    /// never those of a record it does not list, or of another zone.
+    #[test]
+    fn a_receipt_only_takes_the_ids_of_records_it_lists() {
+        let plan = |records: &[(&str, &str)]| {
+            dns_cleanup_plan(
+                42,
+                "example.com",
+                records
+                    .iter()
+                    .map(|(value, record_id)| DnsCleanupRecord {
+                        name: "_acme-challenge".to_string(),
+                        value: value.to_string(),
+                        record_id: record_id.to_string(),
+                    })
+                    .collect(),
+            )
+        };
+        let listed = plan(&[("old", "1"), ("a", ""), ("b", "3")]);
+        assert_eq!(
+            receipt_with_ids(&listed, &plan(&[("a", "2"), ("b", "3")])),
+            Some(plan(&[("old", "1"), ("a", "2"), ("b", "3")]))
+        );
+        // One created again under another ID: both may exist.
+        assert_eq!(
+            receipt_with_ids(&listed, &plan(&[("b", "4")])),
+            Some(plan(&[("old", "1"), ("a", ""), ("b", "3"), ("b", "4")]))
+        );
+        assert_eq!(
+            receipt_with_ids(&listed, &plan(&[("a", "")])),
+            Some(listed.clone())
+        );
+        assert_eq!(receipt_with_ids(&listed, &plan(&[("c", "5")])), None);
+        let elsewhere = DnsCleanupPlan {
+            zone: "example.org".to_string(),
+            ..plan(&[("a", "2")])
+        };
+        assert_eq!(receipt_with_ids(&listed, &elsewhere), None);
+    }
+
+    /// Setting up DNS again for an order that already gave its certificate,
+    /// kept because its records could not be removed: the way on is to
+    /// finalize it again, which removes them, not to order another one.
+    #[tokio::test]
+    async fn setup_of_an_issued_order_points_at_finishing_its_cleanup() {
+        let provider = MockDnsProvider::new();
+        let mut order = test_acme_order(None);
+        order.status = "valid".to_string();
+        let store = StoredOrder(Mutex::new(order.clone()));
+        let records = vec![(
+            "_acme-challenge.example.com".to_string(),
+            "token".to_string(),
+        )];
+
+        let error = execute_dns_setup(&provider, &store, order, 42, "example.com", &records)
+            .await
+            .expect_err("there is nothing to validate");
+
+        assert!(error.order_is_over());
+        assert!(!error.changed_dns());
+        assert!(provider.record_names().is_empty());
+        let problem = Problem::from(error.into_domain_error("example.com"));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body.get("detail").and_then(|d| d.as_str());
+        let detail = detail.expect("a detail");
+        assert!(detail.contains("/order/finalize"), "{detail}");
+        assert!(detail.contains("no other certificate"), "{detail}");
+        assert!(!detail.contains("Start a new order"), "{detail}");
     }
 
     /// The background completion and a `setup-dns` request can publish the

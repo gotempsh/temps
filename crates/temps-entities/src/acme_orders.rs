@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
@@ -31,6 +31,10 @@ pub struct Model {
 
 /// `status` of an order that can never be finalized any more.
 pub const STATUS_INVALID: &str = "invalid";
+
+/// `status` of an order that gave its certificate. It is only kept while its
+/// receipt lists DNS records still to be removed.
+pub const STATUS_VALID: &str = "valid";
 
 /// `status` of the orders that can still be finalized.
 pub const OPEN_STATUSES: [&str; 2] = ["pending", "ready"];
@@ -104,6 +108,37 @@ async fn end_open<C: ConnectionTrait>(
         .exec(conn)
         .await?
         .rows_affected)
+}
+
+/// The order of domain `domain_id` at `order_url` while it can still be
+/// finalized, held until the transaction ends: whatever else is written to it
+/// (the receipt of its DNS records) was written before, or finds it done with.
+pub async fn open_for_update<C: ConnectionTrait>(
+    conn: &C,
+    domain_id: i32,
+    order_url: &str,
+) -> Result<Option<Model>, DbErr> {
+    Ok(Entity::find()
+        .filter(Column::DomainId.eq(domain_id))
+        .filter(Column::OrderUrl.eq(order_url))
+        .lock_exclusive()
+        .one(conn)
+        .await?
+        .filter(|order| is_open(&order.status)))
+}
+
+/// The newest order of domain `domain_id`, whatever became of it, held until
+/// the transaction ends. Called with the domain's row locked.
+pub async fn latest_for_update<C: ConnectionTrait>(
+    conn: &C,
+    domain_id: i32,
+) -> Result<Option<Model>, DbErr> {
+    Entity::find()
+        .filter(Column::DomainId.eq(domain_id))
+        .order_by_desc(Column::CreatedAt)
+        .lock_exclusive()
+        .one(conn)
+        .await
 }
 
 /// Whether the order of domain `domain_id` at `order_url` can still be

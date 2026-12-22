@@ -926,24 +926,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .one(self.db.as_ref())
             .await?;
 
-        Ok(result.map(|r| AcmeOrder {
-            id: r.id,
-            order_url: r.order_url,
-            domain_id: r.domain_id,
-            email: r.email,
-            status: r.status,
-            identifiers: r.identifiers,
-            authorizations: r.authorizations,
-            finalize_url: r.finalize_url,
-            certificate_url: r.certificate_url,
-            error: r.error,
-            error_type: r.error_type,
-            token: r.token,
-            key_authorization: r.key_authorization,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            expires_at: r.expires_at,
-        }))
+        Ok(result.map(AcmeOrder::from))
     }
 
     async fn find_acme_order_by_url(
@@ -957,24 +940,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .one(self.db.as_ref())
             .await?;
 
-        Ok(result.map(|r| AcmeOrder {
-            id: r.id,
-            order_url: r.order_url,
-            domain_id: r.domain_id,
-            email: r.email,
-            status: r.status,
-            identifiers: r.identifiers,
-            authorizations: r.authorizations,
-            finalize_url: r.finalize_url,
-            certificate_url: r.certificate_url,
-            error: r.error,
-            error_type: r.error_type,
-            token: r.token,
-            key_authorization: r.key_authorization,
-            created_at: r.created_at,
-            updated_at: r.updated_at,
-            expires_at: r.expires_at,
-        }))
+        Ok(result.map(AcmeOrder::from))
     }
 
     async fn list_all_orders(&self) -> Result<Vec<AcmeOrder>, RepositoryError> {
@@ -985,27 +951,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .all(self.db.as_ref())
             .await?;
 
-        Ok(results
-            .into_iter()
-            .map(|r| AcmeOrder {
-                id: r.id,
-                order_url: r.order_url,
-                domain_id: r.domain_id,
-                email: r.email,
-                status: r.status,
-                identifiers: r.identifiers,
-                authorizations: r.authorizations,
-                finalize_url: r.finalize_url,
-                certificate_url: r.certificate_url,
-                error: r.error,
-                error_type: r.error_type,
-                token: r.token,
-                key_authorization: r.key_authorization,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                expires_at: r.expires_at,
-            })
-            .collect())
+        Ok(results.into_iter().map(AcmeOrder::from).collect())
     }
 
     async fn list_all_orders_paginated(
@@ -1021,27 +967,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
-        Ok(results
-            .into_iter()
-            .map(|r| AcmeOrder {
-                id: r.id,
-                order_url: r.order_url,
-                domain_id: r.domain_id,
-                email: r.email,
-                status: r.status,
-                identifiers: r.identifiers,
-                authorizations: r.authorizations,
-                finalize_url: r.finalize_url,
-                certificate_url: r.certificate_url,
-                error: r.error,
-                error_type: r.error_type,
-                token: r.token,
-                key_authorization: r.key_authorization,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                expires_at: r.expires_at,
-            })
-            .collect())
+        Ok(results.into_iter().map(AcmeOrder::from).collect())
     }
 
     async fn update_acme_order_status(

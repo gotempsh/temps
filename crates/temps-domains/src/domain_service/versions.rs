@@ -14,8 +14,24 @@ use sea_orm::{
 use temps_entities::domains;
 use tracing::warn;
 
-use super::{DomainService, DomainServiceError};
+use super::{ChallengeData, DomainLookup, DomainService, DomainServiceError};
+use crate::tls::models::AcmeOrder;
 use crate::tls::ChallengeType;
+
+impl DomainServiceError {
+    /// Whether the certificate asked for can no longer come from the order it
+    /// was asked with, because that order or its domain is gone, or another
+    /// certificate took its place: trying it again does nothing.
+    pub(crate) fn leaves_nothing_to_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::NewerCertificateKept { .. }
+                | Self::OrderReplaced { .. }
+                | Self::NotFound(_)
+                | Self::Superseded { .. }
+        )
+    }
+}
 
 /// The answer to an order overtaken by a certificate installed (imported, or
 /// issued by another request) after it was asked for.
@@ -26,13 +42,11 @@ pub(super) fn newer_certificate_kept(domain: &domains::Model) -> DomainServiceEr
     }
 }
 
-/// The domain row, and the certificate it had, when it was decided to order
-/// one. Whatever waits between the decision and the order (a batch of
+/// The certificate a domain had when it was decided to order one. Whatever waits between the decision and the order (a batch of
 /// renewals, a DNS lookup) hands this on, so a certificate stored during the
 /// wait is seen as the newer one.
 #[derive(Clone)]
 pub(crate) struct CertificateVersion {
-    pub(super) domain_id: i32,
     certificate: Option<String>,
     last_renewed: Option<DateTime<Utc>>,
 }
@@ -40,7 +54,6 @@ pub(crate) struct CertificateVersion {
 impl From<&domains::Model> for CertificateVersion {
     fn from(row: &domains::Model) -> Self {
         Self {
-            domain_id: row.id,
             certificate: row.certificate.clone().filter(|pem| !pem.is_empty()),
             last_renewed: row.last_renewed,
         }
@@ -50,7 +63,6 @@ impl From<&domains::Model> for CertificateVersion {
 impl From<&crate::tls::models::Certificate> for CertificateVersion {
     fn from(cert: &crate::tls::models::Certificate) -> Self {
         Self {
-            domain_id: cert.id,
             certificate: Some(cert.certificate_pem.clone()).filter(|pem| !pem.is_empty()),
             last_renewed: cert.last_renewed,
         }
@@ -106,16 +118,36 @@ impl DomainService {
             && Self::has_usable_certificate(now)
     }
 
-    /// Whether the certificate `read` is no longer the domain's: a renewal of
-    /// it that failed, or was refused, leaves nothing to do. A failed read
-    /// says no, so the failure is still reported.
+    /// Whether row `domain_id` serves a certificate right now. A failed read
+    /// says no.
+    pub(super) async fn serves_certificate(&self, domain_id: i32) -> bool {
+        match domains::Entity::find_by_id(domain_id)
+            .filter(domains::Column::SupersededAt.is_null())
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(row) => row.is_some_and(|row| Self::can_reuse_serving_certificate(&row)),
+            Err(e) => {
+                warn!(
+                    "Could not read domain ID {} to see whether it serves a certificate: {}",
+                    domain_id, e
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether the certificate `read` is no longer the domain's (another took
+    /// its place, or the domain was deleted): a renewal of it that failed, or
+    /// was refused, leaves nothing to do. A failed read says no, so the
+    /// failure is still reported.
     pub(crate) async fn replaced_since(&self, read: &crate::tls::models::Certificate) -> bool {
         match domains::Entity::find_by_id(read.id)
             .one(self.db.as_ref())
             .await
         {
             Ok(Some(now)) => Self::installed_since(&read.into(), &now),
-            Ok(None) => false,
+            Ok(None) => true,
             Err(e) => {
                 warn!(
                     "Could not read domain {} (id {}) to see whether its certificate was \
@@ -191,12 +223,70 @@ impl DomainService {
         Ok(true)
     }
 
+    /// The domain's order that a new one, or a certificate the CA issued
+    /// outright, takes the place of: as it is now, with the receipt of the
+    /// DNS records published for it while the CA was answering, held until
+    /// `txn` ends. One cancelled meanwhile is returned as it was `read`, for
+    /// the records published for it are still there.
+    pub(super) async fn order_to_replace(
+        txn: &DatabaseTransaction,
+        domain_id: i32,
+        read: Option<AcmeOrder>,
+    ) -> Result<Option<AcmeOrder>, DomainServiceError> {
+        Ok(
+            temps_entities::acme_orders::latest_for_update(txn, domain_id)
+                .await?
+                .map(AcmeOrder::from)
+                .or(read),
+        )
+    }
+
+    /// The order at `order_url` is done with, in `txn`: it is deleted, or
+    /// kept as `valid` while its receipt still lists DNS records to remove.
+    pub(super) async fn retire_order_on(
+        txn: &DatabaseTransaction,
+        domain_id: i32,
+        order_url: &str,
+        lists_dns_records: bool,
+    ) -> Result<(), sea_orm::DbErr> {
+        use temps_entities::acme_orders;
+        if !lists_dns_records {
+            return Self::delete_order_on(txn, domain_id, order_url).await;
+        }
+        acme_orders::Entity::update_many()
+            .col_expr(
+                acme_orders::Column::Status,
+                sea_orm::sea_query::Expr::value(acme_orders::STATUS_VALID),
+            )
+            .filter(acme_orders::Column::DomainId.eq(domain_id))
+            .filter(acme_orders::Column::OrderUrl.eq(order_url))
+            .exec(txn)
+            .await?;
+        Ok(())
+    }
+
+    /// Finalize the order `requested` is about, and no other: one that took
+    /// its place meanwhile may not have its DNS records in place yet.
+    pub async fn complete_requested(
+        &self,
+        requested: &ChallengeData,
+        user_email: &str,
+    ) -> Result<domains::Model, DomainServiceError> {
+        self.complete_challenge_with(
+            DomainLookup::Name(&requested.domain),
+            user_email,
+            true,
+            requested.order_url.as_deref(),
+        )
+        .await
+    }
+
     /// Delete the order of domain `domain_id` at `order_url`, in `txn`.
     pub(super) async fn delete_order_on(
         txn: &DatabaseTransaction,
         domain_id: i32,
         order_url: &str,
-    ) -> Result<(), DomainServiceError> {
+    ) -> Result<(), sea_orm::DbErr> {
         use temps_entities::acme_orders;
         acme_orders::Entity::delete_many()
             .filter(acme_orders::Column::DomainId.eq(domain_id))
