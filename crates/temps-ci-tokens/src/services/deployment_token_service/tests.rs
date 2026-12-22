@@ -2701,6 +2701,7 @@ async fn the_limit_leaves_the_tokens_temps_gives_an_app_alone() {
         )
         .await
         .unwrap();
+}
 
 /// A legacy injected token (stored without its value) that two deployments
 /// regenerate at once ends up with one value, which both are handed and
