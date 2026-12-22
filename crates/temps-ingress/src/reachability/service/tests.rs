@@ -4980,3 +4980,145 @@ async fn an_environment_with_an_unfinished_run_nothing_carries_is_not_claimed() 
         assert!(log.contains(state), "{log}");
     }
 }
+
+/// Someone may apply a plan because the address already is for whom the plan
+/// says, which takes no confirmation. When another setup restricts it to one
+/// team before the plan starts, starting it would let everyone back in
+/// unconfirmed: it is refused, and nothing is written.
+#[tokio::test]
+async fn a_plan_never_starts_over_an_audience_nobody_checked() {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+    use temps_core::gate::GateAllowList;
+    let Some((test_db, service)) =
+        reachability_service("a_plan_never_starts_over_an_audience_nobody_checked").await
+    else {
+        return;
+    };
+    let db = test_db.connection();
+    let (project_id, environment_id) = seed_environment(db, "checked-audience").await;
+    let mut worker = seed_worker(db, "edge", "10.0.0.8")
+        .await
+        .into_active_model();
+    worker.status = Set("active".into());
+    worker.public_ingress_enabled = Set(true);
+    worker.public_ingress_running = Set(Some(true));
+    let worker = worker.update(db).await.expect("worker");
+    node_public_ingress::ActiveModel {
+        node_id: Set(worker.id),
+        public_address: Set(Some("9.9.9.9".into())),
+        listening: Set(Some(serde_json::json!({ "http": "0.0.0.0:80" }))),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("ingress");
+    let host = "myapp.example.com";
+    let everyone = AddressAudience::signed_in(GateKind::Temps, None);
+    let one_team = AddressAudience::signed_in(
+        GateKind::Temps,
+        Some(GateAllowList {
+            teams: vec![3],
+            ..GateAllowList::default()
+        }),
+    );
+    let set = |id: i32, audience: AddressAudience| async move {
+        let row = project_custom_domains::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("query")
+            .expect("address");
+        let current = address_audience_of(&row);
+        let mut row = row.into_active_model();
+        set_address_audience_on(&mut row, &current, &audience);
+        row.update(db).await.expect("audience");
+    };
+    let attached = seed_custom_domain(db, project_id, environment_id, host).await;
+    set(attached.id, everyone.clone()).await;
+
+    let plan = service
+        .plan(
+            project_id,
+            environment_id,
+            PlanRequest {
+                audience: Audience::SignedIn,
+                address: Some(host.into()),
+                gate: None,
+                principals: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("plan");
+    let plan_id = plan.plan_id.clone().expect("a stored plan");
+    let option = PlanOptionKind::DirectManualDns;
+    assert!(
+        plan.options.iter().any(|o| o.kind == option),
+        "{:?} {:?}",
+        plan.options,
+        plan.blocked
+    );
+    let checked = service
+        .audience_change(
+            project_id,
+            environment_id,
+            &plan_id,
+            option,
+            &Default::default(),
+        )
+        .await
+        .expect("audience")
+        .expect("the plan sets who the address is for");
+    assert_eq!(
+        checked,
+        (host.to_string(), everyone.clone(), everyone.clone()),
+        "nothing to confirm"
+    );
+
+    set(attached.id, one_team.clone()).await;
+    let request = || ApplyRequest {
+        plan_id: plan_id.clone(),
+        option,
+        answers: Default::default(),
+        confirmed: true,
+    };
+    for checked in [Some(&checked), None] {
+        let refused = service
+            .apply(project_id, environment_id, request(), checked, None, None)
+            .await
+            .expect_err("nobody confirmed widening it");
+        assert!(
+            matches!(&refused, ReachabilityError::Conflict(why)
+                if why.contains("changed while this was being applied")),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        service.current_audience(host).await.expect("audience"),
+        one_team
+    );
+    let runs = reachability_runs::Entity::find()
+        .all(db)
+        .await
+        .expect("runs");
+    assert!(runs.is_empty(), "{runs:?}");
+}
+
+/// What was checked has to be about this address, and still true.
+#[test]
+fn only_the_audience_that_was_checked_may_be_changed() {
+    let public = AddressAudience::public();
+    let signed_in = AddressAudience::signed_in(GateKind::Temps, None);
+    let checked = |host: &str| (host.to_string(), public.clone(), signed_in.clone());
+    let mine = checked("myapp.example.com");
+    let other = checked("other.example.com");
+    assert!(still_as_checked("myapp.example.com", &public, Some(&mine)).is_ok());
+    for (now, checked) in [
+        (&signed_in, Some(&mine)),
+        (&public, Some(&other)),
+        (&public, None),
+    ] {
+        assert!(still_as_checked("myapp.example.com", now, checked).is_err());
+    }
+}

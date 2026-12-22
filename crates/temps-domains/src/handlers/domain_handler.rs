@@ -264,13 +264,78 @@ enum DnsSetupProgressError {
         removed: u32,
         left: usize,
     },
+    /// The order can no longer be finalized: a certificate was imported for
+    /// the domain, or the CA invalidated it, maybe while its records were
+    /// being created.
+    #[error(
+        "ACME order {order_url} (domain ID {domain_id}) can no longer be finalized ({reason}), \
+         so its DNS-01 records {records}"
+    )]
+    OrderEnded {
+        order_url: String,
+        domain_id: i32,
+        reason: String,
+        records: EndedOrderRecords,
+    },
+}
+
+/// What became of the DNS-01 records of an order that ended before or while
+/// they were being created.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum EndedOrderRecords {
+    #[error("were not created")]
+    NotCreated,
+    #[error("were removed again")]
+    Removed,
+    /// The order's receipt still names them.
+    #[error("may remain in the zone: {why}")]
+    Left { why: String },
+}
+
+/// Why `order` can no longer be finalized, when it cannot.
+fn order_ended(order: &crate::tls::models::AcmeOrder) -> Option<String> {
+    (!temps_entities::acme_orders::is_open(&order.status)).then(|| {
+        order
+            .error
+            .clone()
+            .unwrap_or_else(|| format!("it is '{}'", order.status))
+    })
 }
 
 impl DnsSetupProgressError {
+    /// The error for callers, about domain `domain`.
+    fn into_domain_error(self, domain: &str) -> DomainServiceError {
+        let records_may_have_changed = self.records_may_have_changed();
+        match self {
+            Self::OrderEnded {
+                order_url,
+                domain_id,
+                reason,
+                records,
+            } => DomainServiceError::ChallengeInvalidated {
+                domain: domain.to_string(),
+                domain_id,
+                order_url,
+                detail: format!("{reason}; its DNS-01 records {records}"),
+            },
+            other => DomainServiceError::Dns01Receipt {
+                domain: domain.to_string(),
+                records_may_have_changed,
+                detail: other.to_string(),
+            },
+        }
+    }
+
+    /// Whether the provider was asked to create an ended order's records.
+    fn changed_dns(&self) -> bool {
+        matches!(self, Self::OrderEnded { records, .. } if *records != EndedOrderRecords::NotCreated)
+    }
+
     fn records_may_have_changed(&self) -> bool {
         match self {
             Self::ReceiptSerialize { .. } | Self::ReceiptSave { .. } => true,
             Self::OrderCancelled { left, .. } => *left > 0,
+            Self::OrderEnded { records, .. } => matches!(records, EndedOrderRecords::Left { .. }),
             Self::ReceiptDecode { .. } | Self::IntentSerialize { .. } | Self::IntentSave { .. } => {
                 false
             }
@@ -500,6 +565,18 @@ impl From<DomainServiceError> for Problem {
             error @ DomainServiceError::ChallengeInvalidated { .. } => {
                 ErrorBuilder::new(StatusCode::CONFLICT)
                     .title("ACME Challenge No Longer Valid")
+                    .detail(error.to_string())
+                    .build()
+            }
+            error @ DomainServiceError::NewerCertificateKept { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("Newer Certificate Kept")
+                    .detail(error.to_string())
+                    .build()
+            }
+            error @ DomainServiceError::OrderReplaced { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .title("ACME Order Replaced")
                     .detail(error.to_string())
                     .build()
             }
@@ -2793,7 +2870,7 @@ async fn get_http_challenge_debug(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Domain or DNS provider not found"),
-        (status = 409, description = "Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name"),
+        (status = 409, description = "Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2976,6 +3053,30 @@ async fn setup_dns_challenge(
     .await
     {
         Ok(outcome) => outcome,
+        Err(source @ DnsSetupProgressError::OrderEnded { .. }) => {
+            warn!(
+                "DNS challenge setup refused for domain {} (ID {}): {}",
+                domain.domain, domain_id, source
+            );
+            if source.changed_dns() {
+                let audit = DomainAudit {
+                    context: AuditContext {
+                        user_id: auth.user_id(),
+                        ip_address: Some(metadata.ip_address.clone()),
+                        user_agent: metadata.user_agent.clone(),
+                    },
+                    domain: domain.domain.clone(),
+                    action: "DNS_CHALLENGE_SETUP_ORDER_ENDED".to_string(),
+                };
+                if let Err(audit_error) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!(
+                        "Failed to create DNS setup failure audit log: {}",
+                        audit_error
+                    );
+                }
+            }
+            return Err(Problem::from(source.into_domain_error(&domain.domain)));
+        }
         Err(source) if source.records_may_have_changed() => {
             error!(
                 "DNS records may have changed for domain {} (ID {}), but exact cleanup receipts could not be saved: {}",
@@ -3320,6 +3421,16 @@ where
         })?;
     if let Some(current) = current.filter(|current| current.order_url == order.order_url) {
         order.authorizations = current.authorizations;
+        order.status = current.status;
+        order.error = current.error;
+    }
+    if let Some(reason) = order_ended(&order) {
+        return Err(DnsSetupProgressError::OrderEnded {
+            order_url: order.order_url,
+            domain_id: order.domain_id,
+            reason,
+            records: EndedOrderRecords::NotCreated,
+        });
     }
 
     // What the order's receipt already names (an earlier attempt, or the
@@ -3361,8 +3472,46 @@ where
     let exact_plan = dns_cleanup_plan(provider_id, zone, outcome.cleanup_records.clone());
     store_dns_cleanup_plan(&mut order, &exact_plan)
         .map_err(|source| DnsSetupProgressError::ReceiptSerialize { source })?;
-    match receipt_store.save_cleanup_order(order, None).await {
-        Ok(()) => Ok(outcome),
+    match receipt_store.save_cleanup_order(order.clone(), None).await {
+        Ok(()) => {
+            // Ended while the provider was creating: nothing will ask for
+            // these records any more, so they go again.
+            let ended = receipt_store
+                .current_domain_order(order.domain_id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|current| current.order_url == order.order_url)
+                .and_then(|current| order_ended(&current).map(|reason| (current, reason)));
+            let Some((current, reason)) = ended else {
+                return Ok(outcome);
+            };
+            let order_url = order.order_url;
+            let domain_id = order.domain_id;
+            let records =
+                match execute_dns_cleanup(provider, receipt_store, current, exact_plan).await {
+                    Ok(DnsCleanupResolution::Complete { .. }) => EndedOrderRecords::Removed,
+                    Ok(DnsCleanupResolution::Pending { errors }) => EndedOrderRecords::Left {
+                        why: errors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    },
+                    Ok(DnsCleanupResolution::Manual { reason }) => EndedOrderRecords::Left {
+                        why: reason.to_string(),
+                    },
+                    Err(source) => EndedOrderRecords::Left {
+                        why: source.to_string(),
+                    },
+                };
+            Err(DnsSetupProgressError::OrderEnded {
+                order_url,
+                domain_id,
+                reason,
+                records,
+            })
+        }
         Err(ReceiptWriteError::OrderGone {
             order_url,
             domain_id,
@@ -3568,11 +3717,7 @@ pub(crate) async fn publish_dns01_challenge(
 ) -> Result<Dns01Published, DomainServiceError> {
     let outcome = execute_dns_setup(provider, repository, order, provider_id, zone, records)
         .await
-        .map_err(|e| DomainServiceError::Dns01Receipt {
-            domain: domain.to_string(),
-            records_may_have_changed: e.records_may_have_changed(),
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| e.into_domain_error(domain))?;
     Ok(Dns01Published {
         created: outcome.records_created,
         total: records.len() as u32,
@@ -5885,6 +6030,99 @@ mod tests {
             _domain_id: i32,
         ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
             Ok(Some(self.0.lock().unwrap().clone()))
+        }
+    }
+
+    /// The database's order when a certificate is imported once
+    /// `ends_after` receipts were saved: receipts are still stored, and the
+    /// order reads as invalid from then on.
+    struct OrderEndedByImport {
+        order: Mutex<crate::tls::models::AcmeOrder>,
+        saves: AtomicU32,
+        ends_after: u32,
+    }
+
+    #[async_trait::async_trait]
+    impl DnsCleanupReceiptStore for OrderEndedByImport {
+        async fn save_cleanup_order(
+            &self,
+            order: crate::tls::models::AcmeOrder,
+            _expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            self.order.lock().unwrap().authorizations = order.authorizations;
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn delete_cleanup_order(
+            &self,
+            _order: &crate::tls::models::AcmeOrder,
+            _expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            Ok(())
+        }
+
+        async fn current_domain_order(
+            &self,
+            _domain_id: i32,
+        ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
+            let mut order = self.order.lock().unwrap().clone();
+            if self.saves.load(Ordering::SeqCst) >= self.ends_after {
+                order.status = "invalid".to_string();
+                order.error = Some("a certificate was imported".to_string());
+            }
+            Ok(Some(order))
+        }
+    }
+
+    /// An order an import ended can never be finalized, so its records are
+    /// not created; when it ends while they are being created they go again,
+    /// and another record at the same name stays. Either way the operator is
+    /// told to start a new order, never that this one is ready.
+    #[tokio::test]
+    async fn setup_leaves_no_records_for_an_order_an_import_ended() {
+        let name = "_acme-challenge.example.com";
+        let records = vec![(name.to_string(), "token-obsolete".to_string())];
+        for (ends_after, expected) in [
+            (0, EndedOrderRecords::NotCreated),
+            (1, EndedOrderRecords::Removed),
+        ] {
+            let provider = MockDnsProvider::new();
+            let neighbour = vec![(name.to_string(), "token-of-another".to_string())];
+            setup_dns_txt_records_with_cleanup(&provider, "example.com", &neighbour, &[]).await;
+            let created_before = provider.next_id.load(Ordering::SeqCst);
+            let store = OrderEndedByImport {
+                order: Mutex::new(test_acme_order(None)),
+                saves: AtomicU32::new(0),
+                ends_after,
+            };
+            let error = execute_dns_setup(
+                &provider,
+                &store,
+                test_acme_order(None),
+                42,
+                "example.com",
+                &records,
+            )
+            .await
+            .expect_err("the order cannot be finalized");
+            assert!(
+                matches!(&error, DnsSetupProgressError::OrderEnded { records, .. }
+                    if *records == expected),
+                "{error:?}"
+            );
+            assert!(!error.records_may_have_changed());
+            assert_eq!(error.changed_dns(), ends_after == 1);
+            assert_eq!(provider.record_names().len(), 1, "the neighbour's only");
+            assert_eq!(
+                provider.next_id.load(Ordering::SeqCst) > created_before,
+                ends_after == 1
+            );
+            assert!(load_dns_cleanup_plan(&store.order.lock().unwrap())
+                .expect("decode")
+                .is_none());
+            let problem = Problem::from(error.into_domain_error("example.com"));
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
         }
     }
 

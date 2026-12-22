@@ -134637,7 +134637,7 @@
             "description": "Domain or DNS provider not found"
           },
           "409": {
-            "description": "Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name"
+            "description": "Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name"
           },
           "500": {
             "description": "Internal server error"

@@ -30,7 +30,10 @@ use temps_entities::dns_providers;
 use tracing::{error, info, warn};
 
 use super::dns01_provider::BoundedDnsProvider;
-use super::{cleanup_receipt_of, DomainLookup, DomainService, DomainServiceError};
+use super::{
+    cleanup_receipt_of, CertificateVersion, ChallengeRequest, DomainLookup, DomainService,
+    DomainServiceError,
+};
 use crate::dns_provider::DnsPropagationChecker;
 use crate::handlers::domain_handler::{
     authorize_dns_automation_request, clean_up_dns01_challenge, publish_dns01_challenge,
@@ -337,7 +340,9 @@ impl DomainService {
                 domain.id,
                 user_email,
                 &automation,
-                Start::NewOrder,
+                Start::NewOrder {
+                    replacing: CertificateVersion::from(&domain),
+                },
             )
             .await?
         {
@@ -353,22 +358,24 @@ impl DomainService {
         }
     }
 
-    /// Renew `domain_name`'s certificate over DNS-01 through its zone's DNS
-    /// provider, unattended (the renewal scheduler). Without a provider no
-    /// order is created.
+    /// Renew `cert`, as the renewal scheduler read it, over DNS-01 through
+    /// its zone's DNS provider, unattended. Without a provider, or once
+    /// another certificate took its place, no order is created.
     pub async fn renew_dns01_through_provider(
         &self,
-        domain_name: &str,
+        cert: &crate::tls::models::Certificate,
         user_email: &str,
         automation: &Dns01Automation<'_>,
     ) -> Result<Dns01Outcome, DomainServiceError> {
-        let domain = self.find_domain(DomainLookup::Name(domain_name)).await?;
+        let domain = self.find_domain(DomainLookup::Id(cert.id)).await?;
         self.run_dns01(
             &domain.domain,
             domain.id,
             user_email,
             automation,
-            Start::NewOrder,
+            Start::NewOrder {
+                replacing: cert.into(),
+            },
         )
         .await
     }
@@ -564,8 +571,8 @@ impl DomainService {
 
 /// Which order the attempt works on.
 enum Start {
-    /// Create one.
-    NewOrder,
+    /// Create one, for the certificate that is to replace this one.
+    NewOrder { replacing: CertificateVersion },
     /// The pending order at `order_url`, already created.
     Existing {
         order_url: String,
@@ -746,23 +753,29 @@ fn still_this_order(
 #[async_trait]
 impl Dns01Steps for LiveSteps<'_> {
     async fn request(&self) -> Result<Requested, DomainServiceError> {
-        if let Start::Existing { order_url, records } = &self.start {
-            if self.this_order(order_url).await?.is_none() {
-                return Err(self.replaced(order_url, "Temps could publish its DNS-01 records"));
+        let replacing = match &self.start {
+            Start::Existing { order_url, records } => {
+                if self.this_order(order_url).await?.is_none() {
+                    return Err(self.replaced(order_url, "Temps could publish its DNS-01 records"));
+                }
+                return Ok(Requested::Publish {
+                    order_url: order_url.clone(),
+                    records: records.clone(),
+                });
             }
-            return Ok(Requested::Publish {
-                order_url: order_url.clone(),
-                records: records.clone(),
-            });
-        }
+            Start::NewOrder { replacing } => replacing,
+        };
         let challenge = self
             .service
             .request_challenge_with(
                 DomainLookup::Name(self.domain),
                 self.email,
-                self.automation.report_telemetry,
-                Some(ChallengeType::Dns01),
-                None,
+                ChallengeRequest {
+                    unreported: !self.automation.report_telemetry,
+                    challenge: Some(ChallengeType::Dns01),
+                    decided: Some(replacing),
+                    order_going_out: None,
+                },
             )
             .await?;
         if challenge.status == "completed" {
@@ -774,19 +787,14 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.domain
             )));
         }
-        // The order this request stored: the one carrying its challenge.
-        let order_url = self
-            .order()
-            .await?
-            .filter(|order| order.token.as_deref() == Some(challenge.token.as_str()))
-            .map(|order| order.order_url)
-            .ok_or_else(|| {
-                DomainServiceError::Challenge(format!(
-                    "The ACME order for {} was replaced while Temps was creating it, so Temps \
-                     published nothing. Try again once the other request has finished.",
-                    self.domain
-                ))
-            })?;
+        // The order this request stored.
+        let order_url = challenge.order_url.ok_or_else(|| {
+            DomainServiceError::Challenge(format!(
+                "Let's Encrypt returned a DNS-01 challenge without an order for {}, so Temps \
+                 published nothing",
+                self.domain
+            ))
+        })?;
         Ok(Requested::Publish {
             order_url,
             records: challenge

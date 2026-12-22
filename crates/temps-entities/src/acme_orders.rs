@@ -32,25 +32,94 @@ pub struct Model {
 /// `status` of an order that can never be finalized any more.
 pub const STATUS_INVALID: &str = "invalid";
 
+/// `status` of the orders that can still be finalized.
+pub const OPEN_STATUSES: [&str; 2] = ["pending", "ready"];
+
+/// Whether an order with this `status` can still be finalized.
+pub fn is_open(status: &str) -> bool {
+    OPEN_STATUSES.contains(&status)
+}
+
 /// Ends the orders of domain `domain_id` still waiting to be finalized: a
 /// certificate was imported for it, and finalizing one of them would put an
 /// older one over it. Called in the transaction that stores the import, after
 /// the write to the domain's row. The orders stay, invalid, with the receipt
 /// of the DNS records published for them.
 pub async fn supersede_pending<C: ConnectionTrait>(conn: &C, domain_id: i32) -> Result<u64, DbErr> {
+    end_open(
+        conn,
+        Column::DomainId.eq(domain_id),
+        "a certificate was imported for this domain after the order was placed",
+    )
+    .await
+}
+
+/// Ends every open order of domain `domain_id` but the one at `kept`, which
+/// replaces them. Called with the domain's row locked.
+pub async fn supersede_others<C: ConnectionTrait>(
+    conn: &C,
+    domain_id: i32,
+    kept: &str,
+) -> Result<u64, DbErr> {
+    end_open(
+        conn,
+        Column::DomainId
+            .eq(domain_id)
+            .and(Column::OrderUrl.ne(kept)),
+        "a newer order for this domain replaced it",
+    )
+    .await
+}
+
+/// Ends the order of domain `domain_id` at `order_url`, for `reason`, unless
+/// it was finalized or ended already.
+pub async fn end<C: ConnectionTrait>(
+    conn: &C,
+    domain_id: i32,
+    order_url: &str,
+    reason: &str,
+) -> Result<u64, DbErr> {
+    end_open(
+        conn,
+        Column::DomainId
+            .eq(domain_id)
+            .and(Column::OrderUrl.eq(order_url)),
+        reason,
+    )
+    .await
+}
+
+async fn end_open<C: ConnectionTrait>(
+    conn: &C,
+    which: sea_orm::sea_query::SimpleExpr,
+    reason: &str,
+) -> Result<u64, DbErr> {
     use sea_orm::sea_query::Expr;
     Ok(Entity::update_many()
         .col_expr(Column::Status, Expr::value(STATUS_INVALID))
-        .col_expr(
-            Column::Error,
-            Expr::value("a certificate was imported for this domain after the order was placed"),
-        )
+        .col_expr(Column::Error, Expr::value(reason))
         .col_expr(Column::UpdatedAt, Expr::value(chrono::Utc::now()))
-        .filter(Column::DomainId.eq(domain_id))
-        .filter(Column::Status.is_in(["pending", "ready"]))
+        .filter(which)
+        .filter(Column::Status.is_in(OPEN_STATUSES))
         .exec(conn)
         .await?
         .rows_affected)
+}
+
+/// Whether the order of domain `domain_id` at `order_url` can still be
+/// finalized: it was not replaced, cancelled, finalized or ended. The answer
+/// holds for as long as the domain's row is locked.
+pub async fn still_open<C: ConnectionTrait>(
+    conn: &C,
+    domain_id: i32,
+    order_url: &str,
+) -> Result<bool, DbErr> {
+    Ok(Entity::find()
+        .filter(Column::DomainId.eq(domain_id))
+        .filter(Column::OrderUrl.eq(order_url))
+        .one(conn)
+        .await?
+        .is_some_and(|order| is_open(&order.status)))
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

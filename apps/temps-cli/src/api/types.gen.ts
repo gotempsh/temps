@@ -65770,7 +65770,7 @@ export type SetupDnsChallengeErrors = {
      */
     404: unknown;
     /**
-     * Ambiguous managed DNS zone, or the domain is a duplicate of the live domain of its name
+     * Ambiguous managed DNS zone, the order can no longer be finalized, or the domain is a duplicate of the live domain of its name
      */
     409: unknown;
     /**

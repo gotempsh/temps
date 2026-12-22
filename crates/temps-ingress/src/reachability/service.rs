@@ -320,6 +320,25 @@ pub(super) struct Gathered {
     pub(super) deployed: bool,
 }
 
+/// Whether `address` is still for whom it was when the person applying was
+/// authorized (`checked`). A run writes over what it finds at its start, so
+/// a list or gate someone chose in between would otherwise go without the
+/// confirmation that changing it takes.
+fn still_as_checked(
+    address: &str,
+    now: &AddressAudience,
+    checked: Option<&(String, AddressAudience, AddressAudience)>,
+) -> Result<(), ReachabilityError> {
+    match checked {
+        Some((host, before, _)) if host == address && before == now => Ok(()),
+        _ => Err(ReachabilityError::Conflict(format!(
+            "Who {address} is for changed while this was being applied (it is {} now), so Temps \
+             left it as it is. Plan again to change it.",
+            now.describe()
+        ))),
+    }
+}
+
 impl ReachabilityService {
     pub fn new(deps: ReachabilityDeps) -> Self {
         let http = temps_core::http_client::client_builder()
@@ -2034,12 +2053,15 @@ impl ReachabilityService {
     // ----- D4: apply ----------------------------------------------------
 
     /// Start a run of a stored plan's option; it continues in the
-    /// background. Nothing is created when the plan no longer holds.
+    /// background. Nothing is created when the plan no longer holds, or when
+    /// who the address is for changed since `checked`, what
+    /// [`Self::audience_change`] answered and the caller was authorized for.
     pub async fn apply(
         &self,
         project_id: i32,
         environment_id: i32,
         request: ApplyRequest,
+        checked: Option<&(String, AddressAudience, AddressAudience)>,
         user_id: Option<i32>,
         user_email: Option<String>,
     ) -> Result<RunView, ReachabilityError> {
@@ -2513,6 +2535,12 @@ impl ReachabilityService {
             ));
         }
 
+        if option.steps.iter().any(|s| s.kind == StepKind::SetAudience) {
+            if let Some((_, before)) = &input.audience {
+                still_as_checked(&address, before, checked)?;
+            }
+        }
+
         let claim = self.claim(environment_id, &scope.environment.name).await?;
         // Read under the claim, so undo can tell this address from another
         // one attached under the name later.
@@ -2740,10 +2768,12 @@ impl ReachabilityService {
             .iter()
             .find(|o| o.kind == option)
             .is_some_and(|o| o.steps.iter().any(|s| s.kind == StepKind::SetAudience));
-        let address = answered_address
-            .map(|a| a.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|a| !a.is_empty())
-            .or(stored.address.clone());
+        // The plan's own address first: an apply for another one is refused.
+        let address = stored.address.clone().or_else(|| {
+            answered_address
+                .map(|a| a.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+        });
         match (changes, address) {
             (true, Some(address)) => {
                 let before = self.current_audience(&address).await?;

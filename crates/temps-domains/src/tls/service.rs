@@ -724,6 +724,29 @@ impl TlsService {
         }
     }
 
+    /// Whether renewing `cert` ended with `error` only because someone else
+    /// got there first since the scheduler read it: another certificate is
+    /// installed, or a newer order replaced the renewal's. Nothing failed
+    /// then, and nobody needs to act.
+    async fn renewal_overtaken(
+        domain_service: &Arc<crate::DomainService>,
+        cert: &Certificate,
+        error: &crate::DomainServiceError,
+    ) -> bool {
+        let overtaken = matches!(
+            error,
+            crate::DomainServiceError::NewerCertificateKept { .. }
+                | crate::DomainServiceError::OrderReplaced { .. }
+        ) || domain_service.replaced_since(cert).await;
+        if overtaken {
+            info!(
+                "Renewal of {} (domain ID {}) left as it is: {}",
+                cert.domain, cert.id, error
+            );
+        }
+        overtaken
+    }
+
     /// Order-based HTTP-01 auto-renewal. Mirrors the manual `renew_domain` handler:
     /// `request_challenge` creates and persists a fresh ACME order (so the UI can act on
     /// it), then `complete_challenge` accepts the challenge and finalizes. The proxy
@@ -738,10 +761,11 @@ impl TlsService {
     ) {
         // Step 1: Persist a new ACME order while keeping any usable certificate active.
         let challenge = match domain_service
-            .request_challenge_unreported(&cert.domain, email, ChallengeType::Http01)
+            .request_renewal(cert, email, ChallengeType::Http01)
             .await
         {
             Ok(challenge) => challenge,
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => return,
             Err(e) => {
                 error!("❌ Failed to initiate renewal for {}: {}", cert.domain, e);
                 report.renewal_failed.push(RenewalFailure {
@@ -778,9 +802,10 @@ impl TlsService {
 
         // Step 3: Accept the challenge and finalize the persisted order.
         match domain_service
-            .complete_challenge_unreported(&cert.domain, email)
+            .complete_renewal(cert, &challenge, email)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => {}
             Ok(_renewed) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());
@@ -885,9 +910,10 @@ impl TlsService {
             report_telemetry: false,
         };
         match domain_service
-            .renew_dns01_through_provider(&cert.domain, &email, &automation)
+            .renew_dns01_through_provider(cert, &email, &automation)
             .await
         {
+            Err(e) if Self::renewal_overtaken(domain_service, cert, &e).await => true,
             Ok(crate::Dns01Outcome::Issued) => {
                 info!("✅ Successfully renewed certificate for {}", cert.domain);
                 report.auto_renewed.push(cert.domain.clone());

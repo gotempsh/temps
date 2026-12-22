@@ -418,7 +418,7 @@ async fn apply_environment_reachability(
             "Putting Cloudflare Access in front of it",
         )?;
     }
-    if let Some(action) = audience_action(change) {
+    if let Some(action) = audience_action(change.clone()) {
         require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action).await?;
     }
     let option = request.option;
@@ -429,6 +429,7 @@ async fn apply_environment_reachability(
             project_id,
             environment_id,
             request,
+            change.as_ref(),
             Some(auth.user_id()),
             email,
         )
