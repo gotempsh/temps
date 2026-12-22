@@ -29,12 +29,18 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter,
+};
 use temps_deployer::traefik_discovery::{TraefikDiscoveryConfig, TraefikDiscoveryHandle};
-use temps_entities::traefik_discovered_routes as discovered;
+use temps_entities::{
+    domains, traefik_discovered_routes as discovered, traefik_route_certificates as certs, users,
+};
 use temps_test_utils::TestDatabase;
 use temps_traefik_discovery::services::traefik_discovery_service::{
-    DiscoveredHostTlsProvisioner, EnsuredDomain, TlsProvisionerError,
+    DiscoveredHostTlsProvisioner, EnsuredDomain, ImportTraefikAcmeJsonRequest, ImportedCert,
+    RequestDiscoveredRouteCertRequest, TlsProvisionerError, TraefikDiscoveryAdminError,
 };
 use temps_traefik_discovery::services::TraefikDiscoveryAdminService;
 
@@ -47,6 +53,7 @@ struct NoopProvisioner;
 impl DiscoveredHostTlsProvisioner for NoopProvisioner {
     async fn ensure_acme_domain(
         &self,
+        _txn: &DatabaseTransaction,
         _host: &str,
         _challenge_type: &str,
     ) -> Result<EnsuredDomain, TlsProvisionerError> {
@@ -56,17 +63,19 @@ impl DiscoveredHostTlsProvisioner for NoopProvisioner {
         })
     }
 
-    async fn request_acme_cert(&self, _host: &str) -> Result<(), TlsProvisionerError> {
+    async fn request_acme_cert(
+        &self,
+        _host: &str,
+        _domain_id: i32,
+    ) -> Result<(), TlsProvisionerError> {
         Ok(())
     }
 
     async fn save_imported_cert(
         &self,
-        _host: &str,
-        _certificate_pem: &str,
-        _key_pem: &str,
-        _renewal_method: &str,
-        _not_after: chrono::DateTime<chrono::Utc>,
+        _txn: &DatabaseTransaction,
+        _imported: ImportedCert<'_>,
+        _owned: Option<i32>,
     ) -> Result<i32, TlsProvisionerError> {
         Ok(1)
     }
@@ -268,4 +277,215 @@ async fn the_deployed_update_trigger_fires_on_an_enabled_change() {
             .all(|d| !d.contains("last_seen_at IS DISTINCT FROM")),
         "a last_seen_at heartbeat must never force a route table reload; got: {definitions:?}"
     );
+}
+
+/// Adds the name to `domains` as the server does, and answers an order as
+/// `order` says.
+struct RowProvisioner {
+    order: Result<(), &'static str>,
+}
+
+fn domain_row(host: &str, method: &str) -> domains::ActiveModel {
+    let now = chrono::Utc::now();
+    domains::ActiveModel {
+        domain: Set(host.to_string()),
+        status: Set("pending".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set(method.to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl DiscoveredHostTlsProvisioner for RowProvisioner {
+    async fn ensure_acme_domain(
+        &self,
+        txn: &DatabaseTransaction,
+        host: &str,
+        challenge_type: &str,
+    ) -> Result<EnsuredDomain, TlsProvisionerError> {
+        if let Some(row) = domains::find_live(txn, host).await.expect("lookup") {
+            return Ok(EnsuredDomain {
+                id: row.id,
+                created: false,
+            });
+        }
+        let row = domain_row(host, challenge_type)
+            .insert(txn)
+            .await
+            .expect("row");
+        Ok(EnsuredDomain {
+            id: row.id,
+            created: true,
+        })
+    }
+
+    async fn request_acme_cert(
+        &self,
+        host: &str,
+        _domain_id: i32,
+    ) -> Result<(), TlsProvisionerError> {
+        self.order.map_err(|reason| TlsProvisionerError::Failed {
+            host: host.to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    async fn save_imported_cert(
+        &self,
+        txn: &DatabaseTransaction,
+        imported: ImportedCert<'_>,
+        owned: Option<i32>,
+    ) -> Result<i32, TlsProvisionerError> {
+        assert_eq!(owned, None, "the route has no row yet");
+        Ok(domain_row(imported.host, imported.renewal_method)
+            .insert(txn)
+            .await
+            .expect("row")
+            .id)
+    }
+
+    async fn dns_zone_is_auto_managed(&self, _host: &str) -> Result<bool, TlsProvisionerError> {
+        Ok(true)
+    }
+}
+
+/// An `acme.json` with one self-signed certificate for `host`.
+fn acme_json(host: &str) -> String {
+    use base64::Engine;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+    let cert = rcgen::CertificateParams::new(vec![host.to_string()])
+        .expect("params")
+        .self_signed(&key)
+        .expect("certificate");
+    let b64 = |pem: String| base64::engine::general_purpose::STANDARD.encode(pem);
+    serde_json::json!({ "le": { "Certificates": [{
+        "domain": { "main": host },
+        "certificate": b64(cert.pem()),
+        "key": b64(key.serialize_pem()),
+    }]}})
+    .to_string()
+}
+
+async fn seed_user(db: &sea_orm::DatabaseConnection) -> i32 {
+    let now = chrono::Utc::now();
+    users::ActiveModel {
+        name: Set("Operator".to_string()),
+        email: Set("operator@example.com".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("user")
+    .id
+}
+
+/// The domain a route makes and the route's link to it are written together,
+/// whether it is ordered or imported: when the link cannot be written there is
+/// no domain either, so the route is never refused its own.
+#[tokio::test]
+async fn a_domain_is_never_left_without_the_route_that_made_it() {
+    let Some(test_db) = boot_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    temps_core::tls_provider::install_default();
+    seed_route(db.as_ref(), "app.example.com", "whoami", true).await;
+    let user = seed_user(db.as_ref()).await;
+    let service = TraefikDiscoveryAdminService::new(
+        db.clone(),
+        disabled_handle(),
+        Arc::new(RowProvisioner { order: Ok(()) }),
+    );
+    let order = RequestDiscoveredRouteCertRequest {
+        challenge_type: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+    let import = ImportTraefikAcmeJsonRequest {
+        acme_json: acme_json("app.example.com"),
+        hosts: vec!["app.example.com".to_string()],
+        dry_run: false,
+        renewal_method: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+
+    db.execute_unprepared(
+        "ALTER TABLE traefik_route_certificates ADD CONSTRAINT no_links \
+         CHECK (certificate_id IS NULL)",
+    )
+    .await
+    .expect("constraint");
+    service
+        .authorize_acme_cert("app.example.com", &order, user)
+        .await
+        .expect_err("the link cannot be written");
+    service
+        .import_acme_json(&import, user)
+        .await
+        .expect_err("the link cannot be written");
+    assert_eq!(domains::Entity::find().count(db.as_ref()).await.unwrap(), 0);
+    assert_eq!(certs::Entity::find().count(db.as_ref()).await.unwrap(), 0);
+
+    db.execute_unprepared("ALTER TABLE traefik_route_certificates DROP CONSTRAINT no_links")
+        .await
+        .expect("constraint");
+    let imported = service
+        .import_acme_json(&import, user)
+        .await
+        .expect("nothing is in the way");
+    assert!(imported.verdicts[0].success, "{:?}", imported.verdicts);
+    let row = domains::find_live(db.as_ref(), "app.example.com")
+        .await
+        .unwrap()
+        .expect("the domain");
+    let claim = certs::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the claim");
+    assert_eq!(claim.certificate_id, Some(row.id));
+}
+
+/// A failed order leaves the route linked to the domain it made, and trying
+/// again carries on with it.
+#[tokio::test]
+async fn a_failed_order_can_be_tried_again() {
+    let Some(test_db) = boot_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    seed_route(db.as_ref(), "app.example.com", "whoami", true).await;
+    let user = seed_user(db.as_ref()).await;
+    let order = RequestDiscoveredRouteCertRequest {
+        challenge_type: "http-01".to_string(),
+        acknowledge_manual_dns_renewal: false,
+    };
+    let with = |order| {
+        TraefikDiscoveryAdminService::new(
+            db.clone(),
+            disabled_handle(),
+            Arc::new(RowProvisioner { order }),
+        )
+    };
+    let failed = with(Err("rate limited"))
+        .authorize_acme_cert("app.example.com", &order, user)
+        .await
+        .expect_err("the order fails");
+    let TraefikDiscoveryAdminError::OrderFailed { claim, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    assert!(!claim.cert_authorized);
+    let row = claim.certificate_id.expect("linked");
+
+    let authorized = with(Ok(()))
+        .authorize_acme_cert("app.example.com", &order, user)
+        .await
+        .expect("the route owns the domain it made");
+    assert!(authorized.cert_authorized);
+    assert_eq!(authorized.certificate_id, Some(row));
+    assert_eq!(domains::Entity::find().count(db.as_ref()).await.unwrap(), 1);
 }

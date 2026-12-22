@@ -32,7 +32,9 @@ use temps_entities::tailnet_serve_entries::{REPORT_APPLIED, REPORT_CONFLICT, REP
 pub trait TailscaleOps: Send + Sync {
     /// The saved OAuth client named `name`, which an earlier attempt of the
     /// run may have saved.
-    async fn find_credential(&self, name: &str) -> Result<Option<RunResource>, String>;
+    /// The saved client named `name`, when run `run_id` saved it.
+    async fn find_credential(&self, run_id: i32, name: &str)
+        -> Result<Option<RunResource>, String>;
     /// Creates the `(node, address)` Serve entry with this run's reference,
     /// or adds a reference to the same one, in one transaction holding the
     /// entry's advisory lock (and the Service's first) (ADR 065 D4).
@@ -68,6 +70,7 @@ pub trait TailscaleOps: Send + Sync {
     /// under `name` (ADR 065 D2); returns its row id.
     async fn save_tailscale_credential(
         &self,
+        run_id: i32,
         name: &str,
         credential: &TailscaleCredential,
     ) -> Result<i32, String>;
@@ -307,7 +310,7 @@ impl<'a> TailscaleRun<'a> {
                 };
                 match self
                     .ops
-                    .save_tailscale_credential(&plan.credential_name, credential)
+                    .save_tailscale_credential(run_id, &plan.credential_name, credential)
                     .await
                 {
                     Ok(id) => {
@@ -1145,9 +1148,9 @@ impl ProviderRun for TailscaleRun<'_> {
                     definition.comment
                 )),
             }),
-            // The saved row of that name.
+            // Saved by this run only when it carries this run's marker.
             Intent::TailscaleCredential { name } => {
-                Ok(match self.ops.find_credential(name).await? {
+                Ok(match self.ops.find_credential(run_id, name).await? {
                     Some(resource) => Found::Made(Box::new(resource)),
                     None => Found::Missing,
                 })

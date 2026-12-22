@@ -382,6 +382,76 @@ async fn seed_references(conn: &DatabaseConnection, f: &Fixture) -> anyhow::Resu
     Ok(refs)
 }
 
+/// Traefik route claims nothing links, with the domain of their name: what
+/// each case is, the claim, and the domain it must link after the upgrade.
+async fn seed_failed_orders(
+    db: &DatabaseConnection,
+) -> anyhow::Result<Vec<(&'static str, i32, Option<i32>)>> {
+    let mut seeded = Vec::new();
+    for (n, (case, made_after, method, certificate, authorized, linked)) in [
+        ("its first order failed", 2, "http-01", None, false, true),
+        (
+            "added by someone an hour later",
+            3600,
+            "http-01",
+            None,
+            false,
+            false,
+        ),
+        (
+            "there before the route asked",
+            -60,
+            "http-01",
+            None,
+            false,
+            false,
+        ),
+        ("added for another method", 2, "dns-01", None, false, false),
+        (
+            "holds a certificate",
+            2,
+            "http-01",
+            Some("theirs"),
+            false,
+            false,
+        ),
+        (
+            "the route was authorized before",
+            2,
+            "http-01",
+            None,
+            true,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = format!("order{n}.example.test");
+        let row = insert_row(db, &host, "pending", method, certificate, None, 0).await?;
+        db.execute(Statement::from_sql_and_values(
+            pg(),
+            "UPDATE domains SET created_at = '2026-01-01'::timestamptz
+                                             + make_interval(secs => $1::int) WHERE id = $2",
+            [made_after.into(), row.into()],
+        ))
+        .await?;
+        let claim = insert_returning(
+            db,
+            "INSERT INTO traefik_route_certificates
+                 (host, cert_authorized, authorized_at, authorized_network,
+                  authorized_container_id, authorized_container_name, renewal_method, source,
+                  created_at, updated_at)
+             VALUES ($1, false, CASE WHEN $2 THEN now() END, 'temps', 'abc123', 'whoami',
+                     'http-01', 'acme', '2026-01-01', now()) RETURNING id",
+            vec![host.into(), authorized.into()],
+        )
+        .await?;
+        seeded.push((case, claim, linked.then_some(row)));
+    }
+    Ok(seeded)
+}
+
 async fn seed_copies(db: &DatabaseConnection) -> anyhow::Result<(i32, i32, i32)> {
     let copy = "INSERT INTO tls_acme_certificates (domain, certificate, private_key, expires_at, issued_at)
                 VALUES ($1, 'copy-pem', 'copy-key', now() + interval '20 days', now())
@@ -517,6 +587,7 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
     let f = seed(&db).await?;
     let refs = seed_references(&db, &f).await?;
     let (linked_copy, orphan_copy, tri_copy) = seed_copies(&db).await?;
+    let failed_orders = seed_failed_orders(&db).await?;
     let rows_before = count(&db, "SELECT count(*) FROM domains").await?;
     let mut before = Vec::new();
     for id in [
@@ -572,6 +643,18 @@ async fn upgrading_keeps_one_live_row_per_name_and_loses_nothing() -> anyhow::Re
         Some(f.keys_empty),
         "a Traefik claim never becomes the right to overwrite someone else's row"
     );
+    for (case, claim, linked) in &failed_orders {
+        assert_eq!(
+            scalar_i32(
+                &db,
+                "SELECT certificate_id FROM traefik_route_certificates WHERE id = $1",
+                *claim
+            )
+            .await?,
+            *linked,
+            "{case}"
+        );
+    }
     assert_eq!(
         scalar_i32(
             &db,

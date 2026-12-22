@@ -210,6 +210,7 @@ impl CloudflareOps for LiveOps {
 
     async fn create_tunnel(
         &self,
+        run_id: i32,
         name: &str,
         provider_id: i32,
         domain: &str,
@@ -229,7 +230,7 @@ impl CloudflareOps for LiveOps {
             auto_publish: Some(false),
             host_suffix: None,
         };
-        match self.deps.connectors.create(request).await {
+        match self.deps.connectors.create_for(request, Some(run_id)).await {
             Ok(view) => Ok((
                 view.id,
                 TunnelStatus {

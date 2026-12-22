@@ -24,6 +24,7 @@ use sea_orm::{
 use serde_json::Value;
 
 use super::probe_cache::{ProbeMode, Probes};
+use temps_config::domain_ownership::{generated_address_owners, GeneratedAddress};
 use temps_config::ConfigService;
 use temps_core::public_hostname::PublicHostnameStrategy;
 use temps_core::tailnet::TailscaleReport;
@@ -86,9 +87,9 @@ use super::plan::{
 };
 use super::run::{
     created, decide, execute, reconcile_journal, resume, undo, undo_conflict_message, AccessRun,
-    CertificateState, CertificateUndo, DomainDetach, NewTunnel, ProviderRun, RunInput, RunOps,
-    RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing, TunnelStatus, UndoOutcome,
-    WriteError, ZoneState,
+    CertificateState, CertificateUndo, DomainDetach, NewTunnel, NotOurs, ProviderRun, RunAddress,
+    RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing, TunnelStatus,
+    UndoOutcome, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -2989,7 +2990,10 @@ impl ReachabilityService {
         Ok(view)
     }
 
-    async fn find_run(
+    /// The run as it is now. A request that authorizes what it is about to
+    /// do passes the row it authorized on, so a run changed meanwhile is
+    /// refused rather than acted on unseen.
+    pub(crate) async fn find_run(
         &self,
         project_id: i32,
         environment_id: i32,
@@ -3030,21 +3034,15 @@ impl ReachabilityService {
         Ok(rows.iter().take(20).map(run_view).collect())
     }
 
-    /// What undo of `run_id` would still remove: what its journal says it
+    /// What undo of `row` would still remove: what its journal says it
     /// created and was not removed yet.
-    pub async fn undo_pending(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        run_id: i32,
-    ) -> Result<Vec<RunResource>, ReachabilityError> {
-        let row = self.find_run(project_id, environment_id, run_id).await?;
-        Ok(record_of(&row).created())
+    pub(crate) fn undo_pending(row: &reachability_runs::Model) -> Vec<RunResource> {
+        record_of(row).created()
     }
 
-    /// Remove exactly what the run created, newest first. A hostname choice
-    /// it changed is put back as it was.
-    pub async fn undo(
+    /// [`Self::undo_from`] the run as it is now.
+    #[cfg(test)]
+    pub(crate) async fn undo(
         &self,
         project_id: i32,
         environment_id: i32,
@@ -3054,7 +3052,9 @@ impl ReachabilityService {
         self.undo_from(environment_id, row).await
     }
 
-    /// Undo the run as `row` read it. What it saves is written only over
+    /// Undo the run as `row` read it: remove exactly what it created, newest
+    /// first, and put a hostname choice it changed back as it was. Refused
+    /// when the run changed since, and what it saves is written only over
     /// that version, or what this undo wrote since: a decision recorded
     /// meanwhile is never overwritten, and this undo is refused instead.
     pub(crate) async fn undo_from(
@@ -3155,22 +3155,16 @@ impl ReachabilityService {
     /// When `request` confirms deleting a Tailscale Service while undoing
     /// (ADR 065 D4): its tailnet, name and the definition the user was
     /// shown, for the step-up and the audit record.
-    pub async fn service_to_delete(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        run_id: i32,
+    pub(crate) fn service_to_delete(
+        row: &reachability_runs::Model,
         request: &DecideRequest,
-    ) -> Result<Option<(String, String, ServiceDefinition)>, ReachabilityError> {
-        if request.decision != Decision::Overwrite {
-            return Ok(None);
+    ) -> Option<(String, String, ServiceDefinition)> {
+        if request.decision != Decision::Overwrite
+            || RunState::parse(&row.state) != RunState::UndoPaused
+        {
+            return None;
         }
-        let row = self.find_run(project_id, environment_id, run_id).await?;
-        if RunState::parse(&row.state) != RunState::UndoPaused {
-            return Ok(None);
-        }
-        let record = record_of(&row);
-        Ok(record
+        record_of(row)
             .journal
             .iter()
             .find(|e| e.key == request.key)
@@ -3179,10 +3173,12 @@ impl ReachabilityService {
                     Some((tailnet.clone(), name.clone(), shown.clone()))
                 }
                 _ => None,
-            }))
+            })
     }
 
-    pub async fn decide(
+    /// [`Self::decide_from`] the run as it is now.
+    #[cfg(test)]
+    pub(crate) async fn decide(
         &self,
         project_id: i32,
         environment_id: i32,
@@ -3290,7 +3286,7 @@ impl ReachabilityService {
             });
         }
         if undoing && left == 0 {
-            let attempt = self.undo(project_id, environment_id, run_id).await?;
+            let attempt = self.undo_from(environment_id, saved).await?;
             return Ok(Decided {
                 run: attempt.run,
                 undo: Some(kept.into_iter().chain(attempt.results).collect()),
@@ -3306,19 +3302,16 @@ impl ReachabilityService {
     /// has to undo, plus what the decision turns back into something to
     /// undo (a restore). What a decision may set in motion is authorized
     /// before it is made.
-    pub async fn undo_pending_after(
+    pub(crate) fn undo_pending_after(
         &self,
-        project_id: i32,
-        environment_id: i32,
-        run_id: i32,
+        row: &reachability_runs::Model,
         request: &DecideRequest,
     ) -> Result<Vec<RunResource>, ReachabilityError> {
-        let row = self.find_run(project_id, environment_id, run_id).await?;
-        let mut record = record_to_change(&row)?;
+        let mut record = record_to_change(row)?;
         if RunState::parse(&row.state) != RunState::UndoPaused {
             return Ok(record.created());
         }
-        let ops = self.ops(Some(project_id), Some(environment_id));
+        let ops = self.ops(row.project_id, row.environment_id);
         decide(
             &mut record.journal,
             &request.key,
@@ -3642,50 +3635,126 @@ pub struct LiveOps {
     existing_address: Option<(String, i32)>,
 }
 
+/// The description of a DNS provider run `run_id` added: what tells it from
+/// one a person, or another run, gave the same name.
+fn added_by_run(run_id: i32) -> String {
+    format!("Added by Make it reachable (run {run_id})")
+}
+
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
 impl LiveOps {
-    /// Whether anything but a custom domain answers under exactly `host`
-    /// (canonical): the console itself, an environment's own domain, a custom
-    /// route, a function, a status page or a discovered Traefik route. A
-    /// domain of the run's own environment counts only when it was added
-    /// after `changed_at`: one there before had what it needed without the
-    /// run.
-    async fn hostname_used_elsewhere(
+    /// Why `host` is not the run's any more, read on `conn`; see
+    /// [`RunOps::address_not_ours`].
+    async fn not_ours_in<C: ConnectionTrait>(
         &self,
+        conn: &C,
         host: &str,
+        of_run: &RunAddress,
+    ) -> Result<Option<NotOurs>, sea_orm::DbErr> {
+        let host = temps_domains::normalize_domain_name(host);
+        let known = of_run.id.or_else(|| self.known_address(&host));
+        let row = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(host.as_str()))
+            .one(conn)
+            .await?;
+        if let Some(row) = &row {
+            if Some(row.project_id) != self.project_id
+                || Some(row.environment_id) != self.environment_id
+            {
+                return Ok(Some(NotOurs::Moved));
+            }
+            if known.map_or(row.created_at > of_run.changed_at, |id| id != row.id) {
+                return Ok(Some(NotOurs::Reattached));
+            }
+        }
+        // The address went, and not by this undo: whatever answers under the
+        // name now took it over. While it is there, no wildcard does.
+        let gone = row.is_none() && !of_run.detached;
+        Ok(self
+            .hostname_used_elsewhere(conn, &host, known.is_some(), gone, of_run.changed_at)
+            .await?
+            .then_some(NotOurs::OtherUse))
+    }
+
+    /// The id `host` (canonical) was attached under before the run.
+    fn known_address(&self, host: &str) -> Option<i32> {
+        self.existing_address
+            .as_ref()
+            .filter(|(address, _)| temps_domains::normalize_domain_name(address) == host)
+            .map(|(_, id)| *id)
+    }
+
+    /// Whether anything but a custom domain of the name answers under `host`
+    /// (canonical): the console itself, an environment's own address (stored,
+    /// or composed from its name), a custom route, a function, a status page,
+    /// a discovered Traefik route, or a wildcard. What was there before the
+    /// run had what it needed without it, so an address of the run's own
+    /// environment and a wildcard count only when they came after
+    /// `changed_at`, or took over a custom domain (`custom`: the run worked
+    /// on one). A wildcard serves the name only once that is `gone`.
+    async fn hostname_used_elsewhere<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        host: &str,
+        custom: bool,
+        gone: bool,
         changed_at: temps_core::DBDateTime,
     ) -> Result<bool, sea_orm::DbErr> {
-        let db = self.deps.db.as_ref();
-        if ConfigService::settings_on(db)
-            .await?
-            .is_reserved_hostname(host)
-            || status_page_domains::attached_hostname_conflict(db, host).await?
+        let settings = ConfigService::settings_on(conn).await?;
+        if settings.is_reserved_hostname(host)
+            || status_page_domains::attached_hostname_conflict(conn, host).await?
         {
             return Ok(true);
         }
-        let environment_domain = environment_domains::Entity::find()
-            .filter(environment_domains::Column::Domain.eq(host))
-            .one(db)
-            .await?;
-        if environment_domain.is_some_and(|row| {
-            Some(row.environment_id) != self.environment_id
-                || (row.generated_by_connector_id.is_none() && row.created_at > changed_at)
+        let owners = generated_address_owners(
+            conn,
+            &HashSet::from([host.to_string()]),
+            &settings.preview_domain,
+        )
+        .await?;
+        if owners.values().flatten().any(|owner| {
+            Some(owner.environment_id) != self.environment_id
+                || custom
+                || (!matches!(owner.address, GeneratedAddress::Tunnel)
+                    && owner.since.is_some_and(|since| since > changed_at))
         }) {
             return Ok(true);
         }
-        let route = custom_routes::Entity::find()
-            .filter(custom_routes::Column::Domain.eq(host))
-            .count(db)
+        let wildcard = (!host.starts_with("*."))
+            .then(|| domains::wildcard_covering(host))
+            .flatten();
+        let names: Vec<&str> = std::iter::once(host).chain(wildcard.as_deref()).collect();
+        let took_over =
+            |updated_at: temps_core::DBDateTime| gone && (custom || updated_at > changed_at);
+        let routes = custom_routes::Entity::find()
+            .filter(custom_routes::Column::Domain.is_in(names))
+            .filter(custom_routes::Column::Enabled.eq(true))
+            .all(conn)
             .await?;
+        if routes
+            .iter()
+            .any(|route| route.domain == host || took_over(route.updated_at))
+        {
+            return Ok(true);
+        }
+        if let Some(wildcard) = &wildcard {
+            let covering = project_custom_domains::Entity::find()
+                .filter(project_custom_domains::Column::Domain.eq(wildcard.as_str()))
+                .one(conn)
+                .await?;
+            if covering.is_some_and(|row| took_over(row.updated_at)) {
+                return Ok(true);
+            }
+        }
         let discovered = traefik_discovered_routes::Entity::find()
             .filter(traefik_discovered_routes::Column::Host.eq(host))
             .filter(traefik_discovered_routes::Column::Enabled.eq(true))
-            .count(db)
+            .count(conn)
             .await?;
-        if route + discovered > 0 {
+        if discovered > 0 {
             return Ok(true);
         }
         // The table belongs to an optional feature: absent without it.
@@ -3693,7 +3762,7 @@ impl LiveOps {
             row.map_or(Ok(false), |row| row.try_get("", "found"))
         };
         let backend = sea_orm::DatabaseBackend::Postgres;
-        let installed = db
+        let installed = conn
             .query_one(sea_orm::Statement::from_string(
                 backend,
                 "SELECT to_regclass('functions') IS NOT NULL AS found",
@@ -3702,7 +3771,7 @@ impl LiveOps {
         if !answer(installed)? {
             return Ok(false);
         }
-        let function = db
+        let function = conn
             .query_one(sea_orm::Statement::from_sql_and_values(
                 backend,
                 "SELECT EXISTS (SELECT 1 FROM functions WHERE hostname = $1) AS found",
@@ -3712,9 +3781,27 @@ impl LiveOps {
         answer(function)
     }
 
+    /// The DNS providers run `run_id` added.
+    async fn dns_providers_of(
+        &self,
+        run_id: i32,
+    ) -> Result<Vec<temps_entities::dns_providers::Model>, String> {
+        let marker = added_by_run(run_id);
+        Ok(self
+            .deps
+            .dns_providers
+            .list()
+            .await
+            .map_err(text)?
+            .into_iter()
+            .filter(|p| p.description.as_deref() == Some(marker.as_str()))
+            .collect())
+    }
+
     /// `host` as attached to the run's own environment. An address on any
     /// other environment, or a run without one, is never read or changed
-    /// here: a run, or its undo, only ever acts on its own addresses.
+    /// here: a run, or its undo, only ever acts on its own addresses. Nor is
+    /// one attached again under the name the run found an address by.
     pub(crate) async fn own_address(
         &self,
         host: &str,
@@ -3722,12 +3809,14 @@ impl LiveOps {
         let Some(environment_id) = self.environment_id else {
             return Ok(None);
         };
-        project_custom_domains::Entity::find()
+        let known = self.known_address(&temps_domains::normalize_domain_name(host));
+        Ok(project_custom_domains::Entity::find()
             .filter(project_custom_domains::Column::Domain.eq(host))
             .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
             .one(self.deps.db.as_ref())
             .await
-            .map_err(text)
+            .map_err(text)?
+            .filter(|row| known.is_none_or(|id| id == row.id)))
     }
 
     /// Of `ids` (address ids a run journaled, [`private_address_id`]), the
@@ -3994,9 +4083,11 @@ pub(crate) fn settle_undo(state: RunState, outcome: &UndoOutcome) -> UndoSettlem
 /// a journal written before the id was kept cannot say which row the run
 /// made (a name proves nothing: the row may have been deleted and
 /// re-created by someone else since), and a replaced row is no longer the
-/// run's. The reason tells the user they can delete it from Domains.
+/// run's. The reason tells the user they can delete it from Domains. The
+/// caller commits `txn`.
 pub(crate) async fn delete_run_certificate(
     domains: &DomainService,
+    txn: &sea_orm::DatabaseTransaction,
     host: &str,
     domain_id: Option<i32>,
 ) -> Result<CertificateUndo, String> {
@@ -4008,7 +4099,7 @@ pub(crate) async fn delete_run_certificate(
         )));
     };
     match domains
-        .delete_created_domain(domain_id, host)
+        .delete_created_domain_in(txn, domain_id, host)
         .await
         .map_err(text)?
     {
@@ -4025,15 +4116,12 @@ pub(crate) async fn delete_run_certificate(
 
 #[async_trait]
 impl RunOps for LiveOps {
-    async fn find(&self, intent: &Intent) -> Result<Option<RunResource>, String> {
+    async fn find(&self, run_id: i32, intent: &Intent) -> Result<Option<RunResource>, String> {
         let db = self.deps.db.as_ref();
         Ok(match intent {
             Intent::DnsProvider { name } => self
-                .deps
-                .dns_providers
-                .list()
-                .await
-                .map_err(text)?
+                .dns_providers_of(run_id)
+                .await?
                 .into_iter()
                 .find(|p| p.name.eq_ignore_ascii_case(name))
                 .map(|p| RunResource::DnsProvider {
@@ -4044,8 +4132,16 @@ impl RunOps for LiveOps {
                 provider_id,
                 domain,
             } => {
+                // Nothing on a zone says who added it, but on the run's own
+                // account.
+                let own = self
+                    .dns_providers_of(run_id)
+                    .await?
+                    .iter()
+                    .any(|p| p.id == *provider_id);
                 self.managed_zone(*provider_id, domain)
                     .await?
+                    .filter(|_| own)
                     .map(|_| RunResource::ManagedDomain {
                         provider_id: *provider_id,
                         domain: domain.clone(),
@@ -4068,6 +4164,7 @@ impl RunOps for LiveOps {
                 .one(db)
                 .await
                 .map_err(text)?
+                .filter(|c| crate::service::created_by_run(c, run_id))
                 .map(|c| RunResource::Connector {
                     id: c.id,
                     name: c.name,
@@ -4145,7 +4242,48 @@ impl RunOps for LiveOps {
         })
     }
 
-    async fn save_dns_provider(&self, name: &str, _zone: &str, token: &str) -> Result<i32, String> {
+    async fn dns_provider_needed_by(
+        &self,
+        id: i32,
+        zone: Option<&str>,
+        added: &[String],
+    ) -> Result<Option<String>, String> {
+        let same = |a: &str, b: &str| {
+            temps_domains::normalize_domain_name(a) == temps_domains::normalize_domain_name(b)
+        };
+        let tunnels = ingress_connectors::Entity::find()
+            .filter(ingress_connectors::Column::DnsProviderId.eq(id))
+            .all(self.deps.db.as_ref())
+            .await
+            .map_err(text)?;
+        if let Some(tunnel) = tunnels
+            .iter()
+            .find(|t| zone.is_none_or(|zone| same(zone, &t.domain)))
+        {
+            return Ok(Some(format!("tunnel {} still uses it", tunnel.name)));
+        }
+        if zone.is_some() {
+            return Ok(None);
+        }
+        let zones = self
+            .deps
+            .dns_providers
+            .list_managed_domains(id)
+            .await
+            .map_err(text)?;
+        Ok(zones
+            .iter()
+            .find(|z| !added.iter().any(|zone| same(zone, &z.domain)))
+            .map(|z| format!("it also manages {}, which this setup did not add", z.domain)))
+    }
+
+    async fn save_dns_provider(
+        &self,
+        run_id: i32,
+        name: &str,
+        _zone: &str,
+        token: &str,
+    ) -> Result<i32, String> {
         let credentials = ProviderCredentials::Cloudflare(CloudflareCredentials {
             api_token: token.to_string(),
             account_id: None,
@@ -4162,7 +4300,7 @@ impl RunOps for LiveOps {
                 name: name.to_string(),
                 provider_type: DnsProviderType::Cloudflare,
                 credentials,
-                description: Some("Added by Make it reachable".to_string()),
+                description: Some(added_by_run(run_id)),
                 record_scope: Vec::new(),
             })
             .await
@@ -4363,36 +4501,11 @@ impl RunOps for LiveOps {
     async fn address_not_ours(
         &self,
         host: &str,
-        attached: Option<i32>,
-        changed_at: temps_core::DBDateTime,
-    ) -> Result<Option<String>, String> {
-        let host = temps_domains::normalize_domain_name(host);
-        let row = project_custom_domains::Entity::find()
-            .filter(project_custom_domains::Column::Domain.eq(host.as_str()))
-            .one(self.deps.db.as_ref())
+        of_run: &RunAddress,
+    ) -> Result<Option<NotOurs>, String> {
+        self.not_ours_in(self.deps.db.as_ref(), host, of_run)
             .await
-            .map_err(text)?;
-        if let Some(row) = row {
-            if Some(row.project_id) != self.project_id
-                || Some(row.environment_id) != self.environment_id
-            {
-                return Ok(Some(super::run::NEEDED_BY_MOVED_ADDRESS.to_string()));
-            }
-            let known = attached.or_else(|| {
-                self.existing_address
-                    .as_ref()
-                    .filter(|(address, _)| temps_domains::normalize_domain_name(address) == host)
-                    .map(|(_, id)| *id)
-            });
-            if known.map_or(row.created_at > changed_at, |id| id != row.id) {
-                return Ok(Some(super::run::NEEDED_BY_REATTACHED_ADDRESS.to_string()));
-            }
-        }
-        let used = self
-            .hostname_used_elsewhere(&host, changed_at)
-            .await
-            .map_err(text)?;
-        Ok(used.then(|| super::run::NEEDED_BY_OTHER_USE.to_string()))
+            .map_err(text)
     }
 
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String> {
@@ -4620,8 +4733,28 @@ impl RunOps for LiveOps {
         &self,
         host: &str,
         domain_id: Option<i32>,
+        of_run: &RunAddress,
     ) -> Result<CertificateUndo, String> {
-        delete_run_certificate(&self.deps.domains, host, domain_id).await
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let name = temps_domains::normalize_domain_name(host);
+        let txn = self.deps.db.begin().await.map_err(text)?;
+        // Holds off whoever attaches the name, and whoever moves the address
+        // to another project, until the record is gone or kept.
+        status_page_domains::lock_hostname_claim(&txn, &name)
+            .await
+            .map_err(text)?;
+        project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(name.as_str()))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(text)?;
+        if let Some(other) = self.not_ours_in(&txn, &name, of_run).await.map_err(text)? {
+            return Ok(CertificateUndo::Kept(other.why().to_string()));
+        }
+        let undone = delete_run_certificate(&self.deps.domains, &txn, host, domain_id).await?;
+        txn.commit().await.map_err(text)?;
+        Ok(undone)
     }
 
     async fn resolve(&self, host: &str) -> Vec<IpAddr> {

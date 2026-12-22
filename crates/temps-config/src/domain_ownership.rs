@@ -15,10 +15,22 @@ pub enum GeneratedAddress {
     Deployment,
 }
 
+/// An environment that answers under a host.
+#[derive(Debug, Clone, Copy)]
+pub struct GeneratedOwner {
+    pub address: GeneratedAddress,
+    pub environment_id: i32,
+    /// When its stored address was added; `None` for a composed one, which
+    /// is the environment's as long as it has its name.
+    pub since: Option<temps_core::DBDateTime>,
+}
+
 #[derive(FromQueryResult)]
 struct StoredAddress {
     domain: String,
     tunnel: bool,
+    environment_id: i32,
+    created_at: temps_core::DBDateTime,
 }
 
 #[derive(FromQueryResult)]
@@ -43,14 +55,29 @@ struct DomainStrategy {
     generated_hostname_mode: String,
 }
 
-/// Resolve only the requested normalized hosts. Page through environment slugs
-/// because shortening a generated DNS label with a hash is not reversible.
+/// The kind of generated address, if any, that takes each of `hosts`.
 pub async fn generated_address_conflicts<C: ConnectionTrait>(
     conn: &C,
     hosts: &HashSet<String>,
     preview: &str,
 ) -> Result<HashMap<String, GeneratedAddress>, DbErr> {
-    let mut conflicts = HashMap::new();
+    Ok(generated_address_owners(conn, hosts, preview)
+        .await?
+        .into_iter()
+        .filter_map(|(host, owners)| owners.last().map(|owner| (host, owner.address)))
+        .collect())
+}
+
+/// Every environment that answers under each of `hosts` by an address of its
+/// own. Resolve only the requested normalized hosts. Page through environment
+/// slugs because shortening a generated DNS label with a hash is not
+/// reversible.
+pub async fn generated_address_owners<C: ConnectionTrait>(
+    conn: &C,
+    hosts: &HashSet<String>,
+    preview: &str,
+) -> Result<HashMap<String, Vec<GeneratedOwner>>, DbErr> {
+    let mut conflicts: HashMap<String, Vec<GeneratedOwner>> = HashMap::new();
     if hosts.is_empty() {
         return Ok(conflicts);
     }
@@ -64,7 +91,8 @@ pub async fn generated_address_conflicts<C: ConnectionTrait>(
     }
     let stored = StoredAddress::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "SELECT LOWER(RTRIM(domain, '.')) AS domain, generated_by_connector_id IS NOT NULL AS tunnel
+        "SELECT LOWER(RTRIM(domain, '.')) AS domain, generated_by_connector_id IS NOT NULL AS tunnel,
+                environment_id, created_at
          FROM environment_domains WHERE LOWER(RTRIM(domain, '.')) = ANY($1)",
         [candidates.into()],
     )).all(conn).await?;
@@ -75,14 +103,15 @@ pub async fn generated_address_conflicts<C: ConnectionTrait>(
             format!("{}{suffix}", row.domain)
         };
         if hosts.contains(&host) {
-            conflicts.insert(
-                host,
-                if row.tunnel {
+            conflicts.entry(host).or_default().push(GeneratedOwner {
+                address: if row.tunnel {
                     GeneratedAddress::Tunnel
                 } else {
                     GeneratedAddress::Environment
                 },
-            );
+                environment_id: row.environment_id,
+                since: Some(row.created_at),
+            });
         }
     }
     let service_hosts = hosts
@@ -150,12 +179,16 @@ pub async fn generated_address_conflicts<C: ConnectionTrait>(
         }
         after = last.id;
         let done = rows.len() < 128;
-        let mut record = |host: String, kind| {
-            if hosts.contains(&host) {
-                conflicts.insert(host, kind);
-            }
-        };
         for row in rows {
+            let mut record = |host: String, address| {
+                if hosts.contains(&host) {
+                    conflicts.entry(host).or_default().push(GeneratedOwner {
+                        address,
+                        environment_id: row.id,
+                        since: None,
+                    });
+                }
+            };
             record(
                 PublicHostnameStrategy::Standard.environment_hostname(preview, &row.subdomain),
                 GeneratedAddress::Environment,

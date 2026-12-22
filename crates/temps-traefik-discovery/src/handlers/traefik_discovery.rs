@@ -80,7 +80,8 @@ impl From<TraefikDiscoveryAdminError> for Problem {
                     .with_title("Certificate Validation Failed")
                     .with_detail(error.to_string())
             }
-            TraefikDiscoveryAdminError::Upstream { .. } => {
+            TraefikDiscoveryAdminError::Upstream { .. }
+            | TraefikDiscoveryAdminError::OrderFailed { .. } => {
                 problemdetails::new(StatusCode::BAD_GATEWAY)
                     .with_title("TLS Provisioner Error")
                     .with_detail(error.to_string())
@@ -355,36 +356,47 @@ async fn request_discovered_route_cert(
     permission_guard!(auth, DomainsCreate);
 
     let user_id = auth.user_id();
-    let cert_row = app_state
+    let outcome = app_state
         .traefik_discovery_service
         .authorize_acme_cert(&host, &request, user_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to authorize ACME cert for discovered route '{}': {}",
-                host, e
-            );
-            Problem::from(e)
-        })?;
-
-    let audit = TraefikDiscoveredRouteCertRequestedAudit {
-        context: AuditContext {
-            user_id,
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        host: cert_row.host.clone(),
-        container_id: cert_row.authorized_container_id.clone(),
-        container_name: cert_row.authorized_container_name.clone(),
-        renewal_method: cert_row.renewal_method.clone(),
-        dns01_zone: None,
+        .await;
+    // A failed order leaves the route linked to its domain, which lets a
+    // later import write it: recorded like a successful one, with why.
+    let (written, failure) = match &outcome {
+        Ok(cert_row) => (Some(cert_row), None),
+        Err(TraefikDiscoveryAdminError::OrderFailed { claim, reason, .. }) => {
+            (Some(claim.as_ref()), Some(reason.clone()))
+        }
+        Err(_) => (None, None),
     };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!(
-            "Failed to create audit log for ACME cert request on '{}': {}",
-            cert_row.host, e
-        );
+    if let Some(cert_row) = written {
+        let audit = TraefikDiscoveredRouteCertRequestedAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            host: cert_row.host.clone(),
+            container_id: cert_row.authorized_container_id.clone(),
+            container_name: cert_row.authorized_container_name.clone(),
+            renewal_method: request.challenge_type.clone(),
+            dns01_zone: None,
+            failure,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(
+                "Failed to create audit log for ACME cert request on '{}': {}",
+                cert_row.host, e
+            );
+        }
     }
+    outcome.map_err(|e| {
+        error!(
+            "Failed to authorize ACME cert for discovered route '{}': {}",
+            host, e
+        );
+        Problem::from(e)
+    })?;
 
     Ok(StatusCode::CREATED)
 }
@@ -646,6 +658,7 @@ mod tests {
     impl crate::services::traefik_discovery_service::DiscoveredHostTlsProvisioner for NoopProvisioner {
         async fn ensure_acme_domain(
             &self,
+            _txn: &sea_orm::DatabaseTransaction,
             _host: &str,
             _challenge_type: &str,
         ) -> Result<
@@ -660,18 +673,25 @@ mod tests {
 
         async fn request_acme_cert(
             &self,
-            _host: &str,
+            host: &str,
+            _domain_id: i32,
         ) -> Result<(), crate::services::traefik_discovery_service::TlsProvisionerError> {
+            if host.starts_with("refused.") {
+                return Err(
+                    crate::services::traefik_discovery_service::TlsProvisionerError::Failed {
+                        host: host.to_string(),
+                        reason: "rate limited".to_string(),
+                    },
+                );
+            }
             Ok(())
         }
 
         async fn save_imported_cert(
             &self,
-            _host: &str,
-            _certificate_pem: &str,
-            _key_pem: &str,
-            _renewal_method: &str,
-            _not_after: chrono::DateTime<chrono::Utc>,
+            _txn: &sea_orm::DatabaseTransaction,
+            _imported: crate::services::traefik_discovery_service::ImportedCert<'_>,
+            _owned: Option<i32>,
         ) -> Result<i32, crate::services::traefik_discovery_service::TlsProvisionerError> {
             Ok(1)
         }
@@ -931,6 +951,90 @@ mod tests {
             Err(prob) => assert_eq!(prob.status_code, StatusCode::FORBIDDEN),
             Ok(_) => panic!("a plain User must not authorize TLS"),
         }
+    }
+
+    /// Records what it is given.
+    #[derive(Default)]
+    struct RecordingAuditLogger(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl AuditLogger for RecordingAuditLogger {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            let written = operation.serialize().expect("serializes");
+            self.0.lock().expect("lock").push(written);
+            Ok(())
+        }
+    }
+
+    /// A failed order answers an error, yet it linked the route to a domain:
+    /// that is audited, with why the order failed.
+    #[tokio::test]
+    async fn a_failed_order_is_audited() {
+        use temps_entities::traefik_route_certificates as certs;
+        let host = "refused.example.com";
+        let now = Utc::now();
+        let claim = certs::Model {
+            id: 1,
+            host: host.to_string(),
+            cert_authorized: false,
+            authorized_at: None,
+            authorized_by_user_id: None,
+            authorized_network: "temps".to_string(),
+            authorized_container_id: "abc123".to_string(),
+            authorized_container_name: "whoami".to_string(),
+            container_drift_detected_at: None,
+            last_drift_alarmed_container_id: None,
+            renewal_method: "http-01".to_string(),
+            source: "acme".to_string(),
+            certificate_id: Some(1),
+            imported_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![route_model(host, true)]])
+            .append_query_results([Vec::<certs::Model>::new()])
+            .append_query_results([vec![count_row(0)]])
+            .append_query_results([vec![count_row(0)]])
+            .append_query_results([Vec::<temps_entities::domains::Model>::new()])
+            .append_query_results([vec![claim]])
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = Arc::new(TraefikDiscoveryAppState {
+            traefik_discovery_service: Arc::new(TraefikDiscoveryAdminService::new(
+                Arc::new(db),
+                Arc::new(TraefikDiscoveryHandle::not_running(
+                    TraefikDiscoveryConfig::resolve(None, None, "temps"),
+                    "off",
+                )),
+                noop_provisioner(),
+            )),
+            audit_service: audit.clone(),
+        });
+        let result = request_discovered_route_cert(
+            user_auth(Role::Admin),
+            State(state),
+            request_metadata(),
+            Path(host.to_string()),
+            Json(RequestDiscoveredRouteCertRequest {
+                challenge_type: "http-01".to_string(),
+                acknowledge_manual_dns_renewal: false,
+            }),
+        )
+        .await;
+        match result {
+            Err(problem) => assert_eq!(problem.status_code, StatusCode::BAD_GATEWAY),
+            Ok(_) => panic!("the order failed"),
+        }
+        let written = audit.0.lock().expect("lock").clone();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(
+            written[0].contains(host) && written[0].contains("rate limited"),
+            "{written:?}"
+        );
     }
 
     #[tokio::test]

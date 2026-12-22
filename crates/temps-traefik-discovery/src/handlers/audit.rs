@@ -33,6 +33,10 @@ pub struct TraefikDiscoveredRouteCertRequestedAudit {
     pub renewal_method: String,
     /// DNS zone supplied for DNS-01 challenges, absent for HTTP-01.
     pub dns01_zone: Option<String>,
+    /// Why the certificate could not be ordered; the route stays linked to
+    /// its domain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// Operator imported an existing certificate from a Traefik `acme.json` file

@@ -600,7 +600,7 @@ fn resume_permissions(kind: PlanOptionKind, steps: &[RunStep]) -> Vec<Permission
     ),
     security(("bearer_auth" = []))
 )]
-async fn undo_reachability_run(
+pub(super) async fn undo_reachability_run(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ReachabilityAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
@@ -613,15 +613,14 @@ async fn undo_reachability_run(
         project_id,
         state.project_access_checker
     );
-    let pending = state
+    // Authorized and undone on one read: a run changed in between is refused.
+    let row = state
         .service
-        .undo_pending(project_id, environment_id, run_id)
+        .find_run(project_id, environment_id, run_id)
         .await?;
+    let pending = ReachabilityService::undo_pending(&row);
     require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
-    let attempt = state
-        .service
-        .undo(project_id, environment_id, run_id)
-        .await?;
+    let attempt = state.service.undo_from(environment_id, row).await?;
     audit(
         &state,
         "REACHABILITY_RUN_UNDONE",
@@ -732,7 +731,7 @@ fn undo_audit_details(results: &[UndoResult], run: &RunView) -> serde_json::Valu
     ),
     security(("bearer_auth" = []))
 )]
-async fn decide_reachability_conflict(
+pub(super) async fn decide_reachability_conflict(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ReachabilityAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
@@ -746,9 +745,10 @@ async fn decide_reachability_conflict(
         project_id,
         state.project_access_checker
     );
-    let current = state
+    // Authorized and decided on one read, as an undo is.
+    let row = state
         .service
-        .run(project_id, environment_id, run_id)
+        .find_run(project_id, environment_id, run_id)
         .await?;
     // Writing the record either way needs what the run's DNS step needed;
     // carrying on with undo needs what undo needs.
@@ -757,21 +757,15 @@ async fn decide_reachability_conflict(
         &[Permission::DnsProvidersWrite],
         "Deciding this conflict",
     )?;
-    if current.state == RunState::UndoPaused {
+    if RunState::parse(&row.state) == RunState::UndoPaused {
         // What undo carries on with once this is decided: a restore turns
         // the entry back into something to undo, and is authorized as such.
-        let pending = state
-            .service
-            .undo_pending_after(project_id, environment_id, run_id, &request)
-            .await?;
+        let pending = state.service.undo_pending_after(&row, &request)?;
         require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
     }
     // ADR 065 D4: deleting a Tailscale Service is confirmed with step-up,
     // and journaled with the definition the user was shown.
-    let shown = state
-        .service
-        .service_to_delete(project_id, environment_id, run_id, &request)
-        .await?;
+    let shown = ReachabilityService::service_to_delete(&row, &request);
     if let Some((tailnet, name, _)) = &shown {
         require_sensitive_action(
             state.sensitive_action_authorizer.as_ref(),
@@ -787,7 +781,7 @@ async fn decide_reachability_conflict(
     let decision = request.decision;
     let decided = state
         .service
-        .decide(project_id, environment_id, run_id, request)
+        .decide_from(project_id, environment_id, row, request)
         .await?;
     for (action, details) in decide_audit_records(&decided, &key, decision, shown) {
         audit(&state, action, &auth, &metadata, &decided.run, details).await;

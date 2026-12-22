@@ -71,6 +71,7 @@ pub trait CloudflareOps: Send + Sync {
     /// On failure, the id of a tunnel that was saved anyway.
     async fn create_tunnel(
         &self,
+        run_id: i32,
         name: &str,
         provider_id: i32,
         domain: &str,
@@ -252,7 +253,13 @@ impl<'a> CloudflareRun<'a> {
             }
             Ok(Begin::Go) => match self
                 .ops
-                .create_tunnel(&new.name, provider_id, &new.domain, &[new.worker.id])
+                .create_tunnel(
+                    run_id,
+                    &new.name,
+                    provider_id,
+                    &new.domain,
+                    &[new.worker.id],
+                )
                 .await
             {
                 Ok((id, status)) => {

@@ -28,7 +28,11 @@ fn text(error: impl std::fmt::Display) -> String {
 
 #[async_trait]
 impl TailscaleOps for LiveOps {
-    async fn find_credential(&self, name: &str) -> Result<Option<RunResource>, String> {
+    async fn find_credential(
+        &self,
+        run_id: i32,
+        name: &str,
+    ) -> Result<Option<RunResource>, String> {
         let db = self.deps.db.as_ref();
         Ok(ingress_connectors::Entity::find()
             .filter(ingress_connectors::Column::Name.eq(name))
@@ -36,6 +40,7 @@ impl TailscaleOps for LiveOps {
             .one(db)
             .await
             .map_err(text)?
+            .filter(|c| crate::service::created_by_run(c, run_id))
             .map(|c| RunResource::TailscaleCredential {
                 id: c.id,
                 name: c.name,
@@ -95,6 +100,7 @@ impl TailscaleOps for LiveOps {
 
     async fn save_tailscale_credential(
         &self,
+        run_id: i32,
         name: &str,
         credential: &TailscaleCredential,
     ) -> Result<i32, String> {
@@ -108,7 +114,7 @@ impl TailscaleOps for LiveOps {
         .collect();
         self.deps
             .connectors
-            .save_credential(tailscale::KIND, name, &values)
+            .save_credential(tailscale::KIND, name, &values, Some(run_id))
             .await
             .map_err(text)
     }

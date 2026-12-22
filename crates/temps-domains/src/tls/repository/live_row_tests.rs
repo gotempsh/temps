@@ -201,3 +201,67 @@ async fn lookups_in_any_ascii_spelling_find_the_live_row() {
         .unwrap()
         .is_none());
 }
+
+/// Saving for a caller that owns no row of the name adds one, and never
+/// replaces the certificate of a row someone else added meanwhile. Saving
+/// over an owned row writes that row only, while it is the name's live one.
+#[tokio::test]
+async fn saving_an_owned_certificate_never_replaces_another_row() {
+    use sea_orm::TransactionTrait;
+    let Some((test_db, encryption, repo)) = setup().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let theirs = row(db, &encryption, "theirs.example.com", 40, false).await;
+    let stored = |id: i32| async move {
+        domains::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let txn = db.begin().await.unwrap();
+    let refused = repo
+        .save_certificate_owned(&txn, certificate("theirs.example.com"), None)
+        .await;
+    assert!(
+        matches!(refused, Err(RepositoryError::DuplicateEntry(_))),
+        "{refused:?}"
+    );
+    // The row the caller owned is gone, or was never this name's.
+    for owned in [theirs.id + 1000, theirs.id] {
+        let name = if owned == theirs.id {
+            "other.example.com"
+        } else {
+            "theirs.example.com"
+        };
+        let refused = repo
+            .save_certificate_owned(&txn, certificate(name), Some(owned))
+            .await;
+        assert!(
+            matches!(refused, Err(RepositoryError::NotFound(_))),
+            "{refused:?}"
+        );
+    }
+    txn.commit().await.unwrap();
+    assert_eq!(stored(theirs.id).await, theirs);
+
+    let txn = db.begin().await.unwrap();
+    let added = repo
+        .save_certificate_owned(&txn, certificate("Mine.example.com"), None)
+        .await
+        .unwrap();
+    let mut renewed = certificate("mine.example.com");
+    renewed.certificate_pem = "renewed-pem".to_string();
+    let saved = repo
+        .save_certificate_owned(&txn, renewed, Some(added.id))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(saved.id, added.id);
+    let mine = stored(added.id).await;
+    assert_eq!(mine.domain, "mine.example.com");
+    assert_eq!(mine.certificate.as_deref(), Some("renewed-pem"));
+    assert_eq!(stored(theirs.id).await, theirs);
+}

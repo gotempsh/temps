@@ -2081,18 +2081,11 @@ async fn a_restore_is_authorized_as_what_undo_then_undoes() {
     };
 
     let restore = service
-        .undo_pending_after(
-            project_id,
-            environment_id,
-            row.id,
-            &request(Decision::Overwrite),
-        )
-        .await
+        .undo_pending_after(&row, &request(Decision::Overwrite))
         .expect("pending");
     assert_eq!(restore, vec![audience]);
     let keep = service
-        .undo_pending_after(project_id, environment_id, row.id, &request(Decision::Keep))
-        .await
+        .undo_pending_after(&row, &request(Decision::Keep))
         .expect("pending");
     assert!(keep.is_empty(), "{keep:?}");
     // Only worked out: nothing was decided.
@@ -2655,6 +2648,17 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
         EnvironmentDomain,
         CustomRoute,
         TraefikRoute,
+        /// Suppressed: it answers nothing.
+        DisabledRoute,
+        /// Another environment's own address, never stored.
+        PreviewLabel,
+        /// This environment's own address, never stored.
+        OwnPreviewLabel,
+        /// A wildcard from before the setup, which serves the name now.
+        WildcardDomain,
+        WildcardRoute,
+        /// The same wildcard, the address still there.
+        WildcardBefore,
         /// Every case before it runs without the optional functions table.
         Function,
     }
@@ -2672,6 +2676,15 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
         (Since::EnvironmentDomain, false, false, true),
         (Since::CustomRoute, true, false, true),
         (Since::TraefikRoute, true, false, true),
+        (Since::DisabledRoute, true, false, false),
+        (Since::PreviewLabel, true, false, true),
+        (Since::PreviewLabel, false, false, true),
+        (Since::OwnPreviewLabel, true, false, true),
+        (Since::OwnPreviewLabel, false, true, true),
+        (Since::WildcardDomain, true, false, true),
+        (Since::WildcardRoute, false, true, true),
+        (Since::WildcardBefore, false, true, false),
+        (Since::WildcardBefore, true, false, false),
         (Since::Function, true, false, true),
         (Since::Nothing, true, false, false),
     ]
@@ -2679,7 +2692,8 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
     .enumerate()
     {
         let case = format!("{since:?}, attached {attached_it}, recorded {recorded}");
-        let host = format!("case{n}.example.com");
+        let parent = format!("case{n}.example.com");
+        let host = format!("app.{parent}");
         let address_at = |at| {
             let host = host.clone();
             async move {
@@ -2736,7 +2750,7 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
         }
         let run = run.update(db).await.expect("run");
 
-        if !matches!(since, Since::Nothing) {
+        if !matches!(since, Since::Nothing | Since::WildcardBefore) {
             project_custom_domains::Entity::delete_by_id(address)
                 .exec(db)
                 .await
@@ -2762,19 +2776,54 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
                 .await
                 .expect("environment domain");
             }
-            Since::CustomRoute => {
+            Since::CustomRoute | Since::DisabledRoute | Since::WildcardRoute => {
+                let (domain, at) = match since {
+                    Since::WildcardRoute => (format!("*.{parent}"), before),
+                    _ => (host.clone(), now),
+                };
                 custom_routes::ActiveModel {
-                    domain: Set(host.clone()),
+                    domain: Set(domain),
                     host: Set("10.0.0.9".into()),
                     port: Set(8080),
-                    enabled: Set(true),
-                    created_at: Set(now),
-                    updated_at: Set(now),
+                    enabled: Set(!matches!(since, Since::DisabledRoute)),
+                    created_at: Set(at),
+                    updated_at: Set(at),
                     ..Default::default()
                 }
                 .insert(db)
                 .await
                 .expect("custom route");
+            }
+            Since::PreviewLabel | Since::OwnPreviewLabel => {
+                let mut settings = service.deps.config.get_settings().await.expect("settings");
+                settings.preview_domain = parent.clone();
+                service
+                    .deps
+                    .config
+                    .update_settings(settings)
+                    .await
+                    .expect("save settings");
+                let id = match since {
+                    Since::OwnPreviewLabel => environment_id,
+                    _ => other_environment,
+                };
+                environments::ActiveModel {
+                    id: Set(id),
+                    subdomain: Set("app".into()),
+                    ..Default::default()
+                }
+                .update(db)
+                .await
+                .expect("environment");
+            }
+            Since::WildcardDomain | Since::WildcardBefore => {
+                let mut row: project_custom_domains::ActiveModel =
+                    seed_custom_domain(db, project_id, environment_id, &format!("*.{parent}"))
+                        .await
+                        .into();
+                row.created_at = Set(before);
+                row.updated_at = Set(before);
+                row.update(db).await.expect("wildcard");
             }
             Since::TraefikRoute => {
                 traefik_discovered_routes::ActiveModel {
@@ -2821,6 +2870,440 @@ async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
             "{case}: {:?}",
             attempt.results
         );
+    }
+}
+
+/// The sign-in an address asks for is its own: undoing the setup of an
+/// address removed since leaves the one attached again under the name behind
+/// its sign-in, even when told to put the earlier audience back. The setup's
+/// own address, still there, is public again.
+#[tokio::test]
+async fn undo_never_opens_an_address_attached_again() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let Some((test_db, service)) = reachability_service("undo_never_opens_an_address").await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (project_id, environment_id) = seed_environment(db, "still-gated").await;
+    let signed_in = AddressAudience::signed_in(GateKind::Temps, None);
+    for (host, replaced) in [("again.example.com", true), ("same.example.com", false)] {
+        let gated = || async {
+            let row = seed_custom_domain(db, project_id, environment_id, host).await;
+            let mut active: project_custom_domains::ActiveModel = row.into();
+            set_address_audience_on(&mut active, &AddressAudience::public(), &signed_in);
+            active.update(db).await.expect("gated")
+        };
+        let mut address = gated().await;
+        let intent = Intent::AddressAudience {
+            hostname: host.into(),
+            before: AddressAudience::public(),
+            after: signed_in.clone(),
+        };
+        let entry = JournalEntry {
+            state: JournalState::Done,
+            resource: Some(RunResource::AddressAudience {
+                hostname: host.into(),
+                before: AddressAudience::public(),
+                after: signed_in.clone(),
+            }),
+            undo_decision: Some(Decision::Overwrite),
+            ..JournalEntry::pending(intent.key(0), intent, Utc::now())
+        };
+        let mut run: reachability_runs::ActiveModel = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &[entry],
+            None,
+        )
+        .await
+        .into();
+        run.address = Set(Some(host.into()));
+        run.context = Set(serde_json::json!({ "existing_address_id": address.id }));
+        let run = run.update(db).await.expect("run");
+        if replaced {
+            project_custom_domains::Entity::delete_by_id(address.id)
+                .exec(db)
+                .await
+                .expect("removed");
+            address = gated().await;
+        }
+
+        let attempt = service
+            .undo(project_id, environment_id, run.id)
+            .await
+            .expect("undo");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{host}: {:?}",
+            attempt.run.error
+        );
+        let now = project_custom_domains::Entity::find_by_id(address.id)
+            .one(db)
+            .await
+            .expect("read")
+            .expect("the address");
+        let expected = if replaced { "signed_in" } else { "public" };
+        assert_eq!(now.audience, expected, "{host}: {:?}", attempt.results);
+    }
+}
+
+/// The address moves to another project while undo is removing its
+/// certificate: undo waits for the move, sees it, and keeps the certificate.
+#[tokio::test]
+async fn undo_never_deletes_the_certificate_of_an_address_moving_away() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set, Statement, TransactionTrait};
+    let Some((test_db, service)) = reachability_service("undo_racing_a_move").await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let host = "moving.example.com";
+    let (project_id, environment_id) = seed_environment(&db, "moves-from").await;
+    let (other_project, other_environment) = seed_environment(&db, "moves-to").await;
+    let address = seed_custom_domain(&db, project_id, environment_id, host).await;
+    let row = domain_row(host).insert(db.as_ref()).await.expect("row").id;
+    let mut ops = service.ops(Some(project_id), Some(environment_id));
+    ops.existing_address = Some((host.to_string(), address.id));
+    let of_run = RunAddress {
+        id: None,
+        changed_at: Utc::now(),
+        detached: false,
+    };
+
+    let moving = db.begin().await.expect("transaction");
+    project_custom_domains::ActiveModel {
+        id: Set(address.id),
+        project_id: Set(other_project),
+        environment_id: Set(other_environment),
+        ..Default::default()
+    }
+    .update(&moving)
+    .await
+    .expect("moved");
+    assert_eq!(
+        ops.address_not_ours(host, &of_run).await,
+        Ok(None),
+        "nobody sees the move yet"
+    );
+    let undo = tokio::spawn(async move { ops.delete_certificate(host, Some(row), &of_run).await });
+    let mut blocked = false;
+    for _ in 0..200 {
+        let waiting: i32 = db
+            .query_one(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT count(*)::int4 AS n FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query ILIKE '%project_custom_domains%'",
+            ))
+            .await
+            .expect("activity")
+            .and_then(|row| row.try_get("", "n").ok())
+            .unwrap_or(0);
+        if waiting > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        blocked,
+        "undo never waited for the address to finish moving"
+    );
+    moving.commit().await.expect("commit");
+
+    assert_eq!(
+        undo.await.expect("undo"),
+        Ok(CertificateUndo::Kept(NotOurs::Moved.why().into()))
+    );
+    assert!(row_exists(&db, row).await);
+}
+
+/// A run that stopped before recording what it made finds it again only when
+/// the row says that run made it: one of the same name, made by another run
+/// or a person, is theirs, and undo never removes it.
+#[tokio::test]
+async fn a_run_finds_again_only_what_it_made() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let Some((test_db, service)) = reachability_service("a_run_finds_its_own").await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let now = Utc::now();
+    let account =
+        |name: &str, description: Option<String>| temps_entities::dns_providers::ActiveModel {
+            name: Set(name.into()),
+            provider_type: Set("cloudflare".into()),
+            credentials: Set("sealed".into()),
+            is_active: Set(true),
+            description: Set(description),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+    let connector = |name: &str, provider: &str, settings: Value| ingress_connectors::ActiveModel {
+        name: Set(name.into()),
+        provider: Set(provider.into()),
+        dns_provider_id: Set(None),
+        domain: Set("example.com".into()),
+        settings: Set(settings),
+        edge_port: Set(8443),
+        auto_publish: Set(true),
+        status: Set("ready".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let own = account("Mine", Some(added_by_run(5)))
+        .insert(db)
+        .await
+        .expect("provider");
+    let theirs = account("Theirs", Some("Added by Make it reachable".into()))
+        .insert(db)
+        .await
+        .expect("provider");
+    let marked = serde_json::json!({ "created_by_run": 5 });
+    connector("mine", "cloudflare_tunnel", marked.clone())
+        .insert(db)
+        .await
+        .expect("tunnel");
+    connector("theirs", "cloudflare_tunnel", serde_json::json!({}))
+        .insert(db)
+        .await
+        .expect("tunnel");
+    connector("client", crate::providers::tailscale::KIND, marked)
+        .insert(db)
+        .await
+        .expect("client");
+    for provider in [own.id, theirs.id] {
+        temps_entities::dns_managed_domains::ActiveModel {
+            provider_id: Set(provider),
+            domain: Set(format!("zone{provider}.example.com")),
+            auto_manage: Set(true),
+            proxied_by_default: Set(false),
+            verified: Set(true),
+            generated_hostname_mode: Set("standard".into()),
+            sync_generated_records: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("zone");
+    }
+
+    let ops = service.ops(None, None);
+    let provider = |name: &str| Intent::DnsProvider { name: name.into() };
+    let tunnel = |name: &str| Intent::Connector { name: name.into() };
+    let zone = |id: i32| Intent::ManagedDomain {
+        provider_id: id,
+        domain: format!("zone{id}.example.com"),
+    };
+    for (run, intent, found) in [
+        (5, provider("Mine"), true),
+        (6, provider("Mine"), false),
+        (5, provider("Theirs"), false),
+        (5, tunnel("mine"), true),
+        (6, tunnel("mine"), false),
+        (5, tunnel("theirs"), false),
+        (5, zone(own.id), true),
+        (6, zone(own.id), false),
+        (5, zone(theirs.id), false),
+    ] {
+        let answer = ops.find(run, &intent).await.expect("find");
+        assert_eq!(answer.is_some(), found, "run {run}: {intent:?}");
+    }
+    use crate::providers::tailscale::run::TailscaleOps;
+    for (run, found) in [(5, true), (6, false)] {
+        let answer = ops.find_credential(run, "client").await.expect("find");
+        assert_eq!(answer.is_some(), found, "run {run}");
+    }
+
+    // An account counts as used by a tunnel, or by a zone the run did not
+    // add; a zone, only by a tunnel on it.
+    let zone_name = format!("zone{}.example.com", own.id);
+    let added = [zone_name.clone()];
+    let needed = |zone, added| {
+        let ops = service.ops(None, None);
+        async move {
+            ops.dns_provider_needed_by(own.id, zone, added)
+                .await
+                .expect("read")
+        }
+    };
+    assert_eq!(needed(None, &added[..]).await, None);
+    assert!(needed(None, &[]).await.is_some());
+    let mut other = connector("other", "cloudflare_tunnel", serde_json::json!({}));
+    other.dns_provider_id = Set(Some(own.id));
+    other.domain = Set("elsewhere.example.com".into());
+    other.insert(db).await.expect("tunnel");
+    assert!(needed(None, &added[..]).await.is_some());
+    assert_eq!(needed(Some(zone_name.as_str()), &added[..]).await, None);
+    assert!(needed(Some("Elsewhere.example.com"), &added[..])
+        .await
+        .is_some());
+}
+
+/// Lets everything through, once the run was changed.
+struct ChangesTheRun {
+    db: Arc<DatabaseConnection>,
+    run_id: i32,
+}
+
+#[async_trait]
+impl temps_core::SensitiveActionAuthorizer for ChangesTheRun {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        use sea_orm::{ActiveModelTrait, Set};
+        reachability_runs::ActiveModel {
+            id: Set(self.run_id),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .update(self.db.as_ref())
+        .await
+        .expect("changed");
+        Ok(temps_core::SensitiveActionDecision::Allow)
+    }
+}
+
+struct NoAudit;
+
+#[async_trait]
+impl temps_core::AuditLogger for NoAudit {
+    async fn create_audit_log(
+        &self,
+        _operation: &dyn temps_core::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        Ok(())
+    }
+}
+
+/// What a request is allowed to undo is what it read: when the run changes
+/// after that, undoing it and answering its conflict are both refused, and
+/// nothing is removed.
+#[tokio::test]
+async fn a_run_changed_after_it_was_authorized_is_not_undone() {
+    use super::super::handlers::{
+        decide_reachability_conflict, undo_reachability_run, ReachabilityAppState,
+    };
+    use axum::{
+        extract::{Path, State},
+        Extension, Json,
+    };
+    use sea_orm::ActiveModelTrait;
+    let Some((test_db, service)) = reachability_service("a_run_changed_after").await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let (project_id, environment_id) = seed_environment(&db, "authorized-once").await;
+    let host = "app.example.com";
+    let row = domain_row(host).insert(db.as_ref()).await.expect("row").id;
+    let certificate = done_entry(
+        Intent::Certificate {
+            domain: host.into(),
+        },
+        RunResource::Certificate {
+            domain: host.into(),
+            domain_id: Some(row),
+        },
+    );
+    let changed = Intent::DnsRecord {
+        hostname: host.into(),
+        label: "app".into(),
+        record_type: "A".into(),
+    };
+    let conflict = JournalEntry {
+        state: JournalState::Conflict,
+        conflict: Some("203.0.113.9".into()),
+        ..JournalEntry::pending(changed.key(0), changed.clone(), Utc::now())
+    };
+    let service = Arc::new(service);
+    let now = Utc::now();
+    let user = temps_entities::users::Model {
+        id: 1,
+        name: "Admin".into(),
+        email: "admin@example.com".into(),
+        password_hash: None,
+        email_verified: true,
+        email_verification_token: None,
+        email_verification_expires: None,
+        password_reset_token: None,
+        password_reset_expires: None,
+        must_change_password: false,
+        deleted_at: None,
+        mfa_secret: None,
+        mfa_enabled: false,
+        mfa_recovery_codes: None,
+        oidc_subject: None,
+        oidc_provider_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let metadata = || {
+        Extension(temps_core::RequestMetadata {
+            ip_address: "127.0.0.1".into(),
+            user_agent: "test".into(),
+            headers: axum::http::HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".into(),
+            scheme: "http".into(),
+            host: "localhost".into(),
+            is_secure: false,
+        })
+    };
+    for decide in [false, true] {
+        let (run_state, journal) = if decide {
+            (
+                RunState::UndoPaused,
+                vec![certificate.clone(), conflict.clone()],
+            )
+        } else {
+            (RunState::Succeeded, vec![certificate.clone()])
+        };
+        let run = seed_run_in(&db, project_id, environment_id, run_state, &journal, None).await;
+        let state = State(Arc::new(ReachabilityAppState {
+            service: service.clone(),
+            audit_service: Arc::new(NoAudit),
+            project_access_checker: None,
+            sensitive_action_authorizer: Arc::new(ChangesTheRun {
+                db: db.clone(),
+                run_id: run.id,
+            }),
+        }));
+        let auth = temps_auth::RequireAuth(temps_auth::AuthContext::new_persisted_session(
+            user.clone(),
+            temps_auth::permissions::Role::Admin,
+            1,
+        ));
+        let path = Path((project_id, environment_id, run.id));
+        let answered = if decide {
+            let request = DecideRequest {
+                key: conflict.key.clone(),
+                decision: Decision::Keep,
+            };
+            decide_reachability_conflict(auth, state, metadata(), path, Json(request))
+                .await
+                .map(|_| ())
+        } else {
+            undo_reachability_run(auth, state, metadata(), path)
+                .await
+                .map(|_| ())
+        };
+        let refused = answered.expect_err("the run changed");
+        assert_eq!(
+            refused.status_code,
+            axum::http::StatusCode::CONFLICT,
+            "decide {decide}: {refused:?}"
+        );
+        assert!(row_exists(&db, row).await, "decide {decide}");
     }
 }
 
@@ -3531,14 +4014,14 @@ async fn undo_deletes_only_the_row_its_run_created() {
     let legacy = superseded_row("App.Example.TEST").insert(db).await.unwrap();
     acme_certificate(&legacy).insert(db).await.unwrap();
 
-    delete_run_certificate(&domains_service, "App.Example.TEST", Some(created.id))
+    undo_certificate(db, &domains_service, "App.Example.TEST", Some(created.id))
         .await
         .expect("undo deletes the run's row");
     assert!(!row_exists(db, created.id).await);
     assert!(row_exists(db, legacy.id).await);
     assert_eq!(certificate_names(db).await, vec!["App.Example.TEST"]);
     // Undone again, as a resumed undo would: nothing of the run's is left.
-    delete_run_certificate(&domains_service, "App.Example.TEST", Some(created.id))
+    undo_certificate(db, &domains_service, "App.Example.TEST", Some(created.id))
         .await
         .expect("an undo that already happened is done");
     assert!(row_exists(db, legacy.id).await);
@@ -3552,7 +4035,7 @@ async fn undo_deletes_only_the_row_its_run_created() {
         .unwrap();
     let replacement = domain_row("shop.example.test").insert(db).await.unwrap();
     acme_certificate(&replacement).insert(db).await.unwrap();
-    delete_run_certificate(&domains_service, "shop.example.test", Some(first.id))
+    undo_certificate(db, &domains_service, "shop.example.test", Some(first.id))
         .await
         .expect("the run's row is gone already");
     assert!(row_exists(db, replacement.id).await);
@@ -3567,7 +4050,7 @@ async fn undo_deletes_only_the_row_its_run_created() {
     active.verification_method = Set("manual".to_string());
     active.update(db).await.unwrap();
     let kept = kept_reason(
-        delete_run_certificate(&domains_service, "api.example.test", Some(imported.id)).await,
+        undo_certificate(db, &domains_service, "api.example.test", Some(imported.id)).await,
     );
     assert!(kept.contains("imported"), "{kept}");
     assert!(row_exists(db, imported.id).await);
@@ -3575,10 +4058,23 @@ async fn undo_deletes_only_the_row_its_run_created() {
     // A journal written before ids were kept cannot prove which row its
     // run made: undo keeps it and says so.
     let old = domain_row("old.example.test").insert(db).await.unwrap();
-    let kept =
-        kept_reason(delete_run_certificate(&domains_service, "Old.Example.TEST", None).await);
+    let kept = kept_reason(undo_certificate(db, &domains_service, "Old.Example.TEST", None).await);
     assert!(kept.contains("cannot tell"), "{kept}");
     assert!(row_exists(db, old.id).await);
+}
+
+/// [`delete_run_certificate`] in a transaction of its own.
+async fn undo_certificate(
+    db: &sea_orm::DatabaseConnection,
+    domains: &DomainService,
+    host: &str,
+    domain_id: Option<i32>,
+) -> Result<CertificateUndo, String> {
+    use sea_orm::TransactionTrait;
+    let txn = db.begin().await.expect("transaction");
+    let undone = delete_run_certificate(domains, &txn, host, domain_id).await?;
+    txn.commit().await.expect("commit");
+    Ok(undone)
 }
 
 /// The neighbour of an undo without a recorded id: the run's row was
@@ -3607,7 +4103,7 @@ async fn undo_without_an_id_keeps_a_recreated_replacement() {
     acme_certificate(&replacement).insert(db).await.unwrap();
 
     for spelling in ["App.Example.TEST", "app.example.test"] {
-        let kept = kept_reason(delete_run_certificate(&domains_service, spelling, None).await);
+        let kept = kept_reason(undo_certificate(db, &domains_service, spelling, None).await);
         assert!(kept.contains("cannot tell"), "{kept}");
     }
     assert!(row_exists(db, replacement.id).await);
@@ -3650,8 +4146,9 @@ async fn undo_never_deletes_a_certificate_imported_while_it_runs() {
     let undo = {
         let domains_service = domains_service.clone();
         let id = created.id;
+        let db = db.clone();
         tokio::spawn(async move {
-            delete_run_certificate(&domains_service, "race.example.test", Some(id)).await
+            undo_certificate(db.as_ref(), &domains_service, "race.example.test", Some(id)).await
         })
     };
     // Wait until undo is blocked on the row the import holds, so the

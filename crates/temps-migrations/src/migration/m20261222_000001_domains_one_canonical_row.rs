@@ -84,7 +84,10 @@
 //!   names the row that route may overwrite with an imported or newly
 //!   ordered certificate. Moving it to the live row would let the route
 //!   replace a certificate someone else added, so it stays on its own row,
-//!   and the route is refused the name while another row holds it.
+//!   and the route is refused the name while another row holds it. A claim
+//!   left unlinked by a first order that failed before this release is linked
+//!   to the row that attempt made, told by its state and time: from now on a
+//!   route owns only the row its claim links.
 //! - `release_status_page_certificate` deleted certificate copies by
 //!   lowercase name, which now also matches the live row's copies. It now
 //!   deletes the binding's row only, and the row's copies go with it
@@ -271,6 +274,32 @@ impl MigrationTrait for Migration {
                         = live.domain"
             ))
             .await?;
+        }
+
+        // A first order that failed before this release left the route's claim
+        // and the row it made unlinked; the claim now has to link its row.
+        // Only that attempt's: the claim was never authorized, and the row,
+        // made right after it, still holds nothing.
+        let resumed = db
+            .execute_unprepared(
+                "UPDATE traefik_route_certificates AS claim SET certificate_id = row.id
+                   FROM domains AS row
+                  WHERE claim.certificate_id IS NULL AND NOT claim.cert_authorized
+                    AND claim.authorized_at IS NULL AND claim.source = 'acme'
+                    AND row.domain = claim.host AND row.superseded_at IS NULL
+                    AND row.original_domain IS NULL
+                    AND row.certificate IS NULL AND row.private_key IS NULL
+                    AND row.verification_method = claim.renewal_method
+                    AND row.created_at BETWEEN claim.created_at
+                                           AND claim.created_at + interval '1 minute'",
+            )
+            .await?
+            .rows_affected();
+        if resumed > 0 {
+            tracing::info!(
+                resumed,
+                "Traefik route claims linked to the domain their failed first order made"
+            );
         }
 
         let orphaned_bindings = ids(

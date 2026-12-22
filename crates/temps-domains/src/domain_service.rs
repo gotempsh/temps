@@ -4,8 +4,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::acme_order_budget::AcmeOrderBudget;
@@ -654,6 +654,18 @@ impl DomainService {
         domain_name: &str,
         challenge_type: &str,
     ) -> Result<domains::Model, DomainServiceError> {
+        self.create_domain_on(self.db.as_ref(), domain_name, challenge_type)
+            .await
+    }
+
+    /// [`Self::create_domain`] on `conn`, for a caller that records the new
+    /// row as its own in the same transaction.
+    pub async fn create_domain_on<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        domain_name: &str,
+        challenge_type: &str,
+    ) -> Result<domains::Model, DomainServiceError> {
         let domain_name = normalize_domain_name(domain_name);
         let domain_name = domain_name.as_str();
 
@@ -690,7 +702,7 @@ impl DomainService {
         // Check if domain already exists
         if let Some(_existing) = domains::Entity::find()
             .filter(domains::live_named([domain_name]))
-            .one(self.db.as_ref())
+            .one(conn)
             .await?
         {
             return Err(DomainServiceError::InvalidDomain(format!(
@@ -721,7 +733,7 @@ impl DomainService {
         // A create racing this one for the same name loses on the unique
         // index of live names, and gets the same answer as if it had come
         // second.
-        let domain = new_domain.insert(self.db.as_ref()).await.map_err(|error| {
+        let domain = new_domain.insert(conn).await.map_err(|error| {
             if matches!(
                 error.sql_err(),
                 Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
@@ -1859,11 +1871,25 @@ impl DomainService {
         domain_id: i32,
         name: &str,
     ) -> Result<CreatedDomainRemoval, DomainServiceError> {
-        use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
+        let removal = self.delete_created_domain_in(&txn, domain_id, name).await?;
+        txn.commit().await?;
+        Ok(removal)
+    }
+
+    /// [`Self::delete_created_domain`] in the caller's transaction, for one
+    /// that checks under its own locks that nothing else needs the row. The
+    /// caller commits.
+    pub async fn delete_created_domain_in(
+        &self,
+        txn: &DatabaseTransaction,
+        domain_id: i32,
+        name: &str,
+    ) -> Result<CreatedDomainRemoval, DomainServiceError> {
+        use sea_orm::QuerySelect;
         let Some(row) = domains::Entity::find_by_id(domain_id)
             .lock_exclusive()
-            .one(&txn)
+            .one(txn)
             .await?
         else {
             return Ok(CreatedDomainRemoval::AlreadyGone);
@@ -1890,7 +1916,7 @@ impl DomainService {
             .filter(domains::Column::Domain.eq(row.domain.as_str()))
             .filter(domains::Column::VerificationMethod.ne("manual"))
             .filter(domains::Column::UpdatedAt.eq(row.updated_at))
-            .exec(&txn)
+            .exec(txn)
             .await?;
         if deleted.rows_affected == 0 {
             return Ok(CreatedDomainRemoval::Replaced {
@@ -1898,7 +1924,6 @@ impl DomainService {
                 reason: format!("{} changed while undo was removing it", row.domain),
             });
         }
-        txn.commit().await?;
         info!(
             domain_id = row.id,
             domain = %row.domain,

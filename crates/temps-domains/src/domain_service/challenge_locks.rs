@@ -144,6 +144,14 @@ mod tests {
         ) -> Result<Certificate, RepositoryError> {
             self.inner.save_certificate(cert).await
         }
+        async fn save_certificate_owned(
+            &self,
+            conn: &sea_orm::DatabaseTransaction,
+            cert: Certificate,
+            owned: Option<i32>,
+        ) -> Result<Certificate, RepositoryError> {
+            self.inner.save_certificate_owned(conn, cert, owned).await
+        }
         async fn find_certificate_by_id(
             &self,
             id: i32,

@@ -27,6 +27,17 @@ pub enum ConditionalOrderWrite {
 pub trait CertificateRepository: Send + Sync {
     // Certificate operations
     async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError>;
+    /// Save `cert` on `conn` without ever replacing a row the caller does
+    /// not own: over the live row `owned` of its name, or as a new row when
+    /// `None`. [`RepositoryError::NotFound`] when `owned` is no longer that
+    /// row, [`RepositoryError::DuplicateEntry`] when the name has a live row
+    /// already; nothing is written then.
+    async fn save_certificate_owned(
+        &self,
+        conn: &DatabaseTransaction,
+        cert: Certificate,
+        owned: Option<i32>,
+    ) -> Result<Certificate, RepositoryError>;
     async fn find_certificate_by_id(&self, id: i32)
         -> Result<Option<Certificate>, RepositoryError>;
     async fn find_certificate(&self, domain: &str) -> Result<Option<Certificate>, RepositoryError>;
@@ -196,9 +207,19 @@ impl DefaultCertificateRepository {
     }
 }
 
-#[async_trait]
-impl CertificateRepository for DefaultCertificateRepository {
-    async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError> {
+impl DefaultCertificateRepository {
+    /// `cert` as its live row stores it, with the columns saving it over an
+    /// existing row changes.
+    fn certificate_row(
+        &self,
+        cert: &Certificate,
+    ) -> Result<
+        (
+            temps_entities::domains::ActiveModel,
+            Vec<temps_entities::domains::Column>,
+        ),
+        RepositoryError,
+    > {
         use temps_entities::domains;
 
         // ADR-041 §7a step (b): guard against downgrading a correct verification_method.
@@ -275,7 +296,17 @@ impl CertificateRepository for DefaultCertificateRepository {
             ]);
         }
 
-        let result = domains::Entity::insert(active_model.clone())
+        Ok((active_model, update_columns))
+    }
+}
+
+#[async_trait]
+impl CertificateRepository for DefaultCertificateRepository {
+    async fn save_certificate(&self, cert: Certificate) -> Result<Certificate, RepositoryError> {
+        use temps_entities::domains;
+
+        let (active_model, update_columns) = self.certificate_row(&cert)?;
+        let result = domains::Entity::insert(active_model)
             .on_conflict(
                 domains::live_name_conflict()
                     .update_columns(update_columns)
@@ -286,6 +317,58 @@ impl CertificateRepository for DefaultCertificateRepository {
 
         // Return the original certificate with unencrypted key (for immediate use)
         let mut returned_cert: Certificate = result.into();
+        returned_cert.private_key_pem = cert.private_key_pem;
+        Ok(returned_cert)
+    }
+
+    async fn save_certificate_owned(
+        &self,
+        conn: &DatabaseTransaction,
+        cert: Certificate,
+        owned: Option<i32>,
+    ) -> Result<Certificate, RepositoryError> {
+        use sea_orm::Iterable;
+        use temps_entities::domains;
+
+        let (mut active_model, update_columns) = self.certificate_row(&cert)?;
+        let saved = match owned {
+            None => domains::Entity::insert(active_model)
+                .on_conflict(domains::live_name_conflict().do_nothing().to_owned())
+                .exec_with_returning(conn)
+                .await
+                .map_err(|error| match error {
+                    DbErr::RecordNotInserted | DbErr::RecordNotFound(_) => {
+                        RepositoryError::DuplicateEntry(format!(
+                            "a domain named {} was added meanwhile, and its certificate was \
+                             left as it is",
+                            cert.domain
+                        ))
+                    }
+                    other => other.into(),
+                })?,
+            Some(id) => {
+                for column in domains::Column::iter() {
+                    if !update_columns.iter().any(|c| c.as_str() == column.as_str()) {
+                        active_model.not_set(column);
+                    }
+                }
+                domains::Entity::update_many()
+                    .set(active_model)
+                    .filter(domains::Column::Id.eq(id))
+                    .filter(domains::live_named([cert.domain.as_str()]))
+                    .exec_with_returning(conn)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        RepositoryError::NotFound(format!(
+                            "domain {id} is no longer the live row of {}",
+                            cert.domain
+                        ))
+                    })?
+            }
+        };
+        let mut returned_cert: Certificate = saved.into();
         returned_cert.private_key_pem = cert.private_key_pem;
         Ok(returned_cert)
     }
@@ -1118,6 +1201,15 @@ pub mod test_utils {
             let mut certs = self.certificates.write().await;
             certs.insert(cert.domain.clone(), cert.clone());
             Ok(cert)
+        }
+
+        async fn save_certificate_owned(
+            &self,
+            _conn: &DatabaseTransaction,
+            cert: Certificate,
+            _owned: Option<i32>,
+        ) -> Result<Certificate, RepositoryError> {
+            self.save_certificate(cert).await
         }
 
         async fn find_certificate(
