@@ -50,12 +50,13 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
 use temps_core::{AuditContext, RequestMetadata};
-use thiserror::Error;
 use tracing::{debug, error, warn};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::apikey_service::{ApiKeyServiceError, CreateApiKeyRequest};
 use crate::audit::{CliDeviceLoginDeniedAudit, LoginAudit};
+pub use crate::cli_device_service::CliDeviceFlowError;
+use crate::cli_device_service::{load_by_user_code, status};
 use crate::permission_guard;
 use crate::permissions::Role;
 use crate::rate_limit::{AuthRateLimitConfig, AuthRateLimiter};
@@ -76,13 +77,6 @@ const POLL_SESSIONS_PER_IP: u32 = 4;
 const CLI_KEY_TTL_DAYS: i64 = 90;
 /// Audit `login_method` value for device-code approvals.
 const CLI_DEVICE_LOGIN_METHOD: &str = "cli_device";
-
-/// Status strings persisted on the `cli_login_sessions.status` column.
-mod status {
-    pub const PENDING: &str = "pending";
-    pub const APPROVED: &str = "approved";
-    pub const DENIED: &str = "denied";
-}
 
 // ─── Request / response DTOs ────────────────────────────────────────────────
 
@@ -173,34 +167,6 @@ pub struct CliDeviceApproveResponse {
 }
 
 // ─── Errors ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Error)]
-pub enum CliDeviceFlowError {
-    #[error("Device session for user_code {user_code} not found")]
-    NotFound { user_code: String },
-    #[error("Device session for device_code prefix {device_code_prefix} not found")]
-    NotFoundByDeviceCode { device_code_prefix: String },
-    #[error("Device session {user_code} has already been resolved ({status}); cannot {action}")]
-    AlreadyResolved {
-        user_code: String,
-        status: String,
-        action: String,
-    },
-    #[error("Device session {user_code} has expired")]
-    Expired { user_code: String },
-    #[error("User {user_id} has no role assigned; cannot mint a CLI API key")]
-    NoRoleAssigned { user_id: i32 },
-    #[error("Failed to mint CLI API key for user {user_id}: {reason}")]
-    ApiKeyMintFailed { user_id: i32, reason: String },
-    #[error("Failed to load user {user_id}: {reason}")]
-    UserLoadFailed { user_id: i32, reason: String },
-    #[error("Failed to encrypt CLI session API key for user {user_id}: {reason}")]
-    EncryptionFailed { user_id: i32, reason: String },
-    #[error("Failed to decrypt CLI session API key for session {session_id}: {reason}")]
-    DecryptionFailed { session_id: i32, reason: String },
-    #[error("Database error: {0}")]
-    Database(#[from] sea_orm::DbErr),
-}
 
 impl From<CliDeviceFlowError> for Problem {
     fn from(err: CliDeviceFlowError) -> Self {
@@ -672,89 +638,36 @@ pub async fn cli_device_deny(
             .with_detail(msg)
     })?;
 
-    let session = load_by_user_code(&state.db, &request.user_code).await?;
-    let now = Utc::now();
-
-    if session.expires_at < now {
-        return Err(CliDeviceFlowError::Expired {
-            user_code: session.user_code,
-        }
-        .into());
-    }
-    if session.status != status::PENDING {
-        return Err(CliDeviceFlowError::AlreadyResolved {
-            user_code: session.user_code,
-            status: session.status,
-            action: "deny".to_string(),
-        }
-        .into());
-    }
-
-    let session_id = session.id;
-    let audit = CliDeviceLoginDeniedAudit {
-        context: AuditContext {
-            user_id: user.id,
-            ip_address: Some(metadata.ip_address.to_string()),
-            user_agent: metadata.user_agent.as_str().to_string(),
-        },
-        login_session_id: session_id,
-        client_name: session.client_name,
-        requested_ip: session.requested_ip,
-    };
-    temps_core::detached_write::run_to_completion(
-        format!("deny device login {session_id}"),
+    let user_id = user.id;
+    let user_code = temps_core::detached_write::run_to_completion(
+        format!("deny a device login as user {user_id}"),
         async move {
-            // Decided by the write itself: a login another request has just
-            // approved or denied is neither changed nor recorded here.
-            let denied = temps_entities::cli_login_sessions::Entity::update_many()
-                .set(temps_entities::cli_login_sessions::ActiveModel {
-                    status: Set(status::DENIED.to_string()),
-                    denied_at: Set(Some(now)),
-                    ..Default::default()
-                })
-                .filter(temps_entities::cli_login_sessions::Column::Id.eq(session_id))
-                .filter(temps_entities::cli_login_sessions::Column::Status.eq(status::PENDING))
-                .exec(state.db.as_ref())
-                .await
-                .map_err(CliDeviceFlowError::Database)?;
-            if denied.rows_affected == 0 {
-                let current = load_by_user_code(&state.db, &request.user_code).await?;
-                return Err(CliDeviceFlowError::AlreadyResolved {
-                    user_code: current.user_code,
-                    status: current.status,
-                    action: "deny".to_string(),
-                }
-                .into());
-            }
+            let denied = state.cli_device_service.deny(&request.user_code).await?;
+            let audit = CliDeviceLoginDeniedAudit {
+                context: AuditContext {
+                    user_id,
+                    ip_address: Some(metadata.ip_address.to_string()),
+                    user_agent: metadata.user_agent.as_str().to_string(),
+                },
+                login_session_id: denied.id,
+                client_name: denied.client_name,
+                requested_ip: denied.requested_ip,
+            };
             if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-                error!(login_session_id = session_id, error = %e, "Failed to create audit log for a denied device login");
+                error!(login_session_id = denied.id, error = %e, "Failed to create audit log for a denied device login");
             }
-            Ok(())
+            Ok::<_, Problem>(denied.user_code)
         },
     )
     .await?;
 
     Ok(Json(CliDeviceApproveResponse {
-        user_code: session.user_code,
+        user_code,
         status: status::DENIED.to_string(),
     }))
 }
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
-
-/// Load a session by `user_code`. Returns NotFound if missing.
-async fn load_by_user_code(
-    db: &Arc<DatabaseConnection>,
-    user_code: &str,
-) -> Result<temps_entities::cli_login_sessions::Model, CliDeviceFlowError> {
-    temps_entities::cli_login_sessions::Entity::find()
-        .filter(temps_entities::cli_login_sessions::Column::UserCode.eq(user_code))
-        .one(db.as_ref())
-        .await?
-        .ok_or_else(|| CliDeviceFlowError::NotFound {
-            user_code: user_code.to_string(),
-        })
-}
 
 /// Deliver the minted key to the CLI exactly once. Reads the ciphertext from
 /// the session row, clears it, decrypts it via EncryptionService, and returns

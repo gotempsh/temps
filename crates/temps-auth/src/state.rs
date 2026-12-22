@@ -23,6 +23,8 @@ pub struct AuthState {
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
     /// Api
     pub api_key_service: Arc<ApiKeyService>,
+    /// CLI device login state changes
+    pub cli_device_service: Arc<crate::cli_device_service::CliDeviceService>,
     /// User service
     pub user_service: Arc<UserService>,
     /// Session-scoped sensitive-action verification service
@@ -57,6 +59,8 @@ impl AuthState {
             encryption_service.clone(),
         ));
         let api_key_service = Arc::new(ApiKeyService::new(db.clone()));
+        let cli_device_service =
+            Arc::new(crate::cli_device_service::CliDeviceService::new(db.clone()));
         let user_service = Arc::new(UserService::new(db.clone(), encryption_service.clone()));
         let step_up_service = Arc::new(crate::StepUpService::new(db.clone(), user_service.clone()));
         let sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer> =
@@ -72,6 +76,7 @@ impl AuthState {
             auth_service,
             audit_service,
             api_key_service,
+            cli_device_service,
             encryption_service,
             user_service,
             step_up_service,
