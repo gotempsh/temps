@@ -252,6 +252,24 @@ fn values_match(node_value: &serde_json::Value, required_value: &serde_json::Val
     }
 }
 
+fn data_address_of<'a>(private_address: &'a str, mesh_wg_address: Option<&'a str>) -> &'a str {
+    match mesh_wg_address {
+        Some(mesh) if !temps_core::node_address::is_private_node_address(private_address) => mesh,
+        _ => private_address,
+    }
+}
+
+/// [`Model::placement_block`] from the columns it reads, for a caller that
+/// selects only those.
+pub fn placement_block_of(
+    private_address: &str,
+    mesh_wg_address: Option<&str>,
+    capacity: &serde_json::Value,
+) -> Option<temps_core::node_placement::NodePlacementBlock> {
+    temps_core::node_placement::address_block(data_address_of(private_address, mesh_wg_address))
+        .or_else(|| temps_core::node_placement::disk_block(capacity))
+}
+
 impl Model {
     /// Where the control plane reaches this node's workloads (published
     /// container ports, managed services, proxy upstreams, health checks).
@@ -263,14 +281,7 @@ impl Model {
     /// workloads live on its WireGuard mesh address, so they are never bound
     /// to a public interface and the traffic to them is encrypted.
     pub fn data_address(&self) -> &str {
-        match &self.mesh_wg_address {
-            Some(mesh)
-                if !temps_core::node_address::is_private_node_address(&self.private_address) =>
-            {
-                mesh
-            }
-            _ => self.private_address.as_str(),
-        }
+        data_address_of(&self.private_address, self.mesh_wg_address.as_deref())
     }
 
     /// Where the control plane opens connections to this node's agent API, and
@@ -301,8 +312,11 @@ impl Model {
     /// `None` when it can. Roles (build-only, edge, dedicated) and the node's
     /// status are the caller's to check.
     pub fn placement_block(&self) -> Option<temps_core::node_placement::NodePlacementBlock> {
-        temps_core::node_placement::address_block(self.data_address())
-            .or_else(|| temps_core::node_placement::disk_block(&self.capacity))
+        placement_block_of(
+            &self.private_address,
+            self.mesh_wg_address.as_deref(),
+            &self.capacity,
+        )
     }
 
     /// A Mac worker (ADR 090): it reports so in its heartbeat. It goes

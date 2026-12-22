@@ -15,8 +15,9 @@ use temps_core::problemdetails::{self, Problem, ProblemDetails};
 use utoipa::OpenApi;
 
 use crate::services::topology::{
-    ControlPlaneMachine, DatabaseLocation, KeyMaterialLocation, ProxyMachine, PublicProxyPlacement,
-    TopologyError, TopologyLayout, TopologyRole, TopologyService, TopologyStatus, WorkerRoles,
+    ControlPlaneMachine, ControlPlaneWorkloads, DatabaseAddressKind, KeyMaterialLocation,
+    ProxyMachine, PublicProxyPlacement, TopologyError, TopologyLayout, TopologyRole,
+    TopologyService, TopologyStatus, WorkerRoles,
 };
 
 pub struct TopologyAppState {
@@ -38,8 +39,9 @@ impl From<TopologyError> for Problem {
 /// Which roles this installation runs on which machines.
 ///
 /// States where the console, the public proxy, the installation key and the
-/// database credentials are, and whether applications and builds can run on
-/// that same machine. Always present, in every profile and with no worker
+/// database credentials are, and whether applications and builds are placed on
+/// that same machine. It reports the placement policy; it does not check what
+/// already runs there. Always present, in every profile and with no worker
 /// joined: a single machine is a layout too.
 #[utoipa::path(
     tag = "Platform",
@@ -76,7 +78,8 @@ pub fn configure_routes() -> Router<Arc<TopologyAppState>> {
         TopologyRole,
         ControlPlaneMachine,
         KeyMaterialLocation,
-        DatabaseLocation,
+        DatabaseAddressKind,
+        ControlPlaneWorkloads,
         PublicProxyPlacement,
         ProxyMachine,
         WorkerRoles
@@ -103,6 +106,11 @@ mod tests {
             ("status", Value::from("active")),
             ("labels", Value::from(labels)),
             ("public_ingress_enabled", Value::from(false)),
+            ("last_heartbeat", Value::from(chrono::Utc::now())),
+            ("architecture", Value::from("linux/amd64")),
+            ("private_address", Value::from("10.100.0.2")),
+            ("mesh_wg_address", Value::from(None::<String>)),
+            ("capacity", Value::from(serde_json::json!({}))),
         ])
     }
 
@@ -183,7 +191,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["layout"], "single_host");
-        assert_eq!(body["workloads_share_control_plane"], true);
+        assert_eq!(body["control_plane_workloads"], "placed_here");
         assert_eq!(body["profile"], "full");
         assert_eq!(
             body["control_plane"]["roles"],
@@ -192,13 +200,12 @@ mod tests {
                 "public_ingest",
                 "key_material",
                 "public_proxy",
-                "database",
                 "workloads",
                 "builds"
             ])
         );
         assert_eq!(body["control_plane"]["key_material"], "data_directory");
-        assert_eq!(body["control_plane"]["database"], "local_address");
+        assert_eq!(body["control_plane"]["database_address"], "local_address");
         assert_eq!(body["control_plane"]["public_proxy"], "in_process");
         assert_eq!(body["proxies"], serde_json::json!([]));
         assert_eq!(body["workers"]["total"], 0);
@@ -212,7 +219,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_control_plane_without_workloads_reports_the_separation() {
+    async fn a_control_plane_without_workloads_reports_the_policy_and_not_isolation() {
         let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results(vec![vec![
             worker_row(serde_json::json!({})),
             worker_row(serde_json::json!({ "temps.sh/role": "builder" })),
@@ -223,12 +230,20 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["layout"], "separate_workloads");
-        assert_eq!(body["workloads_share_control_plane"], false);
+        assert_eq!(body["layout"], "workers_only");
+        assert_eq!(
+            body["control_plane_workloads"],
+            "not_placed_existing_unchecked"
+        );
         assert_eq!(body["profile"], "control-plane");
         assert_eq!(body["workers"]["total"], 2);
         assert_eq!(body["workers"]["applications"], 1);
         assert_eq!(body["workers"]["builders"], 1);
+        assert_eq!(body["workers"]["accepting_applications"], 1);
+        assert_eq!(body["workers"]["accepting_builds"], 1);
+        assert!(body["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("already running there are not checked")));
         let roles = body["control_plane"]["roles"].as_array().expect("roles");
         assert!(
             !roles.contains(&serde_json::json!("workloads")),

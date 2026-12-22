@@ -28,9 +28,10 @@ pub enum KeyMaterialSource {
 
 /// The kind of address the control plane reaches its database at.
 ///
-/// A class rather than a verdict: a loopback or socket address is certainly
-/// this machine, while any other address may be another machine or a
-/// container on this one, which this process cannot tell apart.
+/// A class of address, never a statement of where PostgreSQL runs: a loopback
+/// address or socket can be a forward to another machine, and any other
+/// address can be another machine or a container on this one. This process
+/// cannot tell those apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatabaseAddress {
     /// A loopback address, `localhost`, or a Unix socket.
