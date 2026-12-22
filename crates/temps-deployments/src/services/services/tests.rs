@@ -3667,6 +3667,73 @@ async fn static_pre_completion_error_restores_previous_selected_release(
     Ok(())
 }
 
+/// The variables are recorded before anything is started: when they cannot be,
+/// a rollback and a promotion fail and leave the environment's current
+/// deployment alone, instead of running an app whose crons cannot authenticate.
+#[tokio::test]
+async fn a_reuse_whose_variables_cannot_be_recorded_starts_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, source) = setup_test_data(&db).await?;
+    let mut active_environment: environments::ActiveModel = environment.into();
+    active_environment.current_deployment_id = Set(Some(source.id));
+    let environment = active_environment.update(db.as_ref()).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    // Every write that records variables fails; the others still work.
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_job_config() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no room for variables'; END $$; \
+         CREATE TRIGGER refuse_job_config BEFORE UPDATE ON deployment_jobs FOR EACH ROW \
+         WHEN (NEW.job_config IS DISTINCT FROM OLD.job_config) \
+         EXECUTE FUNCTION refuse_job_config();",
+    )
+    .await?;
+
+    let rollback = service.rollback_to_deployment(project.id, source.id).await;
+    let promotion = service
+        .promote_deployment(project.id, source.id, environment.id)
+        .await;
+    for (action, outcome) in [("rollback", rollback), ("promotion", promotion)] {
+        let Err(error) = outcome else {
+            return Err(format!("the {action} went ahead without its variables").into());
+        };
+        assert!(
+            error.to_string().contains("Failed to record the variables"),
+            "{action}: {error}"
+        );
+    }
+
+    let attempts = deployments::Entity::find()
+        .filter(deployments::Column::Id.ne(source.id))
+        .all(db.as_ref())
+        .await?;
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        assert_eq!(attempt.state, "failed");
+        let containers = temps_entities::deployment_containers::Entity::find()
+            .filter(temps_entities::deployment_containers::Column::DeploymentId.eq(attempt.id))
+            .all(db.as_ref())
+            .await?;
+        assert!(containers.is_empty(), "nothing was started");
+    }
+    let environment = environments::Entity::find_by_id(environment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("the environment disappeared")?;
+    assert_eq!(environment.current_deployment_id, Some(source.id));
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuse_setup_failure_persists_terminal_deployment_state(
 ) -> Result<(), Box<dyn std::error::Error>> {
