@@ -7661,6 +7661,21 @@ mod tests {
         assert_eq!(reread(db.as_ref(), old.id).await, None);
         assert!(reread(db.as_ref(), neighbour.id).await.is_some());
 
+        // PostgreSQL lowercases a dotted capital I to a plain `i`.
+        let ascii = insert("i.example.test")
+            .insert(db.as_ref())
+            .await
+            .expect("an ASCII row");
+        let error = service
+            .delete_domain("\u{130}.example.test")
+            .await
+            .expect_err("another name");
+        assert!(
+            matches!(error, DomainServiceError::NotFound(_)),
+            "{error:?}"
+        );
+        assert!(reread(db.as_ref(), ascii.id).await.is_some());
+
         let duplicate = superseded_row(db.as_ref(), "\tTab.example.test\n").await;
         let error = service
             .delete_domain("tab.example.test")

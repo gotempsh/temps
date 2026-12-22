@@ -34,7 +34,7 @@ use temps_deployer::traefik_discovery::{TraefikDiscoveryConfig, TraefikDiscovery
 use temps_entities::traefik_discovered_routes as discovered;
 use temps_test_utils::TestDatabase;
 use temps_traefik_discovery::services::traefik_discovery_service::{
-    DiscoveredHostTlsProvisioner, TlsProvisionerError,
+    DiscoveredHostTlsProvisioner, EnsuredDomain, TlsProvisionerError,
 };
 use temps_traefik_discovery::services::TraefikDiscoveryAdminService;
 
@@ -45,11 +45,18 @@ struct NoopProvisioner;
 
 #[async_trait::async_trait]
 impl DiscoveredHostTlsProvisioner for NoopProvisioner {
-    async fn request_acme_cert(
+    async fn ensure_acme_domain(
         &self,
         _host: &str,
         _challenge_type: &str,
-    ) -> Result<(), TlsProvisionerError> {
+    ) -> Result<EnsuredDomain, TlsProvisionerError> {
+        Ok(EnsuredDomain {
+            id: 1,
+            created: true,
+        })
+    }
+
+    async fn request_acme_cert(&self, _host: &str) -> Result<(), TlsProvisionerError> {
         Ok(())
     }
 

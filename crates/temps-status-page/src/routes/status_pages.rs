@@ -3882,7 +3882,7 @@ mod tests {
         assert!(listed
             .last_error
             .as_deref()
-            .is_some_and(|e| e.contains("remove 'duplicate.example.org' from this page")));
+            .is_some_and(|e| e.contains("Remove 'duplicate.example.org' from this page")));
 
         let orders = || fx.certs.orders.load(std::sync::atomic::Ordering::Relaxed);
         let before = orders();

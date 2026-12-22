@@ -307,14 +307,19 @@ pub trait RunOps: Send + Sync {
     /// while it still belongs to the run's project and environment under
     /// that hostname.
     async fn detach_domain(&self, id: i32, hostname: &str) -> Result<DomainDetach, String>;
-    /// Why the address named `host` is no longer this run's, when one still
-    /// answers under that name: it belongs to another project or
-    /// environment, or it is not `attached`, the address the run attached.
-    /// `None` when the name is the run's, or no address has it.
+    /// Why `host` is no longer this run's, when something still answers under
+    /// that name: an address of another project or environment, one attached
+    /// again since, or anything else that serves a hostname (an environment's
+    /// own domain, a custom route, a status page...). `attached` is the
+    /// address the run attached; a run that found it attached already is
+    /// told from a later one by the id it recorded, or, when it recorded
+    /// none, by `changed_at`, when the run first changed the address.
+    /// `None` when the name is the run's, or nothing has it.
     async fn address_not_ours(
         &self,
         host: &str,
         attached: Option<i32>,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<Option<String>, String>;
     /// See `IngressConnectorService::hostname_choice`.
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String>;
@@ -809,6 +814,12 @@ pub struct RunInput {
     /// `None` for a run stored before this was recorded.
     #[serde(default)]
     pub planned_choice: Option<PreviousChoice>,
+    /// The custom domain `address` was already attached as when the run
+    /// started: undo keeps what another one attached since answers through.
+    /// `None` when it was not attached, or for a run stored before this was
+    /// recorded.
+    #[serde(default)]
+    pub existing_address_id: Option<i32>,
     /// In memory for the run only; never stored.
     #[serde(skip)]
     pub token: Option<String>,
@@ -3097,6 +3108,10 @@ pub const NEEDED_BY_MOVED_ADDRESS: &str =
 pub const NEEDED_BY_REATTACHED_ADDRESS: &str =
     "the address was removed and attached again since this run, and still needs it";
 
+/// Why undo keeps what another kind of address took over.
+pub const NEEDED_BY_OTHER_USE: &str =
+    "something else on this Temps instance answers under the address now, and still needs it";
+
 /// The address a resource exists for, when that address stops answering, or
 /// answers differently, without it. The address itself and the choices on it
 /// are settled when it is detached.
@@ -3355,6 +3370,13 @@ pub async fn undo(
         stop(results, why)
     };
     let journaled = journaled_hostnames(journal);
+    // Those this run did something for: an address it was refused never had
+    // its DNS there.
+    let written: std::collections::BTreeSet<String> = journal
+        .iter()
+        .filter(|e| e.state != JournalState::Absent && !e.unwritten)
+        .filter_map(|e| intent_hostname(&e.intent))
+        .collect();
     let changed = first_changed(journal);
     // The run's own address ids per address, read before undo touches any
     // entry.
@@ -3497,7 +3519,7 @@ pub async fn undo(
             }
             RunResource::DnsProvider { .. }
             | RunResource::ManagedDomain { .. }
-            | RunResource::AutoManageEnabled { .. } => journaled.iter().cloned().collect(),
+            | RunResource::AutoManageEnabled { .. } => written.iter().cloned().collect(),
             _ if entry.deleting => Vec::new(),
             resource => answers_through(resource)
                 .map(address_key)
@@ -3505,11 +3527,18 @@ pub async fn undo(
                 .collect(),
         };
         for key in asks_about {
-            if not_ours.contains_key(&key) {
+            // Asked again while it is the run's: it can change hands between
+            // two steps of an undo.
+            if matches!(not_ours.get(&key), Some(Some(_))) {
                 continue;
             }
+            let changed_at = changed
+                .get(&key)
+                .copied()
+                .or(earliest_change)
+                .unwrap_or(now);
             match ops
-                .address_not_ours(&key, attached_ids.get(&key).copied())
+                .address_not_ours(&key, attached_ids.get(&key).copied(), changed_at)
                 .await
             {
                 Ok(why) => {
@@ -3555,7 +3584,7 @@ pub async fn undo(
             | RunResource::ManagedDomain { .. }
             | RunResource::AutoManageEnabled { .. } => not_ours
                 .iter()
-                .find_map(|(host, why)| why.is_some().then_some(host)),
+                .find_map(|(host, why)| (why.is_some() && written.contains(host)).then_some(host)),
             _ => None,
         };
         if let Some(host) = dns_for {
@@ -4624,6 +4653,7 @@ mod tests {
             &self,
             _host: &str,
             _attached: Option<i32>,
+            _changed_at: temps_core::DBDateTime,
         ) -> Result<Option<String>, String> {
             if self.fail.contains(&"address_not_ours") {
                 return Err("database is down".into());
@@ -5897,6 +5927,7 @@ mod tests {
             run_id: 0,
             route_confirmed: false,
             planned_choice: None,
+            existing_address_id: None,
             project_id: 1,
             environment_id: 7,
             environment_name: "production".into(),
@@ -10348,6 +10379,51 @@ mod tests {
             .calls()
             .iter()
             .any(|c| c.starts_with("delete_certificate")));
+    }
+
+    /// An address the run was refused never had its DNS in the account the
+    /// run saved: the account goes, though the address is someone else's.
+    #[tokio::test]
+    async fn an_address_the_run_never_got_keeps_none_of_its_dns() {
+        let provider = done(
+            Intent::DnsProvider {
+                name: "Cloudflare".into(),
+            },
+            RunResource::DnsProvider {
+                id: 3,
+                name: "Cloudflare".into(),
+            },
+        );
+        for (state, kept) in [(JournalState::Absent, false), (JournalState::Done, true)] {
+            let ops = Fake {
+                not_ours: Some(NEEDED_BY_MOVED_ADDRESS),
+                ..Default::default()
+            };
+            let mut address = done(
+                Intent::CustomDomain {
+                    domain: "myapp.example.com".into(),
+                    environment_id: 2,
+                },
+                RunResource::CustomDomain {
+                    id: 50,
+                    domain: "myapp.example.com".into(),
+                },
+            );
+            if state == JournalState::Absent {
+                address.resource = None;
+            }
+            address.state = state;
+            let mut journal = vec![provider.clone(), address];
+            let outcome = undo(&mut journal, &ops, 0, &Journaled::default()).await;
+            assert_eq!(outcome.stopped, None, "{:?}", outcome.results);
+            let account = outcome
+                .results
+                .iter()
+                .find(|r| matches!(r.resource, RunResource::DnsProvider { .. }))
+                .expect("the account's result");
+            assert!(account.ok, "{account:?}");
+            assert_eq!(account.kept.is_some(), kept, "{account:?}");
+        }
     }
 
     /// Not being able to tell whose the address is removes nothing.

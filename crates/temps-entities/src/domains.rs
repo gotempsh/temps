@@ -113,12 +113,13 @@ where
 /// whatever its spelling: a duplicate keeps the spelling it had, trailing
 /// dots and surrounding whitespace included, so it is matched the way the
 /// migration that set it aside grouped the rows. PostgreSQL normalizes both
-/// sides, so a row left as it was for not being ASCII is found too: its
-/// `lower()` lowercases more than [`normalize_name`] does.
+/// sides, so a row left as it was for not being ASCII is found too. An ASCII
+/// name and one beyond it are never the same: `lower()` turns some letters
+/// into ASCII ones, and asking for one must not find the other.
 pub fn any_named(name: &str) -> sea_orm::sea_query::SimpleExpr {
     use sea_orm::sea_query::Expr;
     Expr::cust_with_values(
-        r#"lower(regexp_replace("domains"."domain", '^[[:space:]]+|[.[:space:]]+$', '', 'g')) = lower(regexp_replace($1, '^[[:space:]]+|[.[:space:]]+$', '', 'g'))"#,
+        r#"lower(regexp_replace("domains"."domain", '^[[:space:]]+|[.[:space:]]+$', '', 'g')) = lower(regexp_replace($1, '^[[:space:]]+|[.[:space:]]+$', '', 'g')) AND (octet_length("domains"."domain") = length("domains"."domain")) = (octet_length($1) = length($1))"#,
         [name.to_string()],
     )
 }

@@ -2626,6 +2626,204 @@ async fn undo_keeps_the_certificate_of_an_address_moved_to_another_project() {
     assert!(!row_exists(db, own_row).await);
 }
 
+/// Undoing a setup that ordered a certificate keeps it once another address
+/// took over the name, however it did, and whether the setup attached the
+/// address or found it attached. The address the setup worked on, still
+/// there, loses it.
+#[tokio::test]
+async fn undo_keeps_the_certificate_whatever_took_the_name_over() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+    let Some((test_db, service)) =
+        reachability_service("undo_keeps_the_certificate_whatever_took_the_name_over").await
+    else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let (project_id, environment_id) = seed_environment(db, "cert-replaced").await;
+    let (_, other_environment) = seed_environment(db, "cert-taken-by").await;
+    let then = Utc::now() - chrono::Duration::hours(2);
+    let before = then - chrono::Duration::hours(1);
+
+    #[derive(Debug, Clone, Copy)]
+    enum Since {
+        Nothing,
+        /// Removed and attached again to the same environment.
+        Reattached,
+        /// Removed, and an older address renamed to it.
+        Renamed,
+        /// Removed, and added to another project's environment.
+        EnvironmentDomain,
+        CustomRoute,
+        TraefikRoute,
+        /// Every case before it runs without the optional functions table.
+        Function,
+    }
+    // (what happened since, did the run attach it, did it record the address
+    // it found, is the certificate kept)
+    for (n, (since, attached_it, recorded, kept)) in [
+        (Since::Nothing, true, false, false),
+        (Since::Nothing, false, true, false),
+        (Since::Nothing, false, false, false),
+        (Since::Reattached, true, false, true),
+        (Since::Reattached, false, true, true),
+        (Since::Reattached, false, false, true),
+        (Since::Renamed, false, true, true),
+        (Since::EnvironmentDomain, true, false, true),
+        (Since::EnvironmentDomain, false, false, true),
+        (Since::CustomRoute, true, false, true),
+        (Since::TraefikRoute, true, false, true),
+        (Since::Function, true, false, true),
+        (Since::Nothing, true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("{since:?}, attached {attached_it}, recorded {recorded}");
+        let host = format!("case{n}.example.com");
+        let address_at = |at| {
+            let host = host.clone();
+            async move {
+                let mut row: project_custom_domains::ActiveModel =
+                    seed_custom_domain(db, project_id, environment_id, &host)
+                        .await
+                        .into();
+                row.created_at = Set(at);
+                row.update(db).await.expect("address").id
+            }
+        };
+        let address = address_at(before).await;
+        let row = domain_row(&host).insert(db).await.expect("row").id;
+        let entry = |intent: Intent, resource: RunResource| JournalEntry {
+            state: JournalState::Done,
+            resource: Some(resource),
+            ..JournalEntry::pending(intent.key(0), intent, then)
+        };
+        let mut journal = Vec::new();
+        if attached_it {
+            journal.push(entry(
+                Intent::CustomDomain {
+                    domain: host.clone(),
+                    environment_id,
+                },
+                RunResource::CustomDomain {
+                    id: address,
+                    domain: host.clone(),
+                },
+            ));
+        }
+        journal.push(entry(
+            Intent::Certificate {
+                domain: host.clone(),
+            },
+            RunResource::Certificate {
+                domain: host.clone(),
+                domain_id: Some(row),
+            },
+        ));
+        let mut run: reachability_runs::ActiveModel = seed_run_in(
+            db,
+            project_id,
+            environment_id,
+            RunState::Succeeded,
+            &journal,
+            None,
+        )
+        .await
+        .into();
+        run.address = Set(Some(host.clone()));
+        if recorded {
+            run.context = Set(serde_json::json!({ "existing_address_id": address }));
+        }
+        let run = run.update(db).await.expect("run");
+
+        if !matches!(since, Since::Nothing) {
+            project_custom_domains::Entity::delete_by_id(address)
+                .exec(db)
+                .await
+                .expect("removed");
+        }
+        let now = Utc::now();
+        match since {
+            Since::Nothing => {}
+            Since::Reattached => {
+                address_at(now).await;
+            }
+            Since::Renamed => {
+                address_at(before).await;
+            }
+            Since::EnvironmentDomain => {
+                environment_domains::ActiveModel {
+                    environment_id: Set(other_environment),
+                    domain: Set(host.clone()),
+                    created_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("environment domain");
+            }
+            Since::CustomRoute => {
+                custom_routes::ActiveModel {
+                    domain: Set(host.clone()),
+                    host: Set("10.0.0.9".into()),
+                    port: Set(8080),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("custom route");
+            }
+            Since::TraefikRoute => {
+                traefik_discovered_routes::ActiveModel {
+                    host: Set(host.clone()),
+                    router_name: Set("app".into()),
+                    target_container_id: Set("abc123".into()),
+                    target_container_name: Set("whoami".into()),
+                    target_port: Set(80),
+                    network: Set("temps".into()),
+                    tls: Set(true),
+                    enabled: Set(true),
+                    last_seen_at: Set(now),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("discovered route");
+            }
+            Since::Function => {
+                db.execute_unprepared(&format!(
+                    "CREATE TABLE functions (id BIGSERIAL PRIMARY KEY, hostname TEXT NOT NULL);
+                     INSERT INTO functions (hostname) VALUES ('{host}');"
+                ))
+                .await
+                .expect("function");
+            }
+        }
+
+        let attempt = service
+            .undo(project_id, environment_id, run.id)
+            .await
+            .expect("undo");
+        assert_eq!(
+            attempt.run.state,
+            RunState::Undone,
+            "{case}: {:?}",
+            attempt.run.error
+        );
+        assert_eq!(
+            row_exists(db, row).await,
+            kept,
+            "{case}: {:?}",
+            attempt.results
+        );
+    }
+}
+
 /// Attach `domain_id` to another project, which keeps its worker.
 async fn move_to_project(
     db: &sea_orm::DatabaseConnection,

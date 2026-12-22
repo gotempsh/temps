@@ -34,6 +34,7 @@ dns_before.state: string
 dns_proxied: null
 environment_id: number
 environment_name: string
+existing_address_id: null
 http_policy: null
 http_policy: string
 new_tunnel.domain: string

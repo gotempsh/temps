@@ -105,7 +105,7 @@ pub enum StatusPageError {
     /// The binding's certificate row is a duplicate set aside for another row
     /// of the same name, so nothing serves, verifies or renews it. Does not
     /// say whose the other one is.
-    #[error("this page's certificate for '{hostname}' is not used: another certificate for the same name, managed under Domains, is. Ask an administrator to delete that one, then remove '{hostname}' from this page and add it again")]
+    #[error("this page's certificate for '{hostname}' is not used: another certificate for the same name took its place. Remove '{hostname}' from this page and add it again; if it is refused as in use, an administrator must first delete the other certificate under Domains")]
     HostnameCertificateDuplicate { hostname: String },
     #[error("too many custom domain operations for status page {status_page_id}; try again in {retry_after_secs}s")]
     DomainOperationsThrottled {

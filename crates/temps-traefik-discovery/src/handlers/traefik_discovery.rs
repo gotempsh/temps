@@ -644,10 +644,23 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::traefik_discovery_service::DiscoveredHostTlsProvisioner for NoopProvisioner {
-        async fn request_acme_cert(
+        async fn ensure_acme_domain(
             &self,
             _host: &str,
             _challenge_type: &str,
+        ) -> Result<
+            crate::services::traefik_discovery_service::EnsuredDomain,
+            crate::services::traefik_discovery_service::TlsProvisionerError,
+        > {
+            Ok(crate::services::traefik_discovery_service::EnsuredDomain {
+                id: 1,
+                created: true,
+            })
+        }
+
+        async fn request_acme_cert(
+            &self,
+            _host: &str,
         ) -> Result<(), crate::services::traefik_discovery_service::TlsProvisionerError> {
             Ok(())
         }

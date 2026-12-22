@@ -6,7 +6,7 @@
 
 use super::*;
 use temps_deployments::services::traefik_discovery_service::{
-    DiscoveredHostTlsProvisioner, TlsProvisionerError,
+    DiscoveredHostTlsProvisioner, EnsuredDomain, TlsProvisionerError,
 };
 use temps_domains::tls::models::{Certificate, CertificateStatus};
 use temps_domains::tls::repository::CertificateRepository;
@@ -86,53 +86,55 @@ impl TraefikTlsProvisioner {
 
 #[async_trait::async_trait]
 impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
-    async fn request_acme_cert(
+    async fn ensure_acme_domain(
         &self,
         host: &str,
         challenge_type: &str,
-    ) -> Result<(), TlsProvisionerError> {
+    ) -> Result<EnsuredDomain, TlsProvisionerError> {
         let host = temps_domains::normalize_domain_name(host);
-        let email = self.get_acme_email().await;
-
-        // Check whether a domains row already exists for this host.
-        let existing = self.cert_repo.find_certificate(&host).await.map_err(|e| {
-            TlsProvisionerError::Failed {
-                host: host.to_string(),
-                reason: e.to_string(),
-            }
-        })?;
-
+        let failed = |reason: String| TlsProvisionerError::Failed {
+            host: host.clone(),
+            reason,
+        };
+        let existing = self
+            .cert_repo
+            .find_certificate(&host)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
         match existing {
+            // No row yet: create one with the declared challenge type. If the
+            // ACME challenge request fails later, it is deliberately left in
+            // place: `TraefikDiscoveryAdminService::authorize_acme_cert`
+            // links it to the route's claim before asking, so a retry reuses
+            // it.
             None => {
-                // No row yet — create one with the declared challenge
-                // type. If the ACME challenge request below fails, this
-                // row is deliberately left in place rather than rolled
-                // back: `TraefikDiscoveryAdminService::authorize_acme_cert`
-                // already wrote a `traefik_route_certificates` claim for
-                // this host before calling here, so a retry is never
-                // blocked by the host-ownership check, and it reuses
-                // this same pending row via the branch below.
-                self.domain_service
+                let created = self
+                    .domain_service
                     .create_domain(&host, challenge_type)
                     .await
-                    .map_err(|e| TlsProvisionerError::Failed {
-                        host: host.to_string(),
-                        reason: e.to_string(),
-                    })?;
+                    .map_err(|e| failed(e.to_string()))?;
+                Ok(EnsuredDomain {
+                    id: created.id,
+                    created: true,
+                })
             }
-            Some(cert) if cert.verification_method == challenge_type => {
-                // Row exists with a matching method — reuse it as-is.
-            }
-            Some(cert) => {
-                // Row exists but the stored method differs — 409.
-                return Err(TlsProvisionerError::VerificationMethodConflict {
-                    host: host.to_string(),
-                    stored: cert.verification_method,
-                    declared: challenge_type.to_string(),
-                });
-            }
-        };
+            // Row exists with a matching method: reuse it as-is.
+            Some(cert) if cert.verification_method == challenge_type => Ok(EnsuredDomain {
+                id: cert.id,
+                created: false,
+            }),
+            // Row exists but the stored method differs: 409.
+            Some(cert) => Err(TlsProvisionerError::VerificationMethodConflict {
+                host: host.clone(),
+                stored: cert.verification_method,
+                declared: challenge_type.to_string(),
+            }),
+        }
+    }
 
+    async fn request_acme_cert(&self, host: &str) -> Result<(), TlsProvisionerError> {
+        let host = temps_domains::normalize_domain_name(host);
+        let email = self.get_acme_email().await;
         self.domain_service
             .request_challenge(&host, &email)
             .await

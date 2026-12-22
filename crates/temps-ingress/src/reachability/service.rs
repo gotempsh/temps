@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::future::join_all;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde_json::Value;
 
@@ -45,10 +45,10 @@ use temps_dns::{
 use temps_domains::DomainService;
 use temps_entities::audience::via;
 use temps_entities::{
-    deployment_containers, dns_managed_record_states, domains, environment_domains, environments,
-    ingress_connectors, node_public_ingress, nodes, project_custom_domains,
-    project_ip_access_rules, projects, reachability_plans, reachability_runs,
-    tailnet_serve_entries, teams, users,
+    custom_routes, deployment_containers, dns_managed_record_states, domains, environment_domains,
+    environments, ingress_connectors, node_public_ingress, nodes, project_custom_domains,
+    project_ip_access_rules, projects, reachability_plans, reachability_runs, status_page_domains,
+    tailnet_serve_entries, teams, traefik_discovered_routes, users,
 };
 use temps_projects::{CustomDomainService, OwnedDomainDelete};
 use thiserror::Error;
@@ -346,6 +346,7 @@ impl ReachabilityService {
             tailnet: self.tailnet.clone(),
             project_id,
             environment_id,
+            existing_address: None,
         }
     }
 
@@ -2181,6 +2182,7 @@ impl ReachabilityService {
             tunnel: None,
             new_tunnel: None,
             route_confirmed: option.confirmation.is_some() && request.confirmed,
+            existing_address_id: None,
             // The fingerprint above proved the choices are as planned.
             planned_choice: Some(PreviousChoice::from_choice(
                 facts
@@ -2510,6 +2512,17 @@ impl ReachabilityService {
         }
 
         let claim = self.claim(environment_id, &scope.environment.name).await?;
+        // Read under the claim, so undo can tell this address from another
+        // one attached under the name later.
+        input.existing_address_id = project_custom_domains::Entity::find()
+            .filter(
+                project_custom_domains::Column::Domain
+                    .eq(temps_domains::normalize_domain_name(&address)),
+            )
+            .filter(project_custom_domains::Column::EnvironmentId.eq(environment_id))
+            .one(db)
+            .await?
+            .map(|row| row.id);
         // The plan is used once: a second apply of it gets a new plan.
         let used = reachability_plans::Entity::update_many()
             .col_expr(
@@ -2808,7 +2821,10 @@ impl ReachabilityService {
     /// Carry out `input` in the background, holding `claim` until it is
     /// over: from the start, or on from `record`.
     fn spawn(&self, claim: EnvironmentClaim, input: RunInput, record: Option<RunRecord>) {
-        let ops = self.ops(Some(input.project_id), Some(input.environment_id));
+        let mut ops = self.ops(Some(input.project_id), Some(input.environment_id));
+        ops.existing_address = input
+            .existing_address_id
+            .map(|id| (input.address.clone(), id));
         let sink = DbSink {
             db: self.deps.db.clone(),
             run_id: input.run_id,
@@ -3086,7 +3102,15 @@ impl ReachabilityService {
                 row.id, current.state
             )));
         }
-        let ops = self.ops(row.project_id, row.environment_id);
+        let mut ops = self.ops(row.project_id, row.environment_id);
+        // Read on its own: a run whose context cannot be resumed can still
+        // be undone.
+        ops.existing_address = row.address.clone().zip(
+            row.context
+                .get("existing_address_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| i32::try_from(id).ok()),
+        );
         let mut journal = record.journal.clone();
         let sink = UndoSink {
             db: self.deps.db.clone(),
@@ -3613,6 +3637,9 @@ pub struct LiveOps {
     /// The ADR 031 ownership scope of the DNS records a run sets.
     project_id: Option<i32>,
     environment_id: Option<i32>,
+    /// The run's address and the custom domain it was attached as before the
+    /// run, when it was.
+    existing_address: Option<(String, i32)>,
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -3620,6 +3647,71 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 impl LiveOps {
+    /// Whether anything but a custom domain answers under exactly `host`
+    /// (canonical): the console itself, an environment's own domain, a custom
+    /// route, a function, a status page or a discovered Traefik route. A
+    /// domain of the run's own environment counts only when it was added
+    /// after `changed_at`: one there before had what it needed without the
+    /// run.
+    async fn hostname_used_elsewhere(
+        &self,
+        host: &str,
+        changed_at: temps_core::DBDateTime,
+    ) -> Result<bool, sea_orm::DbErr> {
+        let db = self.deps.db.as_ref();
+        if ConfigService::settings_on(db)
+            .await?
+            .is_reserved_hostname(host)
+            || status_page_domains::attached_hostname_conflict(db, host).await?
+        {
+            return Ok(true);
+        }
+        let environment_domain = environment_domains::Entity::find()
+            .filter(environment_domains::Column::Domain.eq(host))
+            .one(db)
+            .await?;
+        if environment_domain.is_some_and(|row| {
+            Some(row.environment_id) != self.environment_id
+                || (row.generated_by_connector_id.is_none() && row.created_at > changed_at)
+        }) {
+            return Ok(true);
+        }
+        let route = custom_routes::Entity::find()
+            .filter(custom_routes::Column::Domain.eq(host))
+            .count(db)
+            .await?;
+        let discovered = traefik_discovered_routes::Entity::find()
+            .filter(traefik_discovered_routes::Column::Host.eq(host))
+            .filter(traefik_discovered_routes::Column::Enabled.eq(true))
+            .count(db)
+            .await?;
+        if route + discovered > 0 {
+            return Ok(true);
+        }
+        // The table belongs to an optional feature: absent without it.
+        let answer = |row: Option<sea_orm::QueryResult>| -> Result<bool, sea_orm::DbErr> {
+            row.map_or(Ok(false), |row| row.try_get("", "found"))
+        };
+        let backend = sea_orm::DatabaseBackend::Postgres;
+        let installed = db
+            .query_one(sea_orm::Statement::from_string(
+                backend,
+                "SELECT to_regclass('functions') IS NOT NULL AS found",
+            ))
+            .await?;
+        if !answer(installed)? {
+            return Ok(false);
+        }
+        let function = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                backend,
+                "SELECT EXISTS (SELECT 1 FROM functions WHERE hostname = $1) AS found",
+                [host.into()],
+            ))
+            .await?;
+        answer(function)
+    }
+
     /// `host` as attached to the run's own environment. An address on any
     /// other environment, or a run without one, is never read or changed
     /// here: a run, or its undo, only ever acts on its own addresses.
@@ -4272,27 +4364,35 @@ impl RunOps for LiveOps {
         &self,
         host: &str,
         attached: Option<i32>,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<Option<String>, String> {
         let host = temps_domains::normalize_domain_name(host);
-        let Some(row) = project_custom_domains::Entity::find()
-            .filter(project_custom_domains::Column::Domain.eq(host))
+        let row = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(host.as_str()))
             .one(self.deps.db.as_ref())
             .await
-            .map_err(text)?
-        else {
-            return Ok(None);
-        };
-        Ok(
+            .map_err(text)?;
+        if let Some(row) = row {
             if Some(row.project_id) != self.project_id
                 || Some(row.environment_id) != self.environment_id
             {
-                Some(super::run::NEEDED_BY_MOVED_ADDRESS.to_string())
-            } else if attached.is_some_and(|id| id != row.id) {
-                Some(super::run::NEEDED_BY_REATTACHED_ADDRESS.to_string())
-            } else {
-                None
-            },
-        )
+                return Ok(Some(super::run::NEEDED_BY_MOVED_ADDRESS.to_string()));
+            }
+            let known = attached.or_else(|| {
+                self.existing_address
+                    .as_ref()
+                    .filter(|(address, _)| temps_domains::normalize_domain_name(address) == host)
+                    .map(|(_, id)| *id)
+            });
+            if known.map_or(row.created_at > changed_at, |id| id != row.id) {
+                return Ok(Some(super::run::NEEDED_BY_REATTACHED_ADDRESS.to_string()));
+            }
+        }
+        let used = self
+            .hostname_used_elsewhere(&host, changed_at)
+            .await
+            .map_err(text)?;
+        Ok(used.then(|| super::run::NEEDED_BY_OTHER_USE.to_string()))
     }
 
     async fn hostname_choice(&self, host: &str) -> Result<Option<Option<i32>>, String> {
