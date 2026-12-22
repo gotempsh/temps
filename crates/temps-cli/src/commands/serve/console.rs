@@ -1263,8 +1263,11 @@ fn bootstrap_cloud_enrollment_from_env(
     // by the audit plugin, and a build without one must still be able to
     // enroll -- the missing trail is reported loudly inside the task.
     let audit_logger = service_context.get_service::<dyn temps_core::AuditLogger>();
+    let security_destination =
+        service_context.get_service::<dyn temps_core::security_events::CloudSecurityDestination>();
 
     Some(tokio::spawn(async move {
+        let link_audit_service = cloud_service.clone();
         let already_linked_service = cloud_service.clone();
         let apply_backend_url_service = cloud_service.clone();
         let enroll_service = cloud_service.clone();
@@ -1302,12 +1305,22 @@ fn bootstrap_cloud_enrollment_from_env(
             move || async move {
                 match &link_audit {
                     Some(audit_logger) => {
+                        // Usually `false`, on a first boot. An instance linked
+                        // again after a disconnect may have approved Cloud.
+                        let receives_security_events = match &security_destination {
+                            Some(destination) => {
+                                temps_cloud::cloud_receives_security_events(
+                                    &link_audit_service,
+                                    destination.as_ref(),
+                                )
+                                .await
+                            }
+                            None => false,
+                        };
                         temps_cloud::record_link_connected_audit(
                             audit_logger.as_ref(),
                             CloudEnrollmentActor::UnattendedBootstrap,
-                            // First boot: no administrator has approved a
-                            // destination yet.
-                            false,
+                            receives_security_events,
                         )
                         .await;
                     }

@@ -3335,8 +3335,11 @@ mod tests {
         // Provider 9 is approved, and is gone once it is deleted.
         let state = state_over(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([vec![approval_of(9)], vec![approval_of(9)]])
-                .append_query_results([Vec::<notification_providers::Model>::new()])
+                .append_query_results([vec![approval_of(9)]])
+                .append_query_results([vec![(
+                    approval_of(9),
+                    None::<notification_providers::Model>,
+                )]])
                 .append_query_results([Vec::<
                     temps_entities::security_notification_destinations::Model,
                 >::new()]),

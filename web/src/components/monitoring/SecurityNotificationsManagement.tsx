@@ -31,6 +31,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import {
+  approvedMessage,
   securityNotificationLosses,
   securityNotificationsGap,
 } from './security-notifications'
@@ -84,7 +85,7 @@ export function SecurityNotificationsManagement({
         onSuccess: () =>
           toast.success(
             approved
-              ? `${destination.name} receives security notifications`
+              ? approvedMessage(destination)
               : `${destination.name} no longer receives security notifications`
           ),
       }
@@ -133,7 +134,7 @@ export function SecurityNotificationsManagement({
       {gap && (
         <Callout tone="warning" title={gap.title}>
           {gap.reason}.{' '}
-          {gap.addsProvider ? (
+          {gap.action ? (
             <>
               <Link
                 to={
@@ -143,9 +144,9 @@ export function SecurityNotificationsManagement({
                 }
                 className={linkClass}
               >
-                Add a notification provider
+                {gap.action.label}
               </Link>
-              , then choose it below.
+              {gap.action.then}
             </>
           ) : (
             'Choose who receives them below.'
@@ -214,7 +215,7 @@ export function SecurityNotificationsManagement({
             <Link to="/audit-logs" className={linkClass}>
               audit log
             </Link>{' '}
-            keeps every event.
+            is the record of these changes.
           </CardDescription>
         </CardHeader>
         <CardContent className="divide-y p-0">

@@ -20,9 +20,11 @@
 //!   account); rows go with the account.
 //!
 //! The tables are new and nothing existing is altered, so the previous binary
-//! keeps working against this schema. `down` drops them: the settings return
-//! to "everything on", no destination is approved, and the next sign-in of each administrator is
-//! reported as a new network once.
+//! keeps working against this schema. `down` refuses while an administrator's
+//! choices are stored (a changed setting or an approved destination), which
+//! dropping the tables would lose. The remembered networks are not a choice:
+//! without them the next sign-in of each administrator is reported as a new
+//! network once.
 
 use sea_orm_migration::prelude::*;
 
@@ -69,6 +71,20 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(
                 r#"
+                DO $$ DECLARE settings bigint := 0; destinations bigint := 0;
+                BEGIN
+                    IF to_regclass('security_notification_settings') IS NOT NULL THEN
+                        LOCK TABLE security_notification_settings IN ACCESS EXCLUSIVE MODE;
+                        SELECT count(*) INTO settings FROM security_notification_settings;
+                    END IF;
+                    IF to_regclass('security_notification_destinations') IS NOT NULL THEN
+                        LOCK TABLE security_notification_destinations IN ACCESS EXCLUSIVE MODE;
+                        SELECT count(*) INTO destinations FROM security_notification_destinations;
+                    END IF;
+                    IF settings + destinations > 0 THEN
+                        RAISE EXCEPTION 'Cannot downgrade security notifications: % changed settings and % approved destinations would be lost; delete those rows to accept that, then downgrade', settings, destinations;
+                    END IF;
+                END $$;
                 DROP TABLE IF EXISTS user_sign_in_networks;
                 DROP TABLE IF EXISTS security_notification_destinations;
                 DROP TABLE IF EXISTS security_notification_settings;

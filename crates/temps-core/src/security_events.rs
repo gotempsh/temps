@@ -617,7 +617,13 @@ pub fn classify_security_event(
         .iter()
         .filter_map(|detail| {
             lookup(&payload, detail.field)
-                .and_then(render_value)
+                .and_then(|value| match value {
+                    // Known to be one URL, so all of it is read as one.
+                    Value::String(url) if detail.field.ends_with("_url") => {
+                        render_value(&Value::String(url_without_credentials(url)))
+                    }
+                    value => render_value(value),
+                })
                 .map(|value| (detail.label, value))
         })
         .collect();
@@ -698,9 +704,23 @@ fn render_value(value: &Value) -> Option<String> {
     Some(truncate(rendered))
 }
 
-/// `text` without the user name and password a URL in it carries
-/// (`https://user:password@host`): an issuer is shown, never how to sign in
-/// to it.
+/// `url` without the user name and password it carries
+/// (`https://user:password@host`), a password with spaces in it included.
+/// For a value that is one URL; [`without_url_credentials`] is for text.
+pub fn url_without_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://").map(|start| start + 3) else {
+        return url.to_string();
+    };
+    let (scheme, tail) = url.split_at(scheme_end);
+    let authority_end = tail.find(['/', '?', '#', '\\']).unwrap_or(tail.len());
+    match tail[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}{}", &tail[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// `text` without the user names and passwords the URLs in it carry. A URL
+/// in text ends at the first space.
 fn without_url_credentials(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut rest = text;
@@ -1235,6 +1255,17 @@ mod tests {
         assert!(!is_security_operation("NOTIFICATION_ROUTE_CREATED"));
     }
 
+    /// Free text that mentions a URL keeps what follows it.
+    #[test]
+    fn text_after_a_url_is_kept() {
+        assert_eq!(
+            without_url_credentials(
+                "https://idp.example.test and https://me:secret@b.example.test, ask ops@example.test"
+            ),
+            "https://idp.example.test and https://b.example.test, ask ops@example.test"
+        );
+    }
+
     #[test]
     fn credentials_in_an_issuer_url_are_not_shown() {
         for (issuer, shown) in [
@@ -1245,6 +1276,14 @@ mod tests {
             (
                 "https://client:p@ss@idp.example.test",
                 "https://idp.example.test",
+            ),
+            (
+                "https://client:two words@idp.example.test/realm",
+                "https://idp.example.test/realm",
+            ),
+            (
+                "https://client:tab\there and@there@idp.example.test/realm",
+                "https://idp.example.test/realm",
             ),
             (
                 "https://idp.example.test/realm?contact=ops@example.test",

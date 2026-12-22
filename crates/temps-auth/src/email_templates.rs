@@ -120,7 +120,10 @@ impl AuthEmailService {
         by_the_account: bool,
     ) -> Result<(), NotificationError> {
         let account = match external_url {
-            Some(url) => format!("your account at {url}"),
+            Some(url) => format!(
+                "your account at {}",
+                temps_core::security_events::url_without_credentials(url)
+            ),
             None => "your account on a Temps instance".to_string(),
         };
         let who = if by_the_account {

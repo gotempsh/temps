@@ -53,10 +53,10 @@ pub enum DispatchOutcome {
     UnknownNetwork,
     /// A sign-in from a network already remembered for the account.
     KnownNetwork,
-    /// Every approved destination accepted it.
+    /// Every approved destination accepted it, for all its recipients.
     Delivered,
     /// Some approved destinations accepted it and others still had not after
-    /// the retries.
+    /// the retries, or an email provider reached only some recipients.
     PartlyDelivered,
     /// No administrator has approved a destination that can be sent to.
     NoDestination,
@@ -100,6 +100,8 @@ impl fmt::Display for SendAttemptError {
 struct SendProgress {
     accepted: HashSet<SecurityDestinationId>,
     timed_out: HashSet<SecurityDestinationId>,
+    /// Whether a destination that accepted it missed some of its recipients.
+    missed_recipients: bool,
 }
 
 impl SendProgress {
@@ -118,6 +120,7 @@ impl SendProgress {
             self.timed_out.remove(id);
         }
         self.accepted.extend(attempt.accepted);
+        self.missed_recipients |= !attempt.partly.is_empty();
         self.timed_out.extend(&attempt.timed_out);
         let mut failed = attempt.refused;
         if self.accepted.is_empty() {
@@ -216,7 +219,7 @@ impl SecurityEventDispatcher {
                 warn!(
                     audit_log_id,
                     %operation_type,
-                    "security notification delivered, but not to every approved destination"
+                    "security notification delivered, but not to every approved destination or recipient"
                 );
             }
             Ok(DispatchOutcome::NoDestination) => {
@@ -409,7 +412,11 @@ impl SecurityEventDispatcher {
         let progress = progress();
         let reached_someone = !progress.accepted.is_empty();
         match attempt {
-            Ok(()) if reached_someone && progress.timed_out.is_empty() => {
+            Ok(())
+                if reached_someone
+                    && progress.timed_out.is_empty()
+                    && !progress.missed_recipients =>
+            {
                 Ok(DispatchOutcome::Delivered)
             }
             _ if reached_someone => Ok(DispatchOutcome::PartlyDelivered),

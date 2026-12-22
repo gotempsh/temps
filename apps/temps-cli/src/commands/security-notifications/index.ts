@@ -110,6 +110,34 @@ export function buildDestinationsRequest(
   return { destinations: [...new Set(keys)].map((key) => ({ key, approved })) }
 }
 
+/** What to do when nobody receives security notifications, or `null`. */
+export function describeSetup(settings: SecurityNotificationsResponse): string | null {
+  if (settings.destinations.length === 0) {
+    return `Add a notification provider in the console: ${settings.setup_path ?? '/settings/notifications/new'}`
+  }
+  // Approved already, so approving again would not help.
+  if (!settings.destinations.some((destination) => destination.enabled)) {
+    return `Enable or connect a destination in the console: ${settings.setup_path ?? '/settings/notifications'}`
+  }
+  return 'Choose who receives them with `temps security-notifications approve <destination>`'
+}
+
+/**
+ * Says which of the destinations just approved still receive nothing because
+ * they are disabled or not connected, or `null` when all of them do.
+ */
+export function describeDisabled(
+  chosen: { key: string }[],
+  destinations: SecurityNotificationDestinationResponse[],
+): string | null {
+  const keys = new Set(chosen.map((destination) => destination.key))
+  const disabled = destinations.filter((destination) => keys.has(destination.key) && !destination.enabled)
+  if (disabled.length === 0) {
+    return null
+  }
+  return `Disabled or not connected, so nothing is sent there until it is turned on: ${disabled.map((destination) => destination.key).join(', ')}`
+}
+
 /** What has been lost since the server started, or `null` when nothing was. */
 export function describeLosses(settings: SecurityNotificationsResponse): string | null {
   const parts: string[] = []
@@ -125,7 +153,7 @@ export function describeLosses(settings: SecurityNotificationsResponse): string 
     parts.push(`${settings.undelivered_events} accepted by no destination`)
   }
   if (settings.partly_delivered_events > 0) {
-    parts.push(`${settings.partly_delivered_events} not accepted by every approved destination`)
+    parts.push(`${settings.partly_delivered_events} not accepted by every approved destination or recipient`)
   }
   return parts.length > 0 ? `Since the server started: ${parts.join(', ')}` : null
 }
@@ -152,12 +180,9 @@ async function showAction(options: ShowOptions): Promise<void> {
   if (!settings.configured) {
     newline()
     warning(settings.reason ?? 'Security notifications have nowhere to go')
-    if (settings.setup_path) {
-      info(
-        settings.destinations.length === 0
-          ? `Add a notification provider in the console: ${settings.setup_path}`
-          : 'Choose who receives them with `temps security-notifications approve <destination>`',
-      )
+    const hint = describeSetup(settings)
+    if (hint) {
+      info(hint)
     }
   }
   const losses = describeLosses(settings)
@@ -206,8 +231,12 @@ async function destinationsAction(keys: string[], approved: boolean): Promise<vo
   await save(body)
 
   success(
-    `${approved ? 'Now receiving' : 'No longer receiving'} security notifications: ${body.destinations.map((destination) => destination.key).join(', ')}`,
+    `${approved ? 'Approved for' : 'No longer receiving'} security notifications: ${body.destinations.map((destination) => destination.key).join(', ')}`,
   )
+  const disabled = approved ? describeDisabled(body.destinations, current.destinations) : null
+  if (disabled) {
+    warning(disabled)
+  }
 }
 
 async function save(body: UpdateSecurityNotificationsRequest): Promise<void> {

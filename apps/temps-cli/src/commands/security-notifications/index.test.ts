@@ -7,7 +7,13 @@ import type {
   SecurityNotificationEventResponse,
   SecurityNotificationsResponse,
 } from '../../api/types.gen.js'
-import { buildDestinationsRequest, buildToggleRequest, describeLosses } from './index.js'
+import {
+  buildDestinationsRequest,
+  buildToggleRequest,
+  describeDisabled,
+  describeLosses,
+  describeSetup,
+} from './index.js'
 
 function event(key: string, canBeTurnedOff = true): SecurityNotificationEventResponse {
   return {
@@ -109,6 +115,31 @@ describe('buildDestinationsRequest', () => {
   })
 })
 
+describe('describeSetup', () => {
+  const disabled = DESTINATIONS.map((destination) => ({ ...destination, enabled: false }))
+
+  test('points at the step that is missing', () => {
+    expect(describeSetup(settings({ destinations: [], setup_path: '/settings/notifications/new' }))).toBe(
+      'Add a notification provider in the console: /settings/notifications/new',
+    )
+    expect(describeSetup(settings({ destinations: disabled, setup_path: '/settings/notifications' }))).toBe(
+      'Enable or connect a destination in the console: /settings/notifications',
+    )
+    expect(describeSetup(settings())).toContain('approve <destination>')
+  })
+})
+
+describe('describeDisabled', () => {
+  test('names the approved destinations that are off, and only those', () => {
+    const [contacts, cloud] = DESTINATIONS
+    const destinations = [{ ...contacts!, enabled: false }, { ...cloud!, enabled: false }]
+    expect(describeDisabled([{ key: 'provider:3' }], destinations)).toBe(
+      'Disabled or not connected, so nothing is sent there until it is turned on: provider:3',
+    )
+    expect(describeDisabled([{ key: 'provider:3' }], DESTINATIONS)).toBeNull()
+  })
+})
+
 describe('describeLosses', () => {
   test('is null when nothing was lost', () => {
     expect(describeLosses(settings())).toBeNull()
@@ -116,7 +147,7 @@ describe('describeLosses', () => {
 
   test('names drops with the queue bound, failures and undelivered events', () => {
     expect(describeLosses(settings({ dropped_events: 3, failed_events: 1, undelivered_events: 2, partly_delivered_events: 4 }))).toBe(
-      'Since the server started: 3 dropped before reaching the notifier (queue of 256 full, or notifier stopped), 1 failed, 2 accepted by no destination, 4 not accepted by every approved destination',
+      'Since the server started: 3 dropped before reaching the notifier (queue of 256 full, or notifier stopped), 1 failed, 2 accepted by no destination, 4 not accepted by every approved destination or recipient',
     )
   })
 })

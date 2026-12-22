@@ -476,6 +476,8 @@ async fn a_provider_receives_them_once_an_administrator_approves_it() {
         body["reason"],
         "Every destination approved for security notifications is disabled or not connected"
     );
+    // Nothing else could be approved in its place, so it links to enabling it.
+    assert_eq!(body["setup_path"], "/settings/notifications");
 
     let (status, body) = send(state.clone(), "PUT", Some(approve(&key, false)), admin()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -488,6 +490,52 @@ async fn a_provider_receives_them_once_an_administrator_approves_it() {
     assert_eq!(events[0].1["destinations_removed"], serde_json::json!([]));
     assert_eq!(events[1].1["destinations_removed"], described);
     test.cleanup().await;
+}
+
+/// The link leads to what would help: enabling the approved provider,
+/// connecting Temps Cloud, or approving a destination that can be sent to.
+#[test]
+fn the_gap_links_to_the_page_that_closes_it() {
+    let destination =
+        |provider_id: Option<i32>, enabled: bool, approved: bool| SecurityDestination {
+            id: provider_id.map_or(
+                SecurityDestinationId::TempsCloud,
+                SecurityDestinationId::Provider,
+            ),
+            name: "A destination".to_string(),
+            destination_type: "email".to_string(),
+            enabled,
+            approved,
+        };
+    const SECURITY_TAB: &str = "/settings/notifications?tab=security";
+    for (destinations, setup_path) in [
+        (vec![], Some("/settings/notifications/new")),
+        (vec![destination(Some(1), true, false)], Some(SECURITY_TAB)),
+        (
+            vec![destination(Some(1), false, true)],
+            Some("/settings/notifications"),
+        ),
+        (
+            vec![destination(None, false, true)],
+            Some("/settings/cloud"),
+        ),
+        (
+            vec![
+                destination(Some(1), false, true),
+                destination(Some(2), true, false),
+            ],
+            Some(SECURITY_TAB),
+        ),
+        (
+            vec![
+                destination(Some(1), false, true),
+                destination(None, true, true),
+            ],
+            None,
+        ),
+    ] {
+        assert_eq!(delivery_gap(&destinations).map(|gap| gap.1), setup_path);
+    }
 }
 
 #[tokio::test]

@@ -28,9 +28,10 @@ pub use console_oidc_bootstrap::{
     TelemetryConsent, CONSOLE_OIDC_BOOTSTRAP_FILENAME,
 };
 pub use handler::{
-    cloud_routes, record_backend_url_bootstrapped_audit, record_backup_outcome_audit,
-    record_console_oidc_bootstrap_failure_audit, record_console_oidc_bootstrap_outcome_audit,
-    record_enrollment_audit, record_external_url_bootstrap_audit, record_link_connected_audit,
+    cloud_receives_security_events, cloud_routes, record_backend_url_bootstrapped_audit,
+    record_backup_outcome_audit, record_console_oidc_bootstrap_failure_audit,
+    record_console_oidc_bootstrap_outcome_audit, record_enrollment_audit,
+    record_external_url_bootstrap_audit, record_link_connected_audit,
     record_telemetry_bootstrap_audit, CloudApiDoc, CloudEnrollmentActor,
     CLOUD_CONSOLE_ACCESS_BOOTSTRAP_FAILED, CLOUD_CONSOLE_ACCESS_ENABLED_BY_BOOTSTRAP,
     CLOUD_CONSOLE_OIDC_BOOTSTRAPPED, CLOUD_EXTERNAL_URL_SUPPLIED,
@@ -39,7 +40,7 @@ pub use handler::{
 pub use plugin::CloudPlugin;
 pub use scoped_credentials::{CloudScopedCredentialMinter, MAX_SCOPED_CREDENTIAL_LIFETIME};
 pub use service::{
-    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudService,
-    CloudServiceError, CloudStatus, ManagedBackupOutcome, ManagedBackupSetup,
+    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudFeatureChange,
+    CloudService, CloudServiceError, CloudStatus, ManagedBackupOutcome, ManagedBackupSetup,
     ManagedBackupSetupAction, ManagedBackupSetupStatus,
 };

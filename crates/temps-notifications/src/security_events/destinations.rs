@@ -101,23 +101,22 @@ pub async fn approvals<C: ConnectionTrait>(
 }
 
 /// The approved destinations, with each enabled provider's configuration.
+/// One statement: a provider whose approval is withdrawn can then be edited by
+/// more people, so its configuration must be of the moment it was approved.
 pub async fn approved<C: ConnectionTrait>(db: &C) -> Result<ApprovedDestinations, DbErr> {
-    let approvals = approvals(db).await?;
-    let provider_ids: Vec<i32> = approvals.iter().filter_map(|id| id.provider_id()).collect();
-    let providers = if provider_ids.is_empty() {
-        Vec::new()
-    } else {
-        notification_providers::Entity::find()
-            .filter(notification_providers::Column::Enabled.eq(true))
-            .filter(notification_providers::Column::Id.is_in(provider_ids))
-            .order_by_asc(notification_providers::Column::Id)
-            .all(db)
-            .await?
-    };
-    Ok(ApprovedDestinations {
-        providers,
-        temps_cloud: approvals.contains(&SecurityDestinationId::TempsCloud),
-    })
+    let approvals = security_notification_destinations::Entity::find()
+        .find_also_related(notification_providers::Entity)
+        .order_by_asc(security_notification_destinations::Column::ProviderId)
+        .all(db)
+        .await?;
+    let mut approved = ApprovedDestinations::default();
+    for (approval, provider) in approvals {
+        approved.temps_cloud |= approval.provider_id.is_none();
+        approved
+            .providers
+            .extend(provider.filter(|provider| provider.enabled));
+    }
+    Ok(approved)
 }
 
 /// Whether provider `provider_id` is approved, enabled or not.
@@ -134,6 +133,9 @@ pub async fn is_approved<C: ConnectionTrait>(db: &C, provider_id: i32) -> Result
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityDeliveryAttempt {
     pub accepted: Vec<SecurityDestinationId>,
+    /// The ones in `accepted` that did not reach all their recipients. Not
+    /// tried again, which would repeat it to the others.
+    pub partly: Vec<SecurityDestinationId>,
     pub refused: Vec<SecurityDestinationId>,
     /// Did not answer in time. It may have received the notification.
     pub timed_out: Vec<SecurityDestinationId>,

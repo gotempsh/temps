@@ -222,11 +222,17 @@ impl AuditEventSink for SecurityEventQueue {
         let key = RepeatKey::of(&event);
         // Held until the event is queued, so offers are judged one at a time.
         let mut waiting = self.waiting.lock();
+        // Before the repeats: nobody reads them any more either.
+        if self.sender.is_closed() {
+            drop(waiting);
+            self.drop_event(&event, "the notifier has stopped");
+            return;
+        }
         if let Some(repeats) = key.as_ref().and_then(|key| waiting.get_mut(key)) {
             *repeats = Some(Repeats::with(*repeats, &event));
             return;
         }
-        if !critical && !self.sender.is_closed() && self.sender.capacity() <= self.reserved {
+        if !critical && self.sender.capacity() <= self.reserved {
             drop(waiting);
             self.drop_event(&event, "the queue only has room left for critical events");
             return;
@@ -291,6 +297,21 @@ mod tests {
 
     fn count(queued: &QueuedSecurityEvent) -> u32 {
         queued.repeats.map_or(0, |repeats| repeats.count)
+    }
+
+    /// A repeat of an event that waits when the notifier stops is lost with
+    /// it, and counted.
+    #[test]
+    fn a_repeat_offered_after_the_notifier_stopped_is_dropped() {
+        let (queue, receiver, stats) = security_event_queue(8);
+        queue.offer(provider_saved(1, 4, "browser"));
+        queue.offer(provider_saved(2, 4, "browser"));
+        assert_eq!(stats.dropped(), 0);
+
+        drop(receiver);
+        queue.offer(provider_saved(3, 4, "browser"));
+
+        assert_eq!(stats.dropped(), 1);
     }
 
     #[test]

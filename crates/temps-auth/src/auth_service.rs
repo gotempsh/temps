@@ -2150,6 +2150,12 @@ mod tests {
                 "The email address of your account at https://temps.example.test was changed",
             ),
             (
+                mock().append_query_results([[settings_row(
+                    serde_json::json!({"external_url": "https://me:secret@temps.example.test"}),
+                )]]),
+                "The email address of your account at https://temps.example.test was changed",
+            ),
+            (
                 mock().append_query_results([[settings_row(serde_json::json!({}))]]),
                 "The email address of your account on a Temps instance was changed",
             ),

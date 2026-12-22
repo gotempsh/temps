@@ -321,13 +321,12 @@ async fn update_cloud_features(
         permission_guard!(auth, NotificationProvidersWrite);
         permission_guard!(auth, NotificationProvidersCreate);
     }
-    let previous = state.service.feature_switches();
-    if previous.notifications && request.notifications_enabled == Some(false) {
+    if request.notifications_enabled == Some(false) {
         tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_FEATURES_OPERATION).await;
     }
-    let result = state
+    let change = state
         .service
-        .patch_feature_switches(
+        .change_feature_switches(
             request.telemetry_enabled,
             request.backups_enabled,
             request.notifications_enabled,
@@ -336,19 +335,18 @@ async fn update_cloud_features(
         )
         .await
         .map_err(problem)?;
-    let switches = state.service.feature_switches();
     audit(
         &state,
         &auth,
         &metadata,
         CLOUD_FEATURES_OPERATION,
-        Some(previous),
-        Some(switches),
-        previous.notifications != switches.notifications
+        Some(change.previous),
+        Some(change.current),
+        change.previous.notifications != change.current.notifications
             && state.security_destination.is_approved().await,
     )
     .await;
-    Ok(Json(result))
+    Ok(Json(change.status))
 }
 
 #[utoipa::path(post, path = "/cloud/enroll", tag = "Cloud", request_body = EnrollCloudRequest, responses((status = 200, body = CloudStatus)), security(("bearer_auth" = [])))]
@@ -365,16 +363,14 @@ async fn enroll_cloud(
             .build());
     }
     // The code may link another account in place of the one linked now.
-    if state.service.feature_switches().notifications {
-        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_CONNECTED_OPERATION).await;
-    }
+    tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_CONNECTED_OPERATION).await;
     let (result, backup_outcome, enrollment) = state
         .service
         .enroll(&request.enrollment_code, enrollment_backup_authority(&auth))
         .await
         .map_err(problem)?;
-    let receives_security_events = state.service.feature_switches().notifications
-        && state.security_destination.is_approved().await;
+    let receives_security_events =
+        cloud_receives_security_events(&state.service, state.security_destination.as_ref()).await;
     record_enrollment_audit(
         state.audit.as_ref(),
         CloudEnrollmentActor::Operator(audit_context(&auth, &metadata)),
@@ -719,9 +715,7 @@ async fn disconnect_cloud(
     permission_guard!(auth, BackupsDelete);
     require_managed_schedule_admin(&auth)?;
     let notified = state.service.feature_switches().notifications;
-    if notified {
-        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION).await;
-    }
+    tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION).await;
     let (result, backup_credential_revoked, console_oidc_revoked) = state
         .service
         .disconnect(temps_core::BackupScheduleAuthority::from_instance_admin(
@@ -729,6 +723,8 @@ async fn disconnect_cloud(
         ))
         .await
         .map_err(problem)?;
+    // They may have been turned on since the first look.
+    let notified = notified || state.service.feature_switches().notifications;
     audit(
         &state,
         &auth,
@@ -794,8 +790,19 @@ async fn audit(
     .await;
 }
 
+/// Whether the linked Temps Cloud account receives security notifications:
+/// its notifications are on and an administrator approved it.
+pub async fn cloud_receives_security_events(
+    service: &CloudService,
+    destination: &dyn CloudSecurityDestination,
+) -> bool {
+    service.feature_switches().notifications && destination.is_approved().await
+}
+
 /// Tell Temps Cloud, through the link as it is now, that `operation` takes
 /// security notifications away from it: afterwards nothing can be sent there.
+/// Asked for whatever the switches say, which another change may be turning
+/// on: the destination itself does nothing when Cloud does not receive them.
 async fn tell_cloud_before_leaving(
     state: &CloudState,
     auth: &temps_auth::AuthContext,
@@ -2370,6 +2377,25 @@ mod tests {
             .await;
             assert!(told.is_empty(), "{told:?}");
             assert_ne!(payload["receives_security_events"], true, "{payload}");
+        }
+
+        #[tokio::test]
+        async fn a_linked_account_receives_them_only_when_switched_on_and_approved() {
+            for (on, approved) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (_temp, service) = cloud_service();
+                service
+                    .set_feature_switches(CloudFeatureSwitches {
+                        notifications: on,
+                        ..CloudFeatureSwitches::default()
+                    })
+                    .expect("switches are stored");
+                let destination = SecurityDestination::new(&service, approved);
+                assert_eq!(
+                    cloud_receives_security_events(&service, destination.as_ref()).await,
+                    on && approved,
+                    "on: {on}, approved: {approved}"
+                );
+            }
         }
 
         #[tokio::test]

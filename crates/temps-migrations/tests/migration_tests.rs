@@ -10743,6 +10743,62 @@ async fn test_image_user_columns_on_deployments_up_and_down() -> anyhow::Result<
     Ok(())
 }
 
+/// A downgrade would drop what administrators chose, so it refuses until those
+/// rows are removed; the remembered sign-in networks alone do not hold it back.
+#[tokio::test]
+async fn security_notification_downgrade_keeps_what_administrators_chose() -> anyhow::Result<()> {
+    let container = start_pg_container!("security notification downgrade");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261222_000003_security_event_notifications";
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(
+        "INSERT INTO users(id,name,email) VALUES(9921,'Owner','owner@example.test');
+         INSERT INTO user_sign_in_networks(user_id,network_key) VALUES(9921,'network')",
+    )
+    .await?;
+    for (table, insert) in [
+        (
+            "security_notification_settings",
+            "INSERT INTO security_notification_settings(event_key,enabled) VALUES('administrator_granted',false)",
+        ),
+        (
+            "security_notification_destinations",
+            "INSERT INTO security_notification_destinations(provider_id) VALUES(NULL)",
+        ),
+    ] {
+        db.execute_unprepared(insert).await?;
+        let error = roll_back_through(&db, name)
+            .await
+            .expect_err("a stored choice must not be discarded");
+        assert!(error.to_string().contains("delete those rows"), "{error}");
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT count(*) AS count FROM {table}"),
+            ))
+            .await?
+            .expect("count row");
+        assert_eq!(row.try_get::<i64>("", "count")?, 1, "{table}");
+        db.execute_unprepared(&format!("DELETE FROM {table}"))
+            .await?;
+    }
+    roll_back_through(&db, name).await?;
+    for table in [
+        "security_notification_settings",
+        "security_notification_destinations",
+        "user_sign_in_networks",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table}");
+    }
+    Migrator::up(&db, None).await?;
+    assert!(table_exists(&db, "security_notification_settings").await?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyhow::Result<()> {
     use sea_orm::{DatabaseBackend, Statement};

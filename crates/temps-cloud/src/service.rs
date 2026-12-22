@@ -194,6 +194,14 @@ pub struct CloudStatus {
     pub managed_backup_setup: ManagedBackupSetup,
 }
 
+/// What [`CloudService::change_feature_switches`] did.
+#[derive(Debug, Clone)]
+pub struct CloudFeatureChange {
+    pub status: CloudStatus,
+    pub previous: CloudFeatureSwitches,
+    pub current: CloudFeatureSwitches,
+}
+
 pub struct CloudService {
     link: Arc<CloudLink>,
     config: Arc<ConfigService>,
@@ -1039,8 +1047,8 @@ impl CloudService {
         .await
     }
 
-    /// Only an explicit backup change may reconcile the managed source.
-    /// Updating unrelated settings must never implicitly rotate its credentials.
+    /// [`Self::change_feature_switches`] for a caller that needs only the
+    /// resulting status.
     pub async fn patch_feature_switches(
         &self,
         telemetry: Option<bool>,
@@ -1049,6 +1057,24 @@ impl CloudService {
         console_access: Option<bool>,
         authority: BackupScheduleAuthority,
     ) -> Result<CloudStatus, CloudServiceError> {
+        self.change_feature_switches(telemetry, backups, notifications, console_access, authority)
+            .await
+            .map(|change| change.status)
+    }
+
+    /// Only an explicit backup change may reconcile the managed source.
+    /// Updating unrelated settings must never implicitly rotate its credentials.
+    ///
+    /// Answers the switches this change found and left, for its audit record:
+    /// read outside, they could be of another change made at the same time.
+    pub async fn change_feature_switches(
+        &self,
+        telemetry: Option<bool>,
+        backups: Option<bool>,
+        notifications: Option<bool>,
+        console_access: Option<bool>,
+        authority: BackupScheduleAuthority,
+    ) -> Result<CloudFeatureChange, CloudServiceError> {
         if backups.is_some() && !authority.is_instance_admin() {
             return Err(CloudServiceError::ManagedBackupAdminRequired);
         }
@@ -1058,6 +1084,7 @@ impl CloudService {
         } else {
             None
         };
+        let previous = self.link.feature_switches();
         let updated = self
             .config
             .update_cloud_features(telemetry, backups, notifications, console_access)
@@ -1082,7 +1109,11 @@ impl CloudService {
             // persisted switch and relay have already been disabled.
             self.revoke_console_oidc_provider().await?;
         }
-        self.status().await
+        Ok(CloudFeatureChange {
+            status: self.status().await?,
+            previous,
+            current: switches,
+        })
     }
 
     /// Push freshly persisted Cloud settings into the live link and the
@@ -2510,6 +2541,53 @@ mod tests {
                 .status,
             ManagedBackupSetupStatus::Disabled
         );
+    }
+
+    /// A change that waits for another one reports the switches that one left,
+    /// not the ones it saw when it was asked for.
+    #[tokio::test]
+    async fn a_feature_change_reports_the_switches_it_replaced() {
+        let now = chrono::Utc::now();
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: serde_json::json!({ "cloud": { "notifications_enabled": true } }),
+            created_at: now,
+            updated_at: now,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()], vec![row]])
+                .append_query_results(vec![Vec::<temps_entities::settings::Model>::new(); 6])
+                .into_connection(),
+        );
+        let (_temp, service) = linked_cloud_service(db);
+        let switches = |notifications| CloudFeatureSwitches {
+            notifications,
+            ..CloudFeatureSwitches::default()
+        };
+        service.link.set_feature_switches(switches(false)).unwrap();
+
+        let guard = service.feature_update_lock.lock().await;
+        let mut waiting = Box::pin(service.change_feature_switches(
+            None,
+            None,
+            Some(false),
+            None,
+            BackupScheduleAuthority::InstanceAdmin,
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err(),
+            "a change must wait for the one in progress"
+        );
+        // The one in progress turns them on.
+        service.link.set_feature_switches(switches(true)).unwrap();
+        drop(guard);
+
+        let change = waiting.await.unwrap();
+        assert!(change.previous.notifications);
+        assert!(!change.current.notifications);
     }
 
     #[tokio::test]

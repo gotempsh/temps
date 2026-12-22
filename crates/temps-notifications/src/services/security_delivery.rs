@@ -48,6 +48,8 @@ const SECOND_TRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2
 /// What became of one send.
 enum Sent {
     Accepted,
+    /// Accepted for some of the recipients and not for the others.
+    Partly,
     Refused,
     TimedOut,
 }
@@ -269,6 +271,10 @@ impl NotificationService {
         for (id, sent) in sent {
             match sent {
                 Sent::Accepted => attempt.accepted.push(id),
+                Sent::Partly => {
+                    attempt.accepted.push(id);
+                    attempt.partly.push(id);
+                }
                 Sent::Refused => attempt.refused.push(id),
                 Sent::TimedOut => attempt.timed_out.push(id),
             }
@@ -349,8 +355,8 @@ fn message_limit(
 /// Send one message to each of `mailboxes` with `send`, in their order, each
 /// in `within` or its share of the time ([`message_limit`]): one the server
 /// never answers for does not keep the others from theirs.
-/// Accepted when anyone was reached, since sending again would repeat it to
-/// them; that is why a refused message is tried once more here.
+/// Accepted, or partly, when anyone was reached, since sending again would
+/// repeat it to them; that is why a refused message is tried once more here.
 ///
 /// `open` makes a sender, which is used for one message at a time and again
 /// for the next. One that did not answer in time is not used again: its
@@ -446,6 +452,7 @@ where
                 timed_out,
                 "an email provider sent a security notification to only some of its recipients"
             );
+            return Ok(Sent::Partly);
         }
         return Ok(Sent::Accepted);
     }
@@ -546,6 +553,19 @@ mod tests {
         }
     }
 
+    /// The approvals of `providers`, each read with its provider.
+    fn approved_providers(
+        providers: Vec<notification_providers::Model>,
+    ) -> Vec<(
+        security_notification_destinations::Model,
+        Option<notification_providers::Model>,
+    )> {
+        providers
+            .into_iter()
+            .map(|provider| (approval(provider.id, Some(provider.id)), Some(provider)))
+            .collect()
+    }
+
     fn email_provider(
         encryption: &temps_core::EncryptionService,
         id: i32,
@@ -624,19 +644,16 @@ mod tests {
         let encryption = encryption();
         let (port, delivered) = start_recording_smtp_server().await;
         let dead_port = refused_smtp_port().await;
-        let providers = vec![
+        let approvals = approved_providers(vec![
             email_provider(&encryption, 1, port, "ops@example.test"),
             email_provider(&encryption, 2, dead_port, "audit@example.test"),
-        ];
-        let approvals = vec![approval(1, Some(1)), approval(2, Some(2))];
+        ]);
         let nobody = Vec::<users::Model>::new;
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([approvals.clone()])
-            .append_query_results([providers.clone()])
             // Every email provider also looks up the administrators.
             .append_query_results([nobody(), nobody()])
             .append_query_results([approvals])
-            .append_query_results([providers])
             .append_query_results([nobody()]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 
@@ -673,8 +690,7 @@ mod tests {
             email_provider(&encryption, 2, port, "stall@example.test"),
         ];
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![approval(1, Some(1)), approval(2, Some(2))]])
-            .append_query_results([providers])
+            .append_query_results([approved_providers(providers)])
             .append_query_results(vec![Vec::<users::Model>::new(); 2]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 
@@ -688,6 +704,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(
+            attempt.partly, attempt.accepted,
+            "one recipient was not told"
+        );
         assert_eq!(attempt.timed_out, vec![SecurityDestinationId::Provider(2)]);
         let mut told = delivered.lock().unwrap().clone();
         told.sort();
@@ -717,8 +737,7 @@ mod tests {
         let encryption = encryption();
         let provider = email_provider_to(&encryption, 1, port, recipients);
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![approval(1, Some(1))]])
-            .append_query_results([vec![provider]])
+            .append_query_results([approved_providers(vec![provider])])
             .append_query_results([administrators]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
         let attempt = service
@@ -738,8 +757,12 @@ mod tests {
         let encryption = encryption();
         let (port, delivered) = start_recording_smtp_server().await;
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![approval(1, Some(1))]])
-            .append_query_results([vec![email_provider_to(&encryption, 1, port, &[])]])
+            .append_query_results([approved_providers(vec![email_provider_to(
+                &encryption,
+                1,
+                port,
+                &[],
+            )])])
             .append_query_results([vec![crate::services::tests::user_with_email(
                 "platform@example.test",
             )]]);
@@ -777,6 +800,7 @@ mod tests {
             )
             .await;
             assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+            assert!(attempt.partly.is_empty(), "{attempt:?}");
             assert_eq!(told, recipients, "{allowed} connections allowed");
         }
     }
@@ -796,6 +820,10 @@ mod tests {
         )
         .await;
         assert_eq!(attempt.accepted, vec![SecurityDestinationId::Provider(1)]);
+        assert_eq!(
+            attempt.partly, attempt.accepted,
+            "one recipient was not told"
+        );
         assert_eq!(told, ["ada@example.test", "zoe@example.test"]);
     }
 
@@ -905,11 +933,11 @@ mod tests {
             api_base: Some(server.uri()),
         };
 
-        let within = std::time::Duration::from_secs(3);
+        let within = std::time::Duration::from_secs(10);
         let sent = send_through_cloudflare(1, &provider, &notice(), within)
             .await
             .unwrap();
-        assert!(matches!(sent, Sent::Accepted));
+        assert!(matches!(sent, Sent::Partly));
     }
 
     /// Temps Cloud approved, its notifications switched on, and the instance
@@ -919,12 +947,17 @@ mod tests {
     async fn temps_cloud_receives_only_while_the_instance_is_linked() {
         for linked in [true, false] {
             let cloud = Arc::new(MockManagedNotificationSender::new(true, linked));
-            let approvals = || [vec![approval(1, None)]];
+            let with_provider = || {
+                [vec![(
+                    approval(1, None),
+                    None::<notification_providers::Model>,
+                )]]
+            };
             let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(approvals())
+                .append_query_results([vec![approval(1, None)]])
                 .append_query_results([Vec::<notification_providers::Model>::new()])
-                .append_query_results(approvals())
-                .append_query_results(approvals());
+                .append_query_results(with_provider())
+                .append_query_results(with_provider());
             let service = service_with_managed_sender(
                 Arc::new(db.into_connection()),
                 encryption(),
@@ -985,10 +1018,8 @@ mod tests {
             .map(|id| email_provider(&encryption, id, silent, "silent@example.test"))
             .collect();
         providers.push(email_provider(&encryption, 4, port, "ops@example.test"));
-        let approvals: Vec<_> = (1..=4).map(|id| approval(id, Some(id))).collect();
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([approvals])
-            .append_query_results([providers])
+            .append_query_results([approved_providers(providers)])
             .append_query_results(vec![Vec::<users::Model>::new(); 4]);
         let service = NotificationService::new(Arc::new(db.into_connection()), encryption);
 

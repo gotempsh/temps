@@ -304,6 +304,8 @@ fn log_operational(error: &SecurityNotificationSettingsError, user_id: Option<i3
 /// console path that fixes it. `None` when one would.
 fn delivery_gap(destinations: &[SecurityDestination]) -> Option<(&'static str, &'static str)> {
     const SECURITY_TAB: &str = "/settings/notifications?tab=security";
+    const PROVIDERS: &str = "/settings/notifications";
+    const TEMPS_CLOUD: &str = "/settings/cloud";
     if destinations
         .iter()
         .any(|destination| destination.approved && destination.enabled)
@@ -318,7 +320,16 @@ fn delivery_gap(destinations: &[SecurityDestination]) -> Option<(&'static str, &
     } else if destinations.iter().any(|destination| destination.approved) {
         (
             "Every destination approved for security notifications is disabled or not connected",
-            SECURITY_TAB,
+            // Approving another one helps only when that one can be sent to.
+            if destinations.iter().any(|destination| destination.enabled) {
+                SECURITY_TAB
+            } else if destinations.iter().any(|destination| {
+                destination.approved && destination.id != SecurityDestinationId::TempsCloud
+            }) {
+                PROVIDERS
+            } else {
+                TEMPS_CLOUD
+            },
         )
     } else {
         (

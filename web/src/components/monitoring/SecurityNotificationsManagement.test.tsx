@@ -14,6 +14,7 @@ import type {
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { SecurityNotificationsManagement } from './SecurityNotificationsManagement'
 import {
+  approvedMessage,
   securityNotificationLosses,
   securityNotificationsGap,
 } from './security-notifications'
@@ -187,7 +188,7 @@ test('with providers but none approved the callout points at the list, not at a 
     title: "Security notifications won't reach anyone yet",
     reason: 'No destination is approved to receive security notifications',
     setupPath: '/settings/notifications?tab=security',
-    addsProvider: false,
+    action: null,
   })
   expect(securityNotificationsGap(response())).toBeNull()
 
@@ -200,6 +201,47 @@ test('with providers but none approved the callout points at the list, not at a 
   )
   expect(contacts).toContain('aria-checked="false"')
   expect(contacts).not.toContain('disabled=""')
+})
+
+test('when every approved destination is off the callout links to turning it on', () => {
+  for (const [setupPath, label] of [
+    ['/settings/notifications', 'Enable an approved provider'],
+    ['/settings/cloud', 'Connect Temps Cloud and turn on its notifications'],
+  ]) {
+    const html = render(
+      response({
+        configured: false,
+        reason:
+          'Every destination approved for security notifications is disabled or not connected',
+        setup_path: setupPath,
+        destinations: [destination({ enabled: false })],
+      })
+    )
+    expect(html).toContain(`href="${setupPath}"`)
+    expect(html).toContain(label)
+    expect(html).not.toContain('Choose who receives them below.')
+    expect(html).not.toContain('Add a notification provider')
+  }
+})
+
+test('approving a disabled destination does not claim that it receives anything', () => {
+  expect(approvedMessage(destination())).toBe(
+    'Security contacts receives security notifications'
+  )
+  expect(approvedMessage(destination({ enabled: false }))).toBe(
+    'Security contacts is approved. Enable it to receive security notifications.'
+  )
+  expect(
+    approvedMessage(
+      destination({
+        name: 'Temps Cloud',
+        destination_type: 'cloud',
+        enabled: false,
+      })
+    )
+  ).toBe(
+    'Temps Cloud is approved. Connect it and turn on its notifications to receive security notifications.'
+  )
 })
 
 test('each destination shows whether it receives them and whether it is disabled', () => {
@@ -271,6 +313,6 @@ test('lost notifications are summarised, and nothing is shown when none were los
       })
     )
   ).toBe(
-    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 2 did not reach every approved destination, 1 failed with an error. The audit log still records every event.'
+    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 2 did not reach every approved destination or recipient, 1 failed with an error. The audit log has the record of each change.'
   )
 })

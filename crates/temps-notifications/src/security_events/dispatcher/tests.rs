@@ -41,6 +41,8 @@ enum Behaviour {
     /// Destination 1 accepts it and destination 2 refuses it until the given
     /// attempt.
     SecondAcceptsAtAttempt(usize),
+    /// The one approved destination accepts it for some of its recipients.
+    AcceptForSome,
     /// Destination 1 accepts it and destination 2 does not answer in time.
     SecondTimesOut,
     /// The one approved destination does not answer in time until the given
@@ -111,6 +113,10 @@ impl SecurityEventDelivery for RecordingNotifier {
             Behaviour::SecondAcceptsAtAttempt(accepts_at) => {
                 answer(FIRST, true);
                 answer(SECOND, attempt >= accepts_at);
+            }
+            Behaviour::AcceptForSome => {
+                answer(FIRST, true);
+                outcome.partly.push(FIRST);
             }
             Behaviour::SecondTimesOut => {
                 answer(FIRST, true);
@@ -1145,6 +1151,21 @@ async fn only_the_destination_that_failed_is_tried_again() {
         assert_eq!(stats.partly_delivered(), partly);
         assert_eq!(stats.undelivered(), 0);
     }
+}
+
+/// An email provider that missed a mailbox is not tried again, which would
+/// repeat it to the others, and does not count as delivered.
+#[tokio::test]
+async fn a_destination_that_missed_some_recipients_counts_as_partly_delivered() {
+    let notifier = RecordingNotifier::new(Behaviour::AcceptForSome);
+    let (dispatcher, stats) = dispatcher_over(
+        actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+        notifier.clone(),
+    );
+    dispatcher.process(role_assigned()).await;
+    assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.partly_delivered(), 1);
+    assert_eq!(stats.undelivered(), 0);
 }
 
 /// Waiting again for a destination that does not answer would hold up every
