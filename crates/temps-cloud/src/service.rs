@@ -2811,6 +2811,14 @@ mod tests {
         )
     }
 
+    /// The row a provider revoke reads back: how many sessions and ingress
+    /// grants its delete-and-revoke statement ended.
+    fn revoked_counts_row() -> std::collections::BTreeMap<String, sea_orm::Value> {
+        ["sessions", "grants"]
+            .map(|column| (column.to_string(), sea_orm::Value::BigInt(Some(1))))
+            .into()
+    }
+
     /// Mock DB for a successful first upsert followed by a revoke that finds
     /// and deletes the row it just created.
     fn oidc_db_upserting_then_revoking() -> Arc<sea_orm::DatabaseConnection> {
@@ -2821,8 +2829,9 @@ mod tests {
         }
         Arc::new(
             db.append_query_results(vec![vec![managed_provider_row()]])
-                // upsert: delete old mappings; revoke: login states, sessions,
-                // ingress grants, mappings, provider.
+                .append_query_results([vec![revoked_counts_row()]])
+                // upsert: delete old mappings; revoke: login states, session
+                // lock, late ingress grants, mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
@@ -3408,12 +3417,12 @@ mod tests {
         service.console_access_tx.send_replace(true);
         let oidc_db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(vec![
-                    vec![managed_provider_row()],
-                    // The provider is gone by the second look.
-                    vec![],
-                ])
-                // Login states, sessions, ingress grants, mappings, provider.
+                .append_query_results([vec![managed_provider_row()]])
+                .append_query_results([vec![revoked_counts_row()]])
+                // The provider is gone by the second look.
+                .append_query_results([Vec::<temps_entities::oidc_providers::Model>::new()])
+                // Login states, session lock, late ingress grants, mappings,
+                // provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,

@@ -2807,10 +2807,11 @@ mod tests {
     async fn test_oidc_service() -> Option<(temps_test_utils::TestDatabase, OidcService)> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(e) => {
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
                 println!("Docker not available, skipping test: {e}");
                 return None;
             }
+            Err(e) => panic!("failed to create the OIDC service test database: {e}"),
         };
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
             "oidc-service-managed-cloud-tests",
