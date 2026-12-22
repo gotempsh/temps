@@ -1965,7 +1965,8 @@ Remove a domain
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `-d, --domain <domain>` | Domain name | - | Yes |
+| `-d, --domain <domain>` | Domain name | - | No |
+| `--id <id>` | Domain ID: removes that domain only, including a duplicate of another domain with the same name | - | No |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
 
@@ -2811,7 +2812,7 @@ Reachability commands
 - `get-run` - One run, with the progress of each step and what it created
 - `decide-conflict` - Answer a conflict: a DNS record someone else changed while the run was setting it, or after it did (ADR..
 - `resume-run` - Carry on a waiting or interrupted run from its first step not done
-- `undo-run` - Remove exactly what a run created, newest first
+- `undo-run` - Remove what a run created, newest first; its DNS account and zones stay
 - `get-preview-domain-status` - Whether the preview domain can be reached
 
 #### `environments reachability get-certificate-methods`
@@ -2996,7 +2997,7 @@ Carry on a waiting or interrupted run from its first step not done
 
 #### `environments reachability undo-run`
 
-Remove exactly what a run created, newest first
+Remove what a run created, newest first; its DNS account and zones stay
 
 **Usage:** `environments reachability undo-run <environment-id> <run-id> [options]`
 
