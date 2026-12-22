@@ -210,8 +210,8 @@ function DetailForms() {
 
 /**
  * The page against a server that saves one field per request and answers with
- * the whole monitor as it was then. `hold` keeps back the answer to saves of
- * one field until `release` is called. `elsewhere` saves from another tab,
+ * the whole monitor as it was then. `hold` keeps back the answer to the first
+ * save of one field until `release` is called. `elsewhere` saves from another tab,
  * and `poll` is the page reading the monitor again.
  */
 function showDetail(hold?: keyof MonitorResponse) {
@@ -227,6 +227,7 @@ function showDetail(hold?: keyof MonitorResponse) {
     release = resolve
   })
   let reads = 0
+  let holding = false
   mockApi({
     'GET /monitors/5': () => {
       reads += 1
@@ -237,7 +238,10 @@ function showDetail(hold?: keyof MonitorResponse) {
       saved.push(body)
       stored = { ...stored, ...body }
       const answer = stored
-      if (hold && hold in body) await held
+      if (hold && hold in body && !holding) {
+        holding = true
+        await held
+      }
       return jsonResponse(answer)
     },
   })
@@ -256,6 +260,7 @@ function showDetail(hold?: keyof MonitorResponse) {
     release: () => release(),
     shown: () => client.getQueryData<MonitorResponse>(key),
     reads: () => reads,
+    reading: () => client.isFetching({ queryKey: key }) > 0,
     elsewhere: (change: Partial<MonitorResponse>) => {
       stored = { ...stored, ...change }
     },
@@ -324,6 +329,34 @@ test('a threshold save shows the status codes another tab saved at once, so the 
       accepted_statuses: ['200', '201', '204', '401'],
     })
   )
+})
+
+test('a late answer does not put back status codes that a later save replaced', async () => {
+  const page = showDetail('accepted_statuses')
+  fireEvent.click(button('Accept HTTP 401'))
+  await waitFor(() =>
+    expect(page.saved).toEqual([{ accepted_statuses: ['200', '201', '401'] }])
+  )
+  // The list itself stays usable while that answer is on its way.
+  save('Status codes', '200, 201, 204', 'Save status codes')
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith('Healthy status codes updated')
+  )
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  expect(page.reads()).toBe(0)
+
+  page.release()
+  await waitFor(() =>
+    expect(toast.success).toHaveBeenCalledWith(
+      'HTTP 401 is healthy from the next check on'
+    )
+  )
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
+  expect(valueOf('Status codes')).toBe('200, 201, 204')
+  // Which of the two the server kept is its to say: the page asks.
+  await waitFor(() => expect(page.reads()).toBe(1))
+  await waitFor(() => expect(page.reading()).toBe(false))
+  expect(page.shown()?.accepted_statuses).toEqual(['200', '201', '204'])
 })
 
 test('a setting saved here before a request was sent is taken from its answer', async () => {

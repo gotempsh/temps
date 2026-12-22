@@ -7,15 +7,18 @@ import type { QueryClient } from '@tanstack/react-query'
 
 type Field = keyof MonitorResponse
 
-/** Per monitor, when each setting saved from this page was last shown. */
-type Saves = { clock: number; shownAt: Map<number, Map<Field, number>> }
+/** The save a shown setting came from: when it was sent and when it answered. */
+type Shown = { sent: number; at: number }
+
+/** One clock for saves sent and answers shown, and per monitor what is shown. */
+type Saves = { clock: number; shown: Map<number, Map<Field, Shown>> }
 
 const savesOf = new WeakMap<QueryClient, Saves>()
 
 function saves(queryClient: QueryClient): Saves {
   let found = savesOf.get(queryClient)
   if (!found) {
-    found = { clock: 0, shownAt: new Map() }
+    found = { clock: 0, shown: new Map() }
     savesOf.set(queryClient, found)
   }
   return found
@@ -26,17 +29,24 @@ function saves(queryClient: QueryClient): Saves {
  * result to `showSavedMonitor` with the answer.
  */
 export function monitorSaveStarted(queryClient: QueryClient): number {
-  return saves(queryClient).clock
+  const all = saves(queryClient)
+  all.clock += 1
+  return all.clock
 }
 
 /**
  * Show the answer to a save of `fields` in the monitor's detail.
  *
- * Each form of that page saves its own setting and gets the whole monitor
+ * Each control of that page saves its own setting and gets the whole monitor
  * back. The answer is the newest the page knows, also for settings saved in
- * another tab, and the forms send whole lists built from what is shown. The
- * exception is a setting another form here saved after this request was sent
- * (`started`): an answer that arrives late still carries its older value.
+ * another tab, and the controls send whole lists built from what is shown.
+ * Two things an answer that arrives late (`started` says when its save was
+ * sent) must not put back:
+ *
+ * - a setting another control saved meanwhile, which the answer may predate;
+ * - its own setting, when a save of it sent later has already answered. The
+ *   server may have taken the two in either order, so the monitor is read
+ *   again.
  */
 export async function showSavedMonitor(
   queryClient: QueryClient,
@@ -50,18 +60,23 @@ export async function showSavedMonitor(
   // A poll that started before the save would answer with the old value.
   await queryClient.cancelQueries({ queryKey })
   const all = saves(queryClient)
-  const shownAt = all.shownAt.get(saved.id) ?? new Map<Field, number>()
-  all.shownAt.set(saved.id, shownAt)
-  queryClient.setQueryData<MonitorResponse>(queryKey, (current) => {
-    if (!current) return saved
-    const newer: Partial<MonitorResponse> = {}
-    for (const [field, at] of shownAt) {
-      if (at > started && !fields.includes(field)) {
-        Object.assign(newer, { [field]: current[field] })
-      }
-    }
-    return { ...saved, ...newer }
-  })
+  const shown = all.shown.get(saved.id) ?? new Map<Field, Shown>()
+  all.shown.set(saved.id, shown)
   all.clock += 1
-  for (const field of fields) shownAt.set(field, all.clock)
+
+  const current = queryClient.getQueryData<MonitorResponse>(queryKey)
+  const kept: Partial<MonitorResponse> = {}
+  let overtaken = false
+  for (const [field, last] of current ? shown : []) {
+    const own = fields.includes(field)
+    if (own ? last.sent > started : last.at > started) {
+      Object.assign(kept, { [field]: current?.[field] })
+      overtaken ||= own
+    }
+  }
+  for (const field of fields) {
+    if (!(field in kept)) shown.set(field, { sent: started, at: all.clock })
+  }
+  queryClient.setQueryData<MonitorResponse>(queryKey, { ...saved, ...kept })
+  if (overtaken) void queryClient.invalidateQueries({ queryKey })
 }
