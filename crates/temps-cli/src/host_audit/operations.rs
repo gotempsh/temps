@@ -209,15 +209,21 @@ pub(crate) struct WireguardMeshEnabledAudit {
 }
 impl_host_operation!(WireguardMeshEnabledAudit, |_| "WIREGUARD_MESH_ENABLED");
 
-/// The control plane joined the cluster overlay with these addresses.
+/// The control plane's part of the cluster overlay, as the database stores
+/// it after setup. Setup reserves the addresses before it changes the host,
+/// so one that fails there leaves them saved with `overlay_ready` false.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ControlPlaneNetworkConfiguredAudit {
     pub actor: HostCommandActor,
-    pub underlay_address: String,
-    pub compute_cidr: String,
+    pub underlay_address: Option<String>,
+    pub compute_cidr: Option<String>,
+    /// Where workers are told to dial the WireGuard mesh.
+    pub wireguard_endpoint: Option<String>,
+    pub overlay_ready: bool,
 }
+pub(crate) const CONTROL_PLANE_NETWORK_CONFIGURED: &str = "CONTROL_PLANE_NETWORK_CONFIGURED";
 impl_host_operation!(ControlPlaneNetworkConfiguredAudit, |_| {
-    "CONTROL_PLANE_NETWORK_CONFIGURED"
+    CONTROL_PLANE_NETWORK_CONFIGURED
 });
 
 /// How far a restore got. The error itself is printed, not recorded.
@@ -229,16 +235,18 @@ pub(crate) enum RestoreStatus {
     Failed,
 }
 
-/// The control-plane database, audit log included, was replaced by a backup.
-/// Written to the restored database, after its restored history.
+/// A backup was replayed over the control-plane database, audit log included.
+/// Written to that database afterwards. The replay is not one transaction, so
+/// a failed one may have replaced part of it and is recorded too.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ControlPlaneRestoredAudit {
+pub(crate) struct ControlPlaneRestoreAudit {
     pub actor: HostCommandActor,
+    pub status: RestoreStatus,
     pub backup_id: String,
     pub backup_created_at: String,
 }
-pub(crate) const CONTROL_PLANE_RESTORED: &str = "CONTROL_PLANE_RESTORED";
-impl_host_operation!(ControlPlaneRestoredAudit, |_| CONTROL_PLANE_RESTORED);
+pub(crate) const CONTROL_PLANE_RESTORE_RUN: &str = "CONTROL_PLANE_RESTORE_RUN";
+impl_host_operation!(ControlPlaneRestoreAudit, |_| CONTROL_PLANE_RESTORE_RUN);
 
 /// A managed service's data was overwritten from a backup. One row before
 /// the data is touched and one with the outcome, so an interrupted restore

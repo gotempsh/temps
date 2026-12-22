@@ -72,9 +72,11 @@ export function describeHostOperation(
     case 'WIREGUARD_MESH_ENABLED':
       return 'Enabled the WireGuard mesh'
     case 'CONTROL_PLANE_NETWORK_CONFIGURED':
-      return 'Configured the control plane for multi-node networking'
-    case 'CONTROL_PLANE_RESTORED':
-      return `Restored the control plane from backup${quoted(text(data, 'backup_id'))}`
+      return data?.overlay_ready === false
+        ? 'Saved the control plane network addresses, but setup did not finish'
+        : 'Configured the control plane for multi-node networking'
+    case 'CONTROL_PLANE_RESTORE_RUN':
+      return `${data?.status === 'failed' ? 'Failed to restore' : 'Restored'} the control plane from backup${quoted(text(data, 'backup_id'))}`
     case 'STATELESS_CONTROL_PLANE_BOUND':
       return 'Bound the database to a stateless control plane'
     default:

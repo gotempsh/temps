@@ -95,7 +95,7 @@ test('operations recorded by commands run on the server host are selectable', ()
     'API_KEY_CREATED',
     'CLUSTER_COMPUTE_POOL_CHANGED',
     'CONTROL_PLANE_NETWORK_CONFIGURED',
-    'CONTROL_PLANE_RESTORED',
+    'CONTROL_PLANE_RESTORE_RUN',
     'DNS_PROVIDER_CREATED',
     'DOMAIN_CERTIFICATE_IMPORTED',
     'EXTERNAL_SERVICE_RESTORE_RUN',

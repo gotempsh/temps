@@ -121,7 +121,7 @@ export function categorize(op: string): Category {
     op.startsWith('S3_SOURCE_') ||
     op.startsWith('BACKUP_') ||
     op === 'BACKUP_RUN' ||
-    op === 'CONTROL_PLANE_RESTORED'
+    op === 'CONTROL_PLANE_RESTORE_RUN'
   )
     return 'backup'
   if (op.startsWith('PIPELINE_')) return 'pipeline'

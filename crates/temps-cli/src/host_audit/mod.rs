@@ -69,7 +69,7 @@ impl AuditOutcome {
     fn warning(&self) -> Option<String> {
         let error = self.result.as_ref().err()?;
         Some(format!(
-            "Warning: the change was made, but it is missing from the audit log \
+            "Warning: what this command changed is missing from the audit log \
              ({}): {error}. Note it down if your records must be complete.",
             self.operation
         ))

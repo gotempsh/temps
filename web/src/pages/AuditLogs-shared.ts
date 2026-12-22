@@ -291,7 +291,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
         value: 'BACKUP_SCHEDULE_STATUS_CHANGED',
         label: 'Backup schedule status changed',
       },
-      { value: 'CONTROL_PLANE_RESTORED', label: 'Control plane restored' },
+      {
+        value: 'CONTROL_PLANE_RESTORE_RUN',
+        label: 'Control plane restore run',
+      },
     ],
   },
   {

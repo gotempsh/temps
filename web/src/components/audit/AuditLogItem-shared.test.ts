@@ -32,7 +32,7 @@ test('Vault management and grant operations have a dedicated audit category', ()
 test.each([
   ['ADMIN_PASSWORD_RESET', 'user'],
   ['ADMIN_MFA_RESET', 'mfa'],
-  ['CONTROL_PLANE_RESTORED', 'backup'],
+  ['CONTROL_PLANE_RESTORE_RUN', 'backup'],
   ['EXTERNAL_SERVICE_RESTORE_RUN', 'service'],
   ['DOMAIN_CERTIFICATE_IMPORTED', 'domain'],
   ['API_KEY_CREATED', 'platform'],

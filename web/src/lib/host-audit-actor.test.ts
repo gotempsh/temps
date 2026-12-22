@@ -43,5 +43,16 @@ test('descriptions name the thing that changed and survive a bare payload', () =
   expect(describeHostOperation('DOMAIN_CERTIFICATE_IMPORTED')).toBe(
     'Imported a certificate for a domain'
   )
+  expect(
+    describeHostOperation('CONTROL_PLANE_RESTORE_RUN', {
+      status: 'failed',
+      backup_id: 'nightly',
+    })
+  ).toBe('Failed to restore the control plane from backup "nightly"')
+  expect(
+    describeHostOperation('CONTROL_PLANE_NETWORK_CONFIGURED', {
+      overlay_ready: false,
+    })
+  ).toContain('setup did not finish')
   expect(describeHostOperation('LOGIN_SUCCESS')).toBeUndefined()
 })
