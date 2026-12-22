@@ -64,6 +64,7 @@ pub(crate) mod uploaded_source;
 pub mod cron_jobs;
 pub mod cron_workflows;
 pub mod database_cron_service;
+pub mod image_check;
 pub use database_cron_service::*;
 
 pub mod database_metric_alert_service;

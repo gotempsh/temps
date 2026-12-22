@@ -214,6 +214,10 @@ pub struct DatabaseCronConfigService {
     /// loaded. Unset means `workflow` crons are recorded as failed with
     /// that reason.
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
+    /// Asked before a `job` run starts a container from the deployment's
+    /// image. Set from `initialize_plugin_services`, and only when a plugin
+    /// checks images. Unset means there is nothing to ask.
+    image_check: OnceLock<Arc<dyn crate::services::image_check::ImageCheck>>,
     /// Results and alarms of `http` calls the database could not take when
     /// the call ended, written again on every sweep before anything is
     /// claimed ([`pending_completions`]).
@@ -415,6 +419,7 @@ impl CronRuns {
 /// deployment.
 struct JobTarget {
     image: String,
+    deployment_id: i32,
     container_id: String,
     /// The node `container_id` runs on (`None`: the control plane). The run
     /// is pinned there: its variables are resolved for that node.
@@ -448,6 +453,7 @@ impl DatabaseCronConfigService {
             alarm_service: OnceLock::new(),
             plane: OnceLock::new(),
             workflows: OnceLock::new(),
+            image_check: OnceLock::new(),
             pending: Arc::new(PendingCompletions::default()),
         })
     }
@@ -516,6 +522,11 @@ impl DatabaseCronConfigService {
     /// Wire in the workload plane that runs `job` crons.
     pub fn set_workload_plane(&self, plane: Arc<WorkloadPlane>) {
         let _ = self.plane.set(plane);
+    }
+
+    /// Wire in the check on the image of `job` runs.
+    pub fn set_image_check(&self, check: Arc<dyn crate::services::image_check::ImageCheck>) {
+        let _ = self.image_check.set(check);
     }
 
     /// Wire in the alarm service once every plugin has registered.
@@ -1759,9 +1770,35 @@ impl DatabaseCronConfigService {
                     .await;
             }
         };
+        // The run is a new container, made from a tag that may have moved since
+        // the deployment: what a check lets through is run by its image ID.
+        let mut image = target.image.clone();
+        if let Some(check) = self.image_check.get() {
+            let image_use = crate::services::image_check::ImageUse {
+                project_id: cron.project_id,
+                environment_id: cron.environment_id,
+                deployment_id: target.deployment_id,
+                node_id: target.container_node_id,
+            };
+            match check.check(&target.image, image_use).await {
+                Ok(None) => {}
+                Ok(Some(image_id)) => image = image_id,
+                Err(reason) => {
+                    warn!(cron_id = cron.id, %reason, "job cron run refused: its image may not run");
+                    return self
+                        .record_job_outcome(
+                            cron,
+                            now,
+                            cron_executions::STATE_FAILED,
+                            format!("ImageRefused: {reason}"),
+                        )
+                        .await;
+                }
+            }
+        }
         let import =
             deployment_container_import(cron.project_id, cron.environment_id, &target.container_id);
-        let spec = match job_spec(cron, &target.image, import, target.container_node_id) {
+        let spec = match job_spec(cron, &image, import, target.container_node_id) {
             Ok(spec) => spec,
             Err(e) => {
                 warn!(cron_id = cron.id, "job cron run could not start: {e}");
@@ -1847,6 +1884,7 @@ impl DatabaseCronConfigService {
             .ok_or_else(no_deployment)?;
         Ok(JobTarget {
             image,
+            deployment_id,
             container_id: container.container_id,
             container_node_id: container.node_id,
             project_slug: project.slug,
@@ -4484,6 +4522,84 @@ mod tests {
         assert_eq!(
             executions[0].output_tail.as_deref(),
             Some("report written\n")
+        );
+    }
+
+    /// A run starts a container of its own, so its image is checked like a
+    /// replica's, and it runs the image that was checked.
+    #[tokio::test]
+    async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
+        use crate::services::image_check::{ImageCheck, ImageUse};
+
+        struct Answers(Result<Option<String>, String>, ImageUse);
+        #[async_trait]
+        impl ImageCheck for Answers {
+            async fn check(
+                &self,
+                image: &str,
+                image_use: ImageUse,
+            ) -> Result<Option<String>, String> {
+                assert_eq!(image, "registry.example.test/shop:41");
+                assert_eq!(image_use, self.1);
+                self.0.clone()
+            }
+        }
+
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Allow).await;
+        let environment = environments::Entity::find_by_id(cron.environment_id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("environment");
+        let image_use = ImageUse {
+            project_id: cron.project_id,
+            environment_id: cron.environment_id,
+            deployment_id: environment.current_deployment_id.expect("deployed"),
+            node_id: None,
+        };
+        let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+        let due = Utc::now() - chrono::Duration::seconds(5);
+
+        let refusing = cron_service(&db);
+        let plane = nodeless_plane(&db);
+        refusing.set_workload_plane(plane.clone());
+        refusing.set_image_check(Arc::new(Answers(Err("not signed".to_string()), image_use)));
+        refusing
+            .dispatch_job(&cron, due, Utc::now())
+            .await
+            .expect("recorded");
+        assert!(plane.list_active(&owner).await.expect("active").is_empty());
+        let executions = executions_of(db.as_ref(), cron.id).await;
+        assert_eq!(executions.len(), 1);
+        assert_eq!(
+            executions[0].state.as_deref(),
+            Some(cron_executions::STATE_FAILED)
+        );
+        assert_eq!(
+            executions[0].error_message.as_deref(),
+            Some("ImageRefused: not signed")
+        );
+
+        let admitting = cron_service(&db);
+        admitting.set_workload_plane(plane.clone());
+        admitting.set_image_check(Arc::new(Answers(
+            Ok(Some("sha256:checked".to_string())),
+            image_use,
+        )));
+        admitting
+            .dispatch_job(&cron, due, Utc::now())
+            .await
+            .expect("dispatched");
+        let active = plane.list_active(&owner).await.expect("active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            active[0].spec.artifact,
+            temps_workload::Artifact::oci("sha256:checked")
         );
     }
 

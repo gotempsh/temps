@@ -29,6 +29,9 @@ use temps_deployer::compose::{
 use temps_deployer::compose_translation::{
     self, ComposeTranslation, ComposeTranslationInput, EnvFileContent,
 };
+use temps_deployer::image_admission::{
+    AdmissionSubject, ImageAdmission, ImageAdmissionDecision, ImageAdmissionRequest,
+};
 use temps_deployment_logs::{LogLevel, LogService};
 use temps_entities::environment_workload_mode::EnvironmentWorkloadMode;
 use temps_entities::{deployment_containers, deployments, preset::ComposePublicPort};
@@ -246,6 +249,8 @@ pub struct DeployComposeJob {
     /// The failed stack was stopped and recorded so its logs stay readable.
     /// [`WorkflowTask::cleanup`] leaves it in place; the next attempt removes it.
     retained_failed_stack: AtomicBool,
+    /// The optional last check on images, asked before the stack is touched.
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     /// Unique to this in-memory job construction, including a replay of the
     /// same durable deployment/workflow identifiers.
     secret_generation: String,
@@ -281,6 +286,7 @@ pub struct DeployComposeJobBuilder {
     relaxed_capability_services: Vec<String>,
     unsandboxed_services: Vec<String>,
     ready_timeout_secs: Option<u64>,
+    image_admission: Option<Arc<dyn ImageAdmission>>,
     public_ports: Vec<ComposePublicPort>,
     environment_vars: HashMap<String, String>,
     secrets: HashMap<String, String>,
@@ -319,6 +325,7 @@ impl DeployComposeJobBuilder {
             relaxed_capability_services: Vec::new(),
             unsandboxed_services: Vec::new(),
             ready_timeout_secs: None,
+            image_admission: None,
             public_ports: Vec::new(),
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
@@ -423,6 +430,11 @@ impl DeployComposeJobBuilder {
         self.unsandboxed_services = services;
         self
     }
+    /// Set the plugin asked before the stack starts, when one is registered.
+    pub fn image_admission(mut self, admission: Option<Arc<dyn ImageAdmission>>) -> Self {
+        self.image_admission = admission;
+        self
+    }
     pub fn public_ports(mut self, ports: Vec<ComposePublicPort>) -> Self {
         self.public_ports = ports;
         self
@@ -488,6 +500,7 @@ impl DeployComposeJobBuilder {
             relaxed_capability_services: self.relaxed_capability_services,
             unsandboxed_services: self.unsandboxed_services,
             ready_timeout_secs: self.ready_timeout_secs,
+            image_admission: self.image_admission,
             public_ports: self.public_ports,
             environment_vars: self.environment_vars,
             secrets: self.secrets,
@@ -1412,6 +1425,43 @@ impl DeployComposeJob {
         }
     }
 
+    /// Ask the registered [`ImageAdmission`], if any, whether this stack may
+    /// start. Nothing has been read, pulled or stopped yet, so a refusal
+    /// leaves the running stack as it is.
+    async fn admit_stack(&self) -> Result<(), WorkflowError> {
+        let Some(admission) = &self.image_admission else {
+            return Ok(());
+        };
+        let decision = admission
+            .admit(&ImageAdmissionRequest {
+                project_id: self.project_id,
+                environment_id: self.environment_id,
+                deployment_id: self.deployment_id,
+                node_id: self.host.node_id(),
+                subject: AdmissionSubject::ComposeStack,
+            })
+            .await;
+        let reason = match decision {
+            Ok(ImageAdmissionDecision::NotApplicable | ImageAdmissionDecision::Admit) => {
+                return Ok(())
+            }
+            Ok(ImageAdmissionDecision::Refuse { reason }) => reason,
+            Err(error) => format!("The images of this Compose stack could not be checked: {error}"),
+        };
+        tracing::warn!(
+            deployment_id = self.deployment_id,
+            %reason,
+            "Refused to start a Compose stack"
+        );
+        if let Some(ref log_id) = self.log_id {
+            let _ = self
+                .log_service
+                .log_error(log_id, &format!("ERROR: {reason}"))
+                .await;
+        }
+        Err(WorkflowError::JobExecutionFailed(reason))
+    }
+
     async fn execute_locked(
         &self,
         mut context: WorkflowContext,
@@ -1441,6 +1491,8 @@ impl DeployComposeJob {
             }
             return Err(WorkflowError::LocalWorkloadsDisabled(message));
         }
+
+        self.admit_stack().await?;
 
         // Log start
         if let Some(ref log_id) = self.log_id {
@@ -2824,6 +2876,45 @@ mod tests {
             .log_service(Arc::new(LogService::new(std::env::temp_dir())))
             .build()
             .expect("complete builder should produce a deployment job")
+    }
+
+    /// Compose starts its images itself, so a check can only refuse the stack,
+    /// and has to do it before anything is read or stopped.
+    #[tokio::test]
+    async fn a_refused_stack_fails_before_it_is_touched() {
+        struct Refuses;
+        #[async_trait]
+        impl ImageAdmission for Refuses {
+            async fn admit(
+                &self,
+                request: &ImageAdmissionRequest,
+            ) -> Result<ImageAdmissionDecision, Box<dyn std::error::Error + Send + Sync>>
+            {
+                assert_eq!((request.project_id, request.environment_id), (2, 3));
+                assert!(matches!(request.subject, AdmissionSubject::ComposeStack));
+                Ok(ImageAdmissionDecision::Refuse {
+                    reason: "images are not signed".to_string(),
+                })
+            }
+        }
+        let mut job = test_job_with_db(test_db());
+        job.image_admission = Some(Arc::new(Refuses));
+
+        let error = job
+            .execute_locked(crate::test_utils::create_test_context(
+                "run-7".to_string(),
+                7,
+                2,
+                3,
+            ))
+            .await
+            .expect_err("the stack must be refused");
+
+        // Any later step would fail differently: this job has no checkout.
+        assert!(
+            matches!(&error, WorkflowError::JobExecutionFailed(m) if m == "images are not signed"),
+            "{error:?}"
+        );
     }
 
     /// A job whose `ComposeExecutor` was built from a `DockerHandle::disabled`

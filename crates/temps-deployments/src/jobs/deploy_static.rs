@@ -452,6 +452,7 @@ mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 

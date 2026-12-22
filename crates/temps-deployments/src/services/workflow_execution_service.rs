@@ -538,6 +538,8 @@ pub struct WorkflowExecutionService {
     /// This host's egress recorder, when it has one: a deployment of an
     /// environment that records starts its local replicas through it.
     pub(crate) egress_recorder: OnceCell<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on every image a deployment starts.
+    pub(crate) image_admission: OnceCell<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
     /// ADR-055 Phase 5: the unified scheduler's inputs, for `shadow` and
     /// `enforce` environments.
     workload_placement: OnceCell<Arc<crate::services::WorkloadPlacementService>>,
@@ -609,6 +611,7 @@ impl WorkflowExecutionService {
             source_map_service: OnceCell::new(),
             node_scheduler: OnceCell::new(),
             egress_recorder: OnceCell::new(),
+            image_admission: OnceCell::new(),
             workload_placement: OnceCell::new(),
             workload_plane: OnceCell::new(),
             encryption_service: OnceCell::new(),
@@ -664,6 +667,14 @@ impl WorkflowExecutionService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// Set the plugin asked before a container is created from an image.
+    pub fn set_image_admission(
+        &self,
+        admission: Arc<dyn temps_deployer::image_admission::ImageAdmission>,
+    ) {
+        let _ = self.image_admission.set(admission);
     }
 
     /// Set the placement service `shadow`/`enforce` deployments use.
@@ -4031,6 +4042,7 @@ pub(crate) mod tests {
                 created: None,
                 working_dir: None,
                 config: None,
+                repo_digests: Vec::new(),
             })
         }
 
