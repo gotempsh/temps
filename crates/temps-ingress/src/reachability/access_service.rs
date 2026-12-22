@@ -25,7 +25,7 @@ use utoipa::ToSchema;
 use super::access::{
     self, check_access_token, AccessApp, AccessPolicyAnswer, AccessTokenCheckResult, CreateAppError,
 };
-use super::model::{Intent, JournalEntry, JournalState};
+use super::model::{AccessBinding, Intent, JournalEntry, JournalState};
 
 #[derive(Debug, Error)]
 pub enum AccessProviderError {
@@ -191,6 +191,25 @@ impl AccessProviderService {
             .await
             .map_err(db("count the environment domains using a token"))?;
         Ok(custom + environment)
+    }
+
+    /// Whether the app `access` names still signs people in to `host`. Not
+    /// when it, or the token Temps reads it with, is gone: Temps checks what
+    /// the app issues with that token's team.
+    pub async fn app_signs_in(&self, access: &AccessBinding, host: &str) -> Result<bool, String> {
+        let credentials = match self.credentials(access.provider_id).await {
+            Ok(credentials) => credentials,
+            Err(AccessProviderError::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        let app = access::get_app(
+            &self.http,
+            &credentials.token,
+            &credentials.account_id,
+            &access.app_id,
+        )
+        .await?;
+        Ok(app.is_some_and(|app| access::signs_in(&app, access, host)))
     }
 
     /// Whether an address of any project or environment signs people in
@@ -536,6 +555,34 @@ mod tests {
             result,
             Err(AccessProviderError::Validation { .. })
         ));
+    }
+
+    /// Without the token Temps cannot check what the app issues, so the app
+    /// signs nobody in; a database error is not an answer.
+    #[tokio::test]
+    async fn an_access_app_whose_token_is_gone_signs_nobody_in() {
+        let access = AccessBinding {
+            provider_id: 4,
+            app_id: "app-1".into(),
+            aud: "aud-1".into(),
+        };
+        let gone = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<cloudflare_access_providers::Model>::new()])
+            .into_connection();
+        assert_eq!(
+            service(gone)
+                .app_signs_in(&access, "myapp.example.com")
+                .await,
+            Ok(false)
+        );
+        let down = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("database is down".into())])
+            .into_connection();
+        let error = service(down)
+            .app_signs_in(&access, "myapp.example.com")
+            .await
+            .expect_err("unknown");
+        assert!(error.contains("database is down"), "{error}");
     }
 
     fn token_row(id: i32) -> cloudflare_access_providers::Model {

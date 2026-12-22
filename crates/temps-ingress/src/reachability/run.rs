@@ -493,6 +493,15 @@ pub trait ProviderRun: Send + Sync {
     async fn serves_on(&self, _node_id: i32, _hostname: &str) -> Result<Option<bool>, String> {
         Ok(None)
     }
+    /// Whether the Access app `access` names still signs people in to
+    /// `hostname`; `None` when the provider has no say in it.
+    async fn signs_in(
+        &self,
+        _access: &AccessBinding,
+        _hostname: &str,
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
     /// Whether undoing `resource` takes something that may be working away
     /// for good: run `run_id` is the only one still using it.
     async fn last_to_use(&self, _run_id: i32, _resource: &RunResource) -> Result<bool, String> {
@@ -2844,22 +2853,55 @@ enum Binding {
     Current(String),
     /// Nowhere it would answer: no worker serves it. Why.
     Nowhere(String),
+    /// Left as it is now: the Access app that signed people in to it before
+    /// the run does not any more ([`ACCESS_APP_GONE`]).
+    SignInGone,
 }
+
+/// Why undo leaves who an address is for as it is, instead of putting it back
+/// behind a sign-in nobody could pass.
+pub const ACCESS_APP_GONE: &str = "the Cloudflare Access app that signed people in to it before \
+                                   this run no longer does, so putting that sign-in back would \
+                                   let nobody in; set the address up again to protect it";
 
 /// Why undo binds an address to the worker it is on now, not the earlier one.
 pub const EARLIER_WORKER_GONE: &str =
     "the earlier worker no longer serves this address, so it stays on the worker that does";
 
-/// ADR 065 D4: putting back a worker binding (a Serve or Service address
-/// moved between workers) only while that worker still serves the address;
-/// otherwise the address stays on the worker that does, or, when none does,
-/// nothing is changed.
+/// Whether `audience` admits people through a Cloudflare Access app that no
+/// longer signs anyone in to `hostname`: undoing the setup that created the
+/// app deleted it, or someone did in Cloudflare. The address would then deny
+/// everyone.
+async fn sign_in_gone(
+    ops: &dyn RunOps,
+    audience: &AddressAudience,
+    hostname: &str,
+) -> Result<bool, String> {
+    let Some(access) = &audience.gate_access else {
+        return Ok(false);
+    };
+    for provider in ops.providers() {
+        if let Some(signs_in) = provider.signs_in(access, hostname).await? {
+            return Ok(!signs_in);
+        }
+    }
+    Ok(false)
+}
+
+/// Putting back who an address was for only while it would still answer: its
+/// Access app still signs people in (ADR 065 D9), and the worker it was bound
+/// to (a Serve or Service address moved between workers, D4) still serves
+/// it. Otherwise the address stays on the worker that does, or, when none
+/// does, nothing is changed.
 async fn restored_binding(
     ops: &dyn RunOps,
     hostname: &str,
     before: &AddressAudience,
     after: &AddressAudience,
 ) -> Result<Binding, String> {
+    if sign_in_gone(ops, before, hostname).await? {
+        return Ok(Binding::SignInGone);
+    }
     let Some(earlier) = serving_worker(before) else {
         return Ok(Binding::AsBefore);
     };
@@ -2982,6 +3024,12 @@ async fn last_entry(
             return Ok(LastEntry::AskFirst(now.describe()));
         }
         _ => &now,
+    };
+    // Undo leaves it where it is rather than behind a sign-in that is gone.
+    let goes_to = if sign_in_gone(ops, goes_to, hostname).await? {
+        &now
+    } else {
+        goes_to
     };
     let answers = match serving_worker(goes_to) {
         None => true,
@@ -3916,7 +3964,23 @@ pub async fn undo(
                         }
                         written
                     }
-                    Ok(Binding::Nowhere(why)) | Err(why) => {
+                    Ok(Binding::SignInGone) => {
+                        kept = Some(ACCESS_APP_GONE.to_string());
+                        Ok(())
+                    }
+                    Err(error) => {
+                        return stop_at(
+                            results,
+                            resource,
+                            Stop::Failed(format!(
+                                "Temps could not tell whether {hostname} would still answer the \
+                                 way it did before this run, so it left who it is for as it is, \
+                                 and everything this run did before it: {error} Undo again to \
+                                 retry."
+                            )),
+                        )
+                    }
+                    Ok(Binding::Nowhere(why)) => {
                         return stop_at(
                             results,
                             resource,
@@ -4017,6 +4081,16 @@ pub async fn undo(
             (Some(why), RunResource::Certificate { domain, .. }) => UndoResult::kept(
                 resource.clone(),
                 format!("Kept the certificate record for {domain}"),
+                why,
+            ),
+            (
+                Some(why),
+                RunResource::AddressAudience {
+                    hostname, after, ..
+                },
+            ) if why == ACCESS_APP_GONE => UndoResult::kept(
+                resource.clone(),
+                format!("Left {hostname} {}", after.describe()),
                 why,
             ),
             (
@@ -4898,6 +4972,16 @@ mod tests {
                 .retain(|a| a.id != id);
             Ok(())
         }
+        async fn access_app_signs_in(
+            &self,
+            access: &AccessBinding,
+            host: &str,
+        ) -> Result<bool, String> {
+            self.result("access_app_signs_in")?;
+            Ok(self.access_apps.lock().expect("lock").iter().any(|app| {
+                app.id == access.app_id && super::super::access::signs_in(app, access, host)
+            }))
+        }
         async fn access_app_in_use(&self, _provider_id: i32, _id: &str) -> Result<bool, String> {
             self.result("access_app_in_use")?;
             Ok(self.access_app_in_use)
@@ -5303,6 +5387,175 @@ mod tests {
             .calls()
             .contains(&"delete_access_app 7 app-1".to_string()));
         assert_eq!(journal[0].state, JournalState::Absent);
+    }
+
+    /// The address behind the app [`access_journal`]'s run created.
+    fn behind_app_1() -> AddressAudience {
+        AddressAudience {
+            gate_access: Some(AccessBinding {
+                provider_id: 7,
+                app_id: "app-1".into(),
+                aud: "aud-app-1".into(),
+            }),
+            ..AddressAudience::signed_in(temps_core::gate::GateKind::CloudflareAccess, None)
+        }
+    }
+
+    fn made(before: AddressAudience, after: AddressAudience) -> JournalEntry {
+        done(
+            Intent::AddressAudience {
+                hostname: "myapp.example.com".into(),
+                before: before.clone(),
+                after: after.clone(),
+            },
+            RunResource::AddressAudience {
+                hostname: "myapp.example.com".into(),
+                before,
+                after,
+            },
+        )
+    }
+
+    fn app_1(host: &str) -> AccessApp {
+        access_app_named("app-1", "temps-myapp.example.com-abcd", host, "policy-v1")
+    }
+
+    /// Run A put a public address behind an Access app it created; run B made
+    /// it public again. Undone newest first, B's undo restores the sign-in and
+    /// A's takes it and the app away. Undone oldest first, A's deletes the
+    /// app, so B's leaves the address public and says why, instead of
+    /// restoring a sign-in nobody could pass. Both end where they started.
+    #[tokio::test]
+    async fn undo_in_any_order_never_restores_a_sign_in_whose_access_app_is_gone() {
+        let public = AddressAudience::public;
+        for oldest_first in [false, true] {
+            let mut a = access_journal();
+            a.push(made(public(), behind_app_1()));
+            let mut b = vec![made(behind_app_1(), public())];
+            let ops = Fake::default();
+            ops.access_apps
+                .lock()
+                .expect("lock")
+                .push(app_1("myapp.example.com"));
+            *ops.audience.lock().expect("lock") = Some(public());
+            let now = || ops.audience.lock().expect("lock").clone();
+            let apps = || ops.access_apps.lock().expect("lock").len();
+
+            if oldest_first {
+                let first = undo(&mut a, &ops, 1, &Journaled::default()).await;
+                assert_eq!(first.stopped, None, "{first:?}");
+                assert_eq!(apps(), 0);
+                let second = undo(&mut b, &ops, 2, &Journaled::default()).await;
+                assert_eq!(second.stopped, None, "{second:?}");
+                assert_eq!(second.results.len(), 1, "{second:?}");
+                assert_eq!(second.results[0].kept.as_deref(), Some(ACCESS_APP_GONE));
+                assert!(
+                    second.results[0]
+                        .label
+                        .starts_with("Left myapp.example.com"),
+                    "{second:?}"
+                );
+                assert_eq!(b[0].state, JournalState::Kept);
+            } else {
+                let first = undo(&mut b, &ops, 2, &Journaled::default()).await;
+                assert_eq!(first.stopped, None, "{first:?}");
+                assert_eq!(first.results[0].kept, None, "{first:?}");
+                assert_eq!(now(), Some(behind_app_1()));
+                let second = undo(&mut a, &ops, 1, &Journaled::default()).await;
+                assert_eq!(second.stopped, None, "{second:?}");
+                assert_eq!(apps(), 0);
+            }
+            assert_eq!(now(), Some(public()), "oldest first: {oldest_first}");
+        }
+    }
+
+    /// An app that no longer covers the address, or issues other tokens than
+    /// the address asks for, signs nobody in either, even when the user said
+    /// to restore. When Temps cannot tell, undo stops without a change.
+    #[tokio::test]
+    async fn undo_restores_a_sign_in_only_through_an_app_that_still_signs_people_in() {
+        let other_tokens = AccessApp {
+            aud: "aud-other".into(),
+            ..app_1("myapp.example.com")
+        };
+        for app in [app_1("other.example.com"), other_tokens] {
+            for decision in [None, Some(Decision::Overwrite)] {
+                let ops = Fake::default();
+                ops.access_apps.lock().expect("lock").push(app.clone());
+                *ops.audience.lock().expect("lock") = Some(AddressAudience::public());
+                let mut journal = vec![made(behind_app_1(), AddressAudience::public())];
+                journal[0].undo_decision = decision;
+                let outcome = undo(&mut journal, &ops, 2, &Journaled::default()).await;
+                assert_eq!(outcome.stopped, None, "{outcome:?}");
+                assert_eq!(outcome.results[0].kept.as_deref(), Some(ACCESS_APP_GONE));
+                assert_eq!(
+                    *ops.audience.lock().expect("lock"),
+                    Some(AddressAudience::public())
+                );
+            }
+        }
+
+        let ops = Fake {
+            fail: vec!["access_app_signs_in"],
+            ..Default::default()
+        };
+        *ops.audience.lock().expect("lock") = Some(AddressAudience::public());
+        let mut journal = vec![made(behind_app_1(), AddressAudience::public())];
+        let outcome = undo(&mut journal, &ops, 2, &Journaled::default()).await;
+        assert!(
+            matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("Undo again to retry")),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *ops.audience.lock().expect("lock"),
+            Some(AddressAudience::public())
+        );
+        assert_eq!(journal[0].state, JournalState::Done);
+    }
+
+    /// A signed-in address the run made private to a worker: with its Access
+    /// app gone undo leaves it on that worker, so the Serve entry it answers
+    /// through stays too. With the app still there both go back.
+    #[tokio::test]
+    async fn undo_keeps_the_serve_entry_of_an_address_whose_sign_in_is_gone() {
+        let host = "myapp.example.com";
+        let private = AddressAudience {
+            audience: Audience::Private,
+            private_node_id: Some(2),
+            private_via: Some("tailscale_serve".into()),
+            ..AddressAudience::default()
+        };
+        for app_there in [true, false] {
+            let ops = Fake {
+                serve_release: Some(ServeRelease::Gone),
+                ..Default::default()
+            };
+            if app_there {
+                ops.access_apps.lock().expect("lock").push(app_1(host));
+            }
+            *ops.audience.lock().expect("lock") = Some(private.clone());
+            let mut journal = vec![
+                made(behind_app_1(), private.clone()),
+                served_on_worker_2(host),
+            ];
+            let outcome = undo(&mut journal, &ops, 9, &Journaled::default()).await;
+            let released = ops
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("release_serve_entry"));
+            assert_eq!(released, app_there, "{outcome:?}");
+            let now = ops.audience.lock().expect("lock").clone();
+            if app_there {
+                assert_eq!(outcome.stopped, None, "{outcome:?}");
+                assert_eq!(now, Some(behind_app_1()));
+            } else {
+                assert!(
+                    matches!(&outcome.stopped, Some(Stop::Failed(why)) if why.contains("it would answer nowhere")),
+                    "{outcome:?}"
+                );
+                assert_eq!(now, Some(private.clone()));
+            }
+        }
     }
 
     /// An address that moved to another environment still signs people in

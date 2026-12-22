@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
+use super::model::AccessBinding;
 use super::token_check::{call, read_permission, write_probe_permission, Answer, PermissionState};
 
 /// Where to create the token. Account permissions cannot be filled in by a
@@ -426,6 +427,12 @@ pub enum Coverage {
 /// Whether `app` is a `self_hosted` app protecting every path of `host`.
 pub fn covers(app: &AccessApp, host: &str) -> bool {
     coverage(app, host).is_some()
+}
+
+/// Whether `app` still issues the tokens `access` asks for in front of
+/// `host`.
+pub fn signs_in(app: &AccessApp, access: &AccessBinding, host: &str) -> bool {
+    app.aud == access.aud && covers(app, host)
 }
 
 /// How a `self_hosted` app's domains cover every path of `host`: the host

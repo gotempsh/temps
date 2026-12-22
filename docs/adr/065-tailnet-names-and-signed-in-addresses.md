@@ -1038,7 +1038,10 @@ or depart from their letter. Phase 3a:
   or environment keeps the entry; the reconciler takes the entry off once the
   address is removed, renamed or bound elsewhere, and also takes off a custom
   domain's entry whose runs are all deleted. An Access app stays while any
-  address still signs people in through it.
+  address still signs people in through it. Undo puts an address back behind
+  an Access app only while that app still signs people in to it; otherwise
+  (setups undone oldest first, or the app deleted in Cloudflare) the address
+  stays as it is, and undo says why.
 - **A conflict with nothing to decide.** A slot held by something Temps did
   not write, or Funnel on the name, stops the run in `conflict` with no
   journal entry in conflict: the worker's owner fixes it on the worker and

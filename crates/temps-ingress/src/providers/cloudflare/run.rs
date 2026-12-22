@@ -118,6 +118,9 @@ pub trait CloudflareOps: Send + Sync {
         policy: &AccessPolicyAnswer,
     ) -> Result<AccessApp, WriteError>;
     async fn delete_access_app(&self, provider_id: i32, id: &str) -> Result<(), String>;
+    /// Whether the app `access` names still signs people in to `host`.
+    async fn access_app_signs_in(&self, access: &AccessBinding, host: &str)
+        -> Result<bool, String>;
     /// Whether an address, of any project or environment, still signs people
     /// in through Access application `id`.
     async fn access_app_in_use(&self, provider_id: i32, id: &str) -> Result<bool, String>;
@@ -541,6 +544,19 @@ impl ProviderRun for CloudflareRun<'_> {
                 purpose.describe(hostname)
             )),
         }
+    }
+
+    /// ADR 065 D9: an address behind an Access app admits only who that app
+    /// signed in.
+    async fn signs_in(
+        &self,
+        access: &AccessBinding,
+        hostname: &str,
+    ) -> Result<Option<bool>, String> {
+        self.ops
+            .access_app_signs_in(access, hostname)
+            .await
+            .map(Some)
     }
 
     async fn remove(&self, resource: &RunResource) -> Result<(), String> {
