@@ -101,8 +101,9 @@ formatting guidance, and never makes a permission decision. A new channel is
 therefore an adapter of a few hundred lines plus its settings screen. Every
 implementation must pass a shared conformance suite in `temps-channels`: an
 unlinked author gets no data, a revoked link stops the next turn, an approval
-from the wrong person is refused, a policy that removes a project hides it, and
-the same delivery received twice runs one turn.
+from the wrong person is refused, a policy that removes a project hides it,
+nothing from a console turn is replayed to a channel turn (D2), and the same
+delivery received twice runs one turn.
 
 Adapters are registered in core in v1. A channel provided by a plugin is
 deliberately left for later (D10).
@@ -125,6 +126,15 @@ does not expire:
 
 The same conversation opens in the console, with a note saying where it started,
 so someone can carry on at a desk with the full tool output.
+
+What is added at the desk stays there. A console turn runs with the person's own
+access, not the place's policy, and the assistant replays earlier messages and
+summaries without a tool call that a guard could refuse. So every stored message
+and tool result records whether a console or a channel turn produced it, and a
+channel turn replays only what channel turns in that place produced. History is
+compacted separately for the two, so a summary shown to a channel turn never
+covers a console turn. When a conversation has console turns the channel can't
+see, the assistant says so in the thread, without their content.
 
 ### D3. People link their accounts once
 
@@ -227,10 +237,14 @@ paste into Slack, with the scopes the features below need and no more.
 - Tokens (bot token, app-level token, signing secret) are stored encrypted like
   other provider credentials and never shown again.
 - The bot answers in direct messages, when mentioned in a channel it was invited
-  to, and to `/temps <question>`. It replies in a thread, edits its reply as the
-  turn progresses, and acknowledges at once (a reaction) because a turn takes
-  longer than Slack's three-second deadline.
-- Each delivery's event ID is recorded so that a retried event runs one turn.
+  to, and to `/temps <question>`. It replies in a thread and edits its reply as
+  the turn progresses.
+- A turn takes longer than Slack's three-second deadline, so each delivery is
+  acknowledged before the turn starts: over Socket Mode with a message carrying
+  its `envelope_id`, over HTTP (events and slash commands) with a 200 response.
+  The delivery's event ID is recorded first, so an acknowledged delivery is never
+  lost and a retried one runs one turn. A reaction then shows people that the
+  question was seen; it acknowledges nothing to Slack.
 - Messages from bots, including itself, are ignored.
 - The connection's health (connected, last event, last error) shows in the
   console, and Temps reconnects with backoff after restarts and network changes.
