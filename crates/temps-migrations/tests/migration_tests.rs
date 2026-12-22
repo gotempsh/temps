@@ -15165,3 +15165,90 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
     Ok(())
 }
+
+/// `m20261222_000001_network_policy_project_isolation`: an upgrade isolates
+/// nothing until an operator asks for it, keeps the setting next to it, and
+/// a binary that does not know the column can still write the row.
+#[tokio::test]
+async fn test_project_isolation_migration_is_off_until_asked_for() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping project isolation migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping project isolation migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261222_000001_network_policy_project_isolation";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    db.execute_unprepared(
+        "UPDATE network_policy_settings SET default_environment_egress = 'restricted'",
+    )
+    .await?;
+
+    let settings = || {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT default_environment_egress, project_isolation \
+                     FROM network_policy_settings WHERE id = 0"
+                        .to_string(),
+                ))
+                .await?
+                .expect("the settings row");
+            anyhow::Ok((
+                row.try_get::<String>("", "default_environment_egress")?,
+                row.try_get::<String>("", "project_isolation")?,
+            ))
+        }
+    };
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(settings().await?, ("restricted".into(), "off".into()));
+    for (value, accepted) in [("observe", true), ("enforce", true), ("shadow", false)] {
+        let written = db
+            .execute_unprepared(&format!(
+                "UPDATE network_policy_settings SET project_isolation = '{value}'"
+            ))
+            .await;
+        assert_eq!(written.is_ok(), accepted, "{value}");
+    }
+    db.execute_unprepared(
+        "DELETE FROM network_policy_settings; INSERT INTO network_policy_settings (id) VALUES (0)",
+    )
+    .await?;
+    assert_eq!(settings().await?, ("open".into(), "off".into()));
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(settings().await.is_err(), "the column is gone");
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
+    Migrator::up(&db, None).await?;
+    assert_eq!(settings().await?, ("open".into(), "off".into()));
+    Ok(())
+}

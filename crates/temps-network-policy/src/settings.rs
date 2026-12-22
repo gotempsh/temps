@@ -13,7 +13,7 @@ use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, QuerySelect, Set, TransactionTrait};
 use temps_core::UtcDateTime;
 use temps_entities::network_policy_settings;
-use temps_workload_netpol::Profile;
+use temps_workload_netpol::{Profile, SegmentationMode, UnknownSegmentationMode};
 
 use crate::error::NetworkPolicyError;
 use crate::model::{parse_profile, profile_str};
@@ -28,6 +28,8 @@ pub struct InstanceSettings {
     /// `Open` or `Restricted`; never `None` (see
     /// [`NetworkPolicyService::set_default_environment_egress`]).
     pub default_environment_egress: Profile,
+    /// See [`crate::isolation`].
+    pub project_isolation: SegmentationMode,
     pub updated_by: Option<i32>,
     pub updated_at: UtcDateTime,
 }
@@ -41,8 +43,18 @@ impl InstanceSettings {
                     reason,
                 }
             })?;
+        let project_isolation =
+            row.project_isolation
+                .parse()
+                .map_err(|e: UnknownSegmentationMode| {
+                    NetworkPolicyError::InvalidStoredSettings {
+                        column: "project_isolation",
+                        reason: e.to_string(),
+                    }
+                })?;
         Ok(Self {
             default_environment_egress,
+            project_isolation,
             updated_by: row.updated_by,
             updated_at: row.updated_at,
         })
@@ -75,6 +87,7 @@ impl NetworkPolicyService {
         let defaults = network_policy_settings::ActiveModel {
             id: Set(SETTINGS_ROW_ID),
             default_environment_egress: Set(profile_str(Profile::Open).to_string()),
+            project_isolation: Set(SegmentationMode::Off.as_str().to_string()),
             updated_by: Set(None),
             updated_at: Set(Utc::now()),
         };
@@ -142,6 +155,35 @@ impl NetworkPolicyService {
         ))?;
         txn.commit().await.map_err(NetworkPolicyError::db(
             "commit the default environment egress change",
+        ))?;
+        Ok((previous, InstanceSettings::from_row(row)?))
+    }
+
+    /// Sets what the nodes do about traffic between projects, and returns
+    /// the previous value with the settings as they are now. Read and
+    /// written under the row lock, like the setting above.
+    pub async fn set_project_isolation(
+        &self,
+        mode: SegmentationMode,
+        updated_by: Option<i32>,
+    ) -> Result<(SegmentationMode, InstanceSettings), NetworkPolicyError> {
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(NetworkPolicyError::db("begin the project isolation change"))?;
+        let row = Self::settings_row(&txn, true).await?;
+        let previous = InstanceSettings::from_row(row.clone())?.project_isolation;
+        let mut active: network_policy_settings::ActiveModel = row.into();
+        active.project_isolation = Set(mode.as_str().to_string());
+        active.updated_by = Set(updated_by);
+        active.updated_at = Set(Utc::now());
+        let row = active
+            .update(&txn)
+            .await
+            .map_err(NetworkPolicyError::db("set project isolation"))?;
+        txn.commit().await.map_err(NetworkPolicyError::db(
+            "commit the project isolation change",
         ))?;
         Ok((previous, InstanceSettings::from_row(row)?))
     }

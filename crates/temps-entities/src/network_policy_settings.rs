@@ -17,6 +17,9 @@ pub struct Model {
     /// rules and service links allow). Applied by a trigger on
     /// `environments`; existing environments keep the profile they have.
     pub default_environment_egress: String,
+    /// What the nodes do about traffic between workloads of different
+    /// projects: `off` (default), `observe` or `enforce`.
+    pub project_isolation: String,
     /// The user who last changed the row; `None` until someone does.
     pub updated_by: Option<i32>,
     pub updated_at: DBDateTime,

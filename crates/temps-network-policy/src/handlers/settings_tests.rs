@@ -19,7 +19,7 @@ use tower::ServiceExt;
 use super::*;
 
 #[derive(Default)]
-struct RecordingAudit {
+pub(super) struct RecordingAudit {
     entries: Mutex<Vec<(String, String)>>,
 }
 
@@ -37,12 +37,12 @@ impl AuditLogger for RecordingAudit {
 }
 
 impl RecordingAudit {
-    fn entries(&self) -> Vec<(String, String)> {
+    pub(super) fn entries(&self) -> Vec<(String, String)> {
         self.entries.lock().map(|e| e.clone()).unwrap_or_default()
     }
 }
 
-fn auth(role: Role) -> AuthContext {
+pub(super) fn auth(role: Role) -> AuthContext {
     let now = chrono::Utc::now();
     AuthContext::new_session(
         users::Model {
@@ -83,7 +83,7 @@ fn metadata() -> RequestMetadata {
     }
 }
 
-fn state_on(
+pub(super) fn state_on(
     db: Arc<sea_orm::DatabaseConnection>,
 ) -> (Arc<NetworkPolicyAppState>, Arc<RecordingAudit>) {
     let audit = Arc::new(RecordingAudit::default());
@@ -95,25 +95,29 @@ fn state_on(
     (state, audit)
 }
 
-fn mock_state(db: MockDatabase) -> (Arc<NetworkPolicyAppState>, Arc<RecordingAudit>) {
+pub(super) fn mock_state(db: MockDatabase) -> (Arc<NetworkPolicyAppState>, Arc<RecordingAudit>) {
     state_on(Arc::new(db.into_connection()))
 }
 
 /// No query is expected: a guard must answer first.
-fn untouched() -> MockDatabase {
+pub(super) fn untouched() -> MockDatabase {
     MockDatabase::new(DatabaseBackend::Postgres)
 }
 
-fn settings_row(egress: &str, updated_by: Option<i32>) -> network_policy_settings::Model {
+pub(super) fn settings_row(
+    egress: &str,
+    updated_by: Option<i32>,
+) -> network_policy_settings::Model {
     network_policy_settings::Model {
         id: 0,
         default_environment_egress: egress.to_string(),
+        project_isolation: "off".to_string(),
         updated_by,
         updated_at: chrono::Utc::now(),
     }
 }
 
-fn control_plane(mode: &str) -> control_plane_node_settings::Model {
+pub(super) fn control_plane(mode: &str) -> control_plane_node_settings::Model {
     control_plane_node_settings::Model {
         id: 0,
         network_policy_mode: mode.to_string(),
@@ -121,7 +125,7 @@ fn control_plane(mode: &str) -> control_plane_node_settings::Model {
     }
 }
 
-fn worker(id: i32, name: &str, mode: &str) -> node_network_policy_modes::Model {
+pub(super) fn worker(id: i32, name: &str, mode: &str) -> node_network_policy_modes::Model {
     node_network_policy_modes::Model {
         id,
         name: name.to_string(),
@@ -132,7 +136,7 @@ fn worker(id: i32, name: &str, mode: &str) -> node_network_policy_modes::Model {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     state: Arc<NetworkPolicyAppState>,
     auth_context: Option<AuthContext>,
     method: &str,

@@ -29,7 +29,7 @@ use temps_workload_netpol::{
     available_datapath, choose_executor, choose_port_resolver, spawn_container_wake,
     DatapathConfig, DockerInstanceSource, EgressRecordingCapability, EgressTable, EnforcerError,
     IdentityMap, NodeEnforcer, NodeMode, NodePolicy, NodePolicyReport, PassOutcome, PolicySnapshot,
-    PolicySource, TableName, POLICY_PROTOCOL,
+    PolicySource, SegmentationReport, TableName, POLICY_PROTOCOL,
 };
 use tracing::{info, warn};
 
@@ -76,6 +76,10 @@ pub struct AgentPolicySource {
     /// changed) until a write works.
     cache_current: std::sync::atomic::AtomicBool,
     observed: Mutex<IdentityMap>,
+    /// Where this node stood on project isolation after its last pass. A
+    /// fresh process has checked nothing yet, so its first report claims
+    /// nothing, whatever the previous process left in the kernel.
+    segmentation: Mutex<SegmentationReport>,
     /// Where the last policy received is kept, so an agent that boots while
     /// the control plane is unreachable enforces it instead of nothing.
     cache: Option<PathBuf>,
@@ -127,6 +131,7 @@ impl AgentPolicySource {
             last_records: std::sync::atomic::AtomicBool::new(false),
             cache_current: std::sync::atomic::AtomicBool::new(true),
             observed: Mutex::new(IdentityMap::new()),
+            segmentation: Mutex::new(SegmentationReport::default()),
             cache: None,
             cached: Mutex::new(None),
             guard: None,
@@ -266,6 +271,12 @@ impl AgentPolicySource {
             egress_recording: Some(self.egress_recording.clone()),
             protocol: POLICY_PROTOCOL,
             held_snapshot,
+            segmentation: Some(
+                self.segmentation
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
         };
         let policy = match self.fetch(&report).await {
             Ok(policy) if self.nothing_changed(&policy) => {
@@ -355,6 +366,10 @@ impl PolicySource for AgentPolicySource {
 
     fn observed(&self, local: &IdentityMap) {
         *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = local.clone();
+    }
+
+    fn segmented(&self, report: &SegmentationReport) {
+        *self.segmentation.lock().unwrap_or_else(|e| e.into_inner()) = report.clone();
     }
 
     async fn applied(&self, outcome: &PassOutcome) {
@@ -486,10 +501,11 @@ pub fn spawn_worker_enforcer(
         dns,
         Arc::new(ArcSwap::from_pointee(EgressTable::default())),
     );
+    // Project isolation holds a container's traffic until a pass has named
+    // it, so a pass follows every container event on both backends.
+    let enforcer = enforcer.with_wake(spawn_container_wake(node.clone(), docker));
     let enforcer = match datapath {
-        Ok(opener) => enforcer
-            .with_datapath(opener, &config)
-            .with_wake(spawn_container_wake(node.clone(), docker)),
+        Ok(opener) => enforcer.with_datapath(opener, &config),
         Err(reason) => {
             info!(node = %node, %reason, "network policy backend: nftables");
             enforcer
@@ -864,5 +880,40 @@ mod tests {
         let body = request.split_once("\r\n\r\n").unwrap().1;
         let report: NodePolicyReport = serde_json::from_str(body).unwrap();
         assert_eq!(report.egress_recording, Some(egress_recording_capability()));
+    }
+
+    /// A pass is reported by the request after it. The first request of a
+    /// process claims nothing: its rules may still be in the kernel, but
+    /// this process has not looked.
+    #[tokio::test]
+    async fn project_isolation_is_reported_only_after_a_pass_confirmed_it() {
+        use temps_workload_netpol::SegmentationMode;
+        let answer = r#"{"mode":"enforce","snapshot":{}}"#.to_string();
+        let (addr, server) = scripted_control_plane(vec![answer.clone(), answer]).await;
+        let source = AgentPolicySource::new(
+            temps_core::http_client::client(),
+            &format!("http://{addr}"),
+            4,
+            "token".into(),
+            "nftables",
+        );
+        source.mode().await.unwrap();
+        let confirmed = SegmentationReport {
+            applied: SegmentationMode::Enforce,
+            ..Default::default()
+        };
+        source.segmented(&confirmed);
+        source.mode().await.unwrap();
+        let sent: Vec<Option<SegmentationReport>> = server
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| {
+                serde_json::from_str::<NodePolicyReport>(body)
+                    .unwrap()
+                    .segmentation
+            })
+            .collect();
+        assert_eq!(sent, [Some(SegmentationReport::default()), Some(confirmed)]);
     }
 }

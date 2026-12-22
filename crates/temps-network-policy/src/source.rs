@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use temps_workload_netpol::{
     choose_executor, choose_port_resolver, spawn_container_wake, with_best_datapath, DnsPolicy,
     DockerInstanceSource, EgressTable, EnforcerError, IdentityMap, NodeEnforcer, NodeMode,
-    PolicySnapshot, PolicySource, TableName,
+    PolicySnapshot, PolicySource, SegmentationReport, TableName,
 };
 use tracing::info;
 
@@ -105,6 +105,13 @@ impl PolicySource for DbPolicySource {
         self.service
             .record_observed(self.node_id, local.clone(), mode);
     }
+
+    /// Node 0 reports in the pass that applied: what it found in its kernel
+    /// is what it was asked for, with nothing in between.
+    fn segmented(&self, report: &SegmentationReport) {
+        self.service
+            .record_isolation(self.node_id, Some(report.clone()), report.applied);
+    }
 }
 
 /// The nftables table node 0 owns.
@@ -138,12 +145,10 @@ pub fn spawn_control_plane_enforcer(
         dns,
         Arc::new(ArcSwap::from_pointee(EgressTable::default())),
     );
-    let enforcer = with_best_datapath(enforcer, daemon_is_local);
-    let enforcer = if enforcer.uses_datapath() {
-        enforcer.with_wake(spawn_container_wake(node.clone(), docker))
-    } else {
-        enforcer
-    };
+    // Project isolation holds a container's traffic until a pass has named
+    // it, so a pass follows every container event on both backends.
+    let enforcer = with_best_datapath(enforcer, daemon_is_local)
+        .with_wake(spawn_container_wake(node.clone(), docker));
     info!(
         node = %node,
         interval_secs = PASS_INTERVAL.as_secs(),
