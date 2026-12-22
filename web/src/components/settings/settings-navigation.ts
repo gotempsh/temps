@@ -139,6 +139,22 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         keywords: ['tokens', 'cli', 'automation'],
       },
       {
+        title: 'Vault agent proxy',
+        url: '/settings/vault-agent-proxy',
+        icon: RadioTower,
+        description: 'The public port outside agents connect through.',
+        keywords: [
+          'agent',
+          'vault',
+          'proxy',
+          'listener',
+          'port',
+          'tkv',
+          'vault run',
+          'claude',
+        ],
+      },
+      {
         title: 'Audit log',
         url: AUDIT_LOGS_URL,
         icon: ScrollText,

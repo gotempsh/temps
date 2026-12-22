@@ -45,4 +45,5 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   shield: ['share_observations'],
   tenant_resource_ceilings: ['allow_unlimited_request_timeouts', 'max_concurrent_connections', 'max_memory_limit_mb'],
   unrouted_hosts: ['allowed_hosts', 'block'],
+  vault_agent_proxy: ['bind_address', 'enabled', 'port', 'public_host'],
 }

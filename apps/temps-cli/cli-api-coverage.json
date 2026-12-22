@@ -216,10 +216,11 @@
       ]
     },
     {
-      "reason": "Deciding a second-person approval (ADR-136) needs a signed-in browser session with a recently verified second factor; API keys and CLI tokens can request a change and follow or cancel it (`temps approvals`), but are refused as approvers by design.",
+      "reason": "Agent session lifecycle, called with an agent key (tkv_) by `temps vault run`, which starts, renews and ends the session itself; the session token must never be printed.",
       "entries": [
-        "POST /approvals/requests/{id}/approve",
-        "POST /approvals/requests/{id}/reject"
+        "DELETE /vault-agent/sessions/{session_id}",
+        "POST /vault-agent/sessions",
+        "POST /vault-agent/sessions/{session_id}/renew"
       ]
     }
   ]

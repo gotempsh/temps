@@ -161,6 +161,7 @@ const AccessBundleDetailPage = lazy(
 )
 const AccessBundlePage = lazy(() => import('./pages/AccessBundlePage'))
 const VaultDetailPage = lazy(() => import('./pages/VaultDetailPage'))
+const AgentKeyIssuePage = lazy(() => import('./pages/AgentKeyIssuePage'))
 const VaultPage = lazy(() => import('./pages/VaultPage'))
 const AccessServicePage = lazy(() => import('./pages/AccessServicePage'))
 const Storage = lazy(() =>
@@ -477,6 +478,11 @@ const ServiceHealthchecksPage = lazy(() =>
 const OnDemandTlsPage = lazy(() =>
   import('./pages/settings/OnDemandTlsPage').then((m) => ({
     default: m.OnDemandTlsPage,
+  }))
+)
+const VaultAgentProxyPage = lazy(() =>
+  import('./pages/settings/VaultAgentProxyPage').then((m) => ({
+    default: m.VaultAgentProxyPage,
   }))
 )
 const DiskMonitoringPage = lazy(() =>
@@ -853,6 +859,10 @@ const FullAppRoutes = () => {
                           element={<AccessBundlePage />}
                         />
                         <Route
+                          path="/vault/vaults/:vaultId/agent-keys/new"
+                          element={<AgentKeyIssuePage />}
+                        />
+                        <Route
                           path="/vault/vaults/:vaultId/bundles/:bundleId/edit"
                           element={<AccessBundlePage />}
                         />
@@ -1109,6 +1119,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="on-demand-tls"
                             element={<OnDemandTlsPage />}
+                          />
+                          <Route
+                            path="vault-agent-proxy"
+                            element={<VaultAgentProxyPage />}
                           />
                           <Route
                             path="metrics-monitoring"

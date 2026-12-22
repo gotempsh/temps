@@ -20,7 +20,7 @@ pub mod plugin_delegation;
 pub mod second_person;
 
 pub mod api_key_scope;
-pub use api_key_scope::{enforce_api_key_path, ApiKeyScope};
+pub use api_key_scope::{agent_key_allows, enforce_api_key_request, ApiKeyScope};
 pub use context::*;
 pub use decorators::*;
 pub use macros::*;

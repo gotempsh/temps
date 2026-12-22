@@ -37,6 +37,14 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "agent keys for vaults are issued and revoked by instance administrators with a step-up check, and issuing returns the key once; their sessions accept only the agent key itself, and the agent proxy listener is instance network configuration (ADR-132)",
+        &[
+            "issue_agent_key", "list_agent_keys", "revoke_agent_key",
+            "start_agent_session", "renew_agent_session", "end_agent_session",
+            "get_agent_proxy", "update_agent_proxy",
+        ],
+    ),
+    (
         "CSV exports stream up to a million raw rows of visitor-written text and custom properties for people to download, not a typed answer an assistant can read (ADR-126 D10); the typed analytics reads answer the same questions",
         &["export_events_csv", "export_breakdown_csv", "export_funnel_csv"],
     ),

@@ -286,19 +286,130 @@ run on `main` can be dropped when another merge arrives, and then nothing
 compares the two merges; only merging branches that are up to date with
 `main` rules out two green pull requests landing in the wrong order.
 
-**Phase 2: the code reads and writes the new model.**
+**Phase 2: the code reads and writes the new model
+(`m20261221_000002_access_data_model_references`).**
 - The service layer reads revisions, consumers and membership from the new
-  tables.
-- Sessions and grants get `consumer_id`, `bundle_revision` and
-  `service_revision` references, filled in for existing rows in committed
-  batches.
+  tables:
+  - a session approves the services, name and lifetime of the pinned bundle
+    revision, and lists show the name that revision had;
+  - a grant enforces, and responses show, the policy of the service
+    revision it references, never its `policy_snapshot` copy. Phase 1 still
+    amended a revision when a service changed without a new version, so a
+    grant approved before such an amendment no longer matches its revision.
+    The worker planner keeps the check the old code made: a grant is
+    enforced only while its revision's policy equals its `policy_snapshot`.
+    A mismatched grant is not enforced and needs fresh consent, and the
+    check goes when phase 4 drops the column;
+  - membership checks (bundle contents, retirement, audit scopes, project
+    visibility, the standalone approval guard, linked GitHub sources) read
+    `access_vault_services` and the bundle revision members once phase 1's
+    copy is complete. Until then they read the `service_ids` arrays, which
+    phase 2 still keeps exact: a membership row the copy has not written yet
+    must never make a vault-managed service standalone or visible to a
+    project the vault is not linked to, or hide a bundle from a vault edit
+    or a retirement. Vault responses still list `service_ids` in their saved
+    order until phase 3, since membership rows have no order and the trigger
+    keeps both identical.
+- Sessions and grants get a consumer reference and revision references:
+  - `access_consumer_id`, a foreign key to `access_consumers`. Sessions
+    already have a `consumer_id` column (the sandbox's public ID, read by the
+    previous binary), hence the longer name on both tables. A trigger fills
+    it for rows the previous binary writes. Existing rows are filled after
+    the migration in committed batches, by `temps migrate` and at startup,
+    once phase 1's copy is complete (its cursor row is gone), since that
+    copy creates the consumer rows the references point at;
+    until then readers derive it from `sandbox_id`.
+  - The revision references are composite foreign keys on the columns the
+    rows already have: `(service_id, service_version)` to
+    `access_service_revisions` and `(bundle_id, bundle_version)` to
+    `access_bundle_revisions`. No new columns are needed, and the previous
+    binary writes them unchanged. Phase 1's copy records a revision for
+    every version in use, so once it is complete they hold for all history.
+  - None of the three is a foreign key when the migration commits. Phase 1's
+    copy runs after the upgrade commits, so until it reaches a sandbox,
+    service or bundle from before the upgrade, that record has no consumer
+    or revision row: a foreign key added by the migration (even `NOT
+    VALID`, which still checks every new row) would refuse every new grant
+    or session for it, from either binary. The foreign keys are added `NOT
+    VALID` and validated by the step that follows the copy instead: copy,
+    then fill, then add the foreign keys, then validate, each once the one
+    before is complete (`run_access_data_model_backfill_until`, run by
+    `temps migrate` and detached at startup). The migration's `down` drops
+    them by name or with their column, so it works before and after they
+    are added.
+  - Until the copy is complete, a missing consumer, revision or membership
+    row means "not copied yet", never an answer. Readers use the legacy
+    source of truth instead: the deterministic consumer ID
+    `consumer_sandbox_<id>`, the arrays, the live service or bundle when it
+    is still at the version asked for, and otherwise the grant's
+    `policy_snapshot` or the session's copied bundle name. The worker
+    planner checks a grant whose revision is not copied against its live
+    service as before phase 2, so a runtime is never retired over data the
+    copy has not written. Whether the copy is complete is one read of its
+    cursor table, cached in the process once it is. Once the copy is
+    complete, any missing consumer or revision is a broken invariant and an
+    error.
+  - The old schema allowed a grant or session to name a version its parent
+    never reached, and phase 1 recovers only versions below the current
+    one, so no revision can exist for it and its foreign key would fail to
+    validate on every run. The post-copy step looks for these before it
+    validates and fails with an error naming up to 20 of them. An operator
+    points one at a recorded version only when the original approval names
+    that revision; changing the version alone would make the record claim
+    an approval nobody gave. Otherwise the record is deleted, and fresh
+    consent asked for if the access is still needed. The scan walks both
+    tables in batches and checks for a stop before each.
+  - The post-copy step checks for a stop before each transaction and
+    cancels a validation under way when asked to stop, since one can scan a
+    table for minutes. The cancel goes over a connection of its own
+    (`temps migrate` holds a pool of one), and a validation counts as
+    stopped only once PostgreSQL confirmed the cancel; any other failure is
+    reported as one. The backend a cancel was aimed at is closed rather than
+    returned to the pool, since a request that got no reply in time may
+    still arrive and would cancel the next statement run there. Whether the copy is complete is read before the rows it
+    qualifies, so a copy finishing mid-read never makes a row look missing. `temps migrate` reports an interrupted run as
+    interrupted, and `temps serve` waits up to 30 seconds at a plain
+    shutdown, as it does at a handover, for the batch under way to commit
+    or roll back.
+  - `access_grants.session_id` is left to phase 3, with the arrays.
 - `sandbox_service_grants` is renamed to `access_grants` and
   `sandbox_access_services` to `access_services`. A writable view keeps the
-  old names for the previous binary, as ADR-103 did for runtime records.
+  old names, with the old columns, for the previous binary, as ADR-103 did
+  for runtime records. Trigger functions that named the old tables are
+  rewritten to the new names. Plain reads and writes work through a view,
+  but table maintenance does not: the previous binary's post-migration step
+  builds indexes and validates constraints under the old names, so while it
+  still runs against the new schema (during a rolling upgrade, or after a
+  binary-only rollback) that step logs a warning and retries. Serving is not
+  affected, and the new binary builds and validates the same objects on the
+  renamed tables; a binary rollback should also roll the schema back. The
+  upgrade runs while the previous binary still serves, and an approval
+  there locks a service before it reads the grants. The upgrade therefore
+  takes every relation it renames, alters, replaces or points a foreign key
+  at, in `ACCESS EXCLUSIVE` mode before its first step. It takes them all
+  at once or not at all, retrying for up to 30 seconds, instead of renaming
+  the grants while it waits for the services.
 - Revisions become strict: a content change without a new version is
-  refused.
+  refused (SQLSTATE 23000), from the service code and from manual SQL alike,
+  whether or not the copy has recorded that version yet. The first version
+  change of a service or bundle the copy has not reached still records the
+  version it replaces, with its members, as phase 1's triggers do. `down`
+  restores phase 1's functions from the same SQL the foundation migration
+  creates them with.
 - ADR-132's API key consumers land here, as a second kind in
-  `access_consumers`.
+  `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
+  issues one until ADR-132 phase 2. The downgrade refuses while one exists.
+  It takes every table and view it alters or drops, and every table their
+  foreign keys point at, in `ACCESS EXCLUSIVE` mode up front, all at once or not at all like
+  phase 1's, so an approval writing a session and then its grants, or a
+  writer that locked an API key first, cannot deadlock with it.
+  Its refusal check goes through the partial `api_key_id` index, and it
+  restores both previous checks in one `ALTER TABLE`, so it scans
+  `access_consumers` once. The table has a row per sandbox, so its new
+  foreign key and checks are added `NOT VALID`: every write is checked from the migration on; the
+  same post-copy step validates them against existing rows, and the
+  post-migration maintenance builds the `api_key_id` index concurrently. The column needs no unique
+  index: the consumer ID, the primary key, is derived from it.
 
 **Phase 3: arrays become derived.**
 - The service code stops writing `service_ids` and `grant_ids`.
@@ -321,6 +432,13 @@ compares the two merges; only merging branches that are up to date with
   table is gone, and that phase's `down` rebuilds the assignments from it.
   Grant rows cannot carry this: their `created_by` and `created_at` are the
   grant's, not the approval's.
+- The same migration archives every row of `sandbox_access_authorizations`
+  into `access_legacy_authorizations`, with every column it has (its
+  `approved_by`, `approved_at`, `request_id` and `requested_ttl` among
+  them), under the same rules: no foreign keys, never pruned, and restored
+  by that phase's `down` before it rebuilds the authorizations table.
+  Sessions and grants carry none of these fields, so without the archive
+  dropping the table would lose the consent history ADR-103 keeps.
 - The compatibility views and the arrays are dropped one release after
   phase 3.
 
@@ -374,11 +492,31 @@ compares the two merges; only merging branches that are up to date with
     recovered revision's source grant or session is gone or a vault's
     membership rows disagree with its array;
   - a sandbox deletion that commits while `down` runs is seen by its checks;
+  - a writer holding one of the tables `down` locks finishes, and `down`
+    completes after it, instead of one of them failing on a deadlock;
   - the existing vault and access test suites pass unchanged with the
     triggers in place.
 - **Each later phase:** the previous binary runs against the new schema; a
   downgrade refuses instead of losing data; the backfill runs in committed
   batches.
+- **Phase 2** (in the migration's test, against a real database): the old
+  names read, insert (with `RETURNING`), lock and update rows; rows written
+  through them get their consumer; the batched backfill fills history, and
+  a second run walks no batch, and a row keyed by the empty string is
+  filled; each batch reaches its rows by primary key, not a table scan; the
+  revision references validate on existing history, and a reference no
+  revision can record is named; a stop during validation cancels it and
+  leaves the rest to the next run; a same-version content change is refused
+  and a version change before the copy keeps the version it replaced; `down`
+  restores phase 1's functions exactly and scans `access_consumers` once;
+  until the copy is complete, reads and membership checks use the legacy
+  rows and the planner keeps a grant whose revision is not copied; a downgrade refuses while an API
+  key consumer exists and otherwise restores the previous schema; neither
+  the upgrade nor the downgrade deadlocks with an approval under way. Starting from `main`'s schema,
+  upgrading and rolling back one step reverts this phase's migration. The
+  previous release's access test suite also runs against the new schema;
+  the only test it fails is one whose fixture edits a bundle with manual SQL
+  without moving its version, which phase 2 refuses on purpose.
 
 ## References
 

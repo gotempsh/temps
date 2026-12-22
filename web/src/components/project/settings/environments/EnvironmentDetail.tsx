@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useSettings } from '@/hooks/useSettings'
 import { queryKeyPrefix } from '@/lib/refresh'
+import { supersedes } from '@/lib/server-draft'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -258,13 +259,37 @@ export function EnvironmentDetail({
     return <EnvironmentDetailSkeleton />
   }
 
-  if (environmentError) {
+  // Only when there is nothing to show: a refresh that fails after a save
+  // must not unmount the settings and lose what is being edited.
+  if (environmentError && !environment) {
     return (
       <ErrorAlert
         title="Error loading environment"
         description={environmentError.message}
       />
     )
+  }
+
+  // The query above never refetches (it starts from the caller's
+  // environment), so a card that saves stores what the server answered under
+  // its own key: the page, and a card mounted again later, then show the
+  // saved value instead of the one from before. Two cards save the same
+  // record and their answers can arrive in either order: the newest copy
+  // wins, for every field, and one older than the cached copy is not stored.
+  // A read of the environment still on its way may predate the save, so it
+  // is cancelled first, and a new one is asked for once the copy is stored.
+  const storeSavedEnvironment = async (updated: EnvironmentResponse) => {
+    const detailKey = getEnvironmentQueryKey({ path: environmentPath })
+    await queryClient.cancelQueries({ queryKey: detailKey })
+    queryClient.setQueryData<EnvironmentResponse>(detailKey, (cached) =>
+      !cached || supersedes(updated, cached) ? updated : cached
+    )
+    queryClient.invalidateQueries({ queryKey: detailKey })
+    queryClient.invalidateQueries({
+      queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
+        path: { project_id: project.id },
+      }),
+    })
   }
 
   if (!environment) return null
@@ -278,9 +303,7 @@ export function EnvironmentDetail({
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}
-        onUpdate={() => {
-          queryClient.invalidateQueries({ queryKey: ['environment'] })
-        }}
+        onUpdate={storeSavedEnvironment}
       />
 
       <ProjectIpAccessCard
@@ -320,21 +343,7 @@ export function EnvironmentDetail({
         key={`container-exec:${environment.id}`}
         projectId={project.id}
         environment={environment}
-        onUpdate={(updated) => {
-          // The query above never refetches (it starts from the caller's
-          // environment), so store what the server saved under its own key:
-          // the switch then shows the new value and the next click sends
-          // the opposite one.
-          queryClient.setQueryData(
-            getEnvironmentQueryKey({ path: environmentPath }),
-            updated
-          )
-          queryClient.invalidateQueries({
-            queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
-              path: { project_id: project.id },
-            }),
-          })
-        }}
+        onUpdate={storeSavedEnvironment}
       />
 
       <EnvironmentVolumesCard
