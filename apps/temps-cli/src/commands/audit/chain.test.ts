@@ -1,0 +1,277 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AuditChainVerificationResponse } from '../../api/types.gen.js'
+import { describeResult, saveExport, verifyAll } from './chain.js'
+import { checkCopy, contentHash, entryHash, splitLines, type ExportedEntry } from './chain-file.js'
+
+const AT = '2026-12-23T04:26:40.123456Z'
+
+function row(id: number, data = '{}') {
+  return {
+    id,
+    operation_type: 'FIXTURE',
+    user_id: null as number | null,
+    user_agent: 'fixture',
+    ip_address: null,
+    audit_date: AT,
+    created_at: AT,
+    data,
+  }
+}
+
+/** A well-formed export of `count` rows. */
+function exported(count: number, operation = 'FIXTURE'): Record<string, any>[] {
+  const lines: Record<string, any>[] = [{ type: 'header', format: 'temps-audit-export', version: 1 }]
+  let previous = '0'.repeat(64)
+  for (let seq = 1; seq <= count; seq += 1) {
+    const content = { ...row(seq, `{"n":"\u2028${seq}"}`), operation_type: operation }
+    const entry = {
+      type: 'entry',
+      version: 1,
+      seq,
+      prev_hash: previous,
+      hash: '',
+      content_hash: contentHash(content, null),
+      audit_log_id: seq,
+      user_id: null,
+      operation_type: operation,
+      audit_date: AT,
+      sealed_at: AT,
+      row_state: 'unchanged',
+      row: content,
+    }
+    entry.hash = entryHash(entry as ExportedEntry)
+    previous = entry.hash
+    lines.push(entry)
+  }
+  lines.push({ type: 'trailer', lines: lines.length, head_seq: count, head_hash: previous, pending: 0 })
+  return lines
+}
+
+function bytes(lines: Record<string, any>[]): Uint8Array {
+  return new TextEncoder().encode(lines.map((line) => `${JSON.stringify(line)}\n`).join(''))
+}
+
+/** Cut into small chunks, so lines and characters are split between them. */
+function streamOf(data: Uint8Array, size = 7): ReadableStream<Uint8Array> {
+  let offset = 0
+  return new ReadableStream({
+    pull(controller) {
+      if (offset >= data.length) return controller.close()
+      controller.enqueue(data.slice(offset, offset + size))
+      offset += size
+    },
+  })
+}
+
+const check = (lines: Record<string, any>[]) =>
+  checkCopy(splitLines(streamOf(bytes(lines)) as unknown as AsyncIterable<Uint8Array>))
+
+describe('the exported chain', () => {
+  // The values `version_1_hashes_do_not_change` asserts on the server.
+  test('hashes are the ones the server computes', () => {
+    const content = contentHash(
+      {
+        ...row(42, '{"resource_id":"fixture"}'),
+        operation_type: 'FIXTURE_CREATED',
+        user_id: 7,
+        user_agent: 'fixture/1.0 ünïcode',
+      },
+      7,
+    )
+    expect(content).toBe('6be013415351a94612b1d75de09eebe1a561495571030ee743b07c459bfcce6a')
+    expect(
+      entryHash({
+        version: 1,
+        seq: 1,
+        prev_hash: '0'.repeat(64),
+        hash: '',
+        content_hash: content,
+        audit_log_id: 42,
+        user_id: 7,
+        operation_type: 'FIXTURE_CREATED',
+        audit_date: AT,
+        sealed_at: '2026-12-23T04:26:41.000000Z',
+        row_state: 'unchanged',
+        row: null,
+      }),
+    ).toBe('842da01f8a5aa28a9aa7f1662e032f6404db1932e61e76b3588b863a22b3e8a8')
+  })
+
+  test('a complete export adds up', async () => {
+    const lines = exported(3)
+    const report = await check(lines)
+    expect(report.problem).toBeUndefined()
+    expect(report.entries).toBe(3)
+    expect(report.head).toEqual({ seq: 3, hash: lines[3]!.hash })
+    expect(report.lasting).toEqual(report.head)
+  })
+
+  test('entries removed by retention keep the chain joined', async () => {
+    const lines = exported(4)
+    const [second, third] = [lines[2]!, lines[3]!]
+    lines.splice(2, 2, {
+      type: 'expired',
+      version: 1,
+      seq: 2,
+      last_seq: 3,
+      prev_hash: second.prev_hash,
+      hash: third.hash,
+      operation_type: 'PERMISSION_DENIED',
+    })
+    lines.at(-1)!.lines = lines.length - 1
+    const report = await check(lines)
+    expect(report.problem).toBeUndefined()
+    expect(report.entries).toBe(4)
+  })
+
+  test('the actor of a deleted account still checks', async () => {
+    const lines = exported(1)
+    const entry = lines[1]!
+    entry.user_id = 7
+    entry.content_hash = contentHash({ ...entry.row, user_id: 7 }, 7)
+    entry.hash = entryHash(entry as ExportedEntry)
+    lines[2]!.head_hash = entry.hash
+    expect((await check(lines)).problem).toBeUndefined()
+  })
+
+  test('an edited, removed or reordered line is found', async () => {
+    const cases: [string, (lines: Record<string, any>[]) => void][] = [
+      ['the row of entry 2 was changed', (lines) => (lines[2]!.row.data = 'edited')],
+      ['entry 2 was changed', (lines) => (lines[2]!.operation_type = 'OTHER')],
+      ['entry 2 is missing', (lines) => lines.splice(2, 1)],
+      ['entry 2 is missing', (lines) => lines.splice(2, 2, lines[3]!, lines[2]!)],
+      ['was already missing', (lines) => Object.assign(lines[2]!, { row: null, row_state: 'missing' })],
+      ['trailer does not match', (lines) => lines.splice(3, 1)],
+    ]
+    for (const [problem, change] of cases) {
+      const lines = exported(3)
+      change(lines)
+      expect((await check(lines)).problem).toContain(problem)
+    }
+  })
+
+  test('a file that is not a whole export is refused', async () => {
+    const lines = exported(2)
+    await expect(check(lines.slice(0, -1))).rejects.toThrow('no trailer')
+    await expect(check([{ type: 'other' }])).rejects.toThrow('not an audit log export')
+    await expect(check([...lines, lines[1]!])).rejects.toThrow('after the trailer')
+    await expect(check([{ ...lines[0], version: 2 }])).rejects.toThrow('Update it')
+    const cut = bytes(lines).slice(0, -200)
+    await expect(
+      checkCopy(splitLines(streamOf(cut) as unknown as AsyncIterable<Uint8Array>)),
+    ).rejects.toThrow('cut short')
+  })
+})
+
+describe('saving an export', () => {
+  let folder = ''
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'audit-export-'))
+  })
+  afterEach(() => rmSync(folder, { recursive: true, force: true }))
+
+  test('writes what the server sent, readable by its owner only', async () => {
+    const data = bytes(exported(3))
+    const path = join(folder, 'log.jsonl')
+    const report = await saveExport(streamOf(data), path)
+    expect(report.entries).toBe(3)
+    const digest = (value: Uint8Array) => createHash('sha256').update(value).digest('hex')
+    expect(digest(readFileSync(path))).toBe(digest(data))
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(readdirSync(folder)).toEqual(['log.jsonl'])
+  })
+
+  test('leaves nothing behind when the export is cut short', async () => {
+    const data = bytes(exported(3).slice(0, -1))
+    await expect(saveExport(streamOf(data), join(folder, 'log.jsonl'))).rejects.toThrow('cut short')
+    expect(readdirSync(folder)).toEqual([])
+  })
+
+  test('keeps the export of a log that was changed', async () => {
+    const lines = exported(3)
+    Object.assign(lines[2]!, { row_state: 'altered' })
+    const report = await saveExport(streamOf(bytes(lines)), join(folder, 'log.jsonl'))
+    expect(report.problem).toContain('already altered')
+    expect(readdirSync(folder)).toEqual(['log.jsonl'])
+  })
+})
+
+function page(over: Partial<AuditChainVerificationResponse> = {}): AuditChainVerificationResponse {
+  return {
+    status: 'intact',
+    entries_checked: 10,
+    entries_expired: 0,
+    problem_count: 0,
+    pending_rows: 0,
+    rows_before_chain: 0,
+    started_at: AT,
+    head_seq: 10,
+    head_hash: 'aa',
+    ...over,
+  }
+}
+
+describe('verifying the log', () => {
+  test('pages are followed and combined, and one bad page decides', async () => {
+    const problem = { kind: 'row_altered' as const, seq: 3, detail: 'The audit row was changed.' }
+    const pages = [
+      page({ status: 'broken', next_cursor: 'entry:10', problem_count: 1, first_problem: problem, rows_before_chain: 4 }),
+      page({ status: 'incomplete', next_cursor: 'row:5', entries_expired: 2 }),
+      page({ status: 'intact', entries_checked: 0, rows_before_chain: null }),
+    ]
+    const cursors: (string | undefined)[] = []
+    const result = await verifyAll(async (query) => {
+      cursors.push(query.cursor)
+      return pages[cursors.length - 1]!
+    })
+    expect(cursors).toEqual([undefined, 'entry:10', 'row:5'])
+    expect(result).toMatchObject({
+      status: 'broken',
+      entries_checked: 20,
+      entries_expired: 2,
+      problem_count: 1,
+      first_problem: problem,
+      rows_before_chain: 4,
+    })
+    expect(describeResult(result).ok).toBe(false)
+  })
+
+  test('a server that does not advance ends in an error', async () => {
+    const stuck = async () => page({ status: 'incomplete', next_cursor: 'entry:1' })
+    await expect(verifyAll(stuck)).rejects.toThrow('did not get past entry:1')
+  })
+
+  test('a copy is compared by its last entry, then by its last lasting one', async () => {
+    const lasting = { seq: 4, hash: 'bb' }
+    const copy = { entries: 6, unchainedRows: 0, head: { seq: 6, hash: 'cc' }, lasting }
+    const seqs: (number | undefined)[] = []
+    const result = await verifyAll(async (query) => {
+      seqs.push(query.copy_seq)
+      return page({ copy: query.copy_seq === 6 ? 'expired' : 'match' })
+    }, copy)
+    expect(seqs).toEqual([6, 4])
+    expect(result.copy).toEqual({ status: 'match', seq: 4 })
+    expect(describeResult(result).notes.join(' ')).toContain('up to entry 4')
+  })
+
+  test('rows older than the chain and rows left waiting are said plainly', async () => {
+    const now = Date.parse(AT) + 60 * 60 * 1000
+    const old = describeResult(await verifyAll(async () => page({ rows_before_chain: 12 })), now)
+    expect(old.ok).toBe(true)
+    expect(old.warnings).toEqual([`12 rows predate the chain (${AT}). Changes to them cannot be detected.`])
+
+    const waiting = await verifyAll(async () => page({ pending_rows: 3, oldest_pending_at: AT }))
+    expect(describeResult(waiting, now).warnings.join(' ')).toContain('3 rows have waited')
+    expect(describeResult(waiting, Date.parse(AT) + 1000).warnings).toEqual([])
+
+    const fresh = await verifyAll(async () => page({ status: 'not_started', entries_checked: 0 }))
+    expect(describeResult(fresh).headline).toContain('No audit row is covered yet')
+  })
+})

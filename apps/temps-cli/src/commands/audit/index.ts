@@ -11,6 +11,7 @@ import {
 import type { AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
+import { exportAction, verifyAction } from './chain.js'
 import { newline, header, icons, json, colors, info, keyValue, formatRelativeTime, failure } from '../../ui/output.js'
 
 interface ListOptions {
@@ -32,7 +33,7 @@ interface ShowOptions {
 export function registerAuditCommands(program: Command): void {
   const audit = program
     .command('audit')
-    .description('View audit logs')
+    .description('View, verify and export audit logs')
 
   audit
     .command('list')
@@ -54,6 +55,19 @@ export function registerAuditCommands(program: Command): void {
     .requiredOption('--id <id>', 'Audit log ID')
     .option('--json', 'Output in JSON format')
     .action(showAuditLogAction)
+
+  audit
+    .command('verify')
+    .description('Check that audit rows were not edited, removed or added')
+    .option('--against <file>', 'Also check that the log still has everything in this export')
+    .option('--json', 'Output in JSON format')
+    .action(verifyAction)
+
+  audit
+    .command('export')
+    .description('Save the audit log and its chain as JSON Lines')
+    .option('-o, --output <file>', 'File to write (default: audit-log-<time>.jsonl)')
+    .action(exportAction)
 }
 
 // ============================================================================

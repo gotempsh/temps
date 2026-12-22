@@ -9176,6 +9176,190 @@
         ],
         "type": "object"
       },
+      "AuditChainCopyCheck": {
+        "enum": [
+          "match",
+          "mismatch",
+          "missing",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "AuditChainProblemKind": {
+        "enum": [
+          "row_altered",
+          "row_missing",
+          "row_unlinked",
+          "entry_altered",
+          "entry_missing",
+          "head_altered",
+          "key_unusable",
+          "copy_mismatch",
+          "copy_entry_missing"
+        ],
+        "type": "string"
+      },
+      "AuditChainProblemResponse": {
+        "properties": {
+          "audit_date": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "audit_log_id": {
+            "description": "ID of the audit row, when it is known.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AuditChainProblemKind"
+          },
+          "operation_type": {
+            "example": "USER_CREATED",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "Position in the chain, when the problem has one.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "AuditChainStatus": {
+        "enum": [
+          "intact",
+          "broken",
+          "incomplete",
+          "not_started"
+        ],
+        "type": "string"
+      },
+      "AuditChainVerificationResponse": {
+        "description": "One page of a verification of the audit log.",
+        "properties": {
+          "copy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditChainCopyCheck",
+                "description": "Whether this log still has the entry given by `copy_seq`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries_checked": {
+            "description": "Entries checked on this page, including `entries_expired`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries_expired": {
+            "description": "Entries whose rows were removed by retention, which is not a problem.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first_problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditChainProblemResponse",
+                "description": "The first problem found on this page."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "head_hash": {
+            "description": "Hash of the last entry. Kept elsewhere, it proves later that nothing up\nto here was changed or removed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "head_seq": {
+            "description": "Position of the last entry.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` to check the next page. `null` when everything was\nchecked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oldest_pending_at": {
+            "description": "When the oldest of them was written.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_rows": {
+            "description": "Rows written and not covered by an entry yet, normally for less than a\nsecond.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "problem_count": {
+            "description": "Problems found on this page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_before_chain": {
+            "description": "Rows written before the chain began. A change to one of them cannot be\ndetected. Counted on the first page only.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "When the chain began.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AuditChainStatus"
+          }
+        },
+        "required": [
+          "status",
+          "entries_checked",
+          "entries_expired",
+          "problem_count",
+          "pending_rows"
+        ],
+        "type": "object"
+      },
       "AuditLogIpInfo": {
         "description": "IP address information in audit log",
         "properties": {
@@ -126204,6 +126388,78 @@
         ]
       }
     },
+    "/audit/chain/verify": {
+      "get": {
+        "description": "Checks one bounded page. While `next_cursor` is not `null`, call again with\nit; the log is intact only if every page is.",
+        "operationId": "verify_audit_chain",
+        "parameters": [
+          {
+            "description": "`next_cursor` of the previous page. Leave out to start.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Position of an entry in a copy kept elsewhere, to check that this log\nstill has it. First page only, together with `copy_hash`.",
+            "in": "query",
+            "name": "copy_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`hash` of that entry in the copy.",
+            "in": "query",
+            "name": "copy_hash",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditChainVerificationResponse"
+                }
+              }
+            },
+            "description": "Result of this page"
+          },
+          "400": {
+            "description": "Invalid cursor or copy reference"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "429": {
+            "description": "Too many verifications are running"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Check that audit log rows were not edited, removed or added",
+        "tags": [
+          "Audit Logs"
+        ]
+      }
+    },
     "/audit/logs": {
       "get": {
         "operationId": "list_audit_logs",
@@ -126316,6 +126572,45 @@
           }
         ],
         "summary": "List audit logs with optional filtering",
+        "tags": [
+          "Audit Logs"
+        ]
+      }
+    },
+    "/audit/logs/export": {
+      "get": {
+        "description": "The last line is a `trailer`. A file without one was cut short. Kept\nelsewhere, the file shows later whether this log was changed or truncated.",
+        "operationId": "export_audit_logs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The audit log, one JSON object per line"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "429": {
+            "description": "Too many exports are running"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ],
+        "summary": "Export the whole audit log with its chain, as JSON Lines",
         "tags": [
           "Audit Logs"
         ]

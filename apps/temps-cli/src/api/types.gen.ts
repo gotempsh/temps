@@ -4342,6 +4342,80 @@ export type AudienceChoice = {
     ways_in: Array<WayInChoice>;
 };
 
+export type AuditChainCopyCheck = 'match' | 'mismatch' | 'missing' | 'expired';
+
+export type AuditChainProblemKind = 'row_altered' | 'row_missing' | 'row_unlinked' | 'entry_altered' | 'entry_missing' | 'head_altered' | 'key_unusable' | 'copy_mismatch' | 'copy_entry_missing';
+
+export type AuditChainProblemResponse = {
+    audit_date?: string | null;
+    /**
+     * ID of the audit row, when it is known.
+     */
+    audit_log_id?: number | null;
+    detail: string;
+    kind: AuditChainProblemKind;
+    operation_type?: string | null;
+    /**
+     * Position in the chain, when the problem has one.
+     */
+    seq?: number | null;
+};
+
+export type AuditChainStatus = 'intact' | 'broken' | 'incomplete' | 'not_started';
+
+/**
+ * One page of a verification of the audit log.
+ */
+export type AuditChainVerificationResponse = {
+    copy?: AuditChainCopyCheck | null;
+    /**
+     * Entries checked on this page, including `entries_expired`.
+     */
+    entries_checked: number;
+    /**
+     * Entries whose rows were removed by retention, which is not a problem.
+     */
+    entries_expired: number;
+    first_problem?: AuditChainProblemResponse | null;
+    /**
+     * Hash of the last entry. Kept elsewhere, it proves later that nothing up
+     * to here was changed or removed.
+     */
+    head_hash?: string | null;
+    /**
+     * Position of the last entry.
+     */
+    head_seq?: number | null;
+    /**
+     * Pass as `cursor` to check the next page. `null` when everything was
+     * checked.
+     */
+    next_cursor?: string | null;
+    /**
+     * When the oldest of them was written.
+     */
+    oldest_pending_at?: string | null;
+    /**
+     * Rows written and not covered by an entry yet, normally for less than a
+     * second.
+     */
+    pending_rows: number;
+    /**
+     * Problems found on this page.
+     */
+    problem_count: number;
+    /**
+     * Rows written before the chain began. A change to one of them cannot be
+     * detected. Counted on the first page only.
+     */
+    rows_before_chain?: number | null;
+    /**
+     * When the chain began.
+     */
+    started_at?: string | null;
+    status: AuditChainStatus;
+};
+
 /**
  * IP address information in audit log
  */
@@ -60748,6 +60822,59 @@ export type RotateApiKeyResponses = {
 
 export type RotateApiKeyResponse = RotateApiKeyResponses[keyof RotateApiKeyResponses];
 
+export type VerifyAuditChainData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * `next_cursor` of the previous page. Leave out to start.
+         */
+        cursor?: string;
+        /**
+         * Position of an entry in a copy kept elsewhere, to check that this log
+         * still has it. First page only, together with `copy_hash`.
+         */
+        copy_seq?: number;
+        /**
+         * `hash` of that entry in the copy.
+         */
+        copy_hash?: string;
+    };
+    url: '/audit/chain/verify';
+};
+
+export type VerifyAuditChainErrors = {
+    /**
+     * Invalid cursor or copy reference
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Too many verifications are running
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type VerifyAuditChainResponses = {
+    /**
+     * Result of this page
+     */
+    200: AuditChainVerificationResponse;
+};
+
+export type VerifyAuditChainResponse = VerifyAuditChainResponses[keyof VerifyAuditChainResponses];
+
 export type ListAuditLogsData = {
     body?: never;
     path?: never;
@@ -60811,6 +60938,41 @@ export type ListAuditLogsResponses = {
 };
 
 export type ListAuditLogsResponse = ListAuditLogsResponses[keyof ListAuditLogsResponses];
+
+export type ExportAuditLogsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/audit/logs/export';
+};
+
+export type ExportAuditLogsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Too many exports are running
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportAuditLogsResponses = {
+    /**
+     * The audit log, one JSON object per line
+     */
+    200: string;
+};
+
+export type ExportAuditLogsResponse = ExportAuditLogsResponses[keyof ExportAuditLogsResponses];
 
 export type GetAuditLogData = {
     body?: never;

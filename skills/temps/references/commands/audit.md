@@ -6,12 +6,14 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 
 ## `audit`
 
-View audit logs
+View, verify and export audit logs
 
 **Subcommands:**
 
 - `list` (`ls`) - List audit logs
 - `show` - Show audit log details
+- `verify` - Check that audit rows were not edited, removed or added
+- `export` - Save the audit log and its chain as JSON Lines
 
 ### `audit list` (alias: `ls`)
 
@@ -40,3 +42,24 @@ Show audit log details
 |------|-------------|---------|----------|
 | `--id <id>` | Audit log ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
+
+### `audit verify`
+
+Check that audit rows were not edited, removed or added
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--against <file>` | Also check that the log still has everything in this export | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `audit export`
+
+Save the audit log and its chain as JSON Lines
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-o, --output <file>` | File to write (default: audit-log-<time>.jsonl) | - | No |
