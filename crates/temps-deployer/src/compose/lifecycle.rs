@@ -380,11 +380,17 @@ impl ComposeExecutor {
         // `running` (and `healthy`, for services that define a healthcheck)
         // so a crash-looping or slow-starting service surfaces as a failed
         // deployment instead of a false "success".
-        let expectations = Self::readiness_expectations(
+        let restart_defaults = Self::restart_defaults(
             &request.compose_content,
             request.compose_override.as_deref(),
             &request.routed_services,
         );
+        let expectations = Self::readiness_expectations(
+            &request.compose_content,
+            request.compose_override.as_deref(),
+            &request.routed_services,
+        )
+        .with_default_restart(restart_defaults.applied.clone());
         if let Err(error) = self
             .wait_for_services_ready(
                 &effective_dir,
@@ -431,6 +437,14 @@ impl ComposeExecutor {
                 !completed
             })
             .collect();
+
+        let running = containers
+            .iter()
+            .filter(|container| container.status == "running")
+            .map(|container| container.service_name.as_str());
+        if let Some(warning) = restart_defaults.undecided_warning(running) {
+            Self::report_bind_warnings(request, &[warning]).await;
+        }
 
         // 5b. Verify the ownership labels written by the generated override.
         // Never register containers cleanup cannot prove belong to this stack.

@@ -369,6 +369,8 @@ pub fn translate(
     let volumes = ctx.project_resources(root.get("volumes"), "volumes")?;
     let expectations =
         ComposeExecutor::readiness_expectations(input.content, None, input.routed_services);
+    let restart_defaults =
+        ComposeExecutor::restart_defaults(input.content, None, input.routed_services);
 
     let mut translated = Vec::with_capacity(services.len());
     for (name, definition) in services {
@@ -383,6 +385,12 @@ pub fn translate(
         })?;
         let mut service = ctx.service(name, definition, &networks, &volumes)?;
         service.must_stay_running = expectations.why_long_running(name);
+        // The legacy path adds it in a generated override, not in the model.
+        if restart_defaults.applied.contains(name) {
+            service.spec.lifetime = Lifetime::LongRunning {
+                restart: RestartPolicy::UnlessStopped,
+            };
+        }
         translated.push(service);
     }
 
@@ -2312,6 +2320,13 @@ mod tests {
                 restart: RestartPolicy::Never
             }
         );
+        // Sets no policy, so it gets the one the generated override adds.
+        assert_eq!(
+            web.spec.lifetime,
+            Lifetime::LongRunning {
+                restart: RestartPolicy::UnlessStopped
+            }
+        );
         // Spec never stores values.
         assert!(web.spec.env.vars.is_empty());
         // Both join the project default network and the Temps network.
@@ -2389,6 +2404,37 @@ mod tests {
             }
         }
         assert_eq!(shadow_diff(&translation, &silent), Vec::new());
+    }
+
+    /// The policy Temps adds is in the translation too, so it is no difference,
+    /// while one the user wrote still is compared as written.
+    #[test]
+    fn shadow_diff_expects_the_default_restart_policy() {
+        let translation = Case::new(
+            "services:\n  web:\n    image: a\n    ports: [\"127.0.0.1::80\"]\n  pinned:\n    \
+             image: a\n    ports: [\"127.0.0.1::81\"]\n    restart: \"no\"\n  task:\n    image: a\n",
+        )
+        .translate()
+        .unwrap();
+        let mut observed = observed_from(&translation);
+        for service in &mut observed {
+            let docker_reports = match service.service.as_str() {
+                "web" => "unless-stopped",
+                _ => "no",
+            };
+            service.restart = Some(docker_reports.to_string());
+        }
+        assert_eq!(shadow_diff(&translation, &observed), Vec::new());
+
+        for service in &mut observed {
+            service.restart = Some("no".to_string());
+        }
+        let differences = shadow_diff(&translation, &observed);
+        assert_eq!(differences.len(), 1, "{differences:?}");
+        assert_eq!(
+            (differences[0].service.as_str(), differences[0].field),
+            ("web", "restart")
+        );
     }
 
     #[test]
@@ -3173,6 +3219,8 @@ volumes:
                 );
 
                 let restart = match m["restart"].as_str() {
+                    // Added by a generated override, not by the user's files.
+                    None if service.must_stay_running.is_some() => RestartPolicy::UnlessStopped,
                     None | Some("no") => RestartPolicy::Never,
                     Some("always") => RestartPolicy::Always,
                     Some("on-failure") => RestartPolicy::OnFailure,

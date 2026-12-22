@@ -7,7 +7,7 @@
 use bollard::query_parameters::{LogsOptions, RemoveContainerOptions};
 use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::diagnostics::{
@@ -62,7 +62,8 @@ impl ComposeExecutor {
         for entry in &entries {
             let is_unhealthy = !entry.health.is_empty() && entry.health != "healthy";
             let is_not_running = entry.state != "running";
-            if !is_unhealthy && !is_not_running {
+            // One in a crash loop may happen to be running right now.
+            if !is_unhealthy && !is_not_running && self.restart_count(&entry.id).await == 0 {
                 continue;
             }
 
@@ -179,7 +180,11 @@ impl ComposeExecutor {
             let entries = self
                 .compose_ps(project_dir, project_name, compose_file)
                 .await?;
-            match Self::classify_readiness_with(&entries, expectations) {
+            let restarted = self
+                .exits_hidden_by_default_restart(&entries, expectations)
+                .await;
+            let readiness = Self::classify_readiness_with(&entries, expectations);
+            match readiness.with_failures(restarted) {
                 ComposeReadiness::Ready => {
                     // `docker compose ps` reports a container "running" the
                     // instant its process starts — for a service with no
@@ -263,6 +268,61 @@ impl ComposeExecutor {
         }
     }
 
+    /// Services that exited but were started again by the policy Temps gave them.
+    /// Without that policy an exit fails the deployment at once, so it must here
+    /// too: waiting for a crash loop would keep the previous stack down for the
+    /// whole timeout. A policy from the Compose file is the author's choice, and
+    /// such a service may still recover.
+    async fn exits_hidden_by_default_restart(
+        &self,
+        entries: &[ComposePsEntry],
+        expectations: &ReadinessExpectations,
+    ) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for entry in entries {
+            if !expectations.default_restart.contains(&entry.service)
+                || !matches!(entry.state.as_str(), "running" | "restarting")
+                || self.restart_count(&entry.id).await == 0
+            {
+                continue;
+            }
+            reasons.push(match (entry.state.as_str(), entry.exit_code) {
+                ("restarting", 0) => Self::clean_exit_failure(
+                    &entry.service,
+                    expectations
+                        .why_long_running(&entry.service)
+                        .unwrap_or("is required to keep running"),
+                ),
+                ("restarting", code) => format!("service '{}' exited (code {code})", entry.service),
+                // Docker clears the exit code once the container runs again.
+                _ => format!(
+                    "service '{}' exited while starting and Docker started it again",
+                    entry.service
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn clean_exit_failure(service: &str, reason: &str) -> String {
+        format!("service '{service}' exited (code 0) but must keep running because it {reason}")
+    }
+
+    /// How often Docker has restarted a container on its own; 0 when Docker
+    /// does not say, so a failed inspect never fails a deployment.
+    async fn restart_count(&self, container_id: &str) -> i64 {
+        let Some(docker) = self.docker.get() else {
+            return 0;
+        };
+        match docker.inspect_container(container_id, None).await {
+            Ok(container) => container.restart_count.unwrap_or(0),
+            Err(error) => {
+                debug!(container_id, %error, "Could not read a container's restart count");
+                0
+            }
+        }
+    }
+
     /// Classify a `docker compose ps` snapshot with every service required
     /// to keep running (no one-shot tasks). See [`Self::classify_readiness_with`].
     #[cfg(test)]
@@ -308,10 +368,7 @@ impl ComposeExecutor {
                 }
                 "exited" if entry.exit_code == 0 => {
                     if let Some(reason) = expectations.why_long_running(&entry.service) {
-                        failed.push(format!(
-                            "service '{}' exited (code 0) but must keep running because it {reason}",
-                            entry.service
-                        ));
+                        failed.push(Self::clean_exit_failure(&entry.service, reason));
                     }
                 }
                 "exited" => failed.push(format!(
@@ -408,6 +465,7 @@ impl ComposeExecutor {
         ReadinessExpectations {
             all_long_running: false,
             long_running: reasons,
+            ..Default::default()
         }
     }
 
@@ -799,14 +857,22 @@ pub(crate) struct ReadinessExpectations {
     all_long_running: bool,
     /// Services that must keep running, with the reason shown when one exits.
     long_running: HashMap<String, &'static str>,
+    /// Services whose restart policy Temps added (see
+    /// [`super::restart_default`]): Docker restarting one means it exited.
+    default_restart: BTreeSet<String>,
 }
 
 impl ReadinessExpectations {
     fn all_long_running() -> Self {
         Self {
             all_long_running: true,
-            long_running: HashMap::new(),
+            ..Self::default()
         }
+    }
+
+    pub(super) fn with_default_restart(mut self, services: BTreeSet<String>) -> Self {
+        self.default_restart = services;
+        self
     }
 
     /// Why `service` must keep running, or `None` when a clean exit is a
@@ -828,6 +894,22 @@ enum ComposeReadiness {
     Pending(Vec<String>),
     /// Reached a terminal failure state (`exited`, `dead`, `unhealthy`).
     Failed(Vec<String>),
+}
+
+impl ComposeReadiness {
+    /// Add failures found outside the snapshot; any of them is terminal.
+    fn with_failures(self, found: Vec<String>) -> Self {
+        if found.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Failed(mut reasons) => {
+                reasons.extend(found);
+                Self::Failed(reasons)
+            }
+            Self::Ready | Self::Pending(_) => Self::Failed(found),
+        }
+    }
 }
 
 /// JSON output from `docker compose ps --format json`

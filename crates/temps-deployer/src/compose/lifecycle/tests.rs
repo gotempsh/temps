@@ -1235,3 +1235,175 @@ async fn disabled_handle_fails_teardown_at_when_a_project_directory_exists() {
         "expected DockerUnavailable, got {error:?}"
     );
 }
+
+/// Needs no image on the host: deploying pulls it.
+const RESTART_TEST_IMAGE: &str = "alpine:3.22";
+
+async fn compose_runtime() -> Option<Docker> {
+    let docker = Docker::connect_with_defaults().ok()?;
+    let compose = tokio::process::Command::new("docker")
+        .args(["compose", "version"])
+        .output()
+        .await
+        .is_ok_and(|output| output.status.success());
+    if docker.ping().await.is_err() || !compose {
+        println!("Docker Compose is unavailable; skipping runtime test");
+        return None;
+    }
+    Some(docker)
+}
+
+/// Restart policy, state and restart count of each service's container.
+async fn restart_states(
+    docker: &Docker,
+    project_name: &str,
+) -> std::collections::BTreeMap<String, (String, String, i64)> {
+    let containers = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            all: true,
+            filters: Some(HashMap::from([(
+                "label".to_string(),
+                vec![format!("{COMPOSE_PROJECT_LABEL}={project_name}")],
+            )])),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let mut states = std::collections::BTreeMap::new();
+    for container in containers {
+        let service = container.labels.unwrap()["com.docker.compose.service"].clone();
+        let inspected = docker
+            .inspect_container(container.id.as_deref().unwrap(), None)
+            .await
+            .unwrap();
+        let policy = inspected
+            .host_config
+            .and_then(|config| config.restart_policy)
+            .and_then(|policy| policy.name)
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let status = inspected
+            .state
+            .and_then(|state| state.status)
+            .map(|status| status.to_string())
+            .unwrap_or_default();
+        states.insert(
+            service,
+            (policy, status, inspected.restart_count.unwrap_or(0)),
+        );
+    }
+    states
+}
+
+#[tokio::test]
+async fn long_running_services_get_a_restart_policy_and_lose_it_when_stopped() {
+    let Some(docker) = compose_runtime().await else {
+        return;
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+    let project_name = format!("temps-it-restart-{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = ComposeStackCleanup::new(&project_name, data_dir.path());
+    let executor = ComposeExecutor::new(Arc::new(docker.clone()), data_dir.path().to_path_buf());
+
+    let compose = format!(
+        r#"
+x-server: &server
+  image: {RESTART_TEST_IMAGE}
+  command: ["sleep", "300"]
+  healthcheck: {{ test: ["CMD", "true"], interval: 1s }}
+services:
+  web: {{ <<: *server }}
+  pinned: {{ <<: *server, restart: "no" }}
+  inline: {{ <<: *server }}
+  swarm:
+    <<: *server
+    deploy: {{ restart_policy: {{ condition: on-failure }} }}
+  worker:
+    image: {RESTART_TEST_IMAGE}
+    command: ["sleep", "300"]
+  migrate:
+    image: {RESTART_TEST_IMAGE}
+    command: ["true"]
+"#
+    );
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut request = secrets_test_request(&project_name, &compose, HashMap::new());
+    request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
+    request.compose_override = Some("services:\n  inline:\n    restart: \"no\"\n".to_string());
+    request.output_sink = Some(crate::compose::ComposeOutputSink(Arc::new({
+        let lines = lines.clone();
+        move |batch| {
+            lines.lock().unwrap().extend(batch);
+            Box::pin(async {})
+        }
+    })));
+
+    let state = |policy: &str, status: &str| (policy.to_string(), status.to_string(), 0);
+    // The second deployment replaces the first one's containers.
+    for _ in 0..2 {
+        lines.lock().unwrap().clear();
+        executor.deploy(request.clone()).await.expect("deploy");
+        let states = restart_states(&docker, &project_name).await;
+        assert_eq!(states["web"], state("unless-stopped", "running"));
+        assert_eq!(states["pinned"], state("no", "running"));
+        assert_eq!(states["inline"], state("no", "running"));
+        assert_eq!(states["swarm"], state("on-failure", "running"));
+        assert_eq!(states["worker"], state("no", "running"));
+        assert_eq!(states["migrate"], state("no", "exited"));
+        let warnings: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("No restart policy is set"))
+            .cloned()
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("service(s) 'worker',"), "{warnings:?}");
+    }
+
+    executor.stop(&project_name).await.expect("stop");
+    for (service, (policy, status, _)) in restart_states(&docker, &project_name).await {
+        assert_eq!(
+            (policy.as_str(), status.as_str()),
+            ("no", "exited"),
+            "{service}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_default_restart_policy_does_not_hide_a_crash_at_startup() {
+    let Some(docker) = compose_runtime().await else {
+        return;
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+    let project_name = format!("temps-it-crash-{}", uuid::Uuid::new_v4().simple());
+    let _cleanup = ComposeStackCleanup::new(&project_name, data_dir.path());
+    let executor = ComposeExecutor::new(Arc::new(docker.clone()), data_dir.path().to_path_buf());
+
+    let compose = format!(
+        "services:\n  web:\n    image: {RESTART_TEST_IMAGE}\n    command: [\"sh\", \"-c\", \
+         \"echo no-database-url; sleep 1; exit 3\"]\n    \
+         healthcheck: {{ test: [\"CMD\", \"true\"], interval: 60s }}\n"
+    );
+    let mut request = secrets_test_request(&project_name, &compose, HashMap::new());
+    request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
+    let timeout = std::time::Duration::from_secs(120);
+    request.ready_timeout = Some(timeout);
+
+    let prepared = executor.prepare_and_pull(&request).await.expect("prepare");
+    let started = std::time::Instant::now();
+    let failure = executor
+        .deploy_prepared(prepared, &request)
+        .await
+        .expect_err("a service that crashes at startup fails the deployment");
+
+    assert!(
+        started.elapsed() < timeout / 2,
+        "waited {:?} for a crash loop",
+        started.elapsed()
+    );
+    let message = failure.error.to_string();
+    assert!(message.contains("service 'web' exited"), "{message}");
+    assert!(message.contains("no-database-url"), "{message}");
+}
