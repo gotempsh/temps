@@ -331,10 +331,12 @@ pub async fn upgrade_preview_gateway(
         .update_preview_gateway_settings(|gateway| gateway.image = new_image.clone())
         .await
         .map_err(|e| {
-            internal(sanitize_gateway_diagnostic(
-                &format!("failed to persist new image: {e}"),
-                &[],
-            ))
+            e.refusal_problem().unwrap_or_else(|| {
+                internal(sanitize_gateway_diagnostic(
+                    &format!("failed to persist new image: {e}"),
+                    &[],
+                ))
+            })
         })?;
     let spec = PreviewGatewaySpec::from_settings(&settings);
     preview_gateway::reconcile(&held, docker.clone(), &state.db, spec)
@@ -462,6 +464,7 @@ pub async fn patch_preview_gateway_settings(
 
     // The proxy reads the committed port. Only publish a new destination
     // after Docker has verified the gateway and bound its loopback ingress.
+    let mut refused = None;
     let save = async {
         let replaced_image = if staged {
             let mut spec = PreviewGatewaySpec::from_settings(&requested);
@@ -482,7 +485,10 @@ pub async fn patch_preview_gateway_settings(
                 patch.apply_to(gateway, container_name.as_deref());
             })
             .await
-            .map_err(|error| format!("persisting the preview gateway settings failed: {error}"))?;
+            .map_err(|error| {
+                refused = error.refusal_problem();
+                format!("persisting the preview gateway settings failed: {error}")
+            })?;
         Ok::<_, String>((settings, replaced_image))
     }
     .await;
@@ -500,10 +506,15 @@ pub async fn patch_preview_gateway_settings(
                 )
                 .await
                 {
+                    // The gateway is now the more urgent problem of the two.
+                    refused = None;
                     detail.push_str(&format!(
                         "; restoring the previous gateway failed: {error:#}"
                     ));
                 }
+            }
+            if let Some(refused) = refused {
+                return Err(refused);
             }
             return Err(internal(sanitize_gateway_diagnostic(
                 &detail,

@@ -87,6 +87,9 @@ impl From<ShieldConsoleError> for Problem {
 }
 
 fn settings_problem(operation: &str, error: temps_config::ConfigServiceError) -> Problem {
+    if let Some(refused) = error.refusal_problem() {
+        return refused;
+    }
     error!("Failed to {operation} the Shield settings: {error}");
     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
         .with_title("Settings Error")

@@ -1800,6 +1800,9 @@ async fn rotate_cluster_ca(
                     .detail("The active cluster CA state is incomplete or invalid. Check the server logs and restore the control-plane settings backup before retrying.")
                     .build()
             }
+            ClusterCaError::Settings(ConfigServiceError::ChangeRefused(refusal)) => {
+                refusal.to_problem()
+            }
             error => {
                 error!(%error, "Failed to rotate cluster CA");
                 ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -4557,6 +4560,7 @@ async fn update_settings(
                 .value("field", "public_ingress_url")
                 .build())
         }
+        Err(temps_config::ConfigServiceError::ChangeRefused(refusal)) => Err(refusal.to_problem()),
         Err(e) => {
             tracing::error!("Failed to update settings: {}", e);
             Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -4669,6 +4673,9 @@ async fn generate_join_token(
         .set_join_token_hash(Some(token_hash))
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to store join token hash: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")
@@ -4723,6 +4730,9 @@ async fn revoke_join_token(
         .set_join_token_hash(None)
         .await
         .map_err(|e| {
+            if let Some(refused) = e.refusal_problem() {
+                return refused;
+            }
             error!("Failed to revoke join token: {}", e);
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Settings Error")

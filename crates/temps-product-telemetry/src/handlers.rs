@@ -163,6 +163,7 @@ impl From<TelemetrySettingsError> for Problem {
                     .with_title("Telemetry Setting Unavailable")
                     .with_detail(error.to_string())
             }
+            TelemetrySettingsError::ChangeRefused(refusal) => refusal.to_problem(),
             TelemetrySettingsError::PreferenceWrite { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Telemetry Setting Not Saved")

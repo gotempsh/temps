@@ -352,6 +352,29 @@ class ProviderBoundaryTests(unittest.TestCase):
         self.assertEqual(found["temps-ingress"].get("provider_named_outside_module"), 3)
         self.assertNotIn("provider_named_outside_module", found.get("temps-other", {}))
 
+    def test_settings_row_writes_outside_the_funnel_are_counted(self) -> None:
+        funnel = "fn store() { settings::ActiveModel { id: Set(1) }; }\n"
+        write_crate(self.root, "temps-config", {"src/lib.rs": "", "src/settings_guard.rs": funnel})
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "fn a() { temps_entities::settings::ActiveModel { id: Set(1) }; }\n"
+                    "fn b() { settings::Entity::update_many(); }\n"
+                    'fn c() { db.execute("UPDATE settings SET data = $1 WHERE id = 1"); }\n'
+                    # Another table, a read, and a sentence.
+                    "fn d() { project_settings::ActiveModel { id: Set(1) }; }\n"
+                    "fn e() { settings::Entity::find_by_id(1); }\n"
+                    'fn f() { error!("Failed to update settings: {}", e); }\n'
+                    "#[cfg(test)]\nmod tests { fn g() { settings::ActiveModel::new(); } }\n"
+                )
+            },
+        )
+        found = counts(self.root)
+        self.assertEqual(found["temps-demo"].get("settings_row_written_directly"), 3)
+        self.assertNotIn("settings_row_written_directly", found.get("temps-config", {}))
+
 
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:

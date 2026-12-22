@@ -24,11 +24,10 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait,
-    QuerySelect, TransactionTrait,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
+use temps_config::settings_guard::{store_settings_document, StoreSettingsError};
+use temps_core::settings_refusal::SettingsWriteRefusal;
 use thiserror::Error;
 use tracing::info;
 
@@ -143,8 +142,20 @@ pub enum AdminGateServiceError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 
+    #[error(transparent)]
+    ChangeRefused(#[from] SettingsWriteRefusal),
+
     #[error("Failed to (de)serialize admin gate settings: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+impl From<StoreSettingsError> for AdminGateServiceError {
+    fn from(error: StoreSettingsError) -> Self {
+        match error {
+            StoreSettingsError::Refused(refusal) => Self::ChangeRefused(refusal),
+            StoreSettingsError::Database(error) => Self::Database(error),
+        }
+    }
 }
 
 /// Runtime service that owns the gate handle and persists user updates.
@@ -612,7 +623,6 @@ async fn persist_to_db(
     db: &DatabaseConnection,
     new_settings: &AdminGateSettings,
 ) -> Result<PreviousAdminGate, AdminGateServiceError> {
-    let now = chrono::Utc::now();
     let new_value = serde_json::to_value(new_settings)?;
     let is_postgres = matches!(
         db.get_database_backend(),
@@ -647,19 +657,11 @@ async fn persist_to_db(
                     data = serde_json::json!({ "admin_gate": new_value });
                 }
             }
-            let mut am: temps_entities::settings::ActiveModel = existing.into();
-            am.data = Set(data);
-            am.updated_at = Set(now);
-            am.update(&txn).await?;
+            store_settings_document(&txn, Some(existing), data).await?;
         }
         None => {
-            let am = temps_entities::settings::ActiveModel {
-                id: Set(1),
-                data: Set(serde_json::json!({ "admin_gate": new_value })),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            am.insert(&txn).await?;
+            let document = serde_json::json!({ "admin_gate": new_value });
+            store_settings_document(&txn, None, document).await?;
         }
     }
 
@@ -738,6 +740,27 @@ mod tests {
         assert_eq!(cfg.allowed_nets.len(), 1);
         assert_eq!(cfg.allowed_hosts.len(), 1);
         assert!(cfg.trust_forwarded_for);
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_is_not_stored() {
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let row = settings_row(crate::commands::settings_guard_test::marked(
+            serde_json::json!({}),
+        ));
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let refused = persist_to_db(&db, &AdminGateSettings::default()).await;
+        assert!(matches!(
+            refused,
+            Err(AdminGateServiceError::ChangeRefused(_))
+        ));
+        assert!(!db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE ")));
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ pub struct ResetPasswordCommand {
 }
 
 /// What `--clear-mfa` changed, for the summary printed to the operator.
+#[derive(Debug)]
 struct MfaClearOutcome {
     had_mfa: bool,
     sessions_revoked: u64,
@@ -51,11 +52,12 @@ struct MfaClearOutcome {
 ///
 /// While it is on, password sign-in for an admin without MFA is refused, so
 /// clearing the only admin's factor would still leave them locked out.
-async fn disable_admin_mfa_requirement<C: sea_orm::ConnectionTrait>(
-    conn: &C,
+async fn disable_admin_mfa_requirement(
+    transaction: &sea_orm::DatabaseTransaction,
 ) -> anyhow::Result<bool> {
     let Some(settings) = temps_entities::settings::Entity::find_by_id(1)
-        .one(conn)
+        .lock_exclusive()
+        .one(transaction)
         .await?
     else {
         return Ok(false);
@@ -74,9 +76,8 @@ async fn disable_admin_mfa_requirement<C: sea_orm::ConnectionTrait>(
         "require_mfa_for_admins".to_string(),
         serde_json::Value::Bool(false),
     );
-    let mut update: temps_entities::settings::ActiveModel = settings.into();
-    update.data = Set(data);
-    update.update(conn).await?;
+    temps_config::settings_guard::store_settings_document(transaction, Some(settings), data)
+        .await?;
     Ok(true)
 }
 
@@ -424,6 +425,34 @@ mod tests {
             .unwrap()
             .unwrap()
             .data
+    }
+
+    #[tokio::test]
+    async fn a_refused_settings_change_undoes_the_whole_reset() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let admin = locked_out_admin(db).await;
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let before = crate::commands::settings_guard_test::mark(db).await;
+
+        let error = apply_admin_reset(db, admin.id, "new-hash".to_string(), true)
+            .await
+            .expect_err("the settings change is refused");
+        assert!(
+            error.to_string().contains("Not on this instance."),
+            "{error}"
+        );
+
+        assert_eq!(settings_data(db).await, before);
+        let stored = users::Entity::find_by_id(admin.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.password_hash, admin.password_hash);
+        assert!(stored.mfa_enabled);
     }
 
     /// Issue #1590: the offline reset changed only the password, so a sole

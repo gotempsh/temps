@@ -13513,8 +13513,10 @@ version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "async-trait",
  "chrono",
  "dirs",
+ "futures",
  "hex",
  "rand 0.10.5",
  "reqwest 0.12.28",

@@ -68,6 +68,9 @@ impl From<GeoIpError> for Problem {
                     .with_title("Geolocation Database Not Loaded")
                     .with_detail(error.to_string())
             }
+            GeoIpError::Settings(temps_config::ConfigServiceError::ChangeRefused(refusal)) => {
+                refusal.to_problem()
+            }
             GeoIpError::Settings(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Geolocation Settings Unavailable")
                 .with_detail(error.to_string()),

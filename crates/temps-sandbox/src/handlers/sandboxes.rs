@@ -397,6 +397,10 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Node Eviction In Progress")
                     .with_detail(error.to_string())
             }
+            SandboxError::PlacementSettings {
+                source: temps_config::ConfigServiceError::ChangeRefused(refusal),
+                ..
+            } => refusal.to_problem(),
             SandboxError::PlacementSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Placement Settings Unavailable")

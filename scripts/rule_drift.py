@@ -58,6 +58,7 @@ METRICS: dict[str, str] = {
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
+    "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)",
 }
 
 SKIPPED_DIRS = frozenset({"tests", "benches", "examples", "target", "fuzz"})
@@ -399,6 +400,19 @@ _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
 
+# The one production file that may write the settings row.
+_SETTINGS_FUNNEL = "crates/temps-config/src/settings_guard.rs"
+# Migrations change the document's shape before any plugin exists, and the test
+# utilities are only linked into tests.
+_SETTINGS_ROW_EXEMPT_CRATES = frozenset({"temps-migrations", "temps-test-utils"})
+_SETTINGS_ROW_WRITE = re.compile(
+    r"(?<![\w])settings::(?:ActiveModel\b|Entity::(?:insert|update|delete)\w*)"
+    r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
+)
+_SETTINGS_ROW_WRITE_SQL = re.compile(
+    r"\b(?:UPDATE|INSERT\s+INTO|DELETE\s+FROM)\s+(?:public\.)?\\?\"?settings\\?\"?\s*(?:\(|SET\b|WHERE\b|DEFAULT\b)"
+)
+
 
 def reqwest_own_tls_pattern(text: str) -> re.Pattern[str]:
     """The calls that build a reqwest client with its own TLS configuration,
@@ -462,6 +476,17 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
                 _PROVIDER_KIND_LITERAL.search(line) and not line.lstrip().startswith("//")
             ):
                 findings.append(Finding("provider_named_outside_module", source.rel, idx, line.strip()[:80]))
+
+    if source.rel != _SETTINGS_FUNNEL and source.crate not in _SETTINGS_ROW_EXEMPT_CRATES:
+        code = {line_of(masked, m.start()) for m in _SETTINGS_ROW_WRITE.finditer(masked)}
+        sql = {
+            line_of(stripped_text, m.start())
+            for m in _SETTINGS_ROW_WRITE_SQL.finditer(stripped_text)
+        }
+        for idx in sorted(code | sql):
+            findings.append(
+                Finding("settings_row_written_directly", source.rel, idx, stripped_text.split("\n")[idx - 1].strip()[:80])
+            )
 
     if is_handler_file(source.rel):
         for idx, line in enumerate(lines, start=1):

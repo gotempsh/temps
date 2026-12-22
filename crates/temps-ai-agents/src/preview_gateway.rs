@@ -40,7 +40,7 @@ use bollard::Docker;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use regex::Regex;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
+use sea_orm::{DatabaseConnection, EntityTrait, QuerySelect, TransactionTrait};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2008,101 +2008,96 @@ pub async fn ensure_shared_secret_db(
     db: &DatabaseConnection,
     data_dir: &std::path::Path,
 ) -> String {
-    // Load current settings row.
-    let row = match temps_entities::settings::Entity::find_by_id(1)
-        .one(db)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
+    match stored_or_new_shared_secret(db, data_dir).await {
+        Ok(secret) => {
+            export_env(&secret);
+            secret
+        }
+        Err(SharedSecretError::NotRead(e)) => {
             warn!(
                 "failed to load settings row for preview-gateway secret: {} — falling back to file",
                 e
             );
-            return ensure_shared_secret(data_dir).unwrap_or_default();
+            ensure_shared_secret(data_dir).unwrap_or_default()
         }
-    };
+        Err(SharedSecretError::NotStored { secret, reason }) => {
+            warn!(
+                "failed to persist preview-gateway secret to DB: {} — continuing with in-memory value",
+                reason
+            );
+            export_env(&secret);
+            secret
+        }
+    }
+}
 
-    let mut full: serde_json::Value = row
+enum SharedSecretError {
+    NotRead(sea_orm::DbErr),
+    /// The secret was made or adopted, and is only known to this process.
+    NotStored {
+        secret: String,
+        reason: String,
+    },
+}
+
+/// The stored secret, or a new one that is stored under the settings-row lock:
+/// a settings save at the same moment can neither lose it nor be lost.
+async fn stored_or_new_shared_secret(
+    db: &DatabaseConnection,
+    data_dir: &std::path::Path,
+) -> Result<String, SharedSecretError> {
+    let transaction = db.begin().await.map_err(SharedSecretError::NotRead)?;
+    let row = temps_entities::settings::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&transaction)
+        .await
+        .map_err(SharedSecretError::NotRead)?;
+
+    let mut document = row
         .as_ref()
         .map(|r| r.data.clone())
         .unwrap_or_else(|| serde_json::json!({}));
-
-    let mut pg: PreviewGatewaySettings = full
+    let mut gateway: PreviewGatewaySettings = document
         .get("preview_gateway")
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-
-    // Short-circuit: already have one in DB.
-    if !pg.shared_secret.is_empty() {
-        export_env(&pg.shared_secret);
-        return pg.shared_secret;
+    if !gateway.shared_secret.is_empty() {
+        return Ok(gateway.shared_secret);
     }
 
-    // Adopt legacy file if present. Only read — do not create a new file.
-    let legacy_path = data_dir.join(PREVIEW_GATEWAY_SECRET_FILE);
-    let secret = match std::fs::read_to_string(&legacy_path) {
-        Ok(contents) => {
-            let trimmed = contents.trim().to_string();
-            if !trimmed.is_empty() {
-                info!(
-                    path = %legacy_path.display(),
-                    "adopting legacy preview gateway secret file into DB"
-                );
-                trimmed
-            } else {
-                generate_secret()
-            }
-        }
-        Err(_) => generate_secret(),
+    let secret = legacy_file_secret(data_dir).unwrap_or_else(generate_secret);
+    gateway.shared_secret = secret.clone();
+    let not_stored = |reason: String| SharedSecretError::NotStored {
+        secret: secret.clone(),
+        reason,
     };
-
-    pg.shared_secret = secret.clone();
-
-    // Persist back.
-    let pg_value = match serde_json::to_value(&pg) {
-        Ok(value) => value,
-        Err(e) => {
-            warn!(
-                "failed to serialize preview-gateway settings for settings row 1: {} — continuing with in-memory value",
-                e
-            );
-            export_env(&secret);
-            return secret;
-        }
-    };
-    full.as_object_mut()
-        .map(|m| m.insert("preview_gateway".into(), pg_value));
-
-    let now = chrono::Utc::now();
-    let persist_result = match row {
-        Some(existing) => {
-            let mut am: temps_entities::settings::ActiveModel = existing.into();
-            am.data = Set(full);
-            am.updated_at = Set(now);
-            am.update(db).await.map(|_| ())
-        }
-        None => {
-            let am = temps_entities::settings::ActiveModel {
-                id: Set(1),
-                data: Set(full),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            am.insert(db).await.map(|_| ())
-        }
-    };
-
-    if let Err(e) = persist_result {
-        warn!(
-            "failed to persist preview-gateway secret to DB: {} — continuing with in-memory value",
-            e
-        );
+    let section = serde_json::to_value(&gateway).map_err(|e| not_stored(e.to_string()))?;
+    if let Some(document) = document.as_object_mut() {
+        document.insert("preview_gateway".into(), section);
     }
+    temps_config::settings_guard::store_settings_document(&transaction, row, document)
+        .await
+        .map_err(|e| not_stored(e.to_string()))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|e| not_stored(e.to_string()))?;
+    Ok(secret)
+}
 
-    export_env(&secret);
-    secret
+/// The secret file an older version left. Only read: no new file is created.
+fn legacy_file_secret(data_dir: &std::path::Path) -> Option<String> {
+    let path = data_dir.join(PREVIEW_GATEWAY_SECRET_FILE);
+    let secret = std::fs::read_to_string(&path).ok()?.trim().to_string();
+    if secret.is_empty() {
+        return None;
+    }
+    info!(
+        path = %path.display(),
+        "adopting legacy preview gateway secret file into DB"
+    );
+    Some(secret)
 }
 
 fn generate_secret() -> String {

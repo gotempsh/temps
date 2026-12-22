@@ -1021,6 +1021,58 @@ fn ensure_shared_secret_is_idempotent() {
     assert_eq!(first, second, "second call should return the same secret");
 }
 
+async fn settings_database(what: &str) -> Option<temps_test_utils::TestDatabase> {
+    match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => Some(database),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping {what}: Docker unavailable: {error}");
+            None
+        }
+        Err(error) => panic!("{what} database failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn the_stored_shared_secret_is_made_once_and_keeps_the_other_settings() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    let Some(database) = settings_database("shared secret test").await else {
+        return;
+    };
+    let db = database.db.as_ref();
+    let dir = TempDir::new().unwrap();
+    temps_entities::settings::Entity::delete_by_id(1)
+        .exec(db)
+        .await
+        .unwrap();
+    temps_entities::settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "preview_domain": "apps.example.com" })),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    // Two processes starting together agree on one secret.
+    let (first, second) = tokio::join!(
+        stored_or_new_shared_secret(db, dir.path()),
+        stored_or_new_shared_secret(db, dir.path())
+    );
+    let first = first.unwrap_or_else(|_| panic!("the first secret is stored"));
+    let second = second.unwrap_or_else(|_| panic!("the second read succeeds"));
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 64);
+
+    let stored = temps_entities::settings::Entity::find_by_id(1)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .data;
+    assert_eq!(stored["preview_gateway"]["shared_secret"], first.as_str());
+    assert_eq!(stored["preview_domain"], "apps.example.com");
+}
+
 #[test]
 fn ensure_shared_secret_rejects_empty_file() {
     let dir = TempDir::new().unwrap();

@@ -195,6 +195,11 @@ impl AuditOperation for CloudLinkAudit {
 }
 
 fn problem(error: CloudServiceError) -> Problem {
+    if let CloudServiceError::Configuration(source) = &error {
+        if let Some(refused) = source.refusal_problem() {
+            return refused;
+        }
+    }
     let status = match &error {
         CloudServiceError::Client(temps_cloud_client::CloudError::EnrollmentRefused { .. }) => {
             StatusCode::UNPROCESSABLE_ENTITY
