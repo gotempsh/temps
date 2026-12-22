@@ -31,6 +31,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use hickory_proto::op::{Header, HeaderCounts, Metadata, ResponseCode};
 use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
@@ -56,7 +57,7 @@ const SILENT_AFTER: u32 = 3;
 /// longer adds [`UPSTREAM_SERVER_TIMEOUT`] to every lookup.
 const SILENT_SERVER_WAIT: Duration = Duration::from_millis(100);
 
-/// Every this many timeouts, a silent upstream gets the full wait again, so
+/// Every this many lookups, a silent upstream gets the full wait again, so
 /// one that is back but slower than [`SILENT_SERVER_WAIT`] is noticed.
 const SILENT_FULL_WAIT_EVERY: u32 = 16;
 
@@ -83,26 +84,38 @@ pub struct UpstreamResolver {
 struct Upstream {
     addr: SocketAddr,
     resolver: TokioResolver,
-    /// Lookups in a row that timed out.
+    /// Lookups in a row that timed out. From [`SILENT_AFTER`] on, lookups
+    /// started, so concurrent ones cannot all miss their turn for a full wait.
     timeouts: AtomicU32,
 }
 
 impl Upstream {
     async fn lookup(&self, qname: &Name, qtype: RecordType) -> Result<Lookup, NetError> {
-        let timeouts = self.timeouts.load(Ordering::Relaxed);
-        let wait = if timeouts < SILENT_AFTER || timeouts.is_multiple_of(SILENT_FULL_WAIT_EVERY) {
+        let mut lookup = std::pin::pin!(self.resolver.lookup(qname.clone(), qtype));
+        // Answered from the cache: says nothing about the server.
+        if let Some(cached) = lookup.as_mut().now_or_never() {
+            return cached;
+        }
+
+        let silent = self.timeouts.load(Ordering::Relaxed) >= SILENT_AFTER;
+        let wait = if !silent
+            || self
+                .timeouts
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(SILENT_FULL_WAIT_EVERY)
+        {
             // The resolver's own per-server timeout applies.
             UPSTREAM_LOOKUP_BUDGET
         } else {
             SILENT_SERVER_WAIT
         };
-        let result = tokio::time::timeout(wait, self.resolver.lookup(qname.clone(), qtype))
+        let result = tokio::time::timeout(wait, lookup)
             .await
             .unwrap_or(Err(NetError::Timeout));
-        if matches!(result, Err(NetError::Timeout)) {
-            self.timeouts.fetch_add(1, Ordering::Relaxed);
-        } else {
+        if !matches!(result, Err(NetError::Timeout)) {
             self.timeouts.store(0, Ordering::Relaxed);
+        } else if !silent {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
@@ -324,12 +337,14 @@ fn upstream_error_response_code(error: &NetError) -> ResponseCode {
 /// Whether `error` is an upstream's answer that there is no such record, so
 /// no other upstream is asked. Everything else is no answer: a timeout,
 /// SERVFAIL, or how a server that only serves its own zones turns down other
-/// names, with REFUSED or a referral (name servers and no SOA).
+/// names, with REFUSED or a referral (NOERROR, name servers and no SOA).
 fn is_negative_answer(qname: &Name, qtype: RecordType, error: &NetError) -> bool {
     let no_such_record = matches!(
         error,
         NetError::Dns(DnsError::NoRecordsFound(no_records))
-            if no_records.soa.is_some() || no_records.ns.is_none()
+            if no_records.response_code == ResponseCode::NXDomain
+                || no_records.soa.is_some()
+                || no_records.ns.is_none()
     );
     no_such_record || refused_single_label_address(qname, qtype, error)
 }
@@ -470,8 +485,8 @@ mod tests {
         Has(Ipv4Addr),
         /// Answers with no record and this code.
         Code(ResponseCode),
-        /// Answers with no record, only another zone's name server.
-        Referral,
+        /// Answers with no record, this code and another zone's name server.
+        NameServer(ResponseCode),
         Silent,
     }
 
@@ -481,7 +496,7 @@ mod tests {
     /// A DNS server on loopback that replies after `delay` and counts the
     /// queries it received.
     async fn fake_upstream(behaviour: Fake, delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let address = socket.local_addr().unwrap();
         let queries = Arc::new(AtomicUsize::new(0));
         let counter = queries.clone();
@@ -497,7 +512,8 @@ mod tests {
                         response.add_answer(Record::from_rdata(name, 60, RData::A(A(ip))));
                     }
                     Fake::Code(code) => response.metadata.response_code = code,
-                    Fake::Referral => {
+                    Fake::NameServer(code) => {
+                        response.metadata.response_code = code;
                         let ns = Name::from_ascii("ns.example.").unwrap();
                         response.add_authority(Record::from_rdata(
                             Name::root(),
@@ -507,8 +523,11 @@ mod tests {
                     }
                     Fake::Silent => continue,
                 }
-                tokio::time::sleep(delay).await;
-                let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+                });
             }
         });
         (address, queries)
@@ -567,15 +586,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_negative_answer_from_the_host_is_final() {
-        for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
-            let (result, public_queries) = ask_host_then_public(
-                "gone.private.example.",
-                Fake::Code(code),
-                Fake::Has(PUBLIC_IP),
-            )
-            .await;
-            assert_eq!(result, Err(code));
-            assert_eq!(public_queries, 0, "{code}");
+        for (host, code) in [
+            (Fake::Code(ResponseCode::NXDomain), ResponseCode::NXDomain),
+            (Fake::Code(ResponseCode::NoError), ResponseCode::NoError),
+            (
+                Fake::NameServer(ResponseCode::NXDomain),
+                ResponseCode::NXDomain,
+            ),
+        ] {
+            let (result, public_queries) =
+                ask_host_then_public("gone.private.example.", host, Fake::Has(PUBLIC_IP)).await;
+            assert_eq!(result, Err(code), "{host:?}");
+            assert_eq!(public_queries, 0, "{host:?}");
         }
     }
 
@@ -586,7 +608,7 @@ mod tests {
             Fake::Code(ResponseCode::ServFail),
             // An internal server that only serves its own zones.
             Fake::Code(ResponseCode::Refused),
-            Fake::Referral,
+            Fake::NameServer(ResponseCode::NoError),
         ] {
             let (result, _) =
                 ask_host_then_public("api.example.com.", host, Fake::Has(PUBLIC_IP)).await;
@@ -645,5 +667,42 @@ mod tests {
         assert!(resolver.lookup(&name, RecordType::A).await.is_ok());
         assert_eq!(public_queries.load(Ordering::SeqCst), 0);
         assert_eq!(timeouts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_that_is_back_but_slow_is_used_again() {
+        let (host, _) = fake_upstream(Fake::Has(HOST_IP), SILENT_SERVER_WAIT * 2).await;
+        let (public, _) = fake_upstream(Fake::Code(ResponseCode::NXDomain), Duration::ZERO).await;
+        let resolver = UpstreamResolver::new(&[host, public]).unwrap();
+        resolver.upstreams[0]
+            .timeouts
+            .store(SILENT_AFTER, Ordering::Relaxed);
+
+        // In pairs, as clients ask for A and AAAA together.
+        for pair in 0..SILENT_FULL_WAIT_EVERY {
+            let a = Name::from_ascii(format!("a{pair}.private.example.")).unwrap();
+            let b = Name::from_ascii(format!("b{pair}.private.example.")).unwrap();
+            let (a, b) = tokio::join!(
+                resolver.lookup(&a, RecordType::A),
+                resolver.lookup(&b, RecordType::A)
+            );
+            if a.is_ok() || b.is_ok() {
+                return;
+            }
+        }
+        panic!("the host server is never used again");
+    }
+
+    #[tokio::test]
+    async fn a_cached_answer_does_not_make_a_dead_server_look_alive() {
+        let (host, _) = fake_upstream(Fake::Has(HOST_IP), Duration::ZERO).await;
+        let resolver = UpstreamResolver::new(&[host]).unwrap();
+        let name = Name::from_ascii("api.example.com.").unwrap();
+        assert!(resolver.lookup(&name, RecordType::A).await.is_ok());
+
+        let timeouts = &resolver.upstreams[0].timeouts;
+        timeouts.store(SILENT_AFTER, Ordering::Relaxed);
+        assert!(resolver.lookup(&name, RecordType::A).await.is_ok());
+        assert_eq!(timeouts.load(Ordering::Relaxed), SILENT_AFTER);
     }
 }
