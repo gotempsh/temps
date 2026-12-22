@@ -68,6 +68,8 @@ const DESTRUCTIVE_FLAGS: Record<string, string> = {
   'errors comment': '--delete',
   'flags archive': '--purge',
   'services import-data': '--replace',
+  // Unlinks and signs out everyone who signs in through the provider.
+  'settings oidc update-provider': '--unlink-users',
   stop: '--delete-data',
 }
 

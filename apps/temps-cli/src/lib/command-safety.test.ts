@@ -78,6 +78,13 @@ describe('command safety notes', () => {
     ])
   })
 
+  test('a provider edit is the agent’s to run until it unlinks its users', () => {
+    expect(isPersonRun('settings oidc update-provider')).toBe(false)
+    expect(safetyNotes('settings oidc update-provider')).toEqual([
+      expect.stringContaining('**With `--unlink-users`, run by the person, not the agent.**'),
+    ])
+  })
+
   test('a preview, or a restore into a new service, is the agent’s to run', () => {
     for (const [name, flag] of [
       ['backups cleanup', '--dry-run'],
