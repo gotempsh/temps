@@ -40,16 +40,27 @@ export function computeExpiryIso(daysInput: string, from: Date = new Date()): st
 
 /** An expiry later than that of the API key this CLI is signed in with. */
 class OutlivesLoginError extends Error {
-  constructor(reason: string) {
-    super(
-      `${reason}. Leave out --expires-in for the longest life this login allows, or create the key in the console`,
-    )
+  constructor(
+    reason: string,
+    /** The latest expiry the server accepts from this login. */
+    readonly latest: string,
+  ) {
+    super(`${reason}. ${longestExpiryHint(latest)}, or create the key in the console`)
   }
 }
 
-/** Whether the server refused a key for outliving the one that asked for it. */
-function outlivesLogin(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'latest_expires_at' in error
+/** Which `--expires-in` a login whose own key ends at `latest` can ask for. */
+export function longestExpiryHint(latest: string, now: Date = new Date()): string {
+  const days = Math.floor((new Date(latest).getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
+  return days >= 1
+    ? `The longest --expires-in this login allows is ${days}`
+    : 'Leave out --expires-in for a key that ends with this login'
+}
+
+/** The latest expiry allowed, when the server refused a key for outliving the one that asked for it. */
+function latestExpiryAllowed(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null || !('latest_expires_at' in error)) return null
+  return typeof error.latest_expires_at === 'string' ? error.latest_expires_at : null
 }
 
 /**
@@ -469,7 +480,8 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
         },
       })
       if (error) {
-        if (outlivesLogin(error)) throw new OutlivesLoginError(getErrorMessage(error))
+        const latest = latestExpiryAllowed(error)
+        if (latest !== null) throw new OutlivesLoginError(getErrorMessage(error), latest)
         throw new Error(getErrorMessage(error))
       }
       return data
@@ -479,8 +491,9 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   try {
     result = await create(expiresAt)
   } catch (error) {
-    // A key this login creates never outlives the login's own key. Without
-    // an expiry the server gives it the longest life it can have.
+    // A key this login creates never outlives the login's own key. Asked for
+    // by its date: without one the server gives 90 days, however long the
+    // login lasts.
     if (!(error instanceof OutlivesLoginError) || isAutomation) throw error
     warning(error.message)
     const asLongAsLogin = await promptConfirm({
@@ -491,7 +504,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       cancelled()
       return
     }
-    result = await create(null)
+    result = await create(error.latest)
   }
 
   if (result) {

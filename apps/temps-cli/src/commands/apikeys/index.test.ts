@@ -8,6 +8,7 @@ import {
   registerApiKeysCommands,
   allowedFrom,
   computeExpiryIso,
+  longestExpiryHint,
   parseAllowedCidrsFlag,
   groupPermissionsByCategory,
   parseApiKeyScope,
@@ -96,7 +97,9 @@ describe('apikeys create --yes', () => {
   const spies: { mockRestore: () => void }[] = []
   let bodies: Record<string, unknown>[] = []
   let printed: string[] = []
-  // When set, the server refuses an explicit expiry as later than this.
+  // 200 days: longer than the 90 a key gets without an expiry.
+  const LOGIN_EXPIRES = new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString()
+  // When set, the server refuses an expiry later than this.
   let loginExpires: string | null = null
 
   beforeEach(() => {
@@ -112,7 +115,7 @@ describe('apikeys create --yes', () => {
       }
       const body = (await request.json()) as Record<string, unknown>
       bodies.push(body)
-      if (loginExpires && body.expires_at) {
+      if (loginExpires && body.expires_at && new Date(String(body.expires_at)) > new Date(loginExpires)) {
         return new Response(
           JSON.stringify({
             detail: `API key 7 expires at ${loginExpires}`,
@@ -203,18 +206,24 @@ describe('apikeys create --yes', () => {
   })
 
   test('an expiry later than the login says how to get the longest one it allows', async () => {
-    loginExpires = '2027-01-10T00:00:00Z'
+    loginExpires = LOGIN_EXPIRES
     const refused = await create('--name', 'ci', '--role', 'reader', '--expires-in', '365').then(
       () => '',
       (error: Error) => error.message,
     )
-    expect(refused).toContain('expires at 2027-01-10T00:00:00Z')
-    expect(refused).toContain('Leave out --expires-in')
+    expect(refused).toContain('expires at ' + LOGIN_EXPIRES)
+    expect(refused).toContain('The longest --expires-in this login allows is ')
     expect(bodies).toHaveLength(1)
   })
 
+  test('the longest expiry is named in whole days, and left out when less than a day remains', () => {
+    const now = new Date('2026-12-22T12:00:00Z')
+    expect(longestExpiryHint('2027-10-18T11:00:00Z', now)).toBe('The longest --expires-in this login allows is 299')
+    expect(longestExpiryHint('2026-12-23T11:00:00Z', now)).toContain('Leave out --expires-in')
+  })
+
   test('the prompt offers the longest expiry the login allows when the one picked is later', async () => {
-    loginExpires = '2027-01-10T00:00:00Z'
+    loginExpires = LOGIN_EXPIRES
     const confirm = spyOn(prompts, 'promptConfirm').mockResolvedValue(true)
     spies.push(confirm, spyOn(prompts, 'promptSelect').mockResolvedValue('365'))
     const program = new Command()
@@ -224,7 +233,9 @@ describe('apikeys create --yes', () => {
     expect(confirm.mock.calls.at(-1)?.[0].message).toContain('longest life this login allows')
     expect(bodies).toHaveLength(2)
     expect(bodies[0]!.expires_at).toBeString()
-    expect(bodies[1]!.expires_at).toBeNull()
+    // The date itself: no expiry would mean 90 days, even for a login that
+    // lasts longer.
+    expect(bodies[1]!.expires_at).toBe(loginExpires)
     expect(printed.join('\n')).toContain('tk_created')
   })
 

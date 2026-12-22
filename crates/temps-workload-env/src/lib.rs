@@ -199,19 +199,24 @@ pub fn is_credential_variable(name: &str) -> bool {
     is_secret_variable(name)
 }
 
-/// Whether a value is an address that carries no credential: a URL without a
-/// password in its authority, without a query, and without a path segment
-/// long enough to be a token (a webhook's address is a credential).
+/// Whether a value is an address that carries no credential: a URL of only a
+/// host, a port and a path, without a path segment long enough to be a token
+/// (a webhook's address is a credential). Any other character may introduce a
+/// part that holds one: user-info (`@`), a query (`?`), or the parameters
+/// some drivers read (`;password=`).
 fn is_plain_address(value: &str) -> bool {
     const TOKEN_LEN: usize = 16;
     let Some((_, rest)) = value.split_once("://") else {
         return false;
     };
-    let mut segments = rest.split('/');
-    let authority = segments.next().unwrap_or_default();
-    !authority.contains('@')
-        && !rest.contains(['?', '#'])
-        && segments.all(|segment| segment.len() < TOKEN_LEN)
+    let only_host_and_path = rest.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~' | ':' | '/' | '[' | ']')
+    });
+    only_host_and_path
+        && rest
+            .split('/')
+            .skip(1)
+            .all(|segment| segment.len() < TOKEN_LEN)
         && !value_embeds_credential(value)
 }
 
@@ -940,6 +945,7 @@ mod tests {
             "https://api.example.com/v1?key=1234",
             "https://token-0123456789@git.example.com",
             "https://app:hunter2-pw@api.example.com",
+            "jdbc:sqlserver://db.example.com:1433;databaseName=app;user=sa;password=pw-123456",
         ] {
             let copied = delivered(vars(&[
                 ("NOTIFY_URL", address),
