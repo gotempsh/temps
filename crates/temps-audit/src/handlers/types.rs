@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::chain::ChainService;
 use crate::services::{AuditLogWithDetails, AuditService};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use temps_core::DateTime;
 use utoipa::{IntoParams, ToSchema};
 pub struct AppState {
     pub audit_service: Arc<AuditService>,
+    pub chain_service: Arc<ChainService>,
 }
 
 /// Response type for audit log entries

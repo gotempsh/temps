@@ -57,6 +57,9 @@ pub mod project_secrets;
 pub mod project_skill_definitions;
 // Legacy autopilot entities (kept for migration compatibility)
 pub mod api_keys;
+pub mod audit_chain_links;
+pub mod audit_chain_pending;
+pub mod audit_chain_state;
 pub mod audit_logs;
 pub mod autopilot_configs;
 pub mod autopilot_run_logs;

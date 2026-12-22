@@ -27,12 +27,19 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 axum = { workspace = true }
 serde_json = { workspace = true }
+async-stream = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 temps-schema = { path = "../temps-schema" }
 # `mock` powers MockDatabase for the handler authorization tests.
 sea-orm = { workspace = true, features = ["mock"] }
+tower = { workspace = true }
 
 [lints]
 workspace = true

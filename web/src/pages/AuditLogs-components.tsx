@@ -20,6 +20,7 @@ import {
   listAuditLogsQueryKey,
   listUsersOptions,
 } from '@/api/client/@tanstack/react-query.gen'
+import { AuditLogIntegrity } from '@/components/audit/AuditLogIntegrity'
 import { AuditLogItemRow } from '@/components/audit/AuditLogItem'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { queryKeyPrefix } from '@/lib/refresh'
@@ -46,12 +47,14 @@ export function AuditLogs() {
     setBreadcrumbs([{ label: 'Audit logs' }])
   }, [setBreadcrumbs])
   usePageTitle('Audit logs')
+  const canViewAuditLogs = useCanViewAuditLogs()
   return (
     <PageContainer innerClassName="space-y-6">
       <PageHeader
         title="Audit logs"
         description="Activity across the platform — authentication, service changes, settings, and more."
       />
+      {canViewAuditLogs ? <AuditLogIntegrity /> : null}
       <AuditLogView />
     </PageContainer>
   )

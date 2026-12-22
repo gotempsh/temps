@@ -377,6 +377,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'JOIN_TOKEN_GENERATED', label: 'Join token generated' },
       { value: 'JOIN_TOKEN_REVOKED', label: 'Join token revoked' },
       { value: 'LOGS_PURGED', label: 'Logs purged' },
+      { value: 'AUDIT_LOG_EXPORTED', label: 'Audit log exported' },
     ],
   },
 ]

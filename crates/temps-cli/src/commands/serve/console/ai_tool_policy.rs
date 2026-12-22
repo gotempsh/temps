@@ -49,6 +49,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["export_events_csv", "export_breakdown_csv", "export_funnel_csv"],
     ),
     (
+        "checking and exporting the whole audit log is an operator's evidence: the export holds every user's addresses and actions, and a check reads the log page by page (ADR-139)",
+        &["export_audit_logs", "verify_audit_chain"],
+    ),
+    (
         "live sandbox service grants require direct operator consent; assistants cannot approve their own access",
         &["approve_service_grant"],
     ),

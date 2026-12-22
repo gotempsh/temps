@@ -11,7 +11,7 @@ use temps_core::plugin::{
 use temps_core::{AuditLogger, AuditLoggerSlot};
 use utoipa::OpenApi;
 
-use crate::{handlers, AuditService};
+use crate::{chain::ChainService, handlers, AuditService};
 
 /// Audit Plugin for managing audit logs and user action tracking
 pub struct AuditPlugin;
@@ -42,8 +42,18 @@ impl TempsPlugin for AuditPlugin {
             let db = context.require_service::<sea_orm::DatabaseConnection>();
             let ip_address_service = context.require_service::<temps_geo::IpAddressService>();
 
+            let encryption_service = context.require_service::<temps_core::EncryptionService>();
+
+            // Links every audit row into the tamper-evident chain (ADR-139).
+            let chain_service = Arc::new(ChainService::new(db.clone(), encryption_service));
+            context.register_service(chain_service.clone());
+            tokio::spawn(chain_service.clone().run_sealer());
+
             // Create AuditService
-            let audit_service = Arc::new(AuditService::new(db.clone(), ip_address_service.clone()));
+            let audit_service = Arc::new(
+                AuditService::new(db.clone(), ip_address_service.clone())
+                    .with_chain_signal(chain_service.written_signal()),
+            );
             context.register_service(audit_service.clone());
 
             // At the recorder's hard ceiling of 17 rows/minute, at most 1,020
@@ -83,6 +93,16 @@ impl TempsPlugin for AuditPlugin {
                             "permission-denial audit retention pass failed; will retry"
                         ),
                     }
+                    match chain_service.collapse_expired().await {
+                        Ok(entries) => tracing::debug!(
+                            entries,
+                            "collapsed audit chain entries of expired rows"
+                        ),
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "could not collapse audit chain entries of expired rows; will retry"
+                        ),
+                    }
                 }
             });
 
@@ -99,8 +119,12 @@ impl TempsPlugin for AuditPlugin {
 
     fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
         let audit_service = context.require_service::<AuditService>();
+        let chain_service = context.require_service::<ChainService>();
 
-        let app_state = Arc::new(handlers::types::AppState { audit_service });
+        let app_state = Arc::new(handlers::types::AppState {
+            audit_service,
+            chain_service,
+        });
 
         let routes = handlers::handlers::configure_routes().with_state(app_state);
 

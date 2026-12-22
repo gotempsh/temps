@@ -13,6 +13,7 @@ use temps_core::{AuditError, AuditLogger, AuditOperation, AuditResult, UtcDateTi
 use temps_database::DbConnection;
 use temps_entities::{audit_logs, ip_geolocations, users};
 use temps_geo::IpAddressService;
+use tokio::sync::Notify;
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy)]
@@ -164,7 +165,7 @@ pub const PERMISSION_DENIED_RETENTION_DAYS: i64 = 90;
 pub const PERMISSION_DENIED_PRUNE_BATCH_SIZE: u64 = 2_048;
 pub const PERMISSION_DENIED_PRUNE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60 * 60);
-const PERMISSION_DENIED_OPERATION: &str = "PERMISSION_DENIED";
+pub(crate) const PERMISSION_DENIED_OPERATION: &str = "PERMISSION_DENIED";
 /// Written by `temps-analytics` when a visitor enrichment changes a visitor.
 /// A deployment token can trigger these from any address if it leaks, so like
 /// permission denials they keep the IP in the audit JSON without creating a
@@ -204,6 +205,9 @@ pub struct AuditService {
     /// Set once the vault audit backfill is seen complete; it never reverts,
     /// so later reads skip the check.
     attribution_ready: AtomicBool,
+    /// Wakes the sealer that links new rows into the audit chain (ADR-139).
+    /// `None` in one-shot tools: the server links their rows on its next pass.
+    chain_signal: Option<Arc<Notify>>,
 }
 
 impl AuditService {
@@ -212,7 +216,15 @@ impl AuditService {
             db,
             ip_service,
             attribution_ready: AtomicBool::new(false),
+            chain_signal: None,
         }
+    }
+
+    /// Raise `signal` after every stored row, so it is linked into the audit
+    /// chain at once. Raising it never waits and cannot fail the write.
+    pub fn with_chain_signal(mut self, signal: Arc<Notify>) -> Self {
+        self.chain_signal = Some(signal);
+        self
     }
 
     /// Which query serves a resource page: the attributed one once every
@@ -277,6 +289,9 @@ impl AuditService {
             .insert(self.db.as_ref())
             .await
             .map_err(|source| AuditError::write(&operation_type, source))?;
+        if let Some(signal) = &self.chain_signal {
+            signal.notify_one();
+        }
 
         Ok(result)
     }
