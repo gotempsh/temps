@@ -13,6 +13,20 @@ export default defineConfig({
     path: 'src',
     format: 'prettier',
   },
+  // Left out because the default client cannot call them correctly:
+  // - POST /logs/ingest takes newline-delimited JSON, which the client would
+  //   quote as one JSON string. It also shares its operation ID with
+  //   POST /otel/v1/logs, and would take the name `ingestLogs` from it.
+  // - POST /ai/v1/messages answers `stream: true` with server-sent events,
+  //   which the client would buffer and type as a whole message.
+  parser: {
+    filters: {
+      operations: {
+        exclude: ['POST /logs/ingest', 'POST /ai/v1/messages'],
+      },
+      orphans: true,
+    },
+  },
   plugins: [
     '@hey-api/client-fetch',
     '@hey-api/sdk',

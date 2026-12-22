@@ -702,9 +702,6 @@ import type {
   CreateMcpData,
   CreateMcpErrors,
   CreateMcpResponses,
-  CreateMessageData,
-  CreateMessageErrors,
-  CreateMessageResponses,
   CreateMonitorData,
   CreateMonitorErrors,
   CreateMonitorResponses,
@@ -2862,9 +2859,6 @@ import type {
   ImportTraefikAcmeJsonData,
   ImportTraefikAcmeJsonErrors,
   ImportTraefikAcmeJsonResponses,
-  IngestLogs2Data,
-  IngestLogs2Errors,
-  IngestLogs2Responses,
   IngestLogsByPathData,
   IngestLogsByPathErrors,
   IngestLogsByPathResponses,
@@ -9388,23 +9382,6 @@ export const fileContent = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/v1/files/{file_id}/content",
     ...options,
-  });
-
-export const createMessage = <ThrowOnError extends boolean = false>(
-  options: Options<CreateMessageData, ThrowOnError>,
-): RequestResult<CreateMessageResponses, CreateMessageErrors, ThrowOnError> =>
-  (options.client ?? client).post<
-    CreateMessageResponses,
-    CreateMessageErrors,
-    ThrowOnError
-  >({
-    security: [{ scheme: "bearer", type: "http" }],
-    url: "/ai/v1/messages",
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
   });
 
 export const countTokens = <ThrowOnError extends boolean = false>(
@@ -20026,33 +20003,6 @@ export const searchGlobalLogs = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Ingest newline-delimited JSON log lines with a log ingest key.
- *
- * One JSON object per line; see the logs documentation for the keys read.
- * A batch is parsed and charged to the budget whole before anything is
- * stored, so a malformed or over-budget batch stores nothing. Storage is
- * at least once: if storing fails part-way (a full disk), the lines before
- * the failure are kept and counted against the key, the request fails, and
- * a collector that resends the batch stores those lines again.
- */
-export const ingestLogs = <ThrowOnError extends boolean = false>(
-  options: Options<IngestLogsData, ThrowOnError>,
-): RequestResult<IngestLogsResponses, IngestLogsErrors, ThrowOnError> =>
-  (options.client ?? client).post<
-    IngestLogsResponses,
-    IngestLogsErrors,
-    ThrowOnError
-  >({
-    security: [{ scheme: "bearer", type: "http" }],
-    url: "/logs/ingest",
-    ...options,
-    headers: {
-      "Content-Type": "application/x-ndjson",
-      ...options.headers,
-    },
-  });
-
-/**
  * The ingestion budget and the containers dropping lines over it, for the
  * warnings on the log views. Reads only in-memory state, so the console can
  * poll it from every log view; the caller's access scope is resolved only
@@ -22724,12 +22674,12 @@ export const getTrace = <ThrowOnError extends boolean = false>(
  * checks rate limit and storage quota, routes high-severity logs
  * to DB and all logs to S3.
  */
-export const ingestLogs2 = <ThrowOnError extends boolean = false>(
-  options: Options<IngestLogs2Data, ThrowOnError>,
-): RequestResult<IngestLogs2Responses, IngestLogs2Errors, ThrowOnError> =>
+export const ingestLogs = <ThrowOnError extends boolean = false>(
+  options: Options<IngestLogsData, ThrowOnError>,
+): RequestResult<IngestLogsResponses, IngestLogsErrors, ThrowOnError> =>
   (options.client ?? client).post<
-    IngestLogs2Responses,
-    IngestLogs2Errors,
+    IngestLogsResponses,
+    IngestLogsErrors,
     ThrowOnError
   >({
     url: "/otel/v1/logs",

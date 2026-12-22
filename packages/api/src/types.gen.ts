@@ -59608,82 +59608,6 @@ export type FileContentResponses = {
 export type FileContentResponse =
   FileContentResponses[keyof FileContentResponses];
 
-export type CreateMessageData = {
-  body: AnthropicMessagesRequest;
-  headers?: {
-    /**
-     * Anthropic API version, forwarded. Defaults to 2023-06-01.
-     */
-    "anthropic-version"?: string | null;
-    /**
-     * Comma-separated Anthropic betas, forwarded.
-     */
-    "anthropic-beta"?: string | null;
-    /**
-     * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
-     */
-    "x-api-key"?: string | null;
-  };
-  path?: never;
-  query?: never;
-  url: "/ai/v1/messages";
-};
-
-export type CreateMessageErrors = {
-  /**
-   * Invalid request, or the model is not served by Anthropic
-   */
-  400: AnthropicErrorResponse;
-  /**
-   * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
-   */
-  401: AnthropicAccessError;
-  /**
-   * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
-   */
-  403: AnthropicAccessError;
-  /**
-   * Model or provider not configured
-   */
-  404: AnthropicErrorResponse;
-  /**
-   * Request body larger than 32 MiB
-   */
-  413: unknown;
-  /**
-   * Project rate limit or budget reached, or Anthropic rate limited the request
-   */
-  429: AnthropicErrorResponse;
-  /**
-   * Internal error
-   */
-  500: AnthropicErrorResponse;
-  /**
-   * Anthropic refused the shared key's credentials, or could not be reached
-   */
-  502: AnthropicErrorResponse;
-  /**
-   * On the shared key, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
-   */
-  503: AnthropicErrorResponse;
-  /**
-   * Anthropic is overloaded
-   */
-  529: AnthropicErrorResponse;
-};
-
-export type CreateMessageError = CreateMessageErrors[keyof CreateMessageErrors];
-
-export type CreateMessageResponses = {
-  /**
-   * A message when stream is false; Anthropic's server-sent events when stream is true
-   */
-  200: AnthropicMessage;
-};
-
-export type CreateMessageResponse =
-  CreateMessageResponses[keyof CreateMessageResponses];
-
 export type CountTokensData = {
   body: AnthropicCountTokensRequest;
   headers?: {
@@ -80715,62 +80639,6 @@ export type SearchGlobalLogsResponses = {
 export type SearchGlobalLogsResponse =
   SearchGlobalLogsResponses[keyof SearchGlobalLogsResponses];
 
-export type IngestLogsData = {
-  /**
-   * One JSON object per line
-   */
-  body: string;
-  path?: never;
-  query?: never;
-  url: "/logs/ingest";
-};
-
-export type IngestLogsErrors = {
-  /**
-   * A line is not a JSON object
-   */
-  400: ProblemDetails;
-  /**
-   * Missing or unknown key
-   */
-  401: ProblemDetails;
-  /**
-   * The body did not arrive in time
-   */
-  408: ProblemDetails;
-  /**
-   * Body too large
-   */
-  413: ProblemDetails;
-  /**
-   * Compressed body
-   */
-  415: ProblemDetails;
-  /**
-   * The project's log ingestion budget is exhausted
-   */
-  429: ProblemDetails;
-  /**
-   * Internal server error
-   */
-  500: ProblemDetails;
-  /**
-   * Too many ingest requests in flight; retry after the Retry-After delay
-   */
-  503: ProblemDetails;
-};
-
-export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
-
-export type IngestLogsResponses = {
-  /**
-   * Lines stored
-   */
-  202: LogIngestResponse;
-};
-
-export type IngestLogsResponse = IngestLogsResponses[keyof IngestLogsResponses];
-
 export type LogIngestBudgetData = {
   body?: never;
   path?: never;
@@ -86347,7 +86215,7 @@ export type GetTraceResponses = {
 
 export type GetTraceResponse = GetTraceResponses[keyof GetTraceResponses];
 
-export type IngestLogs2Data = {
+export type IngestLogsData = {
   /**
    * OTLP ExportLogsServiceRequest (protobuf, optionally gzip/zstd compressed)
    */
@@ -86357,7 +86225,7 @@ export type IngestLogs2Data = {
   url: "/otel/v1/logs";
 };
 
-export type IngestLogs2Errors = {
+export type IngestLogsErrors = {
   /**
    * Invalid payload
    */
@@ -86380,9 +86248,9 @@ export type IngestLogs2Errors = {
   500: ProblemDetails;
 };
 
-export type IngestLogs2Error = IngestLogs2Errors[keyof IngestLogs2Errors];
+export type IngestLogsError = IngestLogsErrors[keyof IngestLogsErrors];
 
-export type IngestLogs2Responses = {
+export type IngestLogsResponses = {
   /**
    * Logs accepted (OTLP protobuf response)
    */
