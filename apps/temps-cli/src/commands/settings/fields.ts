@@ -63,6 +63,7 @@ export const SETTING_FIELDS = {
   screenshots: 'Deployment screenshots',
   security_headers: 'Security headers added by the proxy',
   self_update: 'The console one-click update action',
+  serve_profile: 'Serve profile the console last started with (recorded by the server)',
   setup_complete: 'Whether initial setup has been applied',
   shield: 'Platform-wide Shield (bot and attack protection) settings',
   tenant_resource_ceilings: 'Ceilings on what a project may configure for itself',

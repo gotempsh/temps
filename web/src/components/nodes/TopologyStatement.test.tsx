@@ -71,7 +71,7 @@ test('a single host is stated in one line that links to the hardened layout', as
   expect(view.queryByRole('alert')).toBeNull()
 })
 
-test('a control plane that takes no new workloads links to what that protects, with the server's caveat', async () => {
+test('a control plane that takes no new workloads links to what that protects, with the caveat of the server', async () => {
   const summary =
     'New applications and builds are not placed on the control plane, which holds the database credentials and the installation key: 2 worker nodes can take them. Containers already running there are not checked.'
   const view = renderStatement(() =>
