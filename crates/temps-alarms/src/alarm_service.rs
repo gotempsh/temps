@@ -136,11 +136,11 @@ pub enum AlarmType {
     AddressUnreachable,
     /// One sandbox's requests through the credential proxy were refused
     /// often in a short window: it is probing for services it was not
-    /// granted, or its grants no longer cover what it does (ADR-130 §5).
+    /// granted, or its grants no longer cover what it does (ADR-132 §5).
     VaultAccessDenied,
     /// An upstream answered 401 or 403 to many requests carrying a vault
     /// credential in a short window: the stored credential was most likely
-    /// revoked or rotated at the provider (ADR-130 §5).
+    /// revoked or rotated at the provider (ADR-132 §5).
     VaultCredentialRejected,
 }
 

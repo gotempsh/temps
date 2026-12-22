@@ -38,7 +38,11 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
+import {
+  invalidateApiKeyQueries,
+  keyChangeWasSaved,
+} from '@/lib/api-key-queries'
+import { AGENT_KEY_ROLE } from '@/components/api-keys/api-key-display'
 import {
   earliestExpiryDate,
   expiryDateInput,
@@ -96,6 +100,16 @@ export default function ApiKeyEdit() {
       })
       toast.success('API key updated successfully')
       navigate('/settings/keys')
+    },
+    // An update saved before the agent proxy confirmed the cut stands: show
+    // the stored key again. Any other failure saved nothing, and keeps the
+    // edits on the form.
+    onSettled: (_data, error) => {
+      if (!keyChangeWasSaved(error)) return
+      void invalidateApiKeyQueries(queryClient)
+      void queryClient.invalidateQueries({
+        queryKey: getApiKeyQueryKey({ path: { id: apiKeyId } }),
+      })
     },
   })
 
@@ -288,27 +302,31 @@ export default function ApiKeyEdit() {
                 </p>
               </div>
 
-              <div className="flex items-center justify-between">
-                <div className="space-y-1">
-                  <Label
-                    htmlFor="is_active"
-                    className="flex items-center gap-2"
-                  >
-                    <Activity className="h-4 w-4" />
-                    Active status
-                  </Label>
-                  <p className="text-sm text-muted-foreground">
-                    Disable this key to temporarily revoke access
-                  </p>
+              {/* Deactivating an agent key revokes it for good; it is
+                  revoked from its vault, with a confirmation. */}
+              {apiKey.role_type !== AGENT_KEY_ROLE && (
+                <div className="flex items-center justify-between">
+                  <div className="space-y-1">
+                    <Label
+                      htmlFor="is_active"
+                      className="flex items-center gap-2"
+                    >
+                      <Activity className="h-4 w-4" />
+                      Active status
+                    </Label>
+                    <p className="text-sm text-muted-foreground">
+                      Disable this key to temporarily revoke access
+                    </p>
+                  </div>
+                  <Switch
+                    id="is_active"
+                    checked={formData.is_active}
+                    onCheckedChange={(checked) =>
+                      setFormData({ ...formData, is_active: checked })
+                    }
+                  />
                 </div>
-                <Switch
-                  id="is_active"
-                  checked={formData.is_active}
-                  onCheckedChange={(checked) =>
-                    setFormData({ ...formData, is_active: checked })
-                  }
-                />
-              </div>
+              )}
 
               <div className="space-y-2">
                 <Label htmlFor="expires_at" className="flex items-center gap-2">

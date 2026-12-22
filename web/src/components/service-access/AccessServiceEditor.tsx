@@ -551,6 +551,27 @@ export function AccessServiceEditor({
         )}
         <Controller
           control={form.control}
+          name="logPath"
+          render={({ field, fieldState }) => (
+            <Field
+              label="Record request paths"
+              error={fieldState.error?.message}
+              description="Off, the access log stores every path segment as *. On, it keeps the allowed prefixes above, never what a request adds after them. Leave it off if a prefix holds a secret."
+            >
+              {(props) => (
+                <Checkbox
+                  {...props}
+                  checked={field.value}
+                  onCheckedChange={(checked) =>
+                    field.onChange(checked === true)
+                  }
+                />
+              )}
+            </Field>
+          )}
+        />
+        <Controller
+          control={form.control}
           name="enabled"
           render={({ field, fieldState }) => (
             <Field

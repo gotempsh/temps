@@ -151,12 +151,18 @@ async fn scoped_api_key_lifecycle_preserves_scope_and_permissions() {
     let restored: crate::AuthContext = serde_json::from_str(&serialized).unwrap();
     assert_eq!(restored.api_key_scope(), auth.api_key_scope());
 
-    assert!(
-        temps_authz::enforce_api_key_path(&auth, "/api/projects/7001/trigger-pipeline").is_ok()
-    );
-    assert!(
-        temps_authz::enforce_api_key_path(&auth, "/api/projects/7002/trigger-pipeline").is_err()
-    );
+    assert!(temps_authz::enforce_api_key_request(
+        &auth,
+        &axum::http::Method::POST,
+        "/api/projects/7001/trigger-pipeline"
+    )
+    .is_ok());
+    assert!(temps_authz::enforce_api_key_request(
+        &auth,
+        &axum::http::Method::POST,
+        "/api/projects/7002/trigger-pipeline"
+    )
+    .is_err());
     use axum::extract::FromRequestParts;
     let mut parts = axum::http::Request::builder()
         .uri("/projects/7001/trigger-pipeline")
@@ -678,7 +684,7 @@ async fn test_update_api_key_name() {
     };
 
     let response = api_key_service
-        .update_api_key(user.id, api_key.id, request)
+        .update_api_key(user.id, api_key.id, request, false)
         .await
         .unwrap();
 
@@ -700,7 +706,7 @@ async fn test_update_api_key_deactivate() {
     };
 
     let response = api_key_service
-        .update_api_key(user.id, api_key.id, request)
+        .update_api_key(user.id, api_key.id, request, false)
         .await
         .unwrap();
 
@@ -722,7 +728,7 @@ async fn test_update_api_key_expiration() {
     };
 
     let response = api_key_service
-        .update_api_key(user.id, api_key.id, request)
+        .update_api_key(user.id, api_key.id, request, false)
         .await
         .unwrap();
 
@@ -746,7 +752,7 @@ async fn test_update_api_key_duplicate_name_fails() {
     };
 
     let result = api_key_service
-        .update_api_key(user.id, api_key1.id, request)
+        .update_api_key(user.id, api_key1.id, request, false)
         .await;
 
     assert!(result.is_err());
@@ -769,7 +775,7 @@ async fn test_update_api_key_not_found() {
     };
 
     let result = api_key_service
-        .update_api_key(user.id, 999999, request)
+        .update_api_key(user.id, 999999, request, false)
         .await;
 
     assert!(result.is_err());
@@ -1254,6 +1260,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
 
     service.record_last_used(&key).await;
@@ -1683,8 +1690,14 @@ fn admin_role_holds_every_other_predefined_role_permission() {
     // The cap keeps a predefined role intact only while the owner's role
     // covers it. Admin-owned keys of any predefined role must therefore
     // survive the cap unchanged, or every admin's restricted keys would
-    // silently degrade to custom grants.
+    // silently degrade to custom grants. An agent key's role is the
+    // exception: it is never capped, and its key works only while its
+    // issuer is an admin (`agent_key_tests`), so Admin need not hold its
+    // session permission, which no person uses.
     for role in Role::all() {
+        if role == Role::VaultLauncher {
+            continue;
+        }
         for permission in role.permissions() {
             assert!(
                 Role::Admin.has_permission(permission),
@@ -2056,7 +2069,7 @@ async fn update_refuses_a_permission_change_instead_of_ignoring_it() {
         &[],
     ] {
         let error = service
-            .update_api_key(user.id, id, permissions_update(requested))
+            .update_api_key(user.id, id, permissions_update(requested), false)
             .await
             .expect_err("a permission change must be refused");
         assert!(
@@ -2082,6 +2095,7 @@ async fn update_refuses_a_permission_change_instead_of_ignoring_it() {
                 name: Some("renamed".to_string()),
                 ..permissions_update(&["projects:read"])
             },
+            false,
         )
         .await
         .expect("unchanged permissions are not a change");
@@ -2098,7 +2112,12 @@ async fn update_refuses_permissions_for_a_predefined_role_key() {
         .unwrap();
 
     let error = service
-        .update_api_key(user.id, created.id, permissions_update(&["projects:read"]))
+        .update_api_key(
+            user.id,
+            created.id,
+            permissions_update(&["projects:read"]),
+            false,
+        )
         .await
         .expect_err("a role key cannot gain a permission list");
     assert!(matches!(
@@ -2106,7 +2125,7 @@ async fn update_refuses_permissions_for_a_predefined_role_key() {
         ApiKeyServiceError::PermissionsImmutable { .. }
     ));
     service
-        .update_api_key(user.id, created.id, permissions_update(&[]))
+        .update_api_key(user.id, created.id, permissions_update(&[]), false)
         .await
         .expect("an empty list matches a role key's permissions");
 }
@@ -2124,7 +2143,7 @@ async fn update_keeps_or_extends_the_expiry_but_never_removes_it() {
     let request: UpdateApiKeyRequest = serde_json::from_str(r#"{"expires_at":null}"#).unwrap();
     assert_eq!(request.expires_at, Some(None));
     let error = service
-        .update_api_key(user.id, created.id, request)
+        .update_api_key(user.id, created.id, request, false)
         .await
         .expect_err("removing the expiry must be refused");
     assert!(
@@ -2142,6 +2161,7 @@ async fn update_keeps_or_extends_the_expiry_but_never_removes_it() {
                 expires_at: Some(Some(Utc::now() - Duration::minutes(1))),
                 ..Default::default()
             },
+            false,
         )
         .await
         .expect_err("a past expiry must be refused");
@@ -2151,7 +2171,7 @@ async fn update_keeps_or_extends_the_expiry_but_never_removes_it() {
     let request: UpdateApiKeyRequest = serde_json::from_str(r#"{"is_active":false}"#).unwrap();
     assert_eq!(request.expires_at, None);
     let updated = service
-        .update_api_key(user.id, created.id, request)
+        .update_api_key(user.id, created.id, request, false)
         .await
         .unwrap();
     assert!(!updated.is_active);
@@ -2171,7 +2191,7 @@ async fn update_keeps_or_extends_the_expiry_but_never_removes_it() {
     model.update(db.db.as_ref()).await.unwrap();
     let request: UpdateApiKeyRequest = serde_json::from_str(r#"{"expires_at":null}"#).unwrap();
     let unchanged = service
-        .update_api_key(user.id, created.id, request)
+        .update_api_key(user.id, created.id, request, false)
         .await
         .expect("null for a key without an expiry changes nothing");
     assert_eq!(unchanged.expires_at, None);
@@ -2207,7 +2227,7 @@ async fn an_expired_key_can_be_renamed_or_deactivated_with_its_stored_expiry_res
     });
     let request: UpdateApiKeyRequest = serde_json::from_value(body).unwrap();
     let updated = service
-        .update_api_key(user.id, created.id, request)
+        .update_api_key(user.id, created.id, request, false)
         .await
         .expect("an unchanged expiry is not a new one, even after it has passed");
 
@@ -2229,6 +2249,7 @@ async fn an_expired_key_can_be_renamed_or_deactivated_with_its_stored_expiry_res
                 expires_at: Some(Some(lapsed - Duration::days(1))),
                 ..Default::default()
             },
+            false,
         )
         .await
         .expect_err("a new expiry in the past must be refused");
@@ -2258,6 +2279,7 @@ async fn update_trims_the_name_and_refuses_a_blank_one() {
                 name: Some("   ".to_string()),
                 ..Default::default()
             },
+            false,
         )
         .await
         .expect_err("a blank name must be refused");
@@ -2273,6 +2295,7 @@ async fn update_trims_the_name_and_refuses_a_blank_one() {
                 name: Some("  trimmed ".to_string()),
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
@@ -2302,6 +2325,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
@@ -2322,6 +2346,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
                 expires_at: Some(stored.expires_at),
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -2335,6 +2360,8 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         .map(|t| format!("{t:?}"))
         .find(|t| t.contains("UPDATE"))
         .expect("the key is updated");
+    // The transaction also holds the locking read; look at the UPDATE alone.
+    let update = &update[update.find("UPDATE").unwrap_or(0)..];
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");

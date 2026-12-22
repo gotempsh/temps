@@ -12,6 +12,7 @@ fn policy(prefix: &str) -> SandboxAccessPolicy {
         path_prefixes: vec![prefix.into()],
         methods: vec![AccessMethod::Get],
         delivery: None,
+        log_path: false,
     }
 }
 
@@ -19,7 +20,7 @@ fn request(now: DateTime<Utc>) -> PrepareSession {
     PrepareSession {
         target: BindingTarget {
             project_id: Some(1),
-            sandbox_id: 42,
+            consumer: BindingConsumer::Sandbox(42),
             incarnation_id: Uuid::new_v4(),
             node_id: Uuid::new_v4(),
         },
@@ -226,7 +227,7 @@ fn preparation_rejects_missing_identity_invalid_caps_and_policy() {
         match index {
             0 => input.target.project_id = Some(0),
             1 => input.service_version = 0,
-            2 => input.target.sandbox_id = 0,
+            2 => input.target.consumer = BindingConsumer::Sandbox(0),
             3 => input.target.incarnation_id = Uuid::nil(),
             4 => input.target.node_id = Uuid::nil(),
             5 => input.grant_id = "invalid".into(),
@@ -302,7 +303,7 @@ fn binding_rejects_duplicates_limits_and_identity_mixing() {
         b.grant_id = format!("grant_{}", Uuid::new_v4().simple());
         match index {
             0 => b.target.project_id = Some(2),
-            1 => b.target.sandbox_id += 1,
+            1 => b.target.consumer = BindingConsumer::Sandbox(43),
             2 => b.target.node_id = Uuid::new_v4(),
             _ => b.target.incarnation_id = Uuid::new_v4(),
         }
@@ -318,10 +319,17 @@ fn projectless_binding_uses_an_isolated_sandbox_scope() {
     input.target.project_id = None;
     let sandbox = PreparedSession::prepare(input.clone(), now).unwrap();
     assert_ne!(project.claims().scope, sandbox.claims().scope);
-    input.target.sandbox_id += 1;
-    let other = PreparedSession::prepare(input, now).unwrap();
+    input.target.consumer = BindingConsumer::Sandbox(43);
+    let other = PreparedSession::prepare(input.clone(), now).unwrap();
     assert_ne!(sandbox.claims().scope, other.claims().scope);
     assert_eq!(sandbox.claims().exp, project.claims().exp);
+    // An agent key with the same number is still another consumer.
+    input.target.consumer = BindingConsumer::ApiKey(42);
+    let agent = PreparedSession::prepare(input.clone(), now).unwrap();
+    assert_eq!(agent.claims().scope.as_str(), "temps:api_key:42");
+    assert_ne!(agent.claims().scope, sandbox.claims().scope);
+    input.target.consumer = BindingConsumer::ApiKey(0);
+    assert!(PreparedSession::prepare(input, now).is_err());
 }
 
 #[test]
@@ -330,14 +338,46 @@ fn binding_claims_name_the_sandbox_and_its_runtime_for_the_access_log() {
     let input = request(now);
     let plan = PreparedBinding::prepare(vec![input.clone()], 1, now).unwrap();
     let labels = &plan.claims().labels;
-    assert_eq!(
-        labels.get(SANDBOX_LABEL),
-        Some(&input.target.sandbox_id.to_string())
-    );
+    assert_eq!(labels.get(SANDBOX_LABEL), Some(&"42".to_string()));
     assert_eq!(
         labels.get(RUNTIME_LABEL),
         Some(&input.target.incarnation_id.to_string())
     );
     // Only identifiers the control plane chose: nothing about the request.
     assert_eq!(labels.len(), 2);
+
+    // An agent binding names its key instead of a sandbox.
+    let mut agent = input;
+    agent.target.consumer = BindingConsumer::ApiKey(7);
+    let plan = PreparedBinding::prepare(vec![agent.clone()], 1, now).unwrap();
+    let labels = &plan.claims().labels;
+    assert_eq!(labels.get(AGENT_KEY_LABEL), Some(&"7".to_string()));
+    assert_eq!(labels.get(SANDBOX_LABEL), None);
+    assert_eq!(
+        labels.get(RUNTIME_LABEL),
+        Some(&agent.target.incarnation_id.to_string())
+    );
+
+    // A binding planned from an agent session also names the session's
+    // consumer, session, vault and project, so a refusal that matched no
+    // rule is still logged against them.
+    let session = SessionLabels {
+        consumer_id: "consumer_api_key_7".into(),
+        session_id: "session_1".into(),
+        vault_id: "vault_1".into(),
+        project_id: Some(9),
+    };
+    let plan =
+        PreparedBinding::prepare_labelled(vec![agent.clone()], 1, now, Some(&session)).unwrap();
+    let labels = &plan.claims().labels;
+    for (key, value) in [
+        (AGENT_KEY_LABEL, "7"),
+        (CONSUMER_LABEL, "consumer_api_key_7"),
+        (SESSION_LABEL, "session_1"),
+        (VAULT_LABEL, "vault_1"),
+        (PROJECT_LABEL, "9"),
+    ] {
+        assert_eq!(labels.get(key).map(String::as_str), Some(value), "{key}");
+    }
+    assert_eq!(labels.len(), 6);
 }
