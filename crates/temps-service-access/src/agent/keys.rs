@@ -178,8 +178,10 @@ impl AgentAccessService {
 
     /// Revokes a key of this vault. Its link, sessions and grants are
     /// revoked in the same transaction by the database, and the proxy cuts
-    /// its connections before this returns (or within one lease if it
-    /// cannot apply in time). Revoking a revoked key changes nothing.
+    /// its connections before this returns. If the proxy cannot confirm the
+    /// cut in time, the revocation still stands and
+    /// [`AgentAccessError::KeyNotCut`] says so; revoking again changes
+    /// nothing in storage and confirms the cut.
     pub async fn revoke_key(
         &self,
         vault_id: &str,
@@ -204,8 +206,16 @@ impl AgentAccessService {
                 vault_id: vault_id.into(),
                 api_key_id,
             })?;
-        if let Err(error) = self.gateway.apply_now().await {
-            tracing::warn!(api_key_id, %error, "Agent proxy did not apply a key revocation at once; its lease ends the access within 30 seconds");
+        // Cut directly, not through a reconciliation: the revocation must not
+        // depend on one completing. The reconciler is woken for the rest.
+        let cut = self.gateway.cut_ended_sessions_of_key(api_key_id).await;
+        self.gateway.wake();
+        if let Err(source) = cut {
+            return Err(AgentAccessError::KeyNotCut {
+                vault_id: vault_id.into(),
+                api_key_id,
+                source,
+            });
         }
         Ok(key.into())
     }

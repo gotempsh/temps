@@ -13259,7 +13259,7 @@ Agent proxy commands
 **Subcommands:**
 
 - `get` - Show the agent proxy listener temps vault run connects to
-- `set` - Turn the agent proxy listener on or off, or change its port or public host
+- `set` - Turn the agent proxy listener on or off, or change its port, bind address or public host
 
 #### `vault agent-proxy get`
 
@@ -13273,7 +13273,7 @@ Show the agent proxy listener temps vault run connects to
 
 #### `vault agent-proxy set`
 
-Turn the agent proxy listener on or off, or change its port or public host
+Turn the agent proxy listener on or off, or change its port, bind address or public host
 
 **Options:**
 
@@ -13283,6 +13283,7 @@ Turn the agent proxy listener on or off, or change its port or public host
 | `--no-enabled` | Set enabled to false | - | No |
 | `--port <n>` | Body field port | - | No |
 | `--public-host <value>` | Host name agents connect to (default: the external URL's host) | - | No |
+| `--bind-address <value>` | IP address of this server to listen on: 0.0.0.0 (default, every IPv4 interface), :: (every interface) or one interface's address | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

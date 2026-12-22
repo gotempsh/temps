@@ -487,8 +487,9 @@ in registry order, so a one-step rollback must find it last.
 
 Where the implementation differs from the text above, and why:
 
-- **The listener's settings** (`enabled`, `port`, default 7443, and an
-  optional `public_host`) are the `vault_agent_proxy` section of the
+- **The listener's settings** (`enabled`, `port`, default 7443,
+  `bind_address`, default `0.0.0.0`, and an optional `public_host`) are the
+  `vault_agent_proxy` section of the
   instance settings row, not a column of their own: instance settings are one
   row whose sections are columns in all but storage. They change only through
   `PATCH /api/vault-agent/proxy` (admin, audit-logged), and a generic settings
@@ -497,7 +498,10 @@ Where the implementation differs from the text above, and why:
   force (its read of the stored settings failed) is applied from storage
   within 10 seconds. The listener is off until an admin turns it on, because it
   opens a public port. Starting a session while it is off answers 503 with
-  `setup_path`.
+  `setup_path`. `bind_address` is an IP address only (`0.0.0.0` every IPv4
+  interface, `::` every interface, or one interface's address, such as a
+  private or VPN one), never a host name; a stored value that does not parse
+  turns the section back to its default, off, rather than binding elsewhere.
 - **The listener's certificate** is made when the process starts and kept in
   memory. Each session response carries it with the server name
   `vault-agent-proxy.temps.invalid`, and the CLI pins it, so no public
@@ -528,7 +532,12 @@ Where the implementation differs from the text above, and why:
   renewals, however fast, holds at most two live sessions. A key holds at
   most 4 sessions that have not been renewed; one that another live session
   renewed does not count, so agents sharing a full key can all renew, and a
-  key has at most 8 live sessions. The instance cap, 128, counts every live
+  key has at most 8 live sessions. A session has at most one live
+  replacement: renewing it again (the CLI retries a renewal whose response
+  was lost) ends the replacement the earlier renewal made, whose token never
+  arrived, in the transaction that records the new one. Every start and
+  renewal holds the same advisory lock, so two renewals of one session
+  cannot both see no replacement. The instance cap, 128, counts every live
   session, renewed or not: each takes one data plane binding
   (`MAX_WORKER_BINDINGS`), so a session the proxy could not serve is never
   issued. `temps vault run` stops
@@ -560,7 +569,11 @@ Where the implementation differs from the text above, and why:
   served again when it is turned back on.
 - **A port already taken** (the previous process during a self-update
   handoff, for example) is reported on the settings page and bound again on
-  each reconciliation, every 10 seconds, until it is free.
+  each reconciliation, every 10 seconds, until it is free. Each settings
+  apply advances a generation, and a bind installs its listener only if its
+  generation is still the desired one when the bind returns: a retry that
+  overlapped a newer disable or move closes what it bound, and an install
+  that replaces a running listener stops it first.
 - **Unauthenticated connections** have their own budget: 64 in the TLS
   handshake or head at once, 8 per source address, each for at most 10
   seconds. Authorized tunnels hold separate places (256), so silent clients
@@ -587,15 +600,32 @@ Where the implementation differs from the text above, and why:
   sessions and grants outright: until the access data model's copy
   (ADR-131) completes, their foreign keys to the consumer are not there to
   cascade, and a session cut from its link would fail the agent session
-  check. The API keys endpoints wake the agent proxy after any change to an
-  agent key, so it drops ended sessions at once.
+  check. The API keys endpoints, and revoking from the vault's tab, cut the
+  key's ended sessions on the agent proxy directly (their routes and
+  bindings, not through a reconciliation) before answering, within the same
+  10-second deadline as an end. The cut counts as confirmed once every
+  connection and tunnel those bindings had open is closed, not when they
+  stop admitting new ones; a binding still closing is kept, so the next
+  confirmation waits on it again. If the proxy cannot confirm the cut in time,
+  the change still stands and the answer says so: revoking from the vault,
+  deleting, deactivating or updating a key answers 503 (`change_saved`), and
+  revoking again confirms; a rotation still answers 200, since its response
+  is the only copy of the new secret, with the unconfirmed cut in `warning`.
+  The sessions stop being served at the latest when their 30-second lease
+  ends.
   The agent proxy applies every start, end and revoke made through the API
   before answering, and re-reads all live sessions every 10 seconds, so a
   change made elsewhere (the key expiring, the issuer losing the admin role)
   is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
   A start or renewal answers 201 only once the proxy routes the new token;
-  otherwise the session is ended and the answer is 503, so the CLI never
-  starts a command, or moves to a replacement, on a session nothing serves.
+  otherwise the answer is 503, so the CLI never starts a command, or moves
+  to a replacement, on a session nothing serves. The unserved session is
+  ended; an end that fails before it commits is retried, up to four
+  attempts, and if it still has not committed the 503 says the end is
+  pending and when the session expires (it stays live but unused, since no
+  caller holds its token), and the audit entry is
+  `*_VAULT_AGENT_SESSION_UNSERVED_END_PENDING` instead of
+  `*_VAULT_AGENT_SESSION_UNSERVED`.
   An end cuts the session's route and binding directly rather than through a
   reconciliation, and answers 503 if it could not within 10 seconds: the end
   is committed either way, and ending it again confirms the cut.

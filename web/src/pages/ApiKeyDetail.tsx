@@ -32,7 +32,10 @@ import {
 } from '@/components/api-keys/api-key-display'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
+import {
+  invalidateApiKeyQueries,
+  keyChangeWasSaved,
+} from '@/lib/api-key-queries'
 import {
   Button,
   Callout,
@@ -217,6 +220,13 @@ export default function ApiKeyDetail() {
       toast.success('API key deleted successfully')
       navigate('/settings/keys')
     },
+    // A deletion saved before the agent proxy confirmed the cut is gone all
+    // the same: leave its page.
+    onSettled: (_data, error) => {
+      if (!error) return
+      void invalidateApiKeyQueries(queryClient)
+      if (keyChangeWasSaved(error)) navigate('/settings/keys')
+    },
   })
 
   const activateMutation = useMutation({
@@ -242,6 +252,11 @@ export default function ApiKeyDetail() {
       queryClient.invalidateQueries({ queryKey: apiKeyKey })
       invalidateApiKeyQueries(queryClient)
       toast.success('API key deactivated')
+    },
+    onSettled: (_data, error) => {
+      if (!error) return
+      void queryClient.invalidateQueries({ queryKey: apiKeyKey })
+      void invalidateApiKeyQueries(queryClient)
     },
   })
 

@@ -471,11 +471,12 @@ export function registerVaultEndpoints(program: Command): void {
 
   endpoint(group, updateAgentProxy, {
     name: "agent-proxy set",
-    description: "Turn the agent proxy listener on or off, or change its port or public host",
+    description: "Turn the agent proxy listener on or off, or change its port, bind address or public host",
     body: {
       enabled: 'bool',
       port: 'int',
       public_host: { kind: 'string', help: "Host name agents connect to (default: the external URL's host)" },
+      bind_address: { kind: 'string', help: "IP address of this server to listen on: 0.0.0.0 (default, every IPv4 interface), :: (every interface) or one interface's address" },
     },
   })
 }

@@ -4,6 +4,7 @@
 //! The agent proxy listener's settings: a section of the instance settings
 //! row, changed only here, and applied to the listener at once.
 
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +30,23 @@ pub fn effective_host(public_host: &str, external_url: Option<&str>) -> Option<S
         .map(str::to_owned)
 }
 
+/// The bind address a patch asks for, parsed. Only an IP address: a host
+/// name would bind whatever it resolves to at the time.
+fn bind_address(patch: &PatchAgentProxySettings) -> Result<Option<IpAddr>, AgentAccessError> {
+    let Some(raw) = &patch.bind_address else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<IpAddr>()
+        .map(Some)
+        .map_err(|_| AgentAccessError::ProxySetting {
+            field: "bind_address",
+            reason: "must be an IP address of this server, such as 0.0.0.0 (every IPv4 interface), :: (every interface) or 10.0.0.5, without a port",
+        })
+}
+
 fn validate(patch: &PatchAgentProxySettings) -> Result<(), AgentAccessError> {
+    bind_address(patch)?;
     if patch.port == Some(0) {
         return Err(AgentAccessError::ProxySetting {
             field: "port",
@@ -92,6 +109,7 @@ impl AgentAccessService {
         AgentProxyStatus {
             enabled: proxy.enabled,
             port: proxy.port,
+            bind_address: proxy.bind_address.to_string(),
             public_host: proxy.public_host.clone(),
             effective_host: effective,
             listening,
@@ -115,9 +133,10 @@ impl AgentAccessService {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         validate(&patch)?;
+        let bind = bind_address(&patch)?;
         let service = Arc::clone(self);
         let (current, saved) =
-            tokio::spawn(async move { service.save_and_apply(patch, on_saved).await })
+            tokio::spawn(async move { service.save_and_apply(patch, bind, on_saved).await })
                 .await
                 .map_err(|source| AgentAccessError::ProxySettingsTask { source })??;
         let external =
@@ -134,6 +153,7 @@ impl AgentAccessService {
     async fn save_and_apply<F, Fut>(
         &self,
         patch: PatchAgentProxySettings,
+        bind: Option<IpAddr>,
         on_saved: F,
     ) -> Result<(VaultAgentProxySettings, VaultAgentProxySettings), AgentAccessError>
     where
@@ -151,6 +171,9 @@ impl AgentAccessService {
                 }
                 if let Some(host) = &patch.public_host {
                     proxy.public_host = host.trim().to_owned();
+                }
+                if let Some(bind) = bind {
+                    proxy.bind_address = bind;
                 }
             })
             .await
@@ -197,7 +220,7 @@ impl AgentAccessService {
             .vault_agent_proxy;
         self.gateway
             .supervisor()
-            .apply(&self.gateway, current.enabled, current.port)
+            .apply(&self.gateway, current.enabled, current.listen_address())
             .await;
         // Turning the proxy off cuts the tunnels already open, now rather
         // than on the next tick.
@@ -225,7 +248,7 @@ impl AgentAccessService {
                     let proxy = settings.vault_agent_proxy;
                     self.gateway
                         .supervisor()
-                        .apply(&self.gateway, proxy.enabled, proxy.port)
+                        .apply(&self.gateway, proxy.enabled, proxy.listen_address())
                         .await;
                     self.proxy_applied.fetch_max(generation, Ordering::SeqCst);
                 }
