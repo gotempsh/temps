@@ -59,13 +59,14 @@ use crate::ebpf::{
 use crate::egress::{EgressPolicy, EgressTable};
 use crate::executor::{NftError, NftExecutor};
 use crate::identity::IdentityMap;
-use crate::nft::{
-    compile, host_port_ruleset, host_port_table, removal_ruleset, CompileError, TableName,
-};
+use crate::nft::{compile, host_port_table, removal_ruleset, CompileError, TableName};
 use crate::ports::{PortQuery, PortResolver};
 use crate::rule::{
     Action, Cidr, Direction, L4Protocol, Origin, Peer, PortRange, Profile, Rule, WorkloadPolicy,
 };
+use crate::segmentation::{Segmentation, SegmentationReport, Tenants, WorkloadNetwork};
+
+mod node_table;
 
 /// The legacy label deployment containers carry: the environment id.
 pub const ENVIRONMENT_LABEL: &str = labels::ENVIRONMENT;
@@ -221,6 +222,13 @@ pub trait InstanceSource: Send + Sync {
     /// The init PID of a container, for port resolution. `None` when it
     /// is gone.
     async fn pid(&self, container_id: &str) -> Result<Option<i64>, EnforcerError>;
+    /// The Docker networks called `names`, for project isolation.
+    async fn networks(
+        &self,
+        _names: &BTreeSet<String>,
+    ) -> Result<Vec<WorkloadNetwork>, EnforcerError> {
+        Ok(Vec::new())
+    }
 }
 
 /// An address every restricted workload may reach regardless of its
@@ -272,6 +280,9 @@ pub struct PolicySnapshot {
     /// see [`crate::nft::host_port_ruleset`]. Empty from an older control
     /// plane.
     pub node_hosts: Vec<Cidr>,
+    /// Project isolation, while the instance asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segmentation: Option<Segmentation>,
 }
 
 /// The report protocol an agent speaks, sent in
@@ -382,6 +393,10 @@ pub struct NodePolicyReport {
     /// recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_recording: Option<crate::egress::EgressRecordingCapability>,
+    /// Where the node stands on project isolation. `None` from an agent
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segmentation: Option<SegmentationReport>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -413,6 +428,9 @@ pub trait PolicySource: Send + Sync {
     /// merged in: what other nodes need to know about this one. Called on
     /// every pass outside `off`.
     fn observed(&self, _local: &IdentityMap) {}
+    /// Where this node stands on project isolation after a pass, whether or
+    /// not the rest of the pass succeeded.
+    fn segmented(&self, _report: &SegmentationReport) {}
     /// A pass succeeded with `outcome`: whatever it decided is in force.
     async fn applied(&self, _outcome: &PassOutcome) {}
 }
@@ -485,6 +503,7 @@ pub struct NodePlan {
     pub local: BTreeSet<WorkloadRef>,
     /// Addresses of this node's own workloads.
     pub local_addresses: BTreeSet<IpAddr>,
+    pub tenants: Tenants,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,6 +533,7 @@ pub struct NodeEnforcer {
     /// Digest of the host-port ruleset in the kernel; `None` in a fresh
     /// process, which may have inherited one.
     host_ports: Option<u64>,
+    segments: node_table::SegmentState,
     datapath: Option<DatapathSlot>,
     wake: Option<Arc<tokio::sync::Notify>>,
 }
@@ -546,6 +566,7 @@ struct Observed {
     /// Indexes into `containers` of identified ones, with their workload.
     owned: Vec<(WorkloadRef, usize)>,
     system_peers: Vec<SystemPeer>,
+    tenants: Tenants,
 }
 
 impl NodeEnforcer {
@@ -572,6 +593,7 @@ impl NodeEnforcer {
             port_cache: HashMap::new(),
             installed: Installed::Unknown,
             host_ports: None,
+            segments: Default::default(),
             datapath: None,
             wake: None,
         }
@@ -620,12 +642,20 @@ impl NodeEnforcer {
 
     /// One pass. See the module documentation.
     pub async fn reconcile(&mut self) -> Result<PassOutcome, EnforcerError> {
+        let outcome = self.pass().await;
+        if outcome.is_err() {
+            self.keep_segments().await;
+        }
+        outcome
+    }
+
+    async fn pass(&mut self) -> Result<PassOutcome, EnforcerError> {
         let mode = self.policies.mode().await?;
         if self.datapath.is_some() {
             return self.reconcile_datapath(mode).await;
         }
         if mode == NodeMode::Off {
-            self.sync_host_ports(None).await?;
+            self.leave_node_table().await?;
             let outcome = match self.installed {
                 Installed::Enforced(_) => {
                     self.remove(mode).await?;
@@ -653,12 +683,13 @@ impl NodeEnforcer {
         match mode {
             NodeMode::Off => Ok(PassOutcome::Off),
             NodeMode::Shadow => {
-                self.sync_host_ports(None).await?;
                 match self.installed {
                     Installed::Enforced(_) => self.remove(mode).await?,
                     Installed::Unknown => self.clear_leftovers(mode).await?,
                     Installed::Nothing | Installed::Shadow(_) => {}
                 }
+                self.sync_node_table(mode, &snapshot, &plan.tenants, &plan.local_addresses)
+                    .await?;
                 // The proxy table is not part of the nft digest: refreshed
                 // every pass, like in `enforce`. The DNS view stays open.
                 self.publish_egress(&snapshot, &plan.local, &plan.identities);
@@ -695,12 +726,8 @@ impl NodeEnforcer {
                 // the snapshots are refreshed every pass; storing an Arc
                 // is all it costs.
                 self.publish(&plan, &snapshot);
-                self.sync_host_ports(Some(host_port_ruleset(
-                    &self.table,
-                    &plan.local_addresses,
-                    &snapshot.node_hosts,
-                )))
-                .await?;
+                self.sync_node_table(mode, &snapshot, &plan.tenants, &plan.local_addresses)
+                    .await?;
                 if self.installed == Installed::Enforced(plan.digest) {
                     return Ok(PassOutcome::Unchanged {
                         mode,
@@ -744,7 +771,7 @@ impl NodeEnforcer {
             source,
         };
         if mode == NodeMode::Off {
-            self.sync_host_ports(None).await?;
+            self.leave_node_table().await?;
             let outcome = self.datapath_to_legacy().await.map_err(dp_err)?;
             self.observe_only().await?;
             return Ok(outcome);
@@ -802,13 +829,14 @@ impl NodeEnforcer {
             warnings,
         };
         let identities = observed.identities.clone();
+        self.sync_node_table(
+            mode,
+            &snapshot,
+            &observed.tenants,
+            &observed.local_addresses,
+        )
+        .await?;
         if mode == NodeMode::Enforce {
-            self.sync_host_ports(Some(host_port_ruleset(
-                &self.table,
-                &observed.local_addresses,
-                &snapshot.node_hosts,
-            )))
-            .await?;
             let local_egress: Vec<EgressPolicy> = snapshot
                 .egress
                 .iter()
@@ -824,7 +852,6 @@ impl NodeEnforcer {
             self.egress
                 .store(Arc::new(EgressTable::build(&local_egress, &identities)));
         } else {
-            self.sync_host_ports(None).await?;
             self.dns.store(Arc::new(DnsPolicy::open()));
             self.publish_egress(&snapshot, &observed.local, &identities);
         }
@@ -974,7 +1001,8 @@ impl NodeEnforcer {
         if let Err(e) = self.executor.clear_leftover_tables(&self.table).await {
             debug!(node = %self.node, error = %e, "no nftables network policy tables to clear");
         }
-        self.clear_host_port_leftovers().await;
+        // The node table is not cleared here: the pass replaces it in one
+        // transaction, so its rules hold across a restart.
     }
 
     /// The cgroup of every identified container. A cgroup claimed by two
@@ -1075,65 +1103,6 @@ impl NodeEnforcer {
         self.publish_egress(snapshot, &plan.local, &plan.identities);
     }
 
-    /// Keep the host-port table (see [`host_port_ruleset`]) at `ruleset`,
-    /// or removed when `None`. Applied only when it changed; a fresh
-    /// process applies once, since it may have inherited one.
-    async fn sync_host_ports(&mut self, ruleset: Option<String>) -> Result<(), EnforcerError> {
-        let ruleset = match ruleset {
-            Some(ruleset) => ruleset,
-            // Nothing this process applied: a table a previous one left is
-            // cleared with the other leftovers.
-            None if self.host_ports.is_none() => return Ok(()),
-            None => removal_ruleset(&host_port_table(&self.table)),
-        };
-        let removing = ruleset == removal_ruleset(&host_port_table(&self.table));
-        let mut hasher = DefaultHasher::new();
-        ruleset.hash(&mut hasher);
-        let digest = hasher.finish();
-        if self.host_ports == Some(digest) {
-            return Ok(());
-        }
-        match self.executor.apply(&ruleset).await {
-            Ok(()) => {
-                debug!(node = %self.node, table = %host_port_table(&self.table), "network policy host-port rules applied");
-            }
-            // The eBPF datapath runs without nft. The policy still applies;
-            // only reaching published ports through a node address stays
-            // possible, which an operator must hear about.
-            Err(NftError::Spawn { reason, .. })
-                if reason.contains("No such file") || reason.contains("not found") =>
-            {
-                if !removing {
-                    warn!(
-                        node = %self.node,
-                        %reason,
-                        "nft is not installed: workloads on this node can still reach other \
-                         workloads' published ports through a node address, past their ingress \
-                         rules. Install nftables on the node."
-                    );
-                }
-            }
-            Err(source) => {
-                return Err(EnforcerError::Apply {
-                    node: self.node.clone(),
-                    source,
-                })
-            }
-        }
-        self.host_ports = (!removing).then_some(digest);
-        Ok(())
-    }
-
-    /// Clear a host-port table a previous process may have left. Tolerates
-    /// a host without nft, where none can exist.
-    async fn clear_host_port_leftovers(&mut self) {
-        let table = host_port_table(&self.table);
-        if let Err(error) = self.executor.clear_leftover_tables(&table).await {
-            debug!(node = %self.node, %table, %error, "no network policy host-port table to clear");
-        }
-        self.host_ports = None;
-    }
-
     async fn remove(&mut self, mode: NodeMode) -> Result<(), EnforcerError> {
         self.executor
             .apply(&node_removal_ruleset(&self.table))
@@ -1229,7 +1198,9 @@ impl NodeEnforcer {
                 });
             }
         }
+        let tenants = Tenants::observe(&containers, &snapshot.container_names);
         Ok(Observed {
+            tenants,
             containers,
             local_addresses,
             identities,
@@ -1248,6 +1219,7 @@ impl NodeEnforcer {
             local,
             owned,
             system_peers,
+            tenants,
         } = self.observe(snapshot).await?;
         let owned: Vec<(WorkloadRef, &ObservedContainer)> = owned
             .into_iter()
@@ -1301,6 +1273,7 @@ impl NodeEnforcer {
             warnings: compiled.warnings,
             local,
             local_addresses,
+            tenants,
         })
     }
 
@@ -1596,6 +1569,29 @@ impl InstanceSource for DockerInstanceSource {
                 reason: e.to_string(),
             }),
         }
+    }
+
+    async fn networks(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<WorkloadNetwork>, EnforcerError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let networks = self
+            .docker
+            .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
+            .await
+            .map_err(|e| EnforcerError::Docker {
+                node: self.node.clone(),
+                operation: "list networks".to_string(),
+                reason: e.to_string(),
+            })?;
+        Ok(networks
+            .into_iter()
+            .filter_map(node_table::workload_network)
+            .filter(|network| names.contains(&network.name))
+            .collect())
     }
 }
 

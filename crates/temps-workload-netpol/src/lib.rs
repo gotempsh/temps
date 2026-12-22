@@ -11,6 +11,8 @@
 //! - [`nft`]: compiles policies and identities into one nftables ruleset,
 //!   replaced atomically. Each workload's addresses become a set, so an
 //!   address change is a set update, not a rule rewrite.
+//! - [`segmentation`]: keeps workloads of different projects apart, with one
+//!   nftables ruleset whichever datapath enforces the policies.
 //! - [`executor`]: applies a ruleset where the Docker bridges are: on the
 //!   host (`HostNft`, Linux) or inside the Docker VM (`DockerVmNft`,
 //!   macOS). The same ruleset everywhere.
@@ -37,6 +39,7 @@ pub mod microsandbox;
 pub mod nft;
 pub mod ports;
 pub mod rule;
+pub mod segmentation;
 
 pub use binding::{
     compile_bindings, node_removal_ruleset, BindingError, PortBinding, BINDING_PRIORITY,
@@ -66,4 +69,8 @@ pub use ports::{choose_port_resolver, PortQuery, PortResolver};
 pub use rule::{
     Action, Cidr, Direction, InvalidCidr, L4Protocol, Origin, Peer, PortRange, Profile, Rule,
     WorkloadPolicy,
+};
+pub use segmentation::{
+    CrossProjectFlow, OverlaySubnet, SegmentAllow, SegmentMember, Segmentation, SegmentationMode,
+    SegmentationReport, UnknownSegmentationMode, WorkloadNetwork,
 };
