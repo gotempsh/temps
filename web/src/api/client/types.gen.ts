@@ -13984,6 +13984,22 @@ export type DeploymentTokenListResponse = {
 };
 
 export type DeploymentTokenResponse = {
+    /**
+     * Whether this is the token Temps minted and injects into this
+     * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
+     * credential). Its state is respected on every deploy:
+     * narrowed permissions are kept, and while it is deactivated or expired
+     * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
+     * itself is left as it is). An environment's own injected token is used
+     * before a project-wide one, so withholding or deleting the project-wide
+     * one does not affect an environment that has its own. When a deploy finds
+     * neither (the environment's was deleted and there is no project-wide
+     * one, or the project-wide one was deleted and the environment has none
+     * of its own), it mints a new full-access token for the environment. At
+     * most one token per project and environment (or project-wide) carries
+     * it.
+     */
+    auto_injected: boolean;
     created_at: string;
     created_by?: number | null;
     deployment_id?: number | null;
