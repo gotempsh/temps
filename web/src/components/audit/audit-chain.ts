@@ -34,7 +34,8 @@ export async function verifyAuditLog(
   onProgress: (checked: number) => void = () => undefined
 ): Promise<AuditLogVerification> {
   let page = await fetchPage({})
-  const { started_at, rows_before_chain } = page
+  const { started_at } = page
+  let rowsBeforeChain = page.rows_before_chain
   let checked = page.entries_checked
   let expired = page.entries_expired
   let problems = page.problem_count
@@ -49,6 +50,7 @@ export async function verifyAuditLog(
     checked += page.entries_checked
     expired += page.entries_expired
     problems += page.problem_count
+    rowsBeforeChain += page.rows_before_chain
     firstProblem ??= page.first_problem ?? null
   }
   return {
@@ -58,7 +60,7 @@ export async function verifyAuditLog(
     problems,
     firstProblem,
     startedAt: started_at ?? null,
-    rowsBeforeChain: rows_before_chain ?? 0,
+    rowsBeforeChain,
     pending: page.pending_rows,
     oldestPendingAt: page.oldest_pending_at ?? null,
   }

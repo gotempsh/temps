@@ -4401,10 +4401,10 @@ export type AuditChainVerificationResponse = {
      */
     problem_count: number;
     /**
-     * Rows written before the chain began. A change to one of them cannot be
-     * detected. Counted on the first page only.
+     * Rows counted on this page that were written before the chain began. A
+     * change to one of them cannot be detected. Add the pages up.
      */
-    rows_before_chain?: number | null;
+    rows_before_chain: number;
     /**
      * When the chain began.
      */

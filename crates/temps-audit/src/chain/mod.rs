@@ -22,8 +22,8 @@ mod tests;
 use chrono::{DateTime, Utc};
 use encoding::{EntryContent, ExpiredRun, Hash, Head, RowContent, SigningKey, GENESIS};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, FromQueryResult, QueryOrder, QuerySelect,
-    Statement,
+    ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult,
+    QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +50,21 @@ const SEAL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_VERIFICATIONS: usize = 3;
 const MAX_CONCURRENT_EXPORTS: usize = 2;
 
+/// How long reading the chain may wait for the database.
+#[derive(Debug, Clone, Copy)]
+struct ReadLimits {
+    /// One statement. PostgreSQL enforces it, so the work ends there as well.
+    statement: Duration,
+    /// One page of a verification or one batch of an export, including the wait
+    /// for a connection and a server that stopped answering.
+    step: Duration,
+}
+
+const READ_LIMITS: ReadLimits = ReadLimits {
+    statement: Duration::from_secs(30),
+    step: Duration::from_secs(60),
+};
+
 /// Extends, checks and exports the audit chain.
 pub struct ChainService {
     db: Arc<DbConnection>,
@@ -58,6 +73,7 @@ pub struct ChainService {
     written: Arc<Notify>,
     verifications: Arc<Semaphore>,
     exports: Arc<Semaphore>,
+    read_limits: ReadLimits,
 }
 
 impl ChainService {
@@ -68,6 +84,7 @@ impl ChainService {
             written: Arc::new(Notify::new()),
             verifications: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             exports: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
+            read_limits: READ_LIMITS,
         }
     }
 
@@ -100,6 +117,37 @@ impl ChainService {
             // the interval because of when it was written.
             let _ = tokio::time::timeout(wait, self.written.notified()).await;
         }
+    }
+
+    /// A read-only transaction whose statements cannot run for ever. Each
+    /// statement still sees the newest data.
+    async fn begin_read(&self) -> Result<DatabaseTransaction, ChainError> {
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(ChainError::database("open a transaction to read the chain"))?;
+        txn.execute_unprepared(&format!(
+            "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {}",
+            self.read_limits.statement.as_millis()
+        ))
+        .await
+        .map_err(ChainError::database("bound the time reads may take"))?;
+        Ok(txn)
+    }
+
+    async fn within_deadline<T>(
+        &self,
+        activity: &'static str,
+        step: impl std::future::Future<Output = Result<T, ChainError>>,
+    ) -> Result<T, ChainError> {
+        let limit = self.read_limits.step;
+        tokio::time::timeout(limit, step)
+            .await
+            .map_err(|_| ChainError::TimedOut {
+                activity,
+                seconds: limit.as_secs(),
+            })?
     }
 
     fn signing_key(&self, encrypted: &str) -> Result<SigningKey, ChainError> {
@@ -147,6 +195,38 @@ async fn last_link(
         .limit(1)
         .one(connection)
         .await
+}
+
+/// Some consecutive audit rows.
+#[derive(FromQueryResult)]
+struct RowWindow {
+    /// The last id among them, or `None` when there are none.
+    last_id: Option<i32>,
+    count: i64,
+}
+
+/// Row ids read per statement when only the ids are needed.
+const WINDOW_ROWS: i64 = 10_000;
+
+/// The next audit rows after `after`, up to and including `through`. Lets a scan
+/// that may match nothing move through a log of any size in short statements.
+async fn row_window(
+    connection: &impl ConnectionTrait,
+    after: i32,
+    through: i32,
+) -> Result<RowWindow, ChainError> {
+    Ok(RowWindow::find_by_statement(statement(
+        "SELECT max(id) AS last_id, count(*) AS count FROM \
+         (SELECT id FROM audit_logs WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3) ids",
+        [after.into(), through.into(), WINDOW_ROWS.into()],
+    ))
+    .one(connection)
+    .await
+    .map_err(ChainError::database("step through the audit rows"))?
+    .unwrap_or(RowWindow {
+        last_id: None,
+        count: 0,
+    }))
 }
 
 fn head(state: &audit_chain_state::Model) -> Head<'_> {

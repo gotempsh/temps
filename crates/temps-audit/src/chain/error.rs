@@ -33,6 +33,12 @@ pub enum ChainError {
     )]
     KeyUnusable { reason: String },
 
+    #[error("Audit chain: gave up {activity} after {seconds} s without an answer")]
+    TimedOut {
+        activity: &'static str,
+        seconds: u64,
+    },
+
     #[error("Audit chain: could not generate a signing key: {reason}")]
     KeyGeneration { reason: String },
 

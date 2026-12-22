@@ -4,22 +4,22 @@
 //! Checking the chain against the rows it covers.
 //!
 //! One call checks a bounded page and returns a cursor, so a log of any size is
-//! verified with constant memory, no long request and no held connection. A
-//! verification is two walks: every link in order, ending at the sealed head,
-//! then every row written since the chain began, looking for one without a
-//! link. Each statement sees one snapshot of a link, its row and its actor, so
+//! verified with constant memory and no long request. A verification is every
+//! link in order, ending at the sealed head, then every row written since the
+//! chain began, looking for one without a link, then a count of the rows older
+//! than the chain. Each statement sees one snapshot of a link, its row and its actor, so
 //! retention, account deletion and the sealer can run meanwhile.
 
 use super::encoding::{Hash, SigningKey};
 use super::{
     audit_chain_links, audit_chain_state, end_of, head_is_sealed, last_link, link_is_authentic,
-    retention, statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED,
+    retention, row_window, statement, ChainError, ChainService, StoredRow, GENESIS, KIND_EXPIRED,
     STORED_ROW_COLUMNS,
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QueryResult,
-    QuerySelect,
+    ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QueryResult, QuerySelect,
 };
 use std::time::{Duration, Instant};
 
@@ -101,8 +101,8 @@ pub struct VerificationPage {
     pub first_problem: Option<ChainProblem>,
     pub started_at: Option<DateTime<Utc>>,
     /// Rows written before the chain existed, which it says nothing about.
-    /// Counted on the first page only.
-    pub rows_before_chain: Option<i64>,
+    /// Those counted on this page: add the pages up.
+    pub rows_before_chain: i64,
     /// Rows written and not linked yet.
     pub pending: PendingRows,
     pub head: Option<ChainHead>,
@@ -115,6 +115,8 @@ enum Cursor {
     Entry(i64),
     /// After this audit row, looking for rows without a link.
     Row(i32),
+    /// After this audit row, counting those older than the chain.
+    Before(i32),
 }
 
 impl Cursor {
@@ -122,6 +124,7 @@ impl Cursor {
         let parsed = match cursor.split_once(':') {
             Some(("entry", seq)) => seq.parse().ok().filter(|seq| *seq >= 0).map(Self::Entry),
             Some(("row", id)) => id.parse().ok().filter(|id| *id >= 0).map(Self::Row),
+            Some(("before", id)) => id.parse().ok().filter(|id| *id >= 0).map(Self::Before),
             Some(_) | None => None,
         };
         parsed.ok_or_else(|| ChainError::InvalidCursor {
@@ -136,6 +139,7 @@ impl std::fmt::Display for Cursor {
         match self {
             Self::Entry(seq) => write!(f, "entry:{seq}"),
             Self::Row(id) => write!(f, "row:{id}"),
+            Self::Before(id) => write!(f, "before:{id}"),
         }
     }
 }
@@ -393,7 +397,11 @@ impl ChainService {
                 activity: "verifications",
                 limit: super::MAX_CONCURRENT_VERIFICATIONS,
             })?;
-        self.verify_within(cursor, PAGE_LIMITS).await
+        self.within_deadline(
+            "checking the audit log",
+            self.verify_within(cursor, PAGE_LIMITS),
+        )
+        .await
     }
 
     pub(super) async fn verify_within(
@@ -403,11 +411,12 @@ impl ChainService {
     ) -> Result<VerificationPage, ChainError> {
         let started = Instant::now();
         let cursor = cursor.map(Cursor::parse).transpose()?;
-        let pending = self.pending_rows().await?;
+        let txn = self.begin_read().await?;
+        let pending = pending_rows(&txn).await?;
         let mut findings = Findings::default();
 
-        let state = self.chain_state().await?;
-        let last = last_link(self.db.as_ref())
+        let state = chain_state(&txn).await?;
+        let last = last_link(&txn)
             .await
             .map_err(ChainError::database("read the last link"))?;
         let key = match &state {
@@ -431,7 +440,7 @@ impl ChainService {
                     problem_count: findings.problems,
                     first_problem: findings.first,
                     started_at: state.map(|state| state.started_at),
-                    rows_before_chain: None,
+                    rows_before_chain: 0,
                     pending,
                     head: None,
                 });
@@ -439,30 +448,33 @@ impl ChainService {
             (None, Ok(_)) => return Err(ChainError::StateMissing),
         };
 
-        let rows_before_chain = match cursor {
-            None => Some(self.rows_before_chain(state.predates_max_id).await?),
-            Some(_) => None,
-        };
         let within = |findings: &Findings, rows: u64| {
             findings.checked + rows < limits.items && started.elapsed() < limits.time
         };
-        let mut next = match cursor {
-            Some(Cursor::Row(id)) => Some(Cursor::Row(id)),
-            Some(Cursor::Entry(seq)) => {
-                self.check_links(seq, key.as_ref(), &mut findings, &within)
-                    .await?
-            }
-            None => {
-                self.check_links(0, key.as_ref(), &mut findings, &within)
-                    .await?
-            }
-        };
+        let mut next = Some(cursor.unwrap_or(Cursor::Entry(0)));
+        if let Some(Cursor::Entry(seq)) = next {
+            next = Some(
+                self.check_links(&txn, seq, key.as_ref(), &mut findings, &within)
+                    .await?,
+            );
+        }
         if let Some(Cursor::Row(id)) = next {
             // The first row to look at is the one after the boundary, which a
             // client cannot move by passing an earlier one.
-            next = self
-                .check_rows_have_links(id.max(state.predates_max_id), &mut findings, &within)
-                .await?;
+            let id = id.max(state.predates_max_id);
+            next = Some(check_rows_have_links(&txn, id, &mut findings, &within).await?);
+        }
+        let mut rows_before_chain = 0;
+        let mut windows = 0;
+        while let Some(Cursor::Before(id)) = next {
+            let window = row_window(&txn, id, state.predates_max_id).await?;
+            rows_before_chain += window.count;
+            next = window.last_id.map(Cursor::Before);
+            // Counting ids is cheap, so a whole window weighs as one item.
+            windows += 1;
+            if !within(&findings, windows) {
+                break;
+            }
         }
 
         let status = if findings.problems > 0 {
@@ -498,20 +510,21 @@ impl ChainService {
     /// Walk the links after `seq`, up to and including the sealed head.
     async fn check_links(
         &self,
+        txn: &DatabaseTransaction,
         seq: i64,
         key: Option<&SigningKey>,
         findings: &mut Findings,
         within: &impl Fn(&Findings, u64) -> bool,
-    ) -> Result<Option<Cursor>, ChainError> {
+    ) -> Result<Cursor, ChainError> {
         let Some(key) = key else {
-            return Ok(Some(Cursor::Row(0)));
+            return Ok(Cursor::Row(0));
         };
         let mut walk = Walk {
             seq,
             position: Position::at(seq),
             hash: (seq == 0).then(|| GENESIS.to_vec()),
         };
-        if let Some(link) = self.link_covering(seq).await? {
+        if let Some(link) = link_covering(txn, seq).await? {
             if link.last_seq == seq {
                 walk.hash = Some(link.hash);
             } else if link.seq == seq && !link_is_authentic(&link, key)? {
@@ -521,184 +534,172 @@ impl ChainService {
         }
         // Every page reads at least one batch, so every cursor moves on.
         loop {
-            let links = self.linked_rows_after(walk.position).await?;
+            let links = linked_rows_after(txn, walk.position).await?;
             let now = Utc::now();
             for linked in &links {
                 walk.check(linked, key, now, findings)?;
             }
-            if links.is_empty() && self.check_head(&walk, key, findings).await? {
-                return Ok(Some(Cursor::Row(0)));
+            if links.is_empty() && check_head(txn, &walk, key, findings).await? {
+                return Ok(Cursor::Row(0));
             }
             if !within(findings, 0) {
-                return Ok(Some(Cursor::Entry(walk.seq)));
+                return Ok(Cursor::Entry(walk.seq));
             }
         }
     }
+}
 
-    /// Compare the end of the walk with the sealed head. `false` when links
-    /// were added since the walk read its last batch.
-    async fn check_head(
-        &self,
-        walk: &Walk,
-        key: &SigningKey,
-        findings: &mut Findings,
-    ) -> Result<bool, ChainError> {
-        #[derive(FromQueryResult)]
-        struct Ending {
-            #[sea_orm(nested)]
-            state: audit_chain_state::Model,
-            link_seq: Option<i64>,
-            link_last_seq: Option<i64>,
-        }
-        // One statement, so the head and the last link are of the same moment.
-        let ending = Ending::find_by_statement(statement(
-            "SELECT s.*, last.seq AS link_seq, last.last_seq AS link_last_seq \
-             FROM audit_chain_state s LEFT JOIN \
-             (SELECT seq, last_seq FROM audit_chain_links ORDER BY seq DESC LIMIT 1) last ON true",
-            [],
+/// Compare the end of the walk with the sealed head. `false` when links
+/// were added since the walk read its last batch.
+async fn check_head(
+    txn: &DatabaseTransaction,
+    walk: &Walk,
+    key: &SigningKey,
+    findings: &mut Findings,
+) -> Result<bool, ChainError> {
+    #[derive(FromQueryResult)]
+    struct Ending {
+        #[sea_orm(nested)]
+        state: audit_chain_state::Model,
+        link_seq: Option<i64>,
+        link_last_seq: Option<i64>,
+    }
+    // One statement, so the head and the last link are of the same moment.
+    let ending = Ending::find_by_statement(statement(
+        "SELECT s.*, last.seq AS link_seq, last.last_seq AS link_last_seq \
+         FROM audit_chain_state s LEFT JOIN \
+         (SELECT seq, last_seq FROM audit_chain_links ORDER BY seq DESC LIMIT 1) last ON true",
+        [],
+    ))
+    .one(txn)
+    .await
+    .map_err(ChainError::database("read the head of the chain"))?
+    .ok_or(ChainError::StateMissing)?;
+    // Against what was read, not what was believed: an altered last link
+    // may claim to cover more, and reading it again would never end.
+    if ending.link_seq.unwrap_or(0) > walk.position.seq
+        || ending.link_last_seq.unwrap_or(0) > walk.position.covered
+    {
+        return Ok(false);
+    }
+    let state = &ending.state;
+    if !head_is_sealed(state, key)? {
+        findings.report(chain_problem(
+            ChainProblemKind::HeadAltered,
+            "The record of where the chain ends is not what this instance wrote, so entries \
+             removed from the end cannot be ruled out.",
+        ));
+    } else if state.head_seq > walk.seq {
+        findings.report(missing_entries(walk.seq + 1, state.head_seq));
+    } else if state.head_seq < walk.seq
+        || walk
+            .hash
+            .as_ref()
+            .is_some_and(|hash| state.head_hash.as_deref().unwrap_or(&GENESIS) != hash)
+    {
+        findings.report(chain_problem(
+            ChainProblemKind::HeadAltered,
+            format!(
+                "The chain's record says it ends at entry {}, but the last entry is {}.",
+                state.head_seq, walk.seq
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// Look for rows after `id` that have no link and are not waiting for one.
+async fn check_rows_have_links(
+    txn: &DatabaseTransaction,
+    mut id: i32,
+    findings: &mut Findings,
+    within: &impl Fn(&Findings, u64) -> bool,
+) -> Result<Cursor, ChainError> {
+    let mut seen = 0;
+    loop {
+        let rows = RowWithoutLink::find_by_statement(statement(
+            "SELECT l.id, l.operation_type, l.audit_date, \
+             NOT EXISTS (SELECT 1 FROM audit_chain_links c WHERE c.audit_log_id = l.id) \
+             AND NOT EXISTS (SELECT 1 FROM audit_chain_pending p WHERE p.audit_log_id = l.id) \
+             AS unlinked \
+             FROM (SELECT id, operation_type, audit_date FROM audit_logs \
+                   WHERE id > $1 ORDER BY id LIMIT $2) l ORDER BY l.id",
+            [id.into(), BATCH_SIZE.into()],
         ))
-        .one(self.db.as_ref())
+        .all(txn)
         .await
-        .map_err(ChainError::database("read the head of the chain"))?
-        .ok_or(ChainError::StateMissing)?;
-        // Against what was read, not what was believed: an altered last link
-        // may claim to cover more, and reading it again would never end.
-        if ending.link_seq.unwrap_or(0) > walk.position.seq
-            || ending.link_last_seq.unwrap_or(0) > walk.position.covered
-        {
-            return Ok(false);
+        .map_err(ChainError::database("look for rows without a link"))?;
+        let Some(last) = rows.last() else {
+            return Ok(Cursor::Before(0));
+        };
+        id = last.id;
+        seen += rows.len() as u64;
+        for row in rows.into_iter().filter(|row| row.unlinked) {
+            findings.report(ChainProblem {
+                kind: ChainProblemKind::RowUnlinked,
+                seq: None,
+                audit_log_id: Some(row.id),
+                operation_type: Some(row.operation_type),
+                audit_date: Some(row.audit_date),
+                detail: "The audit row was written after the chain began, but no entry \
+                         covers it."
+                    .to_string(),
+            });
         }
-        let state = &ending.state;
-        if !head_is_sealed(state, key)? {
-            findings.report(chain_problem(
-                ChainProblemKind::HeadAltered,
-                "The record of where the chain ends is not what this instance wrote, so entries \
-                 removed from the end cannot be ruled out.",
-            ));
-        } else if state.head_seq > walk.seq {
-            findings.report(missing_entries(walk.seq + 1, state.head_seq));
-        } else if state.head_seq < walk.seq
-            || walk
-                .hash
-                .as_ref()
-                .is_some_and(|hash| state.head_hash.as_deref().unwrap_or(&GENESIS) != hash)
-        {
-            findings.report(chain_problem(
-                ChainProblemKind::HeadAltered,
-                format!(
-                    "The chain's record says it ends at entry {}, but the last entry is {}.",
-                    state.head_seq, walk.seq
-                ),
-            ));
-        }
-        Ok(true)
-    }
-
-    /// Look for rows after `id` that have no link and are not waiting for one.
-    async fn check_rows_have_links(
-        &self,
-        mut id: i32,
-        findings: &mut Findings,
-        within: &impl Fn(&Findings, u64) -> bool,
-    ) -> Result<Option<Cursor>, ChainError> {
-        let mut seen = 0;
-        loop {
-            let rows = RowWithoutLink::find_by_statement(statement(
-                "SELECT l.id, l.operation_type, l.audit_date, \
-                 NOT EXISTS (SELECT 1 FROM audit_chain_links c WHERE c.audit_log_id = l.id) \
-                 AND NOT EXISTS (SELECT 1 FROM audit_chain_pending p WHERE p.audit_log_id = l.id) \
-                 AS unlinked \
-                 FROM (SELECT id, operation_type, audit_date FROM audit_logs \
-                       WHERE id > $1 ORDER BY id LIMIT $2) l ORDER BY l.id",
-                [id.into(), BATCH_SIZE.into()],
-            ))
-            .all(self.db.as_ref())
-            .await
-            .map_err(ChainError::database("look for rows without a link"))?;
-            let Some(last) = rows.last() else {
-                return Ok(None);
-            };
-            id = last.id;
-            seen += rows.len() as u64;
-            for row in rows.into_iter().filter(|row| row.unlinked) {
-                findings.report(ChainProblem {
-                    kind: ChainProblemKind::RowUnlinked,
-                    seq: None,
-                    audit_log_id: Some(row.id),
-                    operation_type: Some(row.operation_type),
-                    audit_date: Some(row.audit_date),
-                    detail: "The audit row was written after the chain began, but no entry \
-                             covers it."
-                        .to_string(),
-                });
-            }
-            if !within(findings, seen) {
-                return Ok(Some(Cursor::Row(id)));
-            }
+        if !within(findings, seen) {
+            return Ok(Cursor::Row(id));
         }
     }
+}
 
-    pub(super) async fn chain_state(&self) -> Result<Option<audit_chain_state::Model>, ChainError> {
-        audit_chain_state::Entity::find()
-            .one(self.db.as_ref())
-            .await
-            .map_err(ChainError::database("read the head of the chain"))
-    }
-
-    pub(super) async fn pending_rows(&self) -> Result<PendingRows, ChainError> {
-        Ok(PendingRows::find_by_statement(statement(
-            "SELECT count(*) AS count, min(recorded_at) AS oldest FROM audit_chain_pending",
-            [],
-        ))
-        .one(self.db.as_ref())
+pub(super) async fn chain_state(
+    txn: &DatabaseTransaction,
+) -> Result<Option<audit_chain_state::Model>, ChainError> {
+    audit_chain_state::Entity::find()
+        .one(txn)
         .await
-        .map_err(ChainError::database("count the rows waiting to be linked"))?
-        .unwrap_or(PendingRows {
-            count: 0,
-            oldest: None,
-        }))
-    }
+        .map_err(ChainError::database("read the head of the chain"))
+}
 
-    async fn rows_before_chain(&self, predates_max_id: i32) -> Result<i64, ChainError> {
-        #[derive(FromQueryResult)]
-        struct Count {
-            count: i64,
-        }
-        Ok(Count::find_by_statement(statement(
-            "SELECT count(*) AS count FROM audit_logs WHERE id <= $1",
-            [predates_max_id.into()],
-        ))
-        .one(self.db.as_ref())
+pub(super) async fn pending_rows(txn: &DatabaseTransaction) -> Result<PendingRows, ChainError> {
+    Ok(PendingRows::find_by_statement(statement(
+        "SELECT count(*) AS count, min(recorded_at) AS oldest FROM audit_chain_pending",
+        [],
+    ))
+    .one(txn)
+    .await
+    .map_err(ChainError::database("count the rows waiting to be linked"))?
+    .unwrap_or(PendingRows {
+        count: 0,
+        oldest: None,
+    }))
+}
+
+/// The link at or before `seq`. It covers `seq` if its `last_seq` does.
+async fn link_covering(
+    txn: &DatabaseTransaction,
+    seq: i64,
+) -> Result<Option<audit_chain_links::Model>, ChainError> {
+    audit_chain_links::Entity::find()
+        .filter(audit_chain_links::Column::Seq.lte(seq))
+        .order_by_desc(audit_chain_links::Column::Seq)
+        .limit(1)
+        .one(txn)
         .await
-        .map_err(ChainError::database(
-            "count the rows that predate the chain",
-        ))?
-        .map_or(0, |row| row.count))
-    }
+        .map_err(ChainError::database("read the link a position belongs to"))
+}
 
-    /// The link at or before `seq`. It covers `seq` if its `last_seq` does.
-    async fn link_covering(
-        &self,
-        seq: i64,
-    ) -> Result<Option<audit_chain_links::Model>, ChainError> {
-        audit_chain_links::Entity::find()
-            .filter(audit_chain_links::Column::Seq.lte(seq))
-            .order_by_desc(audit_chain_links::Column::Seq)
-            .limit(1)
-            .one(self.db.as_ref())
-            .await
-            .map_err(ChainError::database("read the link a position belongs to"))
-    }
-
-    async fn linked_rows_after(&self, position: Position) -> Result<Vec<LinkedRow>, ChainError> {
-        LinkedRow::find_by_statement(statement(
-            &format!("{} ORDER BY c.seq", linked_rows_sql("", LINKS_AFTER_SQL)),
-            position.values(BATCH_SIZE),
-        ))
-        .all(self.db.as_ref())
-        .await
-        .map_err(ChainError::database("read links with their rows"))
-    }
+async fn linked_rows_after(
+    txn: &DatabaseTransaction,
+    position: Position,
+) -> Result<Vec<LinkedRow>, ChainError> {
+    LinkedRow::find_by_statement(statement(
+        &format!("{} ORDER BY c.seq", linked_rows_sql("", LINKS_AFTER_SQL)),
+        position.values(BATCH_SIZE),
+    ))
+    .all(txn)
+    .await
+    .map_err(ChainError::database("read links with their rows"))
 }
 
 #[cfg(test)]
@@ -707,7 +708,12 @@ mod tests {
 
     #[test]
     fn a_cursor_survives_the_round_trip_and_anything_else_is_refused() {
-        for cursor in [Cursor::Entry(0), Cursor::Entry(i64::MAX), Cursor::Row(7)] {
+        for cursor in [
+            Cursor::Entry(0),
+            Cursor::Entry(i64::MAX),
+            Cursor::Row(7),
+            Cursor::Before(7),
+        ] {
             assert_eq!(Cursor::parse(&cursor.to_string()).unwrap(), cursor);
         }
         for text in [
@@ -716,6 +722,7 @@ mod tests {
             "entry:",
             "entry:-1",
             "row:-1",
+            "before:-1",
             "row:99999999999",
             "other:1",
         ] {

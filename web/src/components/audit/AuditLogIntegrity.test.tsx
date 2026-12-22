@@ -63,7 +63,7 @@ test('nothing is checked until asked, then every page is', async () => {
       cursors.push(cursor)
       return jsonResponse(
         cursor
-          ? { ...page, rows_before_chain: null }
+          ? { ...page, rows_before_chain: 2 }
           : { ...page, status: 'incomplete', next_cursor: 'entry:5' }
       )
     },
@@ -74,7 +74,7 @@ test('nothing is checked until asked, then every page is', async () => {
     await verify(ui)
     await waitFor(() => ui.getByText('No change found in 10 rows'))
     expect(cursors).toEqual([null, 'entry:5'])
-    expect(ui.getByText(/3 rows from before this check/)).toBeTruthy()
+    expect(ui.getByText(/5 rows from before this check/)).toBeTruthy()
     expect(ui.getByText(/only shows against an export/)).toBeTruthy()
   } finally {
     api.restore()

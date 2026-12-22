@@ -386,7 +386,7 @@ describe('verifying the log', () => {
     const pages = [
       page({ status: 'broken', next_cursor: 'entry:10', problem_count: 1, first_problem: problem, rows_before_chain: 4 }),
       page({ status: 'incomplete', next_cursor: 'row:5', entries_expired: 2 }),
-      page({ status: 'intact', entries_checked: 0, rows_before_chain: null }),
+      page({ status: 'intact', entries_checked: 0, rows_before_chain: 3 }),
     ]
     const cursors: (string | undefined)[] = []
     const result = await verifyAll(async (query) => {
@@ -400,7 +400,7 @@ describe('verifying the log', () => {
       entries_expired: 2,
       problem_count: 1,
       first_problem: problem,
-      rows_before_chain: 4,
+      rows_before_chain: 7,
     })
     expect(describeResult(result).ok).toBe(false)
   })

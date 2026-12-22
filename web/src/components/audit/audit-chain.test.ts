@@ -19,6 +19,7 @@ function page(
     entries_checked: 10,
     entries_expired: 0,
     problem_count: 0,
+    rows_before_chain: 0,
     pending_rows: 0,
     started_at: AT,
     ...over,
@@ -44,7 +45,7 @@ describe('verifyAuditLog', () => {
         next_cursor: 'row:0',
         entries_expired: 2,
       }),
-      'row:0': page({ entries_checked: 0 }),
+      'row:0': page({ entries_checked: 0, rows_before_chain: 3 }),
     }
     const progress: number[] = []
     const result = await verifyAuditLog(
@@ -56,7 +57,7 @@ describe('verifyAuditLog', () => {
       status: 'intact',
       checked: 20,
       expired: 2,
-      rowsBeforeChain: 4,
+      rowsBeforeChain: 7,
     })
     expect(verificationHeadline(result)).toBe('No change found in 18 rows')
   })

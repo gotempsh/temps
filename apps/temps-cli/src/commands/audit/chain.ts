@@ -58,7 +58,7 @@ export async function verifyAll(fetchPage: FetchPage): Promise<VerificationResul
     problem_count: first.problem_count,
     first_problem: first.first_problem ?? null,
     started_at: first.started_at ?? null,
-    rows_before_chain: first.rows_before_chain ?? 0,
+    rows_before_chain: first.rows_before_chain,
     pending_rows: first.pending_rows,
     oldest_pending_at: first.oldest_pending_at ?? null,
     head_seq: first.head_seq ?? null,
@@ -75,6 +75,7 @@ export async function verifyAll(fetchPage: FetchPage): Promise<VerificationResul
     result.entries_checked += page.entries_checked
     result.entries_expired += page.entries_expired
     result.problem_count += page.problem_count
+    result.rows_before_chain += page.rows_before_chain
     result.first_problem ??= page.first_problem ?? null
     result.status = page.status
     result.pending_rows = page.pending_rows

@@ -111,11 +111,13 @@ position, so the break stays visible.
 ### 6. Verification in bounded pages
 
 `GET /audit/chain/verify` walks the entries with their rows up to the sealed
-head, then looks for rows written since the chain began that have no entry. It
-returns the first problem, the number of problems, how many rows predate the
-chain and how many are waiting. A page stops after 50,000 items or 5 seconds and
-returns a cursor. The console and `temps audit verify` follow it. Memory is
-one batch of 1,000 entries without payloads, and no request is long.
+head, then looks for rows written since the chain began that have no entry, then
+counts the rows that predate the chain. It returns the first problem, the number
+of problems, that count and how many rows are waiting. A page stops after 50,000
+items or 5 seconds and returns a cursor. The console and `temps audit verify`
+follow it. Memory is one batch of 1,000 entries without payloads. PostgreSQL ends
+any statement of a verification or an export after 30 s, and a page or batch is
+given up after 60 s, so a slow database cannot hold the few places there are.
 
 Rows older than the chain are counted and never judged. Linking them at upgrade
 would vouch for content nobody protected until then, and would read the whole
@@ -125,7 +127,9 @@ table.
 
 `GET /audit/logs/export` streams JSON Lines: a header, the rows without an
 entry, every entry with its row, and a trailer with the last position and hash.
-A file without a trailer was cut short. Batches are bounded by rows (200) and
+A file without a trailer was cut short. The export ends at the entry that was
+last when it began, so a slow client does not follow a busy log for ever; rows
+written meanwhile are in the next export. Batches are bounded by rows (200) and
 payload (4 MB), no database connection is held between them, and two exports may
 run at once. An export is itself audited. If retention merges entries meanwhile,
 the merged run is exported whole and overlaps the lines above it.

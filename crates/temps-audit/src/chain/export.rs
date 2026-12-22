@@ -12,19 +12,25 @@
 //! exported too, although lines above it already cover its beginning: its seal
 //! is over the whole run, so it cannot be cut. A reader counts what is new.
 //!
+//! An export ends at the entry that was last when it began, whatever is written
+//! meanwhile: a slow client must not chase a busy log for ever.
+//!
 //! Rows are read in batches bounded by count and by payload size, one batch at
 //! a time as the client takes them. No connection is held in between, so a
 //! slow client costs one batch of memory and nothing else.
 
 use super::encoding::timestamp;
-use super::verify::{linked_rows_sql, LinkedRow, Position, RowState, LINKS_AFTER_SQL};
-use super::{statement, ChainError, ChainService, StoredRow, KIND_EXPIRED};
+use super::verify::{
+    chain_state, linked_rows_sql, pending_rows, LinkedRow, Position, RowState, LINKS_AFTER_SQL,
+};
+use super::{last_link, row_window, statement, ChainError, ChainService, StoredRow, KIND_EXPIRED};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::Stream;
-use sea_orm::{DbErr, FromQueryResult, QueryResult};
+use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, QueryResult};
 use serde::Serialize;
 use std::sync::Arc;
+use temps_entities::audit_chain_state;
 
 /// Names the format in the header line, with [`EXPORT_VERSION`].
 pub const EXPORT_FORMAT: &str = "temps-audit-export";
@@ -84,8 +90,8 @@ enum Line<'a> {
         lines: u64,
         head_seq: i64,
         head_hash: String,
-        /// Rows written and not linked when the export ended. They are not in
-        /// this file; the next export has them.
+        /// Rows written and not linked when the export began. They are not in
+        /// this file, like any row written later; the next export has them.
         pending: i64,
     },
 }
@@ -147,6 +153,17 @@ impl FromQueryResult for UnchainedRow {
     }
 }
 
+/// Where an export ends, fixed when it begins.
+struct End {
+    state: audit_chain_state::Model,
+    /// The last link.
+    seq: i64,
+    /// The last audit row.
+    row_id: i32,
+    /// Rows waiting for a link.
+    pending: i64,
+}
+
 /// Lines waiting to be sent, and how many were written in total.
 #[derive(Default)]
 struct Lines {
@@ -196,10 +213,15 @@ impl ChainService {
             })?;
         // Include the newest rows. If they cannot be linked now, the export is
         // still worth having and its trailer says how many are left out.
-        if let Err(error) = self.seal_pending().await {
+        let sealed = self
+            .within_deadline("linking the newest rows", self.seal_pending())
+            .await;
+        if let Err(error) = sealed {
             tracing::warn!(error = %error, "exporting the audit log without its newest rows");
         }
-        let state = self.chain_state().await?.ok_or(ChainError::StateMissing)?;
+        let end = self
+            .within_deadline("starting the export", self.export_end())
+            .await?;
 
         Ok(async_stream::try_stream! {
             let _permit = permit;
@@ -208,87 +230,127 @@ impl ChainService {
                 format: EXPORT_FORMAT,
                 version: EXPORT_VERSION,
                 exported_at: timestamp(Utc::now()),
-                chain_started_at: timestamp(state.started_at),
-                predates_max_id: state.predates_max_id,
+                chain_started_at: timestamp(end.state.started_at),
+                predates_max_id: end.state.predates_max_id,
             })?;
 
             let mut id = 0;
             while let Some(last) = self
-                .write_unchained_rows(id, state.predates_max_id, &mut lines)
+                .within_deadline(
+                    "reading rows to export",
+                    self.write_unchained_rows(id, &end, &mut lines),
+                )
                 .await?
             {
                 id = last;
-                yield lines.take();
+                if !lines.buffer.is_empty() {
+                    yield lines.take();
+                }
             }
 
             let mut position = Position::default();
             let mut head = (0, hex::encode(super::GENESIS));
-            while let Some(last) = self.write_links(&mut position, &mut lines).await? {
+            while position.seq < end.seq {
+                let batch = self.write_links(&mut position, end.seq, &mut lines);
+                let Some(last) = self.within_deadline("reading links to export", batch).await?
+                else {
+                    break;
+                };
                 head = last;
                 yield lines.take();
             }
 
-            let pending = self.pending_rows().await?;
             let written = lines.written;
             lines.push(&Line::Trailer {
                 lines: written,
                 head_seq: head.0,
                 head_hash: head.1,
-                pending: pending.count,
+                pending: end.pending,
             })?;
             yield lines.take();
         })
     }
 
-    /// Write the rows after `id` that no link covers. Returns the last id written,
-    /// or `None` at the end.
+    async fn export_end(&self) -> Result<End, ChainError> {
+        let txn = self.begin_read().await?;
+        let state = chain_state(&txn).await?.ok_or(ChainError::StateMissing)?;
+        let last = last_link(&txn)
+            .await
+            .map_err(ChainError::database("read the last link"))?;
+        let newest = txn
+            .query_one(statement("SELECT max(id) AS id FROM audit_logs", []))
+            .await
+            .and_then(|row| row.map_or(Ok(None), |row| row.try_get::<Option<i32>>("", "id")))
+            .map_err(ChainError::database("find the newest audit row"))?;
+        Ok(End {
+            state,
+            seq: last.map_or(0, |link| link.seq),
+            row_id: newest.unwrap_or(0),
+            pending: pending_rows(&txn).await?.count,
+        })
+    }
+
+    /// Write the next rows after `id` that no link covers. Returns the id to go
+    /// on from, or `None` at the end. A step may find nothing to write.
     async fn write_unchained_rows(
         &self,
         id: i32,
-        predates_max_id: i32,
+        end: &End,
         lines: &mut Lines,
     ) -> Result<Option<i32>, ChainError> {
+        let txn = self.begin_read().await?;
+        let Some(window_end) = row_window(&txn, id, end.row_id).await?.last_id else {
+            return Ok(None);
+        };
         let inner = format!(
             "SELECT {}, l.data AS row_data \
-             FROM (SELECT a.id FROM audit_logs a WHERE a.id > $1 \
+             FROM (SELECT a.id FROM audit_logs a WHERE a.id > $1 AND a.id <= $2 \
                    AND NOT EXISTS (SELECT 1 FROM audit_chain_links c WHERE c.audit_log_id = a.id) \
                    AND NOT EXISTS (SELECT 1 FROM audit_chain_pending p WHERE p.audit_log_id = a.id) \
-                   ORDER BY a.id LIMIT $2) page \
+                   ORDER BY a.id LIMIT $3) page \
              JOIN audit_logs l ON l.id = page.id \
              LEFT JOIN ip_geolocations ip ON ip.id = l.ip_address_id",
             super::STORED_ROW_COLUMNS
         );
         let rows = UnchainedRow::find_by_statement(statement(
             &within_batch_bytes(&inner, "row_id"),
-            [id.into(), EXPORT_BATCH_ROWS.into()],
+            [id.into(), window_end.into(), EXPORT_BATCH_ROWS.into()],
         ))
-        .all(self.db.as_ref())
+        .all(&txn)
         .await
         .map_err(ChainError::database("read rows without a link to export"))?;
         for exported in &rows {
             if let Some(row) = Row::new(&exported.row, exported.row_data.as_deref()) {
                 lines.push(&Line::UnchainedRow {
-                    predates_chain: row.id <= predates_max_id,
+                    predates_chain: row.id <= end.state.predates_max_id,
                     row,
                 })?;
             }
         }
-        Ok(rows.last().and_then(|exported| exported.row.row_id))
+        // Go on after the last row written, or past a window without any.
+        let written = rows.last().and_then(|exported| exported.row.row_id);
+        Ok(Some(written.unwrap_or(window_end)))
     }
 
-    /// Write the links after `position` with their rows. Returns the last entry
-    /// covered and its hash, or `None` at the end.
+    /// Write the links after `position` that begin at or before `end`, with their
+    /// rows. Returns the last entry covered and its hash, or `None` at the end.
     async fn write_links(
         &self,
         position: &mut Position,
+        end: i64,
         lines: &mut Lines,
     ) -> Result<Option<(i64, String)>, ChainError> {
-        let inner = linked_rows_sql(", l.data AS row_data", LINKS_AFTER_SQL);
+        let txn = self.begin_read().await?;
+        let inner = format!(
+            "{} WHERE c.seq <= $4",
+            linked_rows_sql(", l.data AS row_data", LINKS_AFTER_SQL)
+        );
+        let [seq, covered, limit] = position.values(EXPORT_BATCH_ROWS);
         let links = ExportedLink::find_by_statement(statement(
             &within_batch_bytes(&inner, "seq"),
-            position.values(EXPORT_BATCH_ROWS),
+            [seq, covered, limit, end.into()],
         ))
-        .all(self.db.as_ref())
+        .all(&txn)
         .await
         .map_err(ChainError::database("read links to export"))?;
         let now = Utc::now();

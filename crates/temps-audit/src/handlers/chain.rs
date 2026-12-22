@@ -49,9 +49,9 @@ pub struct AuditChainVerificationResponse {
     pub first_problem: Option<AuditChainProblemResponse>,
     /// When the chain began.
     pub started_at: Option<DateTime<Utc>>,
-    /// Rows written before the chain began. A change to one of them cannot be
-    /// detected. Counted on the first page only.
-    pub rows_before_chain: Option<i64>,
+    /// Rows counted on this page that were written before the chain began. A
+    /// change to one of them cannot be detected. Add the pages up.
+    pub rows_before_chain: i64,
     /// Rows written and not covered by an entry yet, normally for less than a
     /// second.
     pub pending_rows: i64,
@@ -171,6 +171,7 @@ impl From<ChainError> for Problem {
                 .value("retry_after_secs", BUSY_RETRY_AFTER_SECS)
                 .build(),
             ChainError::Database { .. }
+            | ChainError::TimedOut { .. }
             | ChainError::StateMissing
             | ChainError::KeyMissing { .. }
             | ChainError::KeyUnusable { .. }

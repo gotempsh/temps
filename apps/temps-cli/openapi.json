@@ -9310,12 +9310,9 @@
             "type": "integer"
           },
           "rows_before_chain": {
-            "description": "Rows written before the chain began. A change to one of them cannot be\ndetected. Counted on the first page only.",
+            "description": "Rows counted on this page that were written before the chain began. A\nchange to one of them cannot be detected. Add the pages up.",
             "format": "int64",
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "started_at": {
             "description": "When the chain began.",
@@ -9334,6 +9331,7 @@
           "entries_checked",
           "entries_expired",
           "problem_count",
+          "rows_before_chain",
           "pending_rows"
         ],
         "type": "object"

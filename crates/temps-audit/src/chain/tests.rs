@@ -114,7 +114,7 @@ impl Fixture {
                     entries_expired: before.entries_expired + page.entries_expired,
                     problem_count: before.problem_count + page.problem_count,
                     first_problem: before.first_problem.or(page.first_problem),
-                    rows_before_chain: before.rows_before_chain,
+                    rows_before_chain: before.rows_before_chain + page.rows_before_chain,
                     ..page
                 },
             });
@@ -240,7 +240,10 @@ async fn the_signing_key_is_stored_encrypted() {
     let Some(fixture) = Fixture::with_rows(1).await else {
         return;
     };
-    let state = fixture.chain.chain_state().await.unwrap().unwrap();
+    let state = verify::chain_state(&fixture.chain.begin_read().await.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let stored = state.signing_key_encrypted.clone().unwrap();
     let key = encryption("one").decrypt_string(&stored).unwrap();
     assert_eq!(key.len(), 64);
@@ -748,12 +751,12 @@ async fn rows_older_than_the_chain_are_counted_and_not_judged() {
         .await;
     let result = fixture.verify().await;
     assert_eq!(result.status, ChainStatus::NotStarted);
-    assert_eq!(result.rows_before_chain, Some(3));
+    assert_eq!(result.rows_before_chain, 3);
 
     fixture.write(2).await;
     fixture.chain.seal_pending().await.unwrap();
     let result = fixture.assert_intact(2).await;
-    assert_eq!(result.rows_before_chain, Some(3));
+    assert_eq!(result.rows_before_chain, 3);
 
     // They are exported as what they are.
     let export = fixture.export().await;
@@ -1101,6 +1104,8 @@ async fn an_export_continues_across_a_collapse() {
         .await;
     fixture.write(1).await;
     let mut stream = Box::pin(fixture.chain.clone().export().await.unwrap());
+    let header = stream.try_next().await.unwrap().unwrap();
+    assert_eq!(header.iter().filter(|byte| **byte == b'\n').count(), 1);
     let first = stream.try_next().await.unwrap().unwrap();
     fixture
         .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
@@ -1125,6 +1130,169 @@ async fn an_export_continues_across_a_collapse() {
     assert_eq!(rest[1]["seq"], 302);
     assert_eq!(rest[1]["prev_hash"], rest[0]["hash"]);
     assert_eq!(rest[2]["head_seq"], 302);
+    fixture.done().await;
+}
+
+/// A log written faster than a client reads it. The export ends at the entry
+/// that was last when it began, and later rows are left to the next one.
+#[tokio::test]
+async fn an_export_does_not_follow_a_log_that_keeps_growing() {
+    let Some(fixture) = Fixture::with_rows(EXPORT_ROWS).await else {
+        return;
+    };
+    let mut stream = Box::pin(fixture.chain.clone().export().await.unwrap());
+    let mut bytes = Vec::new();
+    let mut batches = 0;
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        bytes.extend_from_slice(&batch);
+        batches += 1;
+        assert!(batches < 10, "the export follows the writer");
+        fixture.write(EXPORT_ROWS).await;
+        fixture.chain.seal_pending().await.unwrap();
+    }
+    let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len() as i64, EXPORT_ROWS + 2);
+    let (trailer, last) = (&lines[lines.len() - 1], &lines[lines.len() - 2]);
+    assert_eq!(trailer["type"], "trailer");
+    assert_eq!(trailer["head_seq"], EXPORT_ROWS);
+    assert_eq!(trailer["head_hash"], last["hash"]);
+    assert_eq!(trailer["pending"], 0);
+    fixture.done().await;
+}
+
+/// More than one batch of an export.
+const EXPORT_ROWS: i64 = 250;
+
+/// Retention merges the last entry of an export into a run that ends after it.
+/// The run is exported whole, because its seal covers all of it.
+#[tokio::test]
+async fn an_export_ends_after_a_run_that_grew_past_its_end() {
+    let Some(fixture) = Fixture::with_rows(EXPORT_ROWS).await else {
+        return;
+    };
+    let old = PERMISSION_DENIED_RETENTION_DAYS + 1;
+    fixture.write_denials(2, old).await;
+    let mut stream = Box::pin(fixture.chain.clone().export().await.unwrap());
+    let mut bytes = stream.try_next().await.unwrap().unwrap().to_vec();
+    fixture.write_denials(3, old).await;
+    fixture.write(1).await;
+    fixture.chain.seal_pending().await.unwrap();
+    fixture
+        .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
+        .await;
+    assert_eq!(fixture.chain.collapse_expired().await.unwrap(), 5);
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        bytes.extend_from_slice(&batch);
+    }
+    let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let (trailer, run) = (&lines[lines.len() - 1], &lines[lines.len() - 2]);
+    assert_eq!(run["type"], "expired");
+    assert_eq!(run["seq"], EXPORT_ROWS + 1);
+    assert_eq!(run["last_seq"], EXPORT_ROWS + 5);
+    assert_eq!(trailer["head_seq"], EXPORT_ROWS + 5);
+    assert_eq!(trailer["head_hash"], run["hash"]);
+    fixture.done().await;
+}
+
+/// The rows a long log had before the upgrade are counted over several pages,
+/// and a row no entry covers is exported although it is behind many that have one.
+#[tokio::test]
+async fn a_long_log_is_stepped_through() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let before = WINDOW_ROWS + 1;
+    fixture.write(before).await;
+    fixture
+        .sql(
+            "DELETE FROM audit_chain_pending; UPDATE audit_chain_state \
+             SET predates_max_id = (SELECT max(id) FROM audit_logs)",
+        )
+        .await;
+    let limits = PageLimits {
+        items: 1,
+        time: Duration::from_secs(60),
+    };
+    let first = fixture.chain.verify_within(None, limits).await.unwrap();
+    assert_eq!(first.rows_before_chain, WINDOW_ROWS);
+    assert_eq!(first.status, ChainStatus::Incomplete);
+    assert!(first.next_cursor.is_some());
+    let result = fixture.verify().await;
+    assert_eq!(result.rows_before_chain, before);
+    assert_eq!(result.status, ChainStatus::NotStarted);
+
+    // As if every row were newer than the chain and linked, except the last.
+    fixture
+        .sql(
+            "UPDATE audit_chain_state SET predates_max_id = 0; \
+             INSERT INTO audit_chain_pending(audit_log_id) \
+             SELECT id FROM audit_logs WHERE id < (SELECT max(id) FROM audit_logs)",
+        )
+        .await;
+    let export = fixture.export().await;
+    let unchained: Vec<_> = export
+        .iter()
+        .filter(|line| line["type"] == "unchained_row")
+        .collect();
+    assert_eq!(unchained.len(), 1);
+    assert_eq!(unchained[0]["predates_chain"], false);
+    fixture.done().await;
+}
+
+/// A read that the database does not answer ends, and gives its place back.
+#[tokio::test]
+async fn a_read_that_hangs_is_given_up() {
+    let Some(fixture) = Fixture::with_rows(1).await else {
+        return;
+    };
+    let long = Duration::from_secs(30);
+    let short = Duration::from_millis(200);
+    for (statement, step) in [(short, long), (long, short)] {
+        let mut chain = ChainService::new(fixture.db(), encryption("one"));
+        chain.read_limits = ReadLimits { statement, step };
+        let chain = Arc::new(chain);
+        let mut export = Box::pin(chain.clone().export().await.unwrap());
+        export.try_next().await.unwrap().expect("the header");
+
+        let db = fixture.db();
+        let blocker = db.begin().await.unwrap();
+        blocker
+            .execute_unprepared("LOCK TABLE audit_chain_links IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let errors = [
+            chain.verify(None).await.err().unwrap(),
+            export.try_next().await.err().unwrap(),
+        ];
+        assert!(started.elapsed() < Duration::from_secs(10));
+        for error in errors {
+            assert_eq!(
+                matches!(error, ChainError::TimedOut { .. }),
+                step == short,
+                "{error}"
+            );
+        }
+        blocker.rollback().await.unwrap();
+        drop(export);
+        assert_eq!(chain.exports.available_permits(), MAX_CONCURRENT_EXPORTS);
+        assert_eq!(
+            chain.verifications.available_permits(),
+            MAX_CONCURRENT_VERIFICATIONS
+        );
+        assert_eq!(
+            chain.verify(None).await.unwrap().status,
+            ChainStatus::Intact
+        );
+    }
     fixture.done().await;
 }
 
