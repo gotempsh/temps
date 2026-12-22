@@ -3,9 +3,11 @@
 
 use crate::engines::dispatch::ResolveEngineError;
 use crate::handlers::audit::{
-    AuditContext, BackupDeletedAudit, BackupRetentionCleanupAudit, BackupRunAudit,
-    BackupScheduleStatusChangedAudit, BackupScheduleUpdatedAudit, ExternalServiceBackupRunAudit,
-    S3SourceCreatedAudit, S3SourceDeletedAudit, S3SourceUpdatedAudit, ScheduleRunNowAudit,
+    AuditContext, BackupCancelledAudit, BackupDeletedAudit, BackupRetentionCleanupAudit,
+    BackupRunAudit, BackupScheduleCreatedAudit, BackupScheduleDeletedAudit,
+    BackupScheduleRunCancelledAudit, BackupScheduleStatusChangedAudit, BackupScheduleSummary,
+    BackupScheduleUpdatedAudit, ExternalServiceBackupRunAudit, S3SourceCreatedAudit,
+    S3SourceDefaultChangedAudit, S3SourceDeletedAudit, S3SourceUpdatedAudit, ScheduleRunNowAudit,
     ScheduleServiceDetachedAudit, ScheduleServicesAttachedAudit,
 };
 use crate::handlers::authz::{
@@ -34,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_auth::{permission_guard, require_sensitive_action, Permission, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::secret_string::SecretString;
@@ -2117,16 +2120,34 @@ async fn delete_s3_source(
 async fn set_default_s3_source(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsWrite);
     require_global_backup_admin(&app_state, &auth, "change the default S3 backup source")?;
 
-    let source = app_state
-        .backup_service
-        .set_default_s3_source(id)
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    let operation = format!("make S3 source {id} the default");
+    let source = run_to_completion(operation, async move {
+        let change = app_state
+            .backup_service
+            .set_default_s3_source(id)
+            .await
+            .map_err(Problem::from)?;
+        let audit = S3SourceDefaultChangedAudit {
+            context,
+            source_id: change.source.id,
+            name: change.source.name.clone(),
+            bucket_name: change.source.bucket_name.clone(),
+            previous_source_id: change.previous.as_ref().map(|previous| previous.id),
+            previous_source_name: change.previous.map(|previous| previous.name),
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(source_id = id, error = %e, "Failed to create audit log for a new default S3 source");
+        }
+        Ok(change.source)
+    })
+    .await?;
 
     Ok(Json(S3SourceResponse::from(source)))
 }
@@ -2318,6 +2339,7 @@ fn schedule_backup_type_schema() -> utoipa::openapi::schema::Schema {
 async fn create_backup_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<CreateBackupScheduleRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsCreate);
@@ -2341,34 +2363,48 @@ async fn create_backup_schedule(
         "create an initially ownerless backup schedule",
     )?;
 
-    match app_state
-        .backup_service
-        .create_backup_schedule(request, schedule_authority(&auth))
-        .await
-    {
-        Ok(schedule) => {
-            app_state.telemetry.report(
-                temps_core::telemetry::TelemetryEvent::new(
-                    temps_core::telemetry::TelemetryEventKind::BackupConfigured,
-                )
-                .with("backup_type", schedule.backup_type.clone())
-                .with("enabled", schedule.enabled)
-                .with("target_all_services", schedule.target_all_services)
-                .with("include_control_plane", schedule.include_control_plane)
-                .with("retention_period_days", schedule.retention_period)
-                .with("has_custom_timeout", schedule.max_runtime_secs.is_some())
-                .with("has_schedule", true),
-            );
-            Ok((
-                StatusCode::CREATED,
-                Json(BackupScheduleResponse::from(schedule)),
-            ))
+    let context = audit_context(&auth, &metadata);
+    let authority = schedule_authority(&auth);
+    let schedule = run_to_completion("create a backup schedule", async move {
+        let mut service_ids = request.service_ids.clone();
+        service_ids.sort_unstable();
+        service_ids.dedup();
+        let schedule = app_state
+            .backup_service
+            .create_backup_schedule(request, authority)
+            .await
+            .map_err(|e| {
+                error!("Failed to create backup schedule: {}", e);
+                Problem::from(e)
+            })?;
+        app_state.telemetry.report(
+            temps_core::telemetry::TelemetryEvent::new(
+                temps_core::telemetry::TelemetryEventKind::BackupConfigured,
+            )
+            .with("backup_type", schedule.backup_type.clone())
+            .with("enabled", schedule.enabled)
+            .with("target_all_services", schedule.target_all_services)
+            .with("include_control_plane", schedule.include_control_plane)
+            .with("retention_period_days", schedule.retention_period)
+            .with("has_custom_timeout", schedule.max_runtime_secs.is_some())
+            .with("has_schedule", true),
+        );
+        let audit = BackupScheduleCreatedAudit {
+            context,
+            schedule: BackupScheduleSummary::from(&schedule),
+            service_ids,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(schedule_id = schedule.id, error = %e, "Failed to create audit log for a new backup schedule");
         }
-        Err(e) => {
-            error!("Failed to create backup schedule: {}", e);
-            Err(Problem::from(e))
-        }
-    }
+        Ok(schedule)
+    })
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(BackupScheduleResponse::from(schedule)),
+    ))
 }
 
 /// Get a backup schedule by ID
@@ -2417,22 +2453,36 @@ async fn get_backup_schedule(
 async fn delete_backup_schedule(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, temps_core::problemdetails::Problem> {
     permission_guard!(auth, BackupsDelete);
     require_schedule_access(&app_state, &auth, id, Permission::BackupsDelete, "delete").await?;
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "delete").await?;
-    let result = app_state
-        .backup_service
-        .delete_backup_schedule(id, schedule_authority(&auth))
-        .await?;
-    if result {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(temps_core::error_builder::not_found()
-            .title("Backup schedule not found")
-            .build())
-    }
+    let context = audit_context(&auth, &metadata);
+    let authority = schedule_authority(&auth);
+    run_to_completion(format!("delete backup schedule {id}"), async move {
+        let Some(schedule) = app_state
+            .backup_service
+            .delete_backup_schedule(id, authority)
+            .await?
+        else {
+            return Err(temps_core::error_builder::not_found()
+                .title("Backup schedule not found")
+                .build());
+        };
+        let audit = BackupScheduleDeletedAudit {
+            context,
+            schedule: BackupScheduleSummary::from(&schedule),
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(schedule_id = id, error = %e, "Failed to create audit log for a deleted backup schedule");
+        }
+        Ok(())
+    })
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// List backups for a schedule
@@ -2735,6 +2785,7 @@ pub struct CancelBackupResponse {
 async fn cancel_backup(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsDelete);
@@ -2751,18 +2802,34 @@ async fn cancel_backup(
     )
     .await?;
 
-    let cancelled = app_state
-        .backup_service
-        .cancel_backup(id, Some(auth.user_id()))
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    let cancelled = run_to_completion(format!("cancel backup {id}"), async move {
+        let user_id = context.user_id;
+        let cancelled = app_state
+            .backup_service
+            .cancel_backup(id, Some(user_id))
+            .await
+            .map_err(Problem::from)?;
 
-    tracing::info!(
-        backup_id = id,
-        cancelled,
-        user_id = auth.user_id(),
-        "cancel_backup: completed",
-    );
+        tracing::info!(
+            backup_id = id,
+            cancelled,
+            user_id,
+            "cancel_backup: completed",
+        );
+        // Cancelling a backup that had already ended changes nothing.
+        if cancelled > 0 {
+            let audit = BackupCancelledAudit {
+                context,
+                backup_id: id,
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(backup_id = id, error = %e, "Failed to create audit log for a cancelled backup");
+            }
+        }
+        Ok(cancelled)
+    })
+    .await?;
 
     Ok((StatusCode::OK, Json(CancelBackupResponse { cancelled })).into_response())
 }
@@ -2790,6 +2857,7 @@ async fn cancel_backup(
 async fn cancel_schedule_run(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsDelete);
@@ -2816,18 +2884,36 @@ async fn cancel_schedule_run(
     )
     .await?;
 
-    let cancelled = app_state
-        .backup_service
-        .cancel_schedule_run(id, Some(auth.user_id()))
-        .await
-        .map_err(Problem::from)?;
+    let context = audit_context(&auth, &metadata);
+    let cancelled = run_to_completion(format!("cancel backup schedule run {id}"), async move {
+        let user_id = context.user_id;
+        let cancelled = app_state
+            .backup_service
+            .cancel_schedule_run(id, Some(user_id))
+            .await
+            .map_err(Problem::from)?;
 
-    tracing::info!(
-        schedule_run_id = id,
-        cancelled,
-        user_id = auth.user_id(),
-        "cancel_schedule_run: completed",
-    );
+        tracing::info!(
+            schedule_run_id = id,
+            cancelled,
+            user_id,
+            "cancel_schedule_run: completed",
+        );
+        // Cancelling a run that had already ended changes nothing.
+        if cancelled > 0 {
+            let audit = BackupScheduleRunCancelledAudit {
+                context,
+                schedule_id,
+                schedule_run_id: id,
+                cancelled_backups: cancelled,
+            };
+            if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+                error!(schedule_run_id = id, error = %e, "Failed to create audit log for a cancelled backup schedule run");
+            }
+        }
+        Ok(cancelled)
+    })
+    .await?;
 
     Ok((StatusCode::OK, Json(CancelBackupResponse { cancelled })).into_response())
 }
@@ -3864,6 +3950,14 @@ async fn list_backup_alerts(
         .collect();
 
     Ok(Json(BackupAlertListResponse { alerts }))
+}
+
+fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
+    AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    }
 }
 
 #[cfg(test)]

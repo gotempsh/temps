@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent_loop;
+pub mod agent_token_service;
 pub mod autofixer;
 pub mod config_repo_policy;
 pub mod config_service;

@@ -36,6 +36,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use utoipa::ToSchema;
 
 use temps_auth::{permissions::Permission, project_access_guard, project_scope_guard, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
@@ -3391,6 +3392,7 @@ impl std::fmt::Debug for SandboxRuntimeEnvironmentResponse {
 pub async fn issue_runtime_environment(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<SandboxAppState>>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
@@ -3413,10 +3415,27 @@ pub async fn issue_runtime_environment(
         project_scope_guard!(auth, project_id);
         project_access_guard!(auth, project_id, state.project_access_checker);
     }
-    let variables = state
-        .sandbox_service
-        .runtime_environment(auth.user_id(), &id)
-        .await?;
+    let user_id = auth.user_id();
+    let context = super::preview_access::audit_context(user_id, &metadata);
+    let project_id = sandbox.project_id;
+    let operation = format!("issue the runtime credentials of sandbox {id}");
+    let variables = run_to_completion(operation, async move {
+        let variables = state
+            .sandbox_service
+            .runtime_environment(user_id, &id)
+            .await?;
+        let mut variable_names: Vec<String> = variables.keys().cloned().collect();
+        variable_names.sort_unstable();
+        let event = super::preview_access::SandboxRuntimeCredentialsIssuedAudit {
+            context,
+            sandbox_id: id.clone(),
+            project_id,
+            variable_names,
+        };
+        super::preview_access::write_audit(&state, &event, &id).await;
+        Ok(variables)
+    })
+    .await?;
     Ok((
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -3456,6 +3475,7 @@ pub async fn issue_runtime_environment(
 pub async fn create_preview_link(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<SandboxAppState>>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(id): Path<String>,
     Json(body): Json<PreviewShareLinkBody>,
 ) -> Result<impl IntoResponse, Problem> {
@@ -3465,21 +3485,34 @@ pub async fn create_preview_link(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
 
     let ttl = std::time::Duration::from_secs(body.ttl_seconds.unwrap_or(60 * 60));
-    let (url, expires_at) = state
-        .sandbox_service
-        .preview_share_link(
-            &id,
-            sandbox_caller(&auth),
-            body.port,
-            body.path.as_deref().unwrap_or("/"),
-            ttl,
-        )
-        .await?;
+    let context = super::preview_access::audit_context(auth.user_id(), &metadata);
+    let caller = sandbox_caller(&auth);
+    let operation = format!("create a preview link for sandbox {id}");
+    let link = run_to_completion(operation, async move {
+        let path = body.path.as_deref().unwrap_or("/");
+        let (url, expires_at) = state
+            .sandbox_service
+            .preview_share_link(&id, caller, body.port, path, ttl)
+            .await?;
+        let expires_at = preview_link_expiry(expires_at)?;
+        let event = super::preview_access::SandboxPreviewLinkCreatedAudit {
+            context,
+            sandbox_id: id.clone(),
+            port: body.port,
+            // The path the link opens, without the query it may carry.
+            path: temps_core::sanitize_preview_next(path)
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("/")
+                .to_string(),
+            expires_at,
+        };
+        super::preview_access::write_audit(&state, &event, &id).await;
+        Ok(PreviewShareLinkResponse { url, expires_at })
+    })
+    .await?;
 
-    Ok(Json(PreviewShareLinkResponse {
-        url,
-        expires_at: preview_link_expiry(expires_at)?,
-    }))
+    Ok(Json(link))
 }
 
 /// The expiry of a minted preview link, from the Unix seconds the sandbox

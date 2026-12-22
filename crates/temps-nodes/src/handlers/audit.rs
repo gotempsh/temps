@@ -159,6 +159,17 @@ pub struct NodeDrainAudit {
     pub failed_redeploys: usize,
 }
 
+/// An operator ended a node's drain, so it may run deployments again.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeUndrainAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    /// The node's status after the change: `active`, or `offline` for a node
+    /// that cannot be reached. `None` when it could not be read back.
+    pub status: Option<String>,
+}
+
 /// An operator turned on the cluster's WireGuard mesh from the API.
 #[derive(Debug, Clone, Serialize)]
 pub struct WireguardMeshEnabledAudit {
@@ -383,6 +394,7 @@ impl_audit_operation!(
 impl_audit_operation!(NodeBuildLimitsChangedAudit, "NODE_BUILD_LIMITS_CHANGED");
 impl_audit_operation!(NodeRemovalAudit, "NODE_REMOVAL");
 impl_audit_operation!(NodeDrainAudit, "NODE_DRAIN");
+impl_audit_operation!(NodeUndrainAudit, "NODE_UNDRAIN");
 impl_audit_operation!(WireguardMeshEnabledAudit, "WIREGUARD_MESH_ENABLED");
 impl_audit_operation!(WireguardMeshDisabledAudit, "WIREGUARD_MESH_DISABLED");
 impl_audit_operation!(NodePairingCreatedAudit, "NODE_PAIRING_CREATED");

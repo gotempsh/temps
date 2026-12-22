@@ -17,12 +17,16 @@ use axum::{
 };
 use temps_auth::{permission_guard, project_access_guard, require_sensitive_action};
 use temps_auth::{AuthContext, RequireAuth};
-use temps_core::{AuditContext, RequestMetadata, SensitiveAction};
+use temps_core::detached_write::run_to_completion;
+use temps_core::{AuditContext, AuditOperation, RequestMetadata, SensitiveAction};
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
 use tracing::error;
 use utoipa::OpenApi;
 
-use super::audit::DeploymentTokenRotatedAudit;
+use super::audit::{
+    DeploymentTokenCreatedAudit, DeploymentTokenDeletedAudit, DeploymentTokenRotatedAudit,
+    DeploymentTokenUpdatedAudit,
+};
 use crate::services::deployment_token_service::{
     CreateDeploymentTokenRequest, CreateDeploymentTokenResponse, DeploymentTokenListResponse,
     DeploymentTokenResponse, DeploymentTokenService, UpdateDeploymentTokenRequest,
@@ -224,6 +228,7 @@ async fn list_deployment_tokens(
 async fn create_deployment_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<DeploymentTokenAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(project_id): Path<i32>,
     Json(request): Json<CreateDeploymentTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
@@ -231,14 +236,31 @@ async fn create_deployment_token(
     project_access_guard!(auth, project_id, app_state.project_access_checker);
     enforce_create_ceiling(&auth, request.permissions.as_deref())?;
 
-    let response = app_state
-        .deployment_token_service
-        .create_token(project_id, Some(auth.user_id()), request)
-        .await
-        .map_err(|e| {
-            error!("Failed to create deployment token: {}", e);
-            e.to_problem()
-        })?;
+    let context = audit_context(&auth, &metadata);
+    let operation = format!("create a deployment token in project {project_id}");
+    let response = run_to_completion(operation, async move {
+        let created = app_state
+            .deployment_token_service
+            .create_token(project_id, Some(context.user_id), request)
+            .await
+            .map_err(|e| {
+                error!("Failed to create deployment token: {}", e);
+                e.to_problem()
+            })?;
+        let audit = DeploymentTokenCreatedAudit {
+            context,
+            project_id,
+            token_id: created.id,
+            token_name: created.name.clone(),
+            environment_id: created.environment_id,
+            deployment_id: created.deployment_id,
+            permissions: created.permissions.clone(),
+            expires_at: created.expires_at,
+        };
+        record_audit(&app_state, &audit, project_id, created.id).await;
+        Ok(created)
+    })
+    .await?;
 
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -305,6 +327,7 @@ async fn get_deployment_token(
 async fn update_deployment_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<DeploymentTokenAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, token_id)): Path<(i32, i32)>,
     Json(request): Json<UpdateDeploymentTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
@@ -312,16 +335,24 @@ async fn update_deployment_token(
     project_access_guard!(auth, project_id, app_state.project_access_checker);
     enforce_update_ceiling(&auth, request.permissions.as_deref())?;
 
-    let response = app_state
-        .deployment_token_service
-        .update_token(project_id, token_id, request)
-        .await
-        .map_err(|e| {
-            error!("Failed to update deployment token: {}", e);
-            e.to_problem()
-        })?;
+    let context = audit_context(&auth, &metadata);
+    let operation = format!("update deployment token {token_id} of project {project_id}");
+    let updated = run_to_completion(operation, async move {
+        let update = app_state
+            .deployment_token_service
+            .update_token(project_id, token_id, request)
+            .await
+            .map_err(|e| {
+                error!("Failed to update deployment token: {}", e);
+                e.to_problem()
+            })?;
+        let audit = DeploymentTokenUpdatedAudit::new(context, &update);
+        record_audit(&app_state, &audit, project_id, token_id).await;
+        Ok(update.current)
+    })
+    .await?;
 
-    Ok(Json(response))
+    Ok(Json(updated))
 }
 
 /// Delete a deployment token
@@ -345,6 +376,7 @@ async fn update_deployment_token(
 async fn delete_deployment_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<DeploymentTokenAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path((project_id, token_id)): Path<(i32, i32)>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentTokensDelete);
@@ -359,14 +391,31 @@ async fn delete_deployment_token(
     )
     .await?;
 
-    app_state
-        .deployment_token_service
-        .delete_token(project_id, token_id)
-        .await
-        .map_err(|e| {
-            error!("Failed to delete deployment token: {}", e);
-            e.to_problem()
-        })?;
+    let context = audit_context(&auth, &metadata);
+    let operation = format!("delete deployment token {token_id} of project {project_id}");
+    run_to_completion(operation, async move {
+        let deleted = app_state
+            .deployment_token_service
+            .delete_token(project_id, token_id)
+            .await
+            .map_err(|e| {
+                error!("Failed to delete deployment token: {}", e);
+                e.to_problem()
+            })?;
+        let audit = DeploymentTokenDeletedAudit {
+            context,
+            project_id,
+            token_id,
+            token_name: deleted.name,
+            environment_id: deleted.environment_id,
+            deployment_id: deleted.deployment_id,
+            permissions: deleted.permissions,
+            was_active: deleted.is_active,
+        };
+        record_audit(&app_state, &audit, project_id, token_id).await;
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -437,8 +486,37 @@ async fn rotate_deployment_token(
     Ok(Json(rotated))
 }
 
+fn audit_context(auth: &AuthContext, metadata: &RequestMetadata) -> AuditContext {
+    AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    }
+}
+
+/// Record a change to a deployment token. The change is already made, so a
+/// failed record is logged and the request still succeeds.
+async fn record_audit(
+    app_state: &DeploymentTokenAppState,
+    audit: &dyn AuditOperation,
+    project_id: i32,
+    token_id: i32,
+) {
+    if let Err(e) = app_state.audit_service.create_audit_log(audit).await {
+        error!(
+            project_id,
+            token_id,
+            operation = %audit.operation_type(),
+            error = %e,
+            "Failed to create audit log for a deployment token"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod audit;
+
     use super::*;
     use temps_auth::Role;
     use temps_entities::users;

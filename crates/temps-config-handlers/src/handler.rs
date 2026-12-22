@@ -41,6 +41,7 @@ use temps_config::{
     TrustedProxyRangesIntent,
 };
 use temps_core::crypto::sha256_hex;
+use temps_core::detached_write::run_to_completion;
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::{
     problemdetails::Problem, AuditContext, AuditLogger, AuditOperation, ClickHouseCompression,
@@ -48,6 +49,8 @@ use temps_core::{
 };
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
+
+use crate::enrollment_audit::{EnrollmentTokenMintedAudit, EnrollmentTokenRevokedAudit};
 
 pub struct SettingsState {
     pub config_service: Arc<ConfigService>,
@@ -1919,6 +1922,7 @@ fn enrollment_error_to_problem(e: temps_config::enrollment_tokens::EnrollmentErr
 async fn mint_enrollment_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<SettingsState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(req): Json<MintEnrollmentTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
@@ -1960,17 +1964,35 @@ async fn mint_enrollment_token(
         ca_fingerprint: ca_fingerprint.clone(),
     };
 
-    let (plaintext, model) = app_state
-        .enrollment_token_service
-        .mint(params)
-        .await
-        .map_err(enrollment_error_to_problem)?;
-
-    info!(
-        user_id = auth.user_id(),
-        token_id = model.id,
-        "Node enrollment token minted"
-    );
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    let (plaintext, model) = run_to_completion("mint a node enrollment token", async move {
+        let (plaintext, model) = app_state
+            .enrollment_token_service
+            .mint(params)
+            .await
+            .map_err(enrollment_error_to_problem)?;
+        info!(
+            user_id = context.user_id,
+            token_id = model.id,
+            "Node enrollment token minted"
+        );
+        let audit = EnrollmentTokenMintedAudit {
+            context,
+            token_id: model.id,
+            max_uses: model.max_uses,
+            expires_at: model.expires_at,
+            bound_node_name: model.bound_node_name.clone(),
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(token_id = model.id, error = %e, "Failed to create audit log for a minted enrollment token");
+        }
+        Ok((plaintext, model))
+    })
+    .await?;
 
     Ok(Json(MintEnrollmentTokenResponse {
         id: model.id,
@@ -2040,21 +2062,41 @@ async fn list_enrollment_tokens(
 async fn revoke_enrollment_token(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<SettingsState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     axum::extract::Path(id): axum::extract::Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
 
-    app_state
-        .enrollment_token_service
-        .revoke(id)
-        .await
-        .map_err(enrollment_error_to_problem)?;
-
-    info!(
-        user_id = auth.user_id(),
-        token_id = id,
-        "Node enrollment token revoked"
-    );
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    run_to_completion(format!("revoke node enrollment token {id}"), async move {
+        let revoked = app_state
+            .enrollment_token_service
+            .revoke(id)
+            .await
+            .map_err(enrollment_error_to_problem)?;
+        info!(
+            user_id = context.user_id,
+            token_id = id,
+            "Node enrollment token revoked"
+        );
+        let audit = EnrollmentTokenRevokedAudit {
+            context,
+            token_id: revoked.id,
+            used_count: revoked.used_count,
+            max_uses: revoked.max_uses,
+            expires_at: revoked.expires_at,
+            bound_node_name: revoked.bound_node_name,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(token_id = id, error = %e, "Failed to create audit log for a revoked enrollment token");
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(Json(SettingsUpdateResponse {
         message: format!("Enrollment token {} revoked", id),
@@ -4955,6 +4997,8 @@ async fn get_public_ingress_status(
 
 #[cfg(test)]
 mod tests {
+    mod enrollment_audit;
+
     use super::*;
 
     #[test]

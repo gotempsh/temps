@@ -12,6 +12,39 @@ pub struct LoginAudit {
     pub login_method: String,
 }
 
+/// A user refused a pending device login, so the CLI that asked gets no key.
+/// Identified by its row: neither of the login's codes is recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct CliDeviceLoginDeniedAudit {
+    pub context: AuditContext,
+    pub login_session_id: i32,
+    /// What the CLI called itself, and where its request came from.
+    pub client_name: Option<String>,
+    pub requested_ip: Option<String>,
+}
+
+impl AuditOperation for CliDeviceLoginDeniedAudit {
+    fn operation_type(&self) -> String {
+        "CLI_DEVICE_LOGIN_DENIED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 /// Recorded when a user completes a successful login while at least one
 /// other session for their account is already active (non-expired). This is
 /// purely observational -- it does NOT block the login (bherila/temps#24) --

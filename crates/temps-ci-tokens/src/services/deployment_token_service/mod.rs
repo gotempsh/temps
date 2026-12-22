@@ -95,6 +95,13 @@ pub struct DeploymentTokenListResponse {
     pub total: u64,
 }
 
+/// A token before and after an update, so the caller can tell what changed.
+#[derive(Debug)]
+pub struct DeploymentTokenUpdate {
+    pub previous: DeploymentTokenResponse,
+    pub current: DeploymentTokenResponse,
+}
+
 // Request DTOs
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -624,15 +631,20 @@ impl DeploymentTokenService {
     }
 
     /// Update a deployment token
+    ///
+    /// Returns the token as it was and as it is now. Both are read under one
+    /// row lock, so the difference is what this request changed.
     pub async fn update_token(
         &self,
         project_id: i32,
         token_id: i32,
         request: UpdateDeploymentTokenRequest,
-    ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
+    ) -> Result<DeploymentTokenUpdate, DeploymentTokenServiceError> {
+        let txn = self.db.begin().await?;
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -669,7 +681,7 @@ impl DeploymentTokenService {
                     .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
                     .filter(temps_entities::deployment_tokens::Column::Name.eq(new_name))
                     .filter(temps_entities::deployment_tokens::Column::Id.ne(token_id))
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?;
 
                 if existing.is_some() {
@@ -680,6 +692,7 @@ impl DeploymentTokenService {
             }
         }
 
+        let previous = DeploymentTokenResponse::from(token.clone());
         let stored_expiry = token.expires_at;
         let mut token_active: DeploymentTokenActiveModel = token.into();
 
@@ -716,17 +729,21 @@ impl DeploymentTokenService {
         }
         token_active.updated_at = Set(Utc::now());
 
-        let updated_token = token_active.update(self.db.as_ref()).await?;
+        let updated_token = token_active.update(&txn).await?;
+        txn.commit().await?;
 
-        Ok(DeploymentTokenResponse::from(updated_token))
+        Ok(DeploymentTokenUpdate {
+            previous,
+            current: DeploymentTokenResponse::from(updated_token),
+        })
     }
 
-    /// Delete a deployment token
+    /// Delete a deployment token and return what it was.
     pub async fn delete_token(
         &self,
         project_id: i32,
         token_id: i32,
-    ) -> Result<(), DeploymentTokenServiceError> {
+    ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
@@ -735,11 +752,17 @@ impl DeploymentTokenService {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
             })?;
 
-        DeploymentTokenEntity::delete_by_id(token.id)
+        let deleted = DeploymentTokenEntity::delete_by_id(token.id)
             .exec(self.db.as_ref())
             .await?;
+        // Another request deleted it first: that one reports the deletion.
+        if deleted.rows_affected == 0 {
+            return Err(DeploymentTokenServiceError::NotFound(format!(
+                "Deployment token {token_id} not found in project {project_id}"
+            )));
+        }
 
-        Ok(())
+        Ok(DeploymentTokenResponse::from(token))
     }
 
     /// Rotate a deployment token's secret in place.

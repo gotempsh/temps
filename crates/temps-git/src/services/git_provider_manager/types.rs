@@ -5,6 +5,13 @@
 
 use super::*;
 
+/// A git provider that was deleted, with the connections deleted along with it.
+#[derive(Debug)]
+pub struct DeletedGitProvider {
+    pub provider: git_providers::Model,
+    pub connections: Vec<git_provider_connections::Model>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProjectPresetDomain {
     pub path: String,

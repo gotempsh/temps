@@ -155,6 +155,59 @@ impl AuditOperation for SandboxPreviewPasswordAudit {
     }
 }
 
+/// Someone was handed the credentials of the services linked to a sandbox's
+/// project. Records which variables, never a value.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SandboxRuntimeCredentialsIssuedAudit {
+    pub(crate) context: AuditContext,
+    pub(crate) sandbox_id: String,
+    pub(crate) project_id: Option<i32>,
+    pub(crate) variable_names: Vec<String>,
+}
+
+/// A link that opens a sandbox's preview without its password was created.
+/// Never the link itself: whoever holds it can open the preview.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SandboxPreviewLinkCreatedAudit {
+    pub(crate) context: AuditContext,
+    pub(crate) sandbox_id: String,
+    pub(crate) port: u16,
+    /// Without its query, which can carry a secret of the previewed app.
+    pub(crate) path: String,
+    pub(crate) expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+macro_rules! impl_audit_operation {
+    ($type:ty, $operation:literal) => {
+        impl AuditOperation for $type {
+            fn operation_type(&self) -> String {
+                $operation.to_string()
+            }
+            fn user_id(&self) -> Option<i32> {
+                Some(self.context.user_id)
+            }
+            fn ip_address(&self) -> Option<String> {
+                self.context.ip_address.clone()
+            }
+            fn user_agent(&self) -> &str {
+                &self.context.user_agent
+            }
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
+            }
+        }
+    };
+}
+
+impl_audit_operation!(
+    SandboxRuntimeCredentialsIssuedAudit,
+    "SANDBOX_RUNTIME_CREDENTIALS_ISSUED"
+);
+impl_audit_operation!(
+    SandboxPreviewLinkCreatedAudit,
+    "SANDBOX_PREVIEW_LINK_CREATED"
+);
+
 /// Write an audit record; a failure is logged and never fails the request.
 pub(crate) async fn write_audit(
     state: &SandboxAppState,
@@ -416,6 +469,49 @@ mod tests {
             .await
             .expect("body");
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn creating_a_preview_link_records_what_it_opens_and_never_the_link() {
+        let mut sandbox = row(1);
+        sandbox.preview_password_hash = Some("fixture-password-hash".into());
+        sandbox.preview_access = SandboxPreviewAccess::Password;
+        let audit = Arc::new(RecordingAudit::default());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{SANDBOX}/preview-link"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"port":3000,"path":"/reports?token=fixture-app-token","ttl_seconds":600}"#,
+            ))
+            .expect("request");
+        let response = app(Some(Role::User), vec![vec![sandbox]], audit.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let link: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let url = link["url"].as_str().expect("a link");
+        let (_, grant) = url.split_once("session_grant=").expect("a grant");
+
+        let records = audit.records.lock().expect("audit");
+        let [(operation, body)] = records.as_slice() else {
+            panic!("expected one record, got {records:?}");
+        };
+        assert_eq!(operation, "SANDBOX_PREVIEW_LINK_CREATED");
+        for secret in [grant, "session_grant", "fixture-"] {
+            assert!(!body.contains(secret), "{secret} leaked: {body}");
+        }
+        let recorded: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert_eq!(recorded["context"]["user_id"], 1);
+        assert_eq!(recorded["context"]["ip_address"], "198.51.100.4");
+        assert_eq!(recorded["sandbox_id"], SANDBOX);
+        assert_eq!(recorded["port"], 3000);
+        assert_eq!(recorded["path"], "/reports");
+        assert_eq!(recorded["expires_at"], link["expires_at"]);
     }
 
     const PUBLIC_BODY: &str = r#"{"access":"public","allowed_cidrs":["192.0.2.9/24"]}"#;

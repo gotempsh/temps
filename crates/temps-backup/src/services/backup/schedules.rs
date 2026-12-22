@@ -383,11 +383,14 @@ impl BackupService {
 
     /// Delete a backup schedule. An instance-wide schedule may only be
     /// deleted with [`BackupScheduleAuthority::InstanceAdmin`].
+    ///
+    /// Returns the schedule that was deleted, or `None` when another request
+    /// deleted it first.
     pub async fn delete_backup_schedule(
         &self,
         id: i32,
         authority: BackupScheduleAuthority,
-    ) -> Result<bool, BackupError> {
+    ) -> Result<Option<BackupSchedule>, BackupError> {
         use sea_orm::EntityTrait;
 
         // Ensure it exists to preserve previous behavior/logging
@@ -405,7 +408,7 @@ impl BackupService {
             .await?;
         info!("Deleted backup schedule: {}", schedule.name);
         self.fire_lifecycle_reconcile(schedule.s3_source_id);
-        Ok(result.rows_affected > 0)
+        Ok((result.rows_affected > 0).then_some(schedule))
     }
 
     /// Attach external services to a backup schedule.

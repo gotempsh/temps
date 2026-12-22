@@ -204,15 +204,18 @@ impl GitProviderManager {
     }
 
     /// Deactivate a git provider connection
+    ///
+    /// Returns the connection as it is now, or `None` when it already was
+    /// deactivated and nothing changed.
     pub async fn deactivate_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
         // Check if connection exists
         let connection = self.get_connection(connection_id).await?;
 
         if !connection.is_active {
-            return Ok(()); // Already deactivated
+            return Ok(None); // Already deactivated
         }
 
         // Check if connection is in use by any projects
@@ -234,21 +237,22 @@ impl GitProviderManager {
         let mut active_model: git_provider_connections::ActiveModel = connection.into();
         active_model.is_active = Set(false);
         active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(())
+        Ok(Some(active_model.update(self.db.as_ref()).await?))
     }
 
     /// Activate a git provider connection
+    ///
+    /// Returns the connection as it is now, or `None` when it already was
+    /// active and nothing changed.
     pub async fn activate_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
         // Check if connection exists
         let connection = self.get_connection(connection_id).await?;
 
         if connection.is_active {
-            return Ok(()); // Already activated
+            return Ok(None); // Already activated
         }
 
         // Check if the provider is active
@@ -264,18 +268,17 @@ impl GitProviderManager {
         let mut active_model: git_provider_connections::ActiveModel = connection.into();
         active_model.is_active = Set(true);
         active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(())
+        Ok(Some(active_model.update(self.db.as_ref()).await?))
     }
 
-    /// Permanently delete a git provider connection (hard delete)
+    /// Permanently delete a git provider connection (hard delete) and return
+    /// what it was.
     pub async fn delete_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Check if connection exists
-        self.get_connection(connection_id).await?;
+        let connection = self.get_connection(connection_id).await?;
 
         // Check if connection is in use by any projects. Name them — "used by 2
         // project(s)" leaves the user hunting through every project to work out
@@ -316,10 +319,16 @@ impl GitProviderManager {
             .await?;
 
         // Delete the connection
-        git_provider_connections::Entity::delete_by_id(connection_id)
+        let deleted = git_provider_connections::Entity::delete_by_id(connection_id)
             .exec(self.db.as_ref())
             .await?;
+        // Another request deleted it first: that one reports the deletion.
+        if deleted.rows_affected == 0 {
+            return Err(GitProviderManagerError::ConnectionNotFound(format!(
+                "git connection {connection_id} was already deleted"
+            )));
+        }
 
-        Ok(())
+        Ok(connection)
     }
 }

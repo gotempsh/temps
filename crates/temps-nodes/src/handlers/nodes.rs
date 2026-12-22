@@ -17,7 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, require_sensitive_action, RequireAuth};
@@ -27,7 +27,7 @@ use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::audit::{
     NodeArchitectureChangedAudit, NodeLabelsRequestedAudit, NodePublicIngressChangedAudit,
-    NodeRemovalAudit,
+    NodeRemovalAudit, NodeUndrainAudit,
 };
 use crate::handlers::types::NodeAdminState;
 use crate::services::cluster_dns::{
@@ -42,6 +42,7 @@ use crate::services::node_service::{
 pub use crate::services::standalone_address_queue::StandaloneAddressQueue;
 use crate::services::CONTROL_PLANE_NODE_ID;
 use temps_config::AppSettings;
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::SensitiveAction;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
@@ -3987,6 +3988,7 @@ async fn record_audit(app_state: &NodeAdminState, audit: &dyn AuditOperation, no
 async fn admin_undrain_node(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<NodeAdminState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(node_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
@@ -3997,22 +3999,35 @@ async fn admin_undrain_node(
         .map_err(Problem::from)?;
 
     let node_name = node.name.clone();
+    let context = AuditContext {
+        user_id: auth.user_id(),
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
 
-    app_state
-        .node_service
-        .mark_active(node_id)
-        .await
-        .map_err(Problem::from)?;
+    let status = run_to_completion(format!("undrain node {node_id}"), async move {
+        app_state
+            .node_service
+            .mark_active(node_id)
+            .await
+            .map_err(Problem::from)?;
 
-    info!(node_id, node_name = %node_name, "Node undrained");
+        info!(node_id, node_name = %node.name, "Node undrained");
 
-    // A node that went offline while draining stops draining, but stays offline.
-    let status = app_state
-        .node_service
-        .get_by_id(node_id)
-        .await
-        .map_err(Problem::from)?
-        .status;
+        // A node that went offline while draining stops draining, but stays
+        // offline. The drain has already ended, so it is recorded even when
+        // the status cannot be read back.
+        let current = app_state.node_service.get_by_id(node_id).await;
+        let audit = NodeUndrainAudit {
+            context,
+            node_id,
+            node_name: node.name,
+            status: current.as_ref().ok().map(|node| node.status.clone()),
+        };
+        record_audit(&app_state, &audit, node_id).await;
+        Ok(current.map_err(Problem::from)?.status)
+    })
+    .await?;
     let message = if status == "active" {
         "Node reactivated and ready to accept new deployments. Replicas a drain left short are \
          restored shortly."
@@ -9067,5 +9082,79 @@ mod worker_disk_health_tests {
             worker_disk_health_points(7, serde_json::json!({"raid_arrays": "nope"})).is_empty()
         );
         assert!(worker_disk_health_points(7, serde_json::json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod undrain_audit_tests {
+    use super::*;
+    use crate::handlers::wireguard_mesh::admin_test_support::*;
+
+    const URI: &str = "/internal/nodes/1/drain";
+
+    fn draining() -> temps_entities::nodes::Model {
+        let mut draining = node(1, "worker-1", "fixture-node-token");
+        draining.status = "draining".to_string();
+        draining
+    }
+
+    fn app(db: sea_orm::MockDatabase) -> (Router, Arc<RecordingAuditLogger>) {
+        let Ok(mut state) = Arc::try_unwrap(node_admin_state(Arc::new(db.into_connection())))
+        else {
+            panic!("the test state has one owner");
+        };
+        let audit = Arc::new(RecordingAuditLogger::default());
+        state.audit_service = audit.clone();
+        (configure_admin_routes().with_state(Arc::new(state)), audit)
+    }
+
+    #[tokio::test]
+    async fn ending_a_drain_records_the_node_and_its_status() {
+        let active = node(1, "worker-1", "fixture-node-token");
+        let db = mock_db().append_query_results([
+            vec![draining()],
+            vec![active.clone()],
+            vec![active.clone()],
+        ]);
+        let (router, audit) = app(db);
+        let (status, _, body) = send(router, "DELETE", URI, None, Some(admin())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let [record] = audit.records().try_into().expect("one record");
+        assert_eq!(record.operation, "NODE_UNDRAIN");
+        assert_eq!(record.ip_address.as_deref(), Some(CLIENT_IP));
+        let recorded: serde_json::Value = serde_json::from_str(&record.body).expect("json");
+        assert_eq!(recorded["node_id"], 1);
+        assert_eq!(recorded["node_name"], "worker-1");
+        assert_eq!(recorded["status"], "active");
+        assert!(recorded["context"]["user_id"].is_number(), "{recorded}");
+        assert!(!record.body.contains(&active.token_hash), "{}", record.body);
+    }
+
+    /// The drain has ended by then, whatever the request answers.
+    #[tokio::test]
+    async fn ending_a_drain_is_recorded_when_the_status_cannot_be_read_back() {
+        let db = mock_db()
+            .append_query_results([
+                vec![draining()],
+                vec![node(1, "worker-1", "fixture-node-token")],
+            ])
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())]);
+        let (router, audit) = app(db);
+        let (status, _, _) = send(router, "DELETE", URI, None, Some(admin())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let [record] = audit.records().try_into().expect("one record");
+        assert_eq!(record.operation, "NODE_UNDRAIN");
+        assert!(record.body.contains("\"status\":null"), "{}", record.body);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_not_draining_records_nothing() {
+        let active = node(1, "worker-1", "fixture-node-token");
+        let db = mock_db().append_query_results([vec![active.clone()], vec![], vec![active]]);
+        let (router, audit) = app(db);
+        let (status, _, body) = send(router, "DELETE", URI, None, Some(admin())).await;
+        assert!(status.is_client_error(), "{status} {body}");
+        assert!(audit.records().is_empty());
     }
 }

@@ -210,7 +210,8 @@ impl EnrollmentTokenService {
     }
 
     /// Revoke a token by id (idempotent-ish: errors only if it doesn't exist).
-    pub async fn revoke(&self, id: i32) -> Result<(), EnrollmentError> {
+    /// Returns the revoked row.
+    pub async fn revoke(&self, id: i32) -> Result<node_enrollment_tokens::Model, EnrollmentError> {
         let row = node_enrollment_tokens::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await?
@@ -218,8 +219,7 @@ impl EnrollmentTokenService {
         let mut active: node_enrollment_tokens::ActiveModel = row.into();
         active.revoked_at = Set(Some(chrono::Utc::now()));
         active.updated_at = Set(chrono::Utc::now());
-        active.update(self.db.as_ref()).await?;
-        Ok(())
+        Ok(active.update(self.db.as_ref()).await?)
     }
 }
 

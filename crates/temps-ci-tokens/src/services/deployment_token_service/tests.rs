@@ -268,7 +268,8 @@ async fn test_update_deployment_token() {
     let updated = service
         .update_token(project.id, created.id, update_request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
 
     assert_eq!(updated.name, "Updated Name");
     assert!(!updated.is_active);
@@ -1767,7 +1768,8 @@ async fn update_null_expiry_removes_it_and_an_absent_one_keeps_it() {
     let renamed = service
         .update_token(project.id, created.id, request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
     assert_eq!(renamed.name, "renamed");
     assert_eq!(
         renamed.expires_at.map(|t| t.timestamp()),
@@ -1781,7 +1783,8 @@ async fn update_null_expiry_removes_it_and_an_absent_one_keeps_it() {
     let cleared = service
         .update_token(project.id, created.id, request)
         .await
-        .unwrap();
+        .unwrap()
+        .current;
     assert_eq!(cleared.expires_at, None);
     assert_eq!(cleared.name, "renamed", "other fields are kept");
     let stored = service.get_token(project.id, created.id).await.unwrap();
@@ -1875,7 +1878,8 @@ async fn update_accepts_the_stored_expiry_of_an_expired_token_unchanged() {
     let updated = service
         .update_token(project.id, created.id, request)
         .await
-        .expect("an unchanged expiry is not a new one, even after it has passed");
+        .expect("an unchanged expiry is not a new one, even after it has passed")
+        .current;
     assert_eq!(updated.name, "lapsed-renamed");
     let kept: Option<chrono::DateTime<Utc>> =
         serde_json::from_value(read["expires_at"].clone()).unwrap();
@@ -1967,8 +1971,9 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         .into_transaction_log();
     let update = log
         .iter()
-        .map(|t| format!("{t:?}"))
-        .find(|t| t.contains("UPDATE"))
+        .flat_map(|t| t.statements())
+        .map(|statement| format!("{statement:?}"))
+        .find(|t| t.contains("UPDATE \\\""))
         .expect("the token is updated");
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
@@ -2348,7 +2353,8 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
             },
         )
         .await
-        .expect("an unchanged old name still saves");
+        .expect("an unchanged old name still saves")
+        .current;
     assert_eq!(updated.name, legacy);
     let renamed = service
         .update_token(
@@ -2360,6 +2366,7 @@ async fn names_with_control_characters_are_refused_but_an_old_one_still_saves() 
             },
         )
         .await
-        .expect("an old name can be renamed to a clean one");
+        .expect("an old name can be renamed to a clean one")
+        .current;
     assert_eq!(renamed.name, "ci");
 }

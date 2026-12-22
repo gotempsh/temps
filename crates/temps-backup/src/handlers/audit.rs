@@ -39,7 +39,82 @@ pub struct S3SourceDeletedAudit {
     pub promoted_default_source_name: Option<String>,
 }
 
+/// The default S3 destination changed: new backups that name no source go to
+/// `source_id` from now on.
+#[derive(Debug, Clone, Serialize)]
+pub struct S3SourceDefaultChangedAudit {
+    pub context: AuditContext,
+    pub source_id: i32,
+    pub name: String,
+    pub bucket_name: String,
+    /// The default before the change; `None` when there was none.
+    pub previous_source_id: Option<i32>,
+    pub previous_source_name: Option<String>,
+}
+
 // Backup audit structs
+/// What a backup schedule covers, where it writes and how long it keeps it,
+/// recorded when the schedule is created and when it is deleted.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupScheduleSummary {
+    pub schedule_id: i32,
+    pub schedule_name: String,
+    pub s3_source_id: i32,
+    pub schedule_expression: String,
+    /// Days.
+    pub retention_period: i32,
+    pub enabled: bool,
+    pub target_all_services: bool,
+    pub include_control_plane: bool,
+}
+
+impl From<&temps_entities::backup_schedules::Model> for BackupScheduleSummary {
+    fn from(schedule: &temps_entities::backup_schedules::Model) -> Self {
+        Self {
+            schedule_id: schedule.id,
+            schedule_name: schedule.name.clone(),
+            s3_source_id: schedule.s3_source_id,
+            schedule_expression: schedule.schedule_expression.clone(),
+            retention_period: schedule.retention_period,
+            enabled: schedule.enabled,
+            target_all_services: schedule.target_all_services,
+            include_control_plane: schedule.include_control_plane,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupScheduleCreatedAudit {
+    pub context: AuditContext,
+    #[serde(flatten)]
+    pub schedule: BackupScheduleSummary,
+    /// Services named as targets; empty when the schedule covers them all.
+    pub service_ids: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupScheduleDeletedAudit {
+    pub context: AuditContext,
+    #[serde(flatten)]
+    pub schedule: BackupScheduleSummary,
+}
+
+/// A backup that was waiting or running was cancelled.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupCancelledAudit {
+    pub context: AuditContext,
+    pub backup_id: i32,
+}
+
+/// A schedule run was cancelled with the backups it still had to finish.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupScheduleRunCancelledAudit {
+    pub context: AuditContext,
+    pub schedule_id: i32,
+    pub schedule_run_id: i64,
+    pub cancelled_backups: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupScheduleStatusChangedAudit {
     pub context: AuditContext,
@@ -250,7 +325,117 @@ impl AuditOperation for S3SourceDeletedAudit {
     }
 }
 
+impl AuditOperation for S3SourceDefaultChangedAudit {
+    fn operation_type(&self) -> String {
+        "S3_SOURCE_DEFAULT_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 // Implement AuditOperation for backup audit structs
+impl AuditOperation for BackupScheduleCreatedAudit {
+    fn operation_type(&self) -> String {
+        "BACKUP_SCHEDULE_CREATED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for BackupScheduleDeletedAudit {
+    fn operation_type(&self) -> String {
+        "BACKUP_SCHEDULE_DELETED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for BackupCancelledAudit {
+    fn operation_type(&self) -> String {
+        "BACKUP_CANCELLED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for BackupScheduleRunCancelledAudit {
+    fn operation_type(&self) -> String {
+        "BACKUP_SCHEDULE_RUN_CANCELLED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 impl AuditOperation for BackupScheduleUpdatedAudit {
     fn operation_type(&self) -> String {
         "BACKUP_SCHEDULE_UPDATED".to_string()

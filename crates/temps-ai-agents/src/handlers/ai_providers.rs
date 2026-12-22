@@ -1253,7 +1253,7 @@ pub async fn save_ai_provider_credential(
     }
 
     write_provider_credential_audit(
-        &app_state,
+        app_state.audit_service.as_ref(),
         &auth,
         &metadata,
         &provider_id,
@@ -1368,7 +1368,7 @@ pub async fn import_local_ai_provider_credential(
             .await;
     }
     write_provider_credential_audit(
-        &app_state,
+        app_state.audit_service.as_ref(),
         &auth,
         &metadata,
         &provider_id,
@@ -1495,7 +1495,7 @@ pub async fn verify_saved_ai_provider_credential(
             .await;
     }
     write_provider_credential_audit(
-        &app_state,
+        app_state.audit_service.as_ref(),
         &auth,
         &metadata,
         &provider_id,
@@ -1776,16 +1776,15 @@ fn credential_verification_failure(
     }
 }
 
-async fn write_provider_credential_audit(
-    app_state: &Arc<AppState>,
+pub(crate) async fn write_provider_credential_audit(
+    audit_service: &dyn temps_core::AuditLogger,
     auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     provider_id: &str,
     auth_type: &str,
     source: &str,
 ) {
-    if let Err(error) = app_state
-        .audit_service
+    if let Err(error) = audit_service
         .create_audit_log(&ProviderCredentialSavedAudit {
             context: AuditContext {
                 user_id: auth.user_id(),

@@ -863,7 +863,7 @@ impl GitProviderManager {
         connection_id: i32,
         new_access_token: String,
         new_refresh_token: Option<String>,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
@@ -908,14 +908,14 @@ impl GitProviderManager {
                             connection_id
                         );
                         // Continue to save the token
-                        return self
-                            .save_updated_connection_token(
-                                new_access_token,
-                                new_refresh_token,
-                                connection_id,
-                                false, // Don't clear installation_id for non-GitHub/GitLab providers
-                            )
-                            .await;
+                        self.save_updated_connection_token(
+                            new_access_token,
+                            new_refresh_token,
+                            connection_id,
+                            false, // Don't clear installation_id for non-GitHub/GitLab providers
+                        )
+                        .await?;
+                        return Ok(connection);
                     }
                     Ok(false) => {
                         return Err(GitProviderManagerError::InvalidConfiguration(
@@ -1015,7 +1015,8 @@ impl GitProviderManager {
             connection_id,
             clear_installation_id,
         )
-        .await
+        .await?;
+        Ok(connection)
     }
 
     /// Helper method to save updated connection token

@@ -749,45 +749,52 @@ impl GitProviderManager {
     }
 
     /// Deactivate a git provider
+    ///
+    /// Returns the provider as it is now, or `None` when it already was
+    /// deactivated and nothing changed.
     pub async fn deactivate_provider(
         &self,
         provider_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_providers::Model>, GitProviderManagerError> {
         // Check if provider exists
         let provider = self.get_provider(provider_id).await?;
 
         if !provider.is_active {
-            return Ok(()); // Already deactivated
+            return Ok(None); // Already deactivated
         }
 
         // Deactivate the provider
         let mut active_model: git_providers::ActiveModel = provider.into();
         active_model.is_active = Set(false);
         active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
+        let provider = active_model.update(self.db.as_ref()).await?;
 
         // Remove from cache
         self.providers_cache.write().await.remove(&provider_id);
 
-        Ok(())
+        Ok(Some(provider))
     }
 
     /// Activate a git provider
-    pub async fn activate_provider(&self, provider_id: i32) -> Result<(), GitProviderManagerError> {
+    ///
+    /// Returns the provider as it is now, or `None` when it already was active
+    /// and nothing changed.
+    pub async fn activate_provider(
+        &self,
+        provider_id: i32,
+    ) -> Result<Option<git_providers::Model>, GitProviderManagerError> {
         // Check if provider exists
         let provider = self.get_provider(provider_id).await?;
 
         if provider.is_active {
-            return Ok(()); // Already activated
+            return Ok(None); // Already activated
         }
 
         // Activate the provider
         let mut active_model: git_providers::ActiveModel = provider.into();
         active_model.is_active = Set(true);
         active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(())
+        Ok(Some(active_model.update(self.db.as_ref()).await?))
     }
 
     /// Permanently delete a git provider (hard delete).
@@ -798,7 +805,12 @@ impl GitProviderManager {
     /// providers permanently undeletable whenever the connection belonged to
     /// another user, had no owner, or was deactivated: the error named a
     /// connection the caller had no way to find or remove.
-    pub async fn delete_provider(&self, provider_id: i32) -> Result<(), GitProviderManagerError> {
+    ///
+    /// Returns what was deleted.
+    pub async fn delete_provider(
+        &self,
+        provider_id: i32,
+    ) -> Result<DeletedGitProvider, GitProviderManagerError> {
         self.delete_provider_safely(provider_id).await
     }
 
@@ -886,7 +898,7 @@ impl GitProviderManager {
     pub async fn delete_provider_safely(
         &self,
         provider_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<DeletedGitProvider, GitProviderManagerError> {
         let deletion_check = self.check_provider_deletion_safety(provider_id).await?;
 
         if !deletion_check.can_delete {
@@ -916,12 +928,19 @@ impl GitProviderManager {
             .await?;
 
         // Delete the provider
-        git_providers::Entity::delete_by_id(provider_id)
+        let deleted = git_providers::Entity::delete_by_id(provider_id)
             .exec(self.db.as_ref())
             .await?;
 
         // Remove from cache
         self.providers_cache.write().await.remove(&provider_id);
+
+        // Another request deleted it first: that one reports the deletion.
+        if deleted.rows_affected == 0 {
+            return Err(GitProviderManagerError::ProviderNotFound(format!(
+                "git provider {provider_id} was already deleted"
+            )));
+        }
 
         info!(
             "Successfully deleted git provider '{}' (ID: {}) and {} associated connection(s)",
@@ -930,7 +949,10 @@ impl GitProviderManager {
             connections.len()
         );
 
-        Ok(())
+        Ok(DeletedGitProvider {
+            provider,
+            connections,
+        })
     }
 }
 

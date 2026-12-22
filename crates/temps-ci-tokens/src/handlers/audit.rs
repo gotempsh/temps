@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use serde::Serialize;
-use temps_core::{AuditContext, AuditOperation};
+use temps_core::{AuditContext, AuditOperation, UtcDateTime};
+
+use crate::services::deployment_token_service::DeploymentTokenUpdate;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeploymentTokenRotatedAudit {
@@ -10,6 +12,84 @@ pub struct DeploymentTokenRotatedAudit {
     pub project_id: i32,
     pub token_id: i32,
     pub token_name: String,
+}
+
+/// A deployment token was created. Its secret is never recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploymentTokenCreatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub token_id: i32,
+    pub token_name: String,
+    /// `None`: the token applies to every environment of the project.
+    pub environment_id: Option<i32>,
+    pub deployment_id: Option<i32>,
+    pub permissions: Option<Vec<String>>,
+    /// `None`: the token does not expire.
+    pub expires_at: Option<UtcDateTime>,
+}
+
+/// A value before and after an update.
+#[derive(Debug, Clone, Serialize)]
+pub struct Changed<T> {
+    pub from: T,
+    pub to: T,
+}
+
+impl<T: PartialEq> Changed<T> {
+    fn between(from: T, to: T) -> Option<Self> {
+        (from != to).then_some(Self { from, to })
+    }
+}
+
+/// A deployment token was updated. Fields that kept their value are left out.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploymentTokenUpdatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub token_id: i32,
+    /// The token's name after the update.
+    pub token_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Changed<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<Changed<bool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Changed<Option<Vec<String>>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Changed<Option<UtcDateTime>>>,
+}
+
+impl DeploymentTokenUpdatedAudit {
+    pub fn new(context: AuditContext, update: &DeploymentTokenUpdate) -> Self {
+        let DeploymentTokenUpdate { previous, current } = update;
+        Self {
+            context,
+            project_id: current.project_id,
+            token_id: current.id,
+            token_name: current.name.clone(),
+            name: Changed::between(previous.name.clone(), current.name.clone()),
+            is_active: Changed::between(previous.is_active, current.is_active),
+            permissions: Changed::between(
+                previous.permissions.clone(),
+                current.permissions.clone(),
+            ),
+            expires_at: Changed::between(previous.expires_at, current.expires_at),
+        }
+    }
+}
+
+/// A deployment token was deleted, with what it gave access to.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploymentTokenDeletedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub token_id: i32,
+    pub token_name: String,
+    pub environment_id: Option<i32>,
+    pub deployment_id: Option<i32>,
+    pub permissions: Option<Vec<String>>,
+    pub was_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +126,10 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(DeploymentTokenRotatedAudit, "DEPLOYMENT_TOKEN_ROTATED");
+impl_audit_operation!(DeploymentTokenCreatedAudit, "DEPLOYMENT_TOKEN_CREATED");
+impl_audit_operation!(DeploymentTokenUpdatedAudit, "DEPLOYMENT_TOKEN_UPDATED");
+impl_audit_operation!(DeploymentTokenDeletedAudit, "DEPLOYMENT_TOKEN_DELETED");
+
 impl AuditOperation for CiBuildAudit {
     fn operation_type(&self) -> String {
         "CI_BUILD_DISPATCH".into()

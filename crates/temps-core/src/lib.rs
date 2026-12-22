@@ -26,6 +26,7 @@ pub mod config;
 pub mod console_startup;
 pub mod crypto;
 pub mod deployment;
+pub mod detached_write;
 pub mod dns_automation;
 pub mod env_vars_provider;
 pub mod environment_address;

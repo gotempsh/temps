@@ -56,9 +56,10 @@ pub use error::GitProviderManagerError;
 pub(crate) use git_push::CommitCancellation;
 pub use push_events::RepositoryPush;
 pub use types::{
-    ComposeServicePreviewDomain, EnvExampleVariableDomain, ProjectPresetDomain, ProjectUsageInfo,
-    ProviderDeletionCheck, RepositoryComposePreviewDomain, RepositoryComposeServicesDomain,
-    RepositoryComposeSourceDomain, RepositoryEnvExampleDomain, RepositoryPresetDomain,
+    ComposeServicePreviewDomain, DeletedGitProvider, EnvExampleVariableDomain, ProjectPresetDomain,
+    ProjectUsageInfo, ProviderDeletionCheck, RepositoryComposePreviewDomain,
+    RepositoryComposeServicesDomain, RepositoryComposeSourceDomain, RepositoryEnvExampleDomain,
+    RepositoryPresetDomain,
 };
 pub(crate) use validation::{is_safe_name_segment, MAX_REPOSITORY_NAME_LEN};
 pub use validation::{MAX_COMMIT_BYTES, MAX_COMMIT_FILES};
