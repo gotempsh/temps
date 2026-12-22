@@ -329,6 +329,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
@@ -821,6 +822,17 @@ Update automatic deployment setting for a project
 ### `projects get-postgres-login`
 
 Show which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-postgres-login`
+
+Show what using the project PostgreSQL login would change, without changing it
 
 **Options:**
 
