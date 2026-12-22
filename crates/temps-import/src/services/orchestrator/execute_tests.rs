@@ -6,7 +6,7 @@
 //! deployment) is only observable there.
 
 use super::*;
-use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, PaginatorTrait, QueryFilter};
 use std::sync::Mutex;
 use temps_core::{async_trait::async_trait, Job, JobQueue, QueueError};
 use temps_entities::{deployments, env_vars, environments, projects};
