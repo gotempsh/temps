@@ -3515,6 +3515,18 @@ export type AppSettings = {
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
+     * Serve profile (`full` or `control-plane`) of the console process that
+     * last started. Written on console startup; a standalone `temps proxy`
+     * reads it before it starts or stops a local container, so a control
+     * plane that takes no workloads does not get them back through a wake.
+     * `None` until a console carrying this field has started; the proxy then
+     * behaves as it did before the field existed.
+     *
+     * Self-recorded like `console_version`: absent from
+     * `AppSettingsResponse` and never writable through the API.
+     */
+    serve_profile?: string | null;
+    /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
      * and skips itself when true, preventing the "Configure Base Domain" wall
@@ -9321,6 +9333,19 @@ export type ControlApplicationWorkspaceRequest = {
 };
 
 /**
+ * The control plane's machine.
+ */
+export type ControlPlaneMachine = {
+    database_address: DatabaseAddressKind;
+    key_material: KeyMaterialLocation;
+    public_proxy: PublicProxyPlacement;
+    /**
+     * What this machine does.
+     */
+    roles: Array<TopologyRole>;
+};
+
+/**
  * Which of the two checks found containers cannot reach Temps.
  */
 export type ControlPlaneReachCause = 'address' | 'connection';
@@ -9394,6 +9419,14 @@ export type ControlPlaneResourceSettings = {
      */
     system_reserved_memory_mb?: number | null;
 };
+
+/**
+ * Whether applications, builds and managed services are placed on the
+ * machine that holds the installation key and the database credentials.
+ *
+ * This is the placement policy, not a check of what runs there.
+ */
+export type ControlPlaneWorkloads = 'placed_here' | 'not_placed_existing_unchecked';
 
 /**
  * How much of the model's context the chat fills right now: the prompt size
@@ -12717,6 +12750,12 @@ export type DataImportSpec = {
      */
     source_url_example: string;
 };
+
+/**
+ * The kind of address the control plane reaches its database at. It does not
+ * say which machine PostgreSQL runs on.
+ */
+export type DatabaseAddressKind = 'local_address' | 'other_address' | 'unknown';
 
 export type DatabaseBackupListResponse = {
     backups: Array<DatabaseBackupResponse>;
@@ -25012,6 +25051,11 @@ export type JourneySession = {
 export type KeepSandbox = 'workspace' | 'chat';
 
 /**
+ * Where the control plane read the installation key from.
+ */
+export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
+
+/**
  * Request to get keys matching a pattern
  */
 export type KeysRequest = {
@@ -34932,6 +34976,29 @@ export type ProxyLogsPaginatedResponse = {
 };
 
 /**
+ * A separate `temps proxy` process (split topology).
+ */
+export type ProxyMachine = {
+    /**
+     * A separate proxy reads the database and the installation key like the
+     * control plane does, so its machine holds them too.
+     */
+    holds_key_material: boolean;
+    /**
+     * The host name the process reported.
+     */
+    hostname: string;
+    /**
+     * Whether it reported the same host name as the control plane. `None`
+     * when the control plane's own host name is unknown. A host name is not
+     * a machine identity (two machines can share one, and containers on one
+     * machine report different ones), so this is never taken as proof that
+     * the proxy runs on the control plane's machine.
+     */
+    shares_control_plane_host_name?: boolean | null;
+};
+
+/**
  * A sandbox's public-access rules.
  */
 export type PublicAccessResponse = {
@@ -35407,6 +35474,11 @@ export type PublicPresetResponse = {
      */
     presets: Array<PresetInfo>;
 };
+
+/**
+ * Which process takes public traffic on the control plane.
+ */
+export type PublicProxyPlacement = 'in_process' | 'separate_process' | 'not_reporting' | 'unknown';
 
 /**
  * Public repository information
@@ -45911,6 +45983,42 @@ export type TopModelsQueryParams = {
     user_id?: number | null;
 };
 
+/**
+ * The shape of the installation, by where new workloads are placed.
+ */
+export type TopologyLayout = 'single_host' | 'workers_and_control_plane' | 'workers_only';
+
+/**
+ * Something a machine does.
+ */
+export type TopologyRole = 'console_api' | 'public_ingest' | 'public_proxy' | 'key_material' | 'workloads' | 'builds';
+
+/**
+ * Which roles this installation runs on which machines.
+ */
+export type TopologyStatus = {
+    control_plane: ControlPlaneMachine;
+    control_plane_workloads: ControlPlaneWorkloads;
+    /**
+     * Where the layouts and what each protects are documented.
+     */
+    docs_url: string;
+    layout: TopologyLayout;
+    /**
+     * The serve profile: `full` or `control-plane`.
+     */
+    profile: string;
+    /**
+     * Separate proxy processes that are reporting, at most 20.
+     */
+    proxies: Array<ProxyMachine>;
+    /**
+     * The layout in one or two plain sentences.
+     */
+    summary: string;
+    workers: WorkerRoles;
+};
+
 export type TraceProject = {
     id: number;
     name: string;
@@ -50655,6 +50763,52 @@ export type WorkerInstall = {
 };
 
 /**
+ * Worker nodes, counted by what they are for and by what they can take now.
+ * The node list names each one.
+ */
+export type WorkerRoles = {
+    /**
+     * Workers any deployment can be placed on now, by the scheduler's rules:
+     * active, a recent heartbeat, not dedicated, and nothing blocking
+     * placement.
+     */
+    accepting_applications: number;
+    /**
+     * Build-only nodes a build can be placed on now, by the same rules.
+     */
+    accepting_builds: number;
+    /**
+     * Dedicated nodes (`temps.sh/role=dedicated`) that can take work now, by
+     * the same rules, but only from environments that select them.
+     */
+    accepting_dedicated: number;
+    /**
+     * Workers whose status is `active`.
+     */
+    active: number;
+    /**
+     * Joined workers that are for applications, whatever their state.
+     */
+    applications: number;
+    /**
+     * Joined build-only nodes (`temps.sh/role=builder`), whatever their state.
+     */
+    builders: number;
+    /**
+     * Dedicated edges (`temps.sh/role=edge`): public traffic, no workloads.
+     */
+    edges: number;
+    /**
+     * Workers an administrator turned public ingress on for.
+     */
+    public_ingress: number;
+    /**
+     * Every joined worker, whatever its state.
+     */
+    total: number;
+};
+
+/**
  * The event a waiting run is suspended on.
  */
 export type WorkflowAwaitedEventResponse = {
@@ -51733,6 +51887,18 @@ export type AppSettingsWritable = {
     screenshots?: ScreenshotSettings;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
+    /**
+     * Serve profile (`full` or `control-plane`) of the console process that
+     * last started. Written on console startup; a standalone `temps proxy`
+     * reads it before it starts or stops a local container, so a control
+     * plane that takes no workloads does not get them back through a wake.
+     * `None` until a console carrying this field has started; the proxy then
+     * behaves as it did before the field existed.
+     *
+     * Self-recorded like `console_version`: absent from
+     * `AppSettingsResponse` and never writable through the API.
+     */
+    serve_profile?: string | null;
     /**
      * Set to `true` by `temps setup` (all modes) once initial configuration
      * has been applied. The web onboarding wizard reads this from the server
@@ -85771,6 +85937,39 @@ export type GetPublicIpResponses = {
 };
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
+
+export type GetTopologyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/topology';
+};
+
+export type GetTopologyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The nodes could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetTopologyError = GetTopologyErrors[keyof GetTopologyErrors];
+
+export type GetTopologyResponses = {
+    /**
+     * The roles each machine runs
+     */
+    200: TopologyStatus;
+};
+
+export type GetTopologyResponse = GetTopologyResponses[keyof GetTopologyResponses];
 
 export type GetPlatformVersionData = {
     body?: never;
