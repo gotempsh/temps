@@ -22,8 +22,15 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// within the lease, so a slow provider cannot fan out.
 const BATCH: i64 = 5;
 
-/// Longest one removal may take. [`BATCH`] of them fit in the lease.
-const REMOVE_ONE_FOR: std::time::Duration = std::time::Duration::from_secs(50);
+/// Longest one removal may take. [`BATCH`] of them, each with a notice, fit in
+/// the lease.
+const REMOVE_ONE_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Longest telling administrators about one webhook may take.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// When a removal is repeated because administrators could not be told.
+const NOTICE_RETRY: chrono::Duration = chrono::Duration::hours(1);
 
 /// Failures after which administrators are told.
 const NOTIFY_AFTER: i32 = 6;
@@ -124,6 +131,21 @@ impl RepositoryWebhooks {
         let attempts = row.attempts.saturating_add(1);
         let give_up = matches!(error, WebhookError::NoAccess { .. }) || attempts >= GIVE_UP_AFTER;
         let reason = error.to_string();
+        // Told before the outcome is recorded: nothing looks at an abandoned
+        // webhook again, so one nobody heard about must not become one.
+        if (give_up || attempts == NOTIFY_AFTER)
+            && !self.tell_administrators(row, &reason, give_up).await
+        {
+            return self
+                .record(
+                    row,
+                    WebhookState::Removing,
+                    row.attempts,
+                    NOTICE_RETRY,
+                    Some(&reason),
+                )
+                .await;
+        }
         let state = if give_up {
             WebhookState::Abandoned
         } else {
@@ -139,9 +161,6 @@ impl RepositoryWebhooks {
             error = %reason,
             "Could not remove a repository webhook that is no longer used"
         );
-        if give_up || attempts == NOTIFY_AFTER {
-            self.tell_administrators(row, &reason, give_up).await;
-        }
     }
 
     async fn record(
@@ -204,7 +223,8 @@ impl RepositoryWebhooks {
     }
 
     /// Tell administrators about a webhook they may have to delete by hand.
-    async fn tell_administrators(&self, row: &Registration, reason: &str, gave_up: bool) {
+    /// `false` when that failed and has to be tried again.
+    async fn tell_administrators(&self, row: &Registration, reason: &str, gave_up: bool) -> bool {
         let provider = HookProvider::parse(&row.provider_type)
             .map_or(row.provider_type.as_str(), |provider| provider.label());
         let next = if gave_up {
@@ -230,7 +250,7 @@ impl RepositoryWebhooks {
                 message,
                 "No notification service to report an unused repository webhook"
             );
-            return;
+            return true;
         };
         let notification = NotificationData {
             title: "Unused repository webhook could not be removed".to_string(),
@@ -241,16 +261,27 @@ impl RepositoryWebhooks {
                 ("project_id".to_string(), row.project_id.to_string()),
                 ("webhook_registration_id".to_string(), row.id.to_string()),
             ]),
+            // Notifications with one title are otherwise merged into the first,
+            // which would hide every other webhook. Each webhook is reported
+            // at most twice.
+            bypass_throttling: true,
             ..NotificationData::default()
         };
-        if let Err(error) = notifications.send_notification(notification).await {
-            error!(
-                project_id = row.project_id,
-                registration_id = row.id,
-                %error,
-                "Could not report an unused repository webhook"
-            );
-        }
+        let failure =
+            match tokio::time::timeout(NOTICE_FOR, notifications.send_notification(notification))
+                .await
+            {
+                Ok(Ok(())) => return true,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("not sent within {} seconds", NOTICE_FOR.as_secs()),
+            };
+        error!(
+            project_id = row.project_id,
+            registration_id = row.id,
+            error = failure,
+            "Could not report an unused repository webhook; trying again later"
+        );
+        false
     }
 
     /// Remove every webhook that is due. Returns how many were tried.

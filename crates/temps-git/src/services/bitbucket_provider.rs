@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    send_webhook_creation, too_many_webhooks, webhook_rejected, AuthMethod, Branch, BranchList,
-    Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag, GitProviderType,
-    PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig, MAX_WEBHOOK_PAGES,
+    send_webhook_creation, send_webhook_request, too_many_webhooks, webhook_rejected, AuthMethod,
+    Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
+    GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    WebhookDeletion, MAX_WEBHOOK_PAGES,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -427,6 +428,8 @@ struct BitbucketListedHook {
 struct BitbucketHookPage {
     #[serde(default)]
     values: Vec<BitbucketListedHook>,
+    /// The next page's URL. The last page has none.
+    next: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1270,9 +1273,9 @@ impl GitProviderService for BitbucketProvider {
                 "{}/repositories/{}/{}/hooks?pagelen=100&page={}",
                 self.api_base, owner, repo, page
             );
-            let response = self
-                .send_with_retry(|| self.apply_auth(client.get(&url)))
-                .await?;
+            let response =
+                send_webhook_request(Self::retry_config(), || self.apply_auth(client.get(&url)))
+                    .await?;
             if !response.status().is_success() {
                 return Err(GitProviderError::ApiError(format!(
                     "Failed to list the webhooks of {}/{}: HTTP {}",
@@ -1285,9 +1288,7 @@ impl GitProviderService for BitbucketProvider {
                 .json()
                 .await
                 .map_err(|e| GitProviderError::ApiError(e.without_url().to_string()))?;
-            if hooks.values.is_empty() {
-                return Ok(found);
-            }
+            let last = hooks.next.is_none();
             found.extend(
                 hooks
                     .values
@@ -1299,6 +1300,9 @@ impl GitProviderService for BitbucketProvider {
                     })
                     .map(|hook| hook.uuid),
             );
+            if last {
+                return Ok(found);
+            }
         }
         Err(too_many_webhooks(owner, repo))
     }
@@ -1306,33 +1310,34 @@ impl GitProviderService for BitbucketProvider {
     /// Delete a previously auto-registered Bitbucket Cloud webhook.
     ///
     /// Calls `DELETE /2.0/repositories/{workspace}/{repo_slug}/hooks/{uuid}`.
-    /// Returns `Ok(())` when the hook is gone (both 204 and 404 are treated as
-    /// success so the operation is idempotent).
     async fn delete_webhook(
         &self,
         _access_token: &str,
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/hooks/{}",
             self.api_base, owner, repo, webhook_id
         );
 
-        let response = self
-            .send_with_retry(|| self.apply_auth(client.delete(&url)))
-            .await?;
+        let response = send_webhook_request(Self::retry_config(), || {
+            self.apply_auth(client.delete(&url))
+        })
+        .await?;
 
         let status = response.status();
-        // 204 No Content = success; 404 = already gone (idempotent).
-        if status.as_u16() == 404 || status.is_success() {
+        if status.as_u16() == 404 {
+            return Ok(WebhookDeletion::NotFound);
+        }
+        if status.is_success() {
             info!(
                 "Bitbucket webhook {} deleted for {}/{} (status {})",
                 webhook_id, owner, repo, status
             );
-            return Ok(());
+            return Ok(WebhookDeletion::Deleted);
         }
 
         // The reply can echo the delivery URL and its token, so only its

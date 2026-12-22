@@ -49,6 +49,9 @@ struct ForgeState {
     next_id: u32,
     creation: Creation,
     refuse_deletions: bool,
+    /// The access token can no longer see the repository: everything about
+    /// its webhooks is answered 404.
+    lost_access: bool,
     /// Runs while a creation is being answered.
     during_creation: Option<Callback>,
     /// `POST` and `DELETE` requests on webhooks.
@@ -76,6 +79,7 @@ impl Forge {
                 next_id: 100,
                 creation: Creation::Accept,
                 refuse_deletions: false,
+                lost_access: false,
                 during_creation: None,
                 writes: 0,
             })),
@@ -211,6 +215,9 @@ async fn answer(
         );
     };
     let repo = before.rsplit('/').next().unwrap().to_string();
+    if forge.state.lock().unwrap().lost_access {
+        return reply(404, serde_json::json!({ "message": ACCESS_TOKEN }));
+    }
     if method == http::Method::GET {
         let state = forge.state.lock().unwrap();
         let hooks: Vec<_> = state
@@ -246,10 +253,11 @@ async fn answer(
     let mut state = forge.state.lock().unwrap();
     if method == http::Method::DELETE {
         let id = after.trim_start_matches('/');
+        let requested = |hook: &Hook| hook.repo == repo && hook.id == id;
         let secret = state
             .hooks
             .iter()
-            .find(|hook| hook.id == id)
+            .find(|hook| requested(hook))
             .map(|hook| hook.secret.clone());
         if state.refuse_deletions {
             // A provider that echoes credentials back.
@@ -258,8 +266,8 @@ async fn answer(
                 serde_json::json!({ "message": format!("{secret:?} {ACCESS_TOKEN}") }),
             );
         }
-        let existed = state.hooks.iter().any(|hook| hook.id == id);
-        state.hooks.retain(|hook| hook.id != id);
+        let existed = state.hooks.iter().any(requested);
+        state.hooks.retain(|hook| !requested(hook));
         return reply(if existed { 204 } else { 404 }, serde_json::json!({}));
     }
     assert_eq!(method, http::Method::POST, "{path}");
@@ -960,6 +968,57 @@ async fn a_failed_removal_is_recorded_without_credentials_and_retried_until_it_w
     }
 }
 
+/// Providers answer 404 both for a webhook that is gone and to a credential
+/// that lost the repository. Only the first is a removed webhook.
+#[tokio::test]
+async fn a_webhook_that_is_not_found_is_forgotten_only_while_the_repository_can_be_seen() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    for provider in HookProvider::ALL {
+        let (forge, connection_id) = fixture.forge(provider).await;
+        let name = provider.as_str();
+        let (gone, hidden) = (format!("{name}-gone"), format!("{name}-hidden"));
+
+        // Deleted by hand in the repository's settings.
+        let project = fixture
+            .connected_project(&forge, connection_id, &gone, &gone)
+            .await;
+        forge.set(|state| state.hooks.retain(|hook| hook.repo != gone));
+        fixture
+            .service
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+        let rows = fixture.registrations(project.id).await;
+        assert!(rows.is_empty(), "{name}: {rows:?}");
+
+        // Still there, but the token no longer sees it.
+        let project = fixture
+            .connected_project(&forge, connection_id, &hidden, &hidden)
+            .await;
+        forge.set(|state| state.lost_access = true);
+        fixture
+            .service
+            .delete_project(project.id, &project.name)
+            .await
+            .unwrap();
+        let rows = fixture.registrations(project.id).await;
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(rows[0].state, WebhookState::Removing, "{name}");
+        assert_eq!(rows[0].attempts, 1, "{name}");
+        let reason = rows[0].last_error.clone().expect("the reason is kept");
+        assert!(reason.contains("lost access"), "{name}: {reason}");
+        assert!(!reason.contains(ACCESS_TOKEN), "{name}: {reason}");
+
+        forge.set(|state| state.lost_access = false);
+        assert_eq!(forge.hooks_on(&hidden).len(), 1, "{name}");
+        fixture.run_worker_when_due().await;
+        assert!(forge.hooks_on(&hidden).is_empty(), "{name}");
+        assert!(fixture.registrations(project.id).await.is_empty(), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_webhook_that_cannot_be_recorded_is_never_created() {
     let Some(fixture) = fixture().await else {
@@ -1367,7 +1426,10 @@ async fn a_replayed_held_change_moves_the_webhook_or_leaves_everything_alone() {
 }
 
 #[derive(Default)]
-struct RecordedNotifications(Mutex<Vec<temps_core::notifications::NotificationData>>);
+struct RecordedNotifications {
+    sent: Mutex<Vec<temps_core::notifications::NotificationData>>,
+    refuse: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl NotificationService for RecordedNotifications {
@@ -1382,7 +1444,14 @@ impl NotificationService for RecordedNotifications {
         &self,
         notification: temps_core::notifications::NotificationData,
     ) -> Result<(), temps_core::notifications::NotificationError> {
-        self.0.lock().unwrap().push(notification);
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(
+                temps_core::notifications::NotificationError::ServiceUnavailable(
+                    "injected".to_string(),
+                ),
+            );
+        }
+        self.sent.lock().unwrap().push(notification);
         Ok(())
     }
 
@@ -1399,7 +1468,7 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
     let told = Arc::new(RecordedNotifications::default());
     let _ = fixture.service.webhooks.notifications.set(told.clone());
     for provider in HookProvider::ALL {
-        told.0.lock().unwrap().clear();
+        told.sent.lock().unwrap().clear();
         let (forge, connection_id) = fixture.forge(provider).await;
         let name = provider.as_str();
         let project = fixture
@@ -1410,12 +1479,12 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
             .save(Request::Settings, &project, &format!("{name}-next"))
             .await
             .unwrap();
-        assert!(told.0.lock().unwrap().is_empty(), "{name}: too early");
+        assert!(told.sent.lock().unwrap().is_empty(), "{name}: too early");
         for _ in 0..7 {
             fixture.run_worker_when_due().await;
         }
         {
-            let told = told.0.lock().unwrap();
+            let told = told.sent.lock().unwrap();
             assert_eq!(told.len(), 1, "{name}: {told:?}");
             assert!(
                 told[0].message.contains(&format!("{name}-current")),
@@ -1423,6 +1492,8 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
                 told[0].message
             );
             assert!(!told[0].message.contains(ACCESS_TOKEN));
+            // Not merged with the alert about another webhook.
+            assert!(told[0].bypass_throttling, "{name}");
         }
 
         // Without a connection there is nothing left to delete it with.
@@ -1433,6 +1504,18 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
                 project.id
             ))
             .await;
+        // Not given up until administrators have been told.
+        told.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.run_worker_when_due().await;
+        told.refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(told.sent.lock().unwrap().len(), 1, "{name}");
+        let rows = fixture.registrations(project.id).await;
+        assert!(
+            rows.iter().any(|row| row.state == WebhookState::Removing),
+            "{name}: {rows:?}"
+        );
+
         fixture.run_worker_when_due().await;
         let rows = fixture.registrations(project.id).await;
         let abandoned: Vec<_> = rows
@@ -1441,7 +1524,7 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
             .collect();
         assert_eq!(abandoned.len(), 1, "{name}: {rows:?}");
         assert!(abandoned[0].last_error.is_some(), "{name}");
-        assert_eq!(told.0.lock().unwrap().len(), 2, "{name}");
+        assert_eq!(told.sent.lock().unwrap().len(), 2, "{name}");
         // Given up: the worker leaves it alone.
         assert_eq!(fixture.run_worker_when_due().await, 0, "{name}");
     }

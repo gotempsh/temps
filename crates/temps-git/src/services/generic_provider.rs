@@ -4,7 +4,7 @@
 use super::git_provider::{
     AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService,
     GitProviderTag, GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User,
-    WebhookConfig,
+    WebhookConfig, WebhookDeletion,
 };
 use async_trait::async_trait;
 
@@ -281,7 +281,7 @@ impl GitProviderService for GenericProvider {
         _owner: &str,
         _repo: &str,
         _webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         Err(GitProviderError::NotImplemented)
     }
 

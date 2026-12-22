@@ -154,6 +154,38 @@ pub(crate) async fn send_webhook_creation(
     Ok(response)
 }
 
+/// Send a request about a repository's existing webhooks, retried while the
+/// provider is failing.
+///
+/// The reply to a failure is never read: it can carry a delivery URL or
+/// signing secret, and every failed attempt is logged.
+pub(crate) async fn send_webhook_request<F>(
+    retry: temps_core::retry::RetryConfig,
+    mut build_request: F,
+) -> Result<reqwest::Response, GitProviderError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    retry
+        .retry(|| {
+            let request = build_request();
+            async move {
+                let response = request.send().await.map_err(|error| {
+                    GitProviderError::ApiError(format!(
+                        "The Git provider did not answer: {}",
+                        error.without_url()
+                    ))
+                })?;
+                let status = response.status();
+                if status.is_server_error() || status.as_u16() == 429 {
+                    return Err(GitProviderError::ApiError(format!("HTTP {status}")));
+                }
+                Ok(response)
+            }
+        })
+        .await
+}
+
 /// The refusal of a webhook registration on `owner/repo`.
 pub(crate) fn webhook_rejected(
     owner: &str,
@@ -710,6 +742,15 @@ pub struct RepoDirEntry {
     pub size: Option<u64>,
 }
 
+/// How a provider answered a request to delete a webhook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookDeletion {
+    Deleted,
+    /// It answered 404. The webhook is gone, or the credential can no longer
+    /// see the repository: providers do not say which.
+    NotFound,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookConfig {
     pub url: String,
@@ -1047,14 +1088,14 @@ pub trait GitProviderService: Send + Sync {
         Err(GitProviderError::NotImplemented)
     }
 
-    /// Delete a webhook. One that no longer exists counts as deleted.
+    /// Delete a webhook, and say when the provider did not find it.
     async fn delete_webhook(
         &self,
         access_token: &str,
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError>;
+    ) -> Result<WebhookDeletion, GitProviderError>;
 
     /// Verify webhook signature
     async fn verify_webhook_signature(

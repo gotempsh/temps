@@ -25,6 +25,8 @@
 //! Existing projects need no backfill: a webhook with no row here is recorded
 //! from the project's own columns when it is replaced. `down` drops the table;
 //! the projects keep the webhook they use, and pending removals are forgotten.
+//! So are the IDs of Gitea webhooks, which are only here: after a rollback
+//! those have to be deleted in the repository's settings, as before.
 
 use sea_orm_migration::prelude::*;
 

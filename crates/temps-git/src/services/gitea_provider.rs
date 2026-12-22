@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    send_webhook_creation, too_many_webhooks, webhook_rejected, AuthMethod, Branch, BranchList,
-    Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag, GitProviderType,
-    PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig, MAX_WEBHOOK_PAGES,
+    send_webhook_creation, send_webhook_request, too_many_webhooks, webhook_rejected, AuthMethod,
+    Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
+    GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    WebhookDeletion, MAX_WEBHOOK_PAGES,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -1226,9 +1227,10 @@ impl GitProviderService for GiteaProvider {
                 repo,
                 page
             );
-            let response = self
-                .send_with_retry(|| client.get(&url).headers(headers.clone()))
-                .await?;
+            let response = send_webhook_request(Self::retry_config(), || {
+                client.get(&url).headers(headers.clone())
+            })
+            .await?;
             if !response.status().is_success() {
                 return Err(GitProviderError::ApiError(format!(
                     "Failed to list the webhooks of {}/{}: HTTP {}",
@@ -1264,7 +1266,7 @@ impl GitProviderService for GiteaProvider {
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         let client = self.get_client()?;
         let headers = self.get_headers(access_token)?;
         let url = format!(
@@ -1275,13 +1277,13 @@ impl GitProviderService for GiteaProvider {
             webhook_id
         );
 
-        let response = self
-            .send_with_retry(|| client.delete(&url).headers(headers.clone()))
-            .await?;
+        let response = send_webhook_request(Self::retry_config(), || {
+            client.delete(&url).headers(headers.clone())
+        })
+        .await?;
 
-        // 404 means already gone — treat as success (idempotent).
         if response.status().as_u16() == 404 {
-            return Ok(());
+            return Ok(WebhookDeletion::NotFound);
         }
 
         if !response.status().is_success() {
@@ -1295,7 +1297,7 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        Ok(())
+        Ok(WebhookDeletion::Deleted)
     }
 
     /// Verify a Gitea webhook signature.

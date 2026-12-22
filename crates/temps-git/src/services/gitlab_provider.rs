@@ -4,7 +4,7 @@
 use super::git_provider::{
     oauth_token_expiry, AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError,
     GitProviderService, GitProviderTag, GitProviderType, PullRequest, RefreshedOAuthToken,
-    RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig, WebhookDeletion,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -1507,7 +1507,7 @@ impl GitProviderService for GitLabProvider {
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         let client = self.get_client()?;
         let headers = self.get_headers(access_token)?;
 
@@ -1522,6 +1522,9 @@ impl GitProviderService for GitLabProvider {
             .send_with_retry(|| client.delete(&url).headers(headers.clone()))
             .await?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(WebhookDeletion::NotFound);
+        }
         if !response.status().is_success() {
             return Err(GitProviderError::ApiError(format!(
                 "Failed to delete webhook: {}",
@@ -1529,7 +1532,7 @@ impl GitProviderService for GitLabProvider {
             )));
         }
 
-        Ok(())
+        Ok(WebhookDeletion::Deleted)
     }
 
     async fn verify_webhook_signature(

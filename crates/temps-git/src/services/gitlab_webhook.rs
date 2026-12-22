@@ -6,10 +6,11 @@
 //! Handles auto-installation and removal of per-project GitLab webhooks.
 //! Used by the project lifecycle (connect/disconnect) and the reinstall endpoint.
 
+use super::git_provider::WebhookDeletion;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 #[derive(Error, Debug)]
 pub enum GitLabWebhookError {
@@ -384,7 +385,7 @@ impl GitLabWebhookClient {
         owner: &str,
         repo: &str,
         hook_id: i64,
-    ) -> Result<(), GitLabWebhookError> {
+    ) -> Result<WebhookDeletion, GitLabWebhookError> {
         let encoded = Self::encoded_path(owner, repo);
         let url = format!(
             "{}/api/v4/projects/{}/hooks/{}",
@@ -401,13 +402,8 @@ impl GitLabWebhookClient {
 
         let status = response.status();
 
-        // 404 → already gone, treat as success (idempotent)
         if status == StatusCode::NOT_FOUND {
-            warn!(
-                "GitLab webhook {} for {}/{} was already absent (404), treating as success",
-                hook_id, owner, repo
-            );
-            return Ok(());
+            return Ok(WebhookDeletion::NotFound);
         }
 
         if !status.is_success() {
@@ -420,7 +416,7 @@ impl GitLabWebhookClient {
         }
 
         info!("Deleted GitLab webhook {} for {}/{}", hook_id, owner, repo);
-        Ok(())
+        Ok(WebhookDeletion::Deleted)
     }
 }
 
@@ -981,7 +977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_webhook_idempotent_on_404() {
+    async fn test_delete_webhook_reports_one_gitlab_does_not_find() {
         let mut server = mockito::Server::new_async().await;
         let mock = server
             .mock("DELETE", "/api/v4/projects/myorg%2Fmyrepo/hooks/77")
@@ -994,11 +990,8 @@ mod tests {
             "test-token".to_string(),
             WebhookAuthMethod::Pat,
         );
-        // Should NOT return an error on 404.
-        client
-            .delete_webhook("myorg", "myrepo", 77)
-            .await
-            .expect("delete on 404 should succeed (idempotent)");
+        let deletion = client.delete_webhook("myorg", "myrepo", 77).await.unwrap();
+        assert_eq!(deletion, WebhookDeletion::NotFound);
 
         mock.assert_async().await;
     }

@@ -5,7 +5,9 @@
 //! GitHub, GitLab, Gitea and Bitbucket Cloud.
 
 use super::*;
-use temps_git::services::git_provider::{GitProviderError, GitProviderService, WebhookConfig};
+use temps_git::services::git_provider::{
+    GitProviderError, GitProviderService, WebhookConfig, WebhookDeletion,
+};
 use temps_git::services::gitlab_webhook::{
     GitLabWebhookClient, GitLabWebhookError, WebhookAuthMethod,
 };
@@ -362,14 +364,16 @@ impl ProviderAccess {
         }
     }
 
-    /// Delete a webhook; one that is already gone counts as deleted.
+    /// Delete a webhook. One the provider does not find counts as deleted only
+    /// when it still lists the repository's webhooks: a credential that lost
+    /// the repository gets the same 404, and the webhook is still there.
     pub(super) async fn delete(
         &self,
         repository: HookRepository<'_>,
         hook_id: &str,
     ) -> Result<(), WebhookError> {
         let HookRepository { owner, name } = repository;
-        match &self.client {
+        let deletion = match &self.client {
             ProviderClient::GitLab(client) => {
                 let numeric = hook_id.parse().map_err(|_| {
                     self.failed(
@@ -383,12 +387,29 @@ impl ProviderAccess {
                 client
                     .delete_webhook(owner, name, numeric)
                     .await
-                    .map_err(|error| self.gitlab_error("delete", repository, &[], error))
+                    .map_err(|error| self.gitlab_error("delete", repository, &[], error))?
             }
             ProviderClient::Service(service) => service
                 .delete_webhook(&self.token, owner, name, hook_id)
                 .await
-                .map_err(|error| self.git_error("delete", repository, &[], error)),
+                .map_err(|error| self.git_error("delete", repository, &[], error))?,
+        };
+        match deletion {
+            WebhookDeletion::Deleted => Ok(()),
+            WebhookDeletion::NotFound => match self.find(repository, hook_id).await {
+                Ok(_) => Ok(()),
+                Err(error) => Err(self.failed(
+                    "delete",
+                    repository,
+                    &[],
+                    false,
+                    &format!(
+                        "it did not find webhook {hook_id}, and the repository's webhooks cannot \
+                         be listed to confirm that it is gone. The connection may have lost \
+                         access to the repository, or the repository was deleted ({error})"
+                    ),
+                )),
+            },
         }
     }
 }

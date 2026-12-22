@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    oauth_token_expiry, send_webhook_creation, too_many_webhooks, webhook_rejected, AuthMethod,
-    Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
-    GitProviderType, PullRequest, RefreshedOAuthToken, RepoDirEntry, Repository, ScopedTokenGrant,
-    ScopedTokenOp, User, WebhookConfig, MAX_WEBHOOK_PAGES,
+    oauth_token_expiry, send_webhook_creation, send_webhook_request, too_many_webhooks,
+    webhook_rejected, AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError,
+    GitProviderService, GitProviderTag, GitProviderType, PullRequest, RefreshedOAuthToken,
+    RepoDirEntry, Repository, ScopedTokenGrant, ScopedTokenOp, User, WebhookConfig,
+    WebhookDeletion, MAX_WEBHOOK_PAGES,
 };
 use super::github::create_github_app_jwt;
 use async_trait::async_trait;
@@ -121,6 +122,18 @@ async fn github_response_error(
         operation,
         required_permission,
     )
+}
+
+/// [`github_response_error`] for a request about existing webhooks. GitHub's
+/// message is left out: it can echo a webhook's URL or secret.
+async fn github_webhook_error(
+    response: reqwest::Response,
+    operation: impl Into<String>,
+    required_permission: impl Into<String>,
+) -> GitProviderError {
+    let mut reply = GitHubErrorResponse::read(response).await;
+    reply.message = format!("HTTP {}", reply.status);
+    reply.into_error(operation, required_permission)
 }
 
 fn github_octocrab_error(
@@ -1953,11 +1966,12 @@ impl GitProviderService for GitHubProvider {
                 "{}/repos/{}/{}/hooks?per_page=100&page={}",
                 self.api_url, owner, repo, page
             );
-            let response = self
-                .send_with_retry(|| client.get(&url).headers(headers.clone()))
-                .await?;
+            let response = send_webhook_request(Self::retry_config(), || {
+                client.get(&url).headers(headers.clone())
+            })
+            .await?;
             if !response.status().is_success() {
-                return Err(github_response_error(
+                return Err(github_webhook_error(
                     response,
                     format!("list the webhooks of {owner}/{repo}"),
                     "Webhooks: read (or classic PAT repo scope) and access to the target repository",
@@ -1992,7 +2006,7 @@ impl GitProviderService for GitHubProvider {
         owner: &str,
         repo: &str,
         webhook_id: &str,
-    ) -> Result<(), GitProviderError> {
+    ) -> Result<WebhookDeletion, GitProviderError> {
         validate_github_repository_path(owner, repo)?;
         validate_github_webhook_id(owner, repo, webhook_id)?;
         let client = self.get_client()?;
@@ -2003,13 +2017,13 @@ impl GitProviderService for GitHubProvider {
             self.api_url, owner, repo, webhook_id
         );
 
-        let response = self
-            .send_with_retry(|| client.delete(&url).headers(headers.clone()))
-            .await?;
+        let response = send_webhook_request(Self::retry_config(), || {
+            client.delete(&url).headers(headers.clone())
+        })
+        .await?;
 
-        // 404: already gone, as for the other providers.
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(());
+            return Ok(WebhookDeletion::NotFound);
         }
         let status = response.status();
         if !status.is_success() {
@@ -2019,7 +2033,7 @@ impl GitProviderService for GitHubProvider {
                     "Failed to delete GitHub webhook {webhook_id} for {owner}/{repo}: HTTP {status}"
                 )));
             }
-            return Err(github_response_error(
+            return Err(github_webhook_error(
                 response,
                 format!("delete webhook {webhook_id} from {owner}/{repo}"),
                 "Webhooks: write (or classic PAT repo scope) and access to the target repository",
@@ -2027,7 +2041,7 @@ impl GitProviderService for GitHubProvider {
             .await);
         }
 
-        Ok(())
+        Ok(WebhookDeletion::Deleted)
     }
 
     async fn verify_webhook_signature(
