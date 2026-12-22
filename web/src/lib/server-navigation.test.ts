@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { KeyRound, Vault } from 'lucide-react'
 import {
   ALERTS_URL,
   ASSISTANT_AREA,
@@ -23,6 +24,12 @@ const area = (id: string) => {
   if (!found) throw new Error(`area "${id}" is missing`)
   return found
 }
+test('Vault shows a key, the vault mark used elsewhere in the console', () => {
+  // Lucide's Vault glyph reads as an X in a box at sidebar size.
+  expect(area('vault').icon).toBe(KeyRound)
+  expect(area('vault').icon).not.toBe(Vault)
+})
+
 const urlsOf = (id: string) => [
   area(id).url,
   ...(area(id).tabs ?? []).map((tab) => tab.url),

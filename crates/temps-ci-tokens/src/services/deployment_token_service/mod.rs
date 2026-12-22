@@ -10,9 +10,9 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
 };
 use std::sync::Arc;
@@ -49,6 +49,20 @@ pub struct DeploymentTokenResponse {
     #[schema(value_type = String, format = "date-time", example = "2024-01-01T00:00:00Z")]
     pub created_at: UtcDateTime,
     pub created_by: Option<i32>,
+    /// Whether this is the token Temps minted and injects into this
+    /// project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
+    /// credential). Its state is respected on every deploy:
+    /// narrowed permissions are kept, and while it is deactivated or expired
+    /// Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
+    /// itself is left as it is). An environment's own injected token is used
+    /// before a project-wide one, so withholding or deleting the project-wide
+    /// one does not affect an environment that has its own. When a deploy finds
+    /// neither (the environment's was deleted and there is no project-wide
+    /// one, or the project-wide one was deleted and the environment has none
+    /// of its own), it mints a new full-access token for the environment. At
+    /// most one token per project and environment (or project-wide) carries
+    /// it.
+    pub auto_injected: bool,
 }
 
 impl From<DeploymentTokenModel> for DeploymentTokenResponse {
@@ -68,6 +82,7 @@ impl From<DeploymentTokenModel> for DeploymentTokenResponse {
             last_used_at: model.last_used_at,
             created_at: model.created_at,
             created_by: model.created_by,
+            auto_injected: model.auto_injected,
         }
     }
 }
@@ -377,18 +392,9 @@ fn require_permissions(
     Ok(())
 }
 
-/// Upper bound on the permanent tokens scanned when choosing one to reuse for
-/// a deployment; a project holds a handful, so this only caps a pathology.
-const MAX_REUSABLE_TOKEN_CANDIDATES: u64 = 100;
-
 /// Attempts at reusing or creating a deployment token when concurrent
 /// deployments race on the unique token name.
 const MAX_TOKEN_CREATE_ATTEMPTS: u32 = 3;
-
-/// Every stored permission name that grants `events:write`, so the reuse
-/// query can select eligible tokens in SQL. `full_access` is the long form of
-/// `*` that [`DeploymentTokenPermission::from_str`] also accepts.
-const EVENTS_WRITE_GRANT_NAMES: [&str; 3] = ["events:write", "*", "full_access"];
 
 /// Whether a stored permission list lets the deployment's exporters write
 /// telemetry (`events:write`, directly or through `*`).
@@ -403,6 +409,18 @@ fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
         })
 }
 
+/// Whether a stored permission list grants full access, as the source-map
+/// upload endpoint requires (`*` or its long form `full_access`).
+fn token_grants_full_access(permissions: Option<&serde_json::Value>) -> bool {
+    permissions
+        .and_then(|value| value.as_array())
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| matches!(grant.as_str(), Some("*") | Some("full_access")))
+        })
+}
+
 /// `base`, or `base (2)`, `base (3)`, ... : the first not in `taken`.
 fn first_free_token_name(base: &str, taken: &std::collections::HashSet<String>) -> String {
     if !taken.contains(base) {
@@ -414,6 +432,94 @@ fn first_free_token_name(base: &str, taken: &std::collections::HashSet<String>) 
         .map(|n| format!("{base} ({n})"))
         .find(|name| !taken.contains(name))
         .unwrap_or_else(|| format!("{base} ({})", taken.len() + 2))
+}
+
+/// What the deploy pipeline gets for a project and environment from
+/// [`DeploymentTokenService::get_or_create_deployment_token`].
+#[derive(Debug)]
+pub enum DeploymentTokenForDeploy {
+    /// Inject this token.
+    Issued(IssuedDeploymentToken),
+    /// The project's injected token was deactivated or has expired. Its
+    /// owner chose that, so nothing is injected and no replacement is
+    /// minted; reactivating it or deleting it restores injection.
+    Withheld {
+        token_id: i32,
+        reason: WithheldDeploymentTokenReason,
+    },
+}
+
+impl DeploymentTokenForDeploy {
+    /// The plaintext token when one is issued.
+    pub fn into_token(self) -> Option<String> {
+        match self {
+            DeploymentTokenForDeploy::Issued(issued) => Some(issued.token),
+            DeploymentTokenForDeploy::Withheld { .. } => None,
+        }
+    }
+}
+
+/// The token handed to a deployment.
+pub struct IssuedDeploymentToken {
+    /// The plaintext token. Never log it.
+    pub token: String,
+    pub token_id: i32,
+    /// Whether it grants `events:write`, which OTLP ingest requires. A token
+    /// its owner narrowed below that is still issued, but must not be handed
+    /// to the OTLP exporter, whose every export would be refused.
+    pub can_write_telemetry: bool,
+    /// Whether it grants full access, which source-map uploads require. Only
+    /// then may it default `SENTRY_AUTH_TOKEN` for the build.
+    pub can_upload_source_maps: bool,
+}
+
+impl std::fmt::Debug for IssuedDeploymentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedDeploymentToken")
+            .field("token", &"***")
+            .field("token_id", &self.token_id)
+            .field("can_write_telemetry", &self.can_write_telemetry)
+            .field("can_upload_source_maps", &self.can_upload_source_maps)
+            .finish()
+    }
+}
+
+/// Why the injected token was withheld from a deployment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithheldDeploymentTokenReason {
+    /// `is_active` was set to false.
+    Deactivated,
+    /// Revoked, or its expiry passed.
+    Expired { expires_at: UtcDateTime },
+}
+
+impl std::fmt::Display for WithheldDeploymentTokenReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WithheldDeploymentTokenReason::Deactivated => f.write_str("it was deactivated"),
+            WithheldDeploymentTokenReason::Expired { expires_at } => {
+                write!(f, "it was revoked or expired at {expires_at}")
+            }
+        }
+    }
+}
+
+/// The injected token `token` withheld from deployments, or `None` when it
+/// is active and unexpired.
+fn withheld(token: &DeploymentTokenModel) -> Option<DeploymentTokenForDeploy> {
+    if !token.is_active {
+        return Some(DeploymentTokenForDeploy::Withheld {
+            token_id: token.id,
+            reason: WithheldDeploymentTokenReason::Deactivated,
+        });
+    }
+    match token.expires_at {
+        Some(expires_at) if expires_at <= Utc::now() => Some(DeploymentTokenForDeploy::Withheld {
+            token_id: token.id,
+            reason: WithheldDeploymentTokenReason::Expired { expires_at },
+        }),
+        _ => None,
+    }
 }
 
 pub struct DeploymentTokenService {
@@ -941,19 +1047,26 @@ impl DeploymentTokenService {
         ))
     }
 
-    /// Get the active deployment token for a project/environment/deployment combination
-    /// Used during deployment to inject TEMPS_API_TOKEN
-    /// Returns the token value if one exists, or creates a default one
+    /// The token the deploy pipeline injects as `TEMPS_API_TOKEN` for a
+    /// project and environment.
+    ///
+    /// Only the project's injected token (`auto_injected`) is considered,
+    /// never one a user or a sandbox holds, and its owner's changes stick:
+    /// narrowed permissions are kept, and a deactivated or expired token is
+    /// [withheld](DeploymentTokenForDeploy::Withheld) instead of replaced.
+    /// Only when the scope has no injected token at all (none yet, or it was
+    /// deleted) is a new full-access one minted.
     pub async fn get_or_create_deployment_token(
         &self,
         project_id: i32,
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
-    ) -> Result<String, DeploymentTokenServiceError> {
-        // Choosing a free name and inserting it are not atomic, so concurrent
-        // deployments of one project can collide on the unique
-        // `(project_id, name)` index. Start over on that conflict: the winner's
-        // token is then reused, or the next free name is taken.
+    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        // Looking for the injected token and inserting one are not atomic, so
+        // concurrent deployments of one scope can both mint. The second insert
+        // collides on the unique index allowing one injected token per scope
+        // (or on the `(project_id, name)` one); start over on that conflict and
+        // the winner's token is reused.
         let mut attempt = 1;
         loop {
             match self
@@ -980,83 +1093,96 @@ impl DeploymentTokenService {
         }
     }
 
+    /// The injected token of a scope as it stands, for a caller that must
+    /// never mint one or change it: the cron scheduler, for a deployment
+    /// made before the variables its containers got were recorded.
+    ///
+    /// `None` when the scope has no injected token, or it has no stored
+    /// value (a legacy row, which only a deploy regenerates). A deactivated
+    /// or expired one is [withheld](DeploymentTokenForDeploy::Withheld).
+    pub async fn find_deployment_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
+        let Some(token_model) = self.injected_token(project_id, environment_id).await? else {
+            return Ok(None);
+        };
+        if let Some(withheld) = withheld(&token_model) {
+            return Ok(Some(withheld));
+        }
+        let Some(encrypted_token) = token_model.encrypted_token.as_deref() else {
+            return Ok(None);
+        };
+        let token = self
+            .encryption_service
+            .decrypt_string(encrypted_token)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to decrypt deployment token {} of project {}: {}",
+                    token_model.id, project_id, e
+                ))
+            })?;
+        Ok(Some(DeploymentTokenForDeploy::Issued(
+            IssuedDeploymentToken {
+                token,
+                token_id: token_model.id,
+                can_write_telemetry: token_grants_events_write(token_model.permissions.as_ref()),
+                can_upload_source_maps: token_grants_full_access(token_model.permissions.as_ref()),
+            },
+        )))
+    }
+
+    /// The injected token for `environment_id`, else the project-wide one.
+    async fn injected_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<Option<DeploymentTokenModel>, DeploymentTokenServiceError> {
+        use temps_entities::deployment_tokens::Column;
+
+        let mut query = DeploymentTokenEntity::find()
+            .filter(Column::ProjectId.eq(project_id))
+            .filter(Column::AutoInjected.eq(true))
+            // Never a sandbox's own token: it is revoked when its workspace
+            // is destroyed, which would take the deployment's access with it.
+            .filter(Column::SandboxId.is_null());
+        query = match environment_id {
+            Some(env_id) => query.filter(
+                Column::EnvironmentId
+                    .eq(env_id)
+                    .or(Column::EnvironmentId.is_null()),
+            ),
+            None => query.filter(Column::EnvironmentId.is_null()),
+        };
+        // PostgreSQL sorts NULLs first in descending order, which would put a
+        // project-wide token ahead of the environment's own: say NULLS LAST.
+        // Among several (older releases minted a replacement whenever the
+        // previous one was unusable), the newest is the one in use.
+        Ok(query
+            .order_by_with_nulls(Column::EnvironmentId, Order::Desc, NullOrdering::Last)
+            .order_by_desc(Column::CreatedAt)
+            .order_by_desc(Column::Id)
+            .one(self.db.as_ref())
+            .await?)
+    }
+
     async fn reuse_or_create_deployment_token(
         &self,
         project_id: i32,
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
-    ) -> Result<String, DeploymentTokenServiceError> {
-        // First, try to find an existing active token for this project/environment
-        let mut query = DeploymentTokenEntity::find()
-            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .filter(temps_entities::deployment_tokens::Column::IsActive.eq(true));
+    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        let existing_token = self.injected_token(project_id, environment_id).await?;
 
-        // If environment_id is provided, prefer tokens for that specific environment
-        // Otherwise, look for project-wide tokens (environment_id is NULL)
-        if let Some(env_id) = environment_id {
-            query = query.filter(
-                temps_entities::deployment_tokens::Column::EnvironmentId
-                    .eq(env_id)
-                    .or(temps_entities::deployment_tokens::Column::EnvironmentId.is_null()),
-            );
-        } else {
-            query =
-                query.filter(temps_entities::deployment_tokens::Column::EnvironmentId.is_null());
+        if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
+            return Ok(withheld);
         }
 
-        // Only reuse PERMANENT tokens (expires_at IS NULL).
-        //
-        // The deploy pipeline burns this token into the container's
-        // `TEMPS_API_TOKEN` env var at create time. That value never gets
-        // refreshed for the life of the container, so the token has to
-        // outlive every redeploy of every app in the project.
-        //
-        // Previously the filter was `is_null().or(gt(now))`, which happily
-        // returned short-lived tokens (`workflow-run-*` with 2h expiry,
-        // `workspace-session-*` with 6h expiry) as long as they hadn't
-        // expired YET. Containers deployed during one of those windows got
-        // a token that died a couple hours later and 401'd ever after.
-        //
-        // Restricting to `expires_at IS NULL` means we only reuse tokens we
-        // ourselves auto-generated for the deploy path below — those are
-        // the only ones that ever carry no expiry. Anything else falls
-        // through to the create branch and we mint a fresh permanent row.
-        query = query.filter(temps_entities::deployment_tokens::Column::ExpiresAt.is_null());
-
-        // Never a sandbox's own token: it is revoked when its workspace is
-        // destroyed, which would take the deployment's API access with it.
-        query = query.filter(temps_entities::deployment_tokens::Column::SandboxId.is_null());
-
-        // Order by: prefer environment-specific tokens, then by creation date
-        query = query
-            .order_by_desc(temps_entities::deployment_tokens::Column::EnvironmentId)
-            .order_by_desc(temps_entities::deployment_tokens::Column::CreatedAt);
-
-        // The deployment's OTel exporter authenticates with this token, and
-        // ingestion requires `events:write`. Skip restricted tokens that lack
-        // it (leaving them untouched) rather than handing the container a
-        // credential the ingest endpoint will reject; a fresh full-access
-        // token is minted below if no candidate qualifies. The grant is
-        // filtered in SQL, so ineligible tokens cannot fill the candidate
-        // limit; the same check runs again on the rows as a backstop.
-        let grants_events_write =
-            EVENTS_WRITE_GRANT_NAMES
-                .iter()
-                .fold(sea_orm::Condition::any(), |condition, name| {
-                    condition.add(Expr::cust_with_values(
-                        "deployment_tokens.permissions::jsonb @> $1::jsonb",
-                        [serde_json::json!([name]).to_string()],
-                    ))
-                });
-        let existing_token = query
-            .filter(grants_events_write)
-            .limit(MAX_REUSABLE_TOKEN_CANDIDATES)
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .find(|token| token_grants_events_write(token.permissions.as_ref()));
-
         if let Some(token_model) = existing_token {
+            let token_id = token_model.id;
+            let can_write_telemetry = token_grants_events_write(token_model.permissions.as_ref());
+            let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
             // Decrypt and return the stored token value
             if let Some(ref encrypted_token) = token_model.encrypted_token {
                 let decrypted_token = self
@@ -1068,7 +1194,12 @@ impl DeploymentTokenService {
                             e
                         ))
                     })?;
-                return Ok(decrypted_token);
+                return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+                    token: decrypted_token,
+                    token_id,
+                    can_write_telemetry,
+                    can_upload_source_maps,
+                }));
             } else {
                 // Token exists but encrypted_token is not stored (legacy token)
                 // We need to regenerate and update the token
@@ -1076,30 +1207,13 @@ impl DeploymentTokenService {
                     "Token ID {} exists but has no encrypted value stored. Regenerating token.",
                     token_model.id
                 );
-
-                // Generate new token
-                let new_token = self.generate_token();
-                let new_hash = self.hash_token(&new_token);
-                let new_prefix = new_token.chars().take(8).collect::<String>();
-                let encrypted_token =
-                    self.encryption_service
-                        .encrypt_string(&new_token)
-                        .map_err(|e| {
-                            DeploymentTokenServiceError::InternalServerError(format!(
-                                "Failed to encrypt token: {}",
-                                e
-                            ))
-                        })?;
-
-                // Update the existing token with new values
-                let mut token_active: DeploymentTokenActiveModel = token_model.into();
-                token_active.token_hash = Set(new_hash);
-                token_active.token_prefix = Set(new_prefix);
-                token_active.encrypted_token = Set(Some(encrypted_token));
-                token_active.updated_at = Set(Utc::now());
-                token_active.update(self.db.as_ref()).await?;
-
-                return Ok(new_token);
+                let token = self.regenerate_legacy_token(project_id, token_id).await?;
+                return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+                    token,
+                    token_id,
+                    can_write_telemetry,
+                    can_upload_source_maps,
+                }));
             }
         }
 
@@ -1124,10 +1238,9 @@ impl DeploymentTokenService {
         } else {
             "Auto-generated project token".to_string()
         };
-        // A token skipped above may already hold the default name (for
-        // example an auto-generated token later restricted by its owner), and
-        // names are unique per project. Leave it untouched and take the first
-        // free name instead, so the deployment still gets a token.
+        // A user's token may already hold the default name, and names are
+        // unique per project. Leave it untouched and take the first free name
+        // instead, so the deployment still gets a token.
         let taken_names: std::collections::HashSet<String> = DeploymentTokenEntity::find()
             .select_only()
             .column(temps_entities::deployment_tokens::Column::Name)
@@ -1155,12 +1268,77 @@ impl DeploymentTokenService {
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
             created_by: Set(None), // System-generated
+            auto_injected: Set(true),
             ..Default::default()
         };
 
-        new_token.insert(self.db.as_ref()).await?;
+        let inserted = new_token.insert(self.db.as_ref()).await?;
 
-        Ok(token)
+        Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+            token,
+            token_id: inserted.id,
+            can_write_telemetry: true,
+            can_upload_source_maps: true,
+        }))
+    }
+
+    /// Give injected token `token_id`, stored by an older release without its
+    /// encrypted value, a new value, and return it. Only its hash, prefix
+    /// and value change; its permissions and expiry are kept.
+    ///
+    /// Concurrent deployments can both find the row without a value. The
+    /// value is stored only while there still is none, so one of them wins
+    /// and the others read and return the winner's: every deployment gets
+    /// the value that authenticates.
+    async fn regenerate_legacy_token(
+        &self,
+        project_id: i32,
+        token_id: i32,
+    ) -> Result<String, DeploymentTokenServiceError> {
+        use sea_orm::sea_query::Expr;
+        use temps_entities::deployment_tokens::Column;
+
+        let token = self.generate_token();
+        let encrypted_token = self
+            .encryption_service
+            .encrypt_string(&token)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to encrypt the new value of deployment token {token_id} of project \
+                 {project_id}: {e}"
+                ))
+            })?;
+        let stored = DeploymentTokenEntity::update_many()
+            .col_expr(Column::TokenHash, Expr::value(self.hash_token(&token)))
+            .col_expr(
+                Column::TokenPrefix,
+                Expr::value(token.chars().take(8).collect::<String>()),
+            )
+            .col_expr(Column::EncryptedToken, Expr::value(Some(encrypted_token)))
+            .col_expr(Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(Column::Id.eq(token_id))
+            .filter(Column::EncryptedToken.is_null())
+            .exec(self.db.as_ref())
+            .await?;
+        if stored.rows_affected == 1 {
+            return Ok(token);
+        }
+        // Another deployment stored a value first: use that one.
+        let winner = DeploymentTokenEntity::find_by_id(token_id)
+            .one(self.db.as_ref())
+            .await?
+            .and_then(|row| row.encrypted_token)
+            .ok_or(DeploymentTokenServiceError::NotFound(format!(
+                "Deployment token {token_id} of project {project_id} was deleted while its \
+                 value was being regenerated"
+            )))?;
+        self.encryption_service
+            .decrypt_string(&winner)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to decrypt deployment token {token_id} of project {project_id}: {e}"
+                ))
+            })
     }
 
     /// Mint the `TEMPS_API_TOKEN` of the workspace sandbox in `scope`.

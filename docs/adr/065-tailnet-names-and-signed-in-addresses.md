@@ -1030,6 +1030,22 @@ or depart from their letter. Phase 3a:
   the entry `removing` and undo stops "pending" until the agent reports
   `removed` or `absent`; the user undoes again to carry on (the run passes
   through `recovering` then `interrupted` like any pending entry).
+- **Undo never leaves an address answering nowhere.** The last entry an
+  address answers through goes only when the address goes too, stops using
+  it, or returns to a worker that serves it: online, with a recent report
+  that it can, the entry applied, and, for a Service, approved as its host.
+  Otherwise undo stops and says why. An address that moved to another project
+  or environment keeps the entry; the reconciler takes the entry off once the
+  address is removed, renamed or bound elsewhere, and also takes off a custom
+  domain's entry whose runs are all deleted. Everything else such an address
+  answers through stays too: its certificate, DNS record, tunnel choice and
+  edge rules (the DNS account and zones always stay, ADR 064 D4). Undo asks whose
+  the address is before it removes any of them, and asks the user before it
+  removes a tunnel that still publishes it. An Access app stays while any
+  address still signs people in through it. Undo puts an address back behind
+  an Access app only while that app still signs people in to it; otherwise
+  (setups undone oldest first, or the app deleted in Cloudflare) the address
+  stays as it is, and undo says why.
 - **A conflict with nothing to decide.** A slot held by something Temps did
   not write, or Funnel on the name, stops the run in `conflict` with no
   journal entry in conflict: the worker's owner fixes it on the worker and
@@ -1043,8 +1059,9 @@ or depart from their letter. Phase 3a:
 
 Open, found while implementing 3a:
 
-- An entry whose runs are all deleted, or whose custom domain is detached
-  while another run still references it, is not cleaned up by itself yet.
+- An entry whose custom domain is detached while a run that was not undone
+  still references it is not cleaned up by itself: undoing that run takes it
+  off.
 
 3b (the Service way in):
 
@@ -1279,8 +1296,9 @@ from their letter:
   a direct way in, answer with D9's sentence. Plans for an Access address
   offer only tunnel options.
 - **Creating or using an Access app needs `dns_providers:write`** on top of
-  the option's own permissions, as saving the token does; so does undoing a
-  run that created one.
+  the option's own permissions, as saving the token does; so does resuming a
+  run that puts one in front of an address, and undoing a run that created
+  one or that would put an address back behind one.
 - **ACME HTTP-01 is answered before the gate.** Let's Encrypt never signs
   in, so a signed-in host must still answer its challenge or it could
   never get or renew a certificate. The control-plane proxy answers a
