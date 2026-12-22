@@ -693,6 +693,7 @@ services:
 "#;
     let mut inputs = ComposeInputs::new(project_dir.path(), "docker-compose.yml").unwrap();
     inputs.set_compose_file(compose).await.unwrap();
+    inputs.set_repository_env("").await.unwrap();
     inputs
         .set_override(
             "docker-compose.temps-security.yml",
@@ -701,8 +702,12 @@ services:
         .await
         .unwrap();
 
+    let project = "temps-image-init-metadata-test";
+    let resolved = ComposeExecutor::resolved_model(&inputs, project, &[])
+        .await
+        .unwrap();
     let detected = executor
-        .detect_image_owned_init_services(&inputs, "temps-image-init-metadata-test", &[])
+        .detect_image_owned_init_services(&resolved, project, &[])
         .await
         .unwrap();
 

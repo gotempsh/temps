@@ -13,6 +13,7 @@ use super::bind_sources::previous::StackState;
 use super::diagnostics::collect_redactable_values;
 use super::exec::isolated_docker_command;
 use super::resolve::ComposeCheckInput;
+use super::stop_hooks::StopModel;
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor,
     ComposeServiceResult, PreparedComposeDeploy, COMPOSE_LIFECYCLE_LOCKS, COMPOSE_PROJECT_LABEL,
@@ -20,6 +21,9 @@ use super::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, info, warn};
+
+const DOWN: [&str; 4] = ["down", "--remove-orphans", "--timeout", "30"];
+const STOP_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 impl ComposeExecutor {
     /// Serialize prepare → teardown → start → compensation for one Compose
@@ -260,8 +264,9 @@ impl ComposeExecutor {
         // security override. Explicit `init: false` remains supported as a
         // user-controlled fallback when an image hides its init behind a shell
         // entrypoint that metadata cannot identify safely.
+        let resolved_model = Self::resolved_model(&inputs, &project_name, &redact_values).await?;
         let image_owned_init_services = self
-            .detect_image_owned_init_services(&inputs, &project_name, &redact_values)
+            .detect_image_owned_init_services(&resolved_model, &project_name, &redact_values)
             .await?;
         self.write_security_override(&mut inputs, request, &image_owned_init_services)
             .await?;
@@ -271,6 +276,7 @@ impl ComposeExecutor {
 
         Ok(PreparedComposeDeploy {
             inputs,
+            stop_model: StopModel::from_resolved(&resolved_model)?,
             project_name,
             redact_values,
             secret_generation: generation.to_string(),
@@ -292,6 +298,7 @@ impl ComposeExecutor {
     ) -> Result<Vec<ComposeServiceResult>, Box<ComposeDeployFailure>> {
         let PreparedComposeDeploy {
             inputs,
+            stop_model,
             project_name,
             redact_values,
             secret_generation,
@@ -324,6 +331,14 @@ impl ComposeExecutor {
                 .await);
         }
         self.remove_outdated_networks(&project_name).await;
+        if let Err(error) = self
+            .record_stop_model(&project_name, &secret_generation, stop_model)
+            .await
+        {
+            return Err(self
+                .failed_before_starting(&project_name, &secret_generation, error)
+                .await);
+        }
 
         // 4. Run docker compose up. Images are already pulled (step 3) or built
         // (step 2), so `--pull never` would also work, but omitting `--pull`
@@ -492,12 +507,10 @@ impl ComposeExecutor {
     /// networks, keeps volumes.
     async fn compose_down(project_name: &str) -> Result<(), ComposeError> {
         let mut command = Self::compose_project_command(project_name);
-        command
-            .args(["down", "--remove-orphans", "--timeout", "30"])
-            .kill_on_drop(true);
+        command.args(DOWN).kill_on_drop(true);
         let output = Self::bounded_command_output(
             command,
-            std::time::Duration::from_secs(35),
+            STOP_COMMAND_TIMEOUT,
             project_name,
             "docker compose down",
         )
@@ -582,17 +595,27 @@ impl ComposeExecutor {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.project_dir(project_name));
 
-        if !project_dir.exists() {
+        let missing = !project_dir.exists();
+        if missing && !self.docker_available() {
+            debug!(project = %project_name, "Project directory does not exist and no Docker daemon is attached, nothing to tear down");
+            return Ok(());
+        }
+        // Fail before spawning `docker compose` -- a control-plane process
+        // with no daemon would otherwise see a raw CLI failure instead of this
+        // typed, actionable error.
+        self.require_docker()?;
+        // Only Compose can run what the stack wants run when it stops.
+        if !self.has_stop_model(project_name).await?
+            && (missing || self.require_compose_v2().await.is_err())
+        {
             // Git deployments run Compose from a per-deployment checkout that
             // is gone by the time a later deployment stops the stack (for
             // example when moving it to another node), so a missing directory
             // does not mean nothing is running. Every container Compose
-            // started carries the project label: remove those instead.
-            if !self.docker_available() {
-                debug!(project = %project_name, "Project directory does not exist and no Docker daemon is attached, nothing to tear down");
-                return Ok(());
-            }
-            debug!(project = %project_name, "Project directory does not exist, removing the project's containers by label");
+            // started carries the project label: remove those instead. That
+            // takes only the daemon, so a stack can also leave a host whose
+            // Compose plugin is gone.
+            debug!(project = %project_name, "Removing the project's containers by label");
             self.remove_labeled_containers(project_name).await?;
             if remove_secrets {
                 self.prune_file_generations_or_defer(project_name, None)
@@ -601,12 +624,10 @@ impl ComposeExecutor {
             return Ok(());
         }
 
-        // Fail before spawning `docker compose down` -- a control-plane
-        // process with no daemon would otherwise see a raw CLI failure
-        // instead of this typed, actionable error.
-        self.require_docker()?;
-
+        self.run_stop_hooks(project_name, &DOWN, STOP_COMMAND_TIMEOUT)
+            .await?;
         Self::compose_down(project_name).await?;
+        self.forget_stop_model(project_name).await?;
 
         if remove_secrets {
             self.prune_file_generations_or_defer(project_name, None)
@@ -631,15 +652,23 @@ impl ComposeExecutor {
         // the work directory below does not cover them.
         self.remove_secrets_dir(project_name).await;
 
+        let down = ["down", "--remove-orphans", "--volumes", "--timeout", "30"];
+        if let Err(error) = self
+            .run_stop_hooks(project_name, &down, STOP_COMMAND_TIMEOUT)
+            .await
+        {
+            warn!(project = %project_name, %error, "Could not run the pre_stop hooks of a Compose stack that is being destroyed");
+        }
+
         // The label-based sweep below repeats this for networks and volumes,
         // so a failure here does not leave them behind.
         if project_dir.exists() {
             // down WITH --volumes: removes everything including persistent data
             let mut command = Self::compose_project_command(project_name);
-            command.args(["down", "--remove-orphans", "--volumes", "--timeout", "30"]);
+            command.args(down);
             let output = Self::bounded_command_output(
                 command,
-                std::time::Duration::from_secs(35),
+                STOP_COMMAND_TIMEOUT,
                 project_name,
                 "docker compose destroy",
             )
@@ -659,6 +688,7 @@ impl ComposeExecutor {
 
         self.destroy_labeled_resources(project_name).await?;
         self.forget_stopped(project_name).await?;
+        self.forget_stop_model(project_name).await?;
         self.prune_file_generations_or_defer(project_name, None)
             .await;
 
@@ -808,11 +838,14 @@ impl ComposeExecutor {
         // Fail before spawning `docker compose stop`.
         self.require_docker()?;
 
+        let stop = ["stop", "--timeout", "30"];
+        self.run_stop_hooks(project_name, &stop, STOP_COMMAND_TIMEOUT)
+            .await?;
         let mut command = Self::compose_project_command(project_name);
-        command.args(["stop", "--timeout", "30"]);
+        command.args(stop);
         let output = Self::bounded_command_output(
             command,
-            std::time::Duration::from_secs(35),
+            STOP_COMMAND_TIMEOUT,
             project_name,
             "docker compose stop",
         )

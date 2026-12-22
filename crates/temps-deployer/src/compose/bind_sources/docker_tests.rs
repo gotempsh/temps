@@ -2108,3 +2108,135 @@ async fn a_stack_that_mounts_its_project_directory_cannot_change_what_compose_lo
         .expect("tear down");
     assert!(stack.containers("app").is_empty());
 }
+
+const HOOKS_ALLOWED: [PolicyCheck; 1] = [PolicyCheck::LifecycleHooks];
+
+/// A service that writes `farewell` to its volume before it stops.
+fn with_farewell(farewell: &str) -> String {
+    format!(
+        "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
+         stop_grace_period: 1s\n    volumes:\n      - ./data:/data\n    pre_stop:\n      \
+         - command: [\"sh\", \"-c\", \"echo {farewell} >> /data/farewell\"]\n"
+    )
+}
+
+/// `pre_stop` hooks are only in the Compose file, and by the time a stack is
+/// stopped its checkout is gone.
+#[tokio::test]
+async fn stopping_or_removing_a_stack_runs_its_pre_stop_hooks() {
+    let Some(mut stack) = Stack::new("pre-stop").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let executor = stack.executor();
+    let files = [("data/.keep", "")];
+    let farewells =
+        || std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap_or_default();
+
+    stack.deploy(&with_farewell("one"), &files).await;
+    executor.stop(&stack.project).await.expect("stop");
+    assert_eq!(farewells(), "one\n");
+    assert!(!running(&stack.containers("app")[0]));
+    // A hook cannot run in a stopped container, and that is no failure.
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down a stopped stack");
+    assert!(stack.containers("app").is_empty());
+    assert_eq!(farewells(), "one\n");
+
+    stack.deploy(&with_farewell("two"), &files).await;
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    assert_eq!(farewells(), "one\ntwo\n");
+}
+
+/// The stack that runs decides which hooks run, not the one that failed.
+#[tokio::test]
+async fn a_stack_that_is_given_back_runs_its_own_pre_stop_hooks() {
+    let Some(mut stack) = Stack::new("pre-stop-back").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let files = [("data/.keep", "")];
+    stack.deploy(&with_farewell("first"), &files).await;
+
+    // Docker does not create a container with more CPUs than there are.
+    let broken = format!("{}    cpus: 9999\n", with_farewell("second"));
+    let failed = stack.try_deploy(&broken, &files).await;
+    assert!(failed.is_err());
+    assert!(running(&stack.containers("app")[0]));
+
+    stack.executor().stop(&stack.project).await.expect("stop");
+    let farewell = std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap();
+    assert_eq!(farewell, "first\n");
+}
+
+/// A stack from a repository leaves only its volumes in the project directory.
+/// See [`a_stack_can_leave_a_host_that_lost_the_compose_plugin`].
+#[tokio::test]
+async fn a_stack_with_only_volumes_in_its_directory_is_removed() {
+    let Ok(docker) = Docker::connect_with_defaults() else {
+        return;
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker is unavailable; skipping runtime test");
+        return;
+    }
+    let stack = Stack {
+        project: format!("temps-it-only-binds-{}", uuid::Uuid::new_v4().simple()),
+        data_dir: tempfile::tempdir().unwrap(),
+        disabled_checks: Vec::new(),
+        faults: None,
+    };
+    let executor = stack.executor();
+    std::fs::create_dir_all(executor.binds_dir(&stack.project)).unwrap();
+    run(&format!(
+        "docker run --detach --stop-timeout 1 --label {COMPOSE_PROJECT_LABEL}={} \
+         --label com.docker.compose.service=app --label com.docker.compose.oneoff=False \
+         --label com.docker.compose.config-hash=test \
+         {IMAGE} sleep 300",
+        stack.project
+    ));
+    assert_eq!(stack.containers("app").len(), 1);
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+}
+
+/// The daemon alone is enough to remove a stack that has no hooks.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stack_can_leave_a_host_that_lost_the_compose_plugin() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = tempfile::tempdir().unwrap();
+    let plugins = config.path().join("cli-plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    // Docker prefers this one to the plugin the host has.
+    let plugin = plugins.join("docker-compose");
+    std::fs::write(
+        &plugin,
+        "#!/bin/sh\n[ \"$1\" = docker-cli-plugin-metadata ] || exit 1\n\
+         echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"test\",\"Version\":\"v0\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The variable belongs to the whole process, so that test runs in its own.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("DOCKER_CONFIG", config.path())
+        .args(["--exact", "--nocapture"])
+        .arg(concat!(
+            "compose::bind_sources::docker_tests::",
+            "a_stack_with_only_volumes_in_its_directory_is_removed"
+        ))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}

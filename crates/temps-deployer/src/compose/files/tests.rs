@@ -1123,6 +1123,47 @@ async fn compose_reads_env_files_as_they_were_prepared() {
     assert_eq!(two[2].as_str(), Some("../../outside.env"));
 }
 
+/// Compose reads `$$` in a value as `$`.
+#[tokio::test]
+async fn an_env_file_with_a_dollar_in_its_name_comes_from_the_repository() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("cost$5.env"), "FROM=repository\n").unwrap();
+    let compose = "services:\n  web:\n    image: app\n    env_file: cost$$5.env\n";
+    let mut request = deploy_request(compose, "docker-compose.yml");
+    request.repo_dir = Some(checkout.path().to_path_buf());
+
+    let inputs = executor
+        .write_compose_files(checkout.path(), &request, "gen-1")
+        .await
+        .unwrap();
+
+    let model: YamlValue =
+        yaml_serde::from_str(&inputs.read("docker-compose.yml").unwrap()).unwrap();
+    let env_file = model["services"]["web"]["env_file"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(env_file).unwrap(),
+        "FROM=repository\n"
+    );
+}
+
+/// The temporary directory can have any name, and Compose interpolates paths.
+#[test]
+fn paths_of_env_files_are_escaped_for_compose() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let executor = disabled_executor(data_dir.path().to_path_buf());
+    let compose = "services:\n  web:\n    image: app\n    env_file: app.env\n";
+    let copies = HashMap::from([("app.env".to_string(), PathBuf::from("/tmp/a$B/0.env"))]);
+    let redirected =
+        ComposeExecutor::with_env_files_from(compose, "docker-compose.yml", &copies).unwrap();
+    assert!(redirected.contains("/tmp/a$$B/0.env"), "{redirected}");
+
+    let variables = HashMap::from([("GREETING".to_string(), "hello".to_string())]);
+    let generated = executor.generate_env_override(compose, "/tmp/a$B/.env.temps", &variables);
+    assert!(generated.contains("/tmp/a$$B/.env.temps"), "{generated}");
+}
+
 /// A repository's own file with a reserved name was loaded before.
 #[tokio::test]
 async fn a_reserved_file_in_a_repository_is_reported_as_unused() {

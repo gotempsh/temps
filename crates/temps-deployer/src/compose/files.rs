@@ -526,7 +526,8 @@ impl ComposeExecutor {
                 .and_then(|path| Self::env_file_in_stack(path, compose_file))
                 .and_then(|path| copies.get(&path));
             if let Some(copy) = copy {
-                *value = YamlValue::String(copy.to_string_lossy().into_owned());
+                // Compose interpolates it.
+                *value = YamlValue::String(copy.to_string_lossy().replace('$', "$$"));
             }
         };
         let services = root.get_mut("services").and_then(YamlValue::as_mapping_mut);
@@ -920,9 +921,10 @@ impl ComposeExecutor {
         resolved_refs
     }
 
-    /// One `env_file` path as written, relative to the stack root, if it stays
-    /// inside it.
+    /// The file one `env_file` value names, relative to the stack root, if it
+    /// stays inside it. Compose reads `$$` in the value as `$`.
     fn env_file_in_stack(path: &str, compose_file: &str) -> Option<String> {
+        let path = path.replace("$$", "$");
         if path.starts_with('/') || path.starts_with('~') {
             return None;
         }
@@ -931,7 +933,7 @@ impl ComposeExecutor {
             .map(|parent| parent.to_string_lossy().into_owned())
             .unwrap_or_default();
         let joined = if compose_dir.is_empty() {
-            path.to_string()
+            path
         } else {
             format!("{compose_dir}/{path}")
         };

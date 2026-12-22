@@ -32,12 +32,12 @@ fn compose_entry(key: &str, value: &str) -> Value {
 }
 
 impl ComposeExecutor {
-    pub(super) async fn detect_image_owned_init_services(
-        &self,
+    /// The model Compose makes of `inputs`, with every override applied.
+    pub(super) async fn resolved_model(
         inputs: &ComposeInputs,
         project_name: &str,
         redact_values: &[String],
-    ) -> Result<HashSet<String>, ComposeError> {
+    ) -> Result<YamlValue, ComposeError> {
         let mut cmd = inputs.command(project_name);
         cmd.arg("config")
             .kill_on_drop(true)
@@ -135,9 +135,18 @@ impl ComposeExecutor {
                 ),
             });
         }
+        Ok(resolved)
+    }
 
+    pub(super) async fn detect_image_owned_init_services(
+        &self,
+        resolved: &YamlValue,
+        project_name: &str,
+        redact_values: &[String],
+    ) -> Result<HashSet<String>, ComposeError> {
+        let services = resolved.get("services").and_then(YamlValue::as_mapping);
         let mut services_by_image = HashMap::<String, Vec<String>>::new();
-        for (name, definition) in services {
+        for (name, definition) in services.into_iter().flatten() {
             let (Some(service), Some(image)) = (
                 name.as_str(),
                 definition.get("image").and_then(YamlValue::as_str),
@@ -275,7 +284,7 @@ impl ComposeExecutor {
             let mut service_map = Mapping::new();
             service_map.insert(
                 Value::String("env_file".to_string()),
-                Value::Sequence(vec![Value::String(env_file.to_string())]),
+                Value::Sequence(vec![Value::String(env_file.replace('$', "$$"))]),
             );
 
             // Every value written here is escaped (`$` as `$$`): Compose
