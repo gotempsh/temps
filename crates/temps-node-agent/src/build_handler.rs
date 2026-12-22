@@ -709,20 +709,22 @@ pub async fn scan_image(
     // The scanner enforces the deadline itself and removes its container
     // before returning, so the slot held by `_permit` is only released once
     // nothing is left running on this node on the scan's behalf.
-    let result =
-        scanner
-            .scan_image_before(&image, deadline)
-            .await
-            .map_err(|error| match error {
-                temps_vulnerability_scanner::ScannerError::DeadlineExceeded { .. } => {
-                    tracing::error!(image = %image, "Image scan timed out: {error}");
-                    AgentImageError::Deadline(format!("Scan of '{image}' exceeded 30 minutes"))
-                }
-                error => {
-                    tracing::error!(image = %image, "Image scan failed: {error}");
-                    AgentImageError::Storage(format!("Cannot scan '{image}': {error}"))
-                }
-            })?;
+    //
+    // It scans the image inspected above by its id: it can read the image
+    // more than once, and the tag may name another one by then.
+    let result = scanner
+        .scan_image_before(&info.id, deadline)
+        .await
+        .map_err(|error| match error {
+            temps_vulnerability_scanner::ScannerError::DeadlineExceeded { .. } => {
+                tracing::error!(image = %image, "Image scan timed out: {error}");
+                AgentImageError::Deadline(format!("Scan of '{image}' exceeded 30 minutes"))
+            }
+            error => {
+                tracing::error!(image = %image, "Image scan failed: {error}");
+                AgentImageError::Storage(format!("Cannot scan '{image}': {error}"))
+            }
+        })?;
     if result.total_count > MAX_SCAN_FINDINGS {
         return Err(AgentImageError::TooLarge(format!(
             "Scan of '{image}' found {} vulnerabilities, more than the {MAX_SCAN_FINDINGS} a report may carry",
@@ -1957,6 +1959,65 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{image:?}");
         }
+    }
+
+    /// The tag can be re-pointed while the scan runs, so the scanner is given
+    /// the id the report is about.
+    #[tokio::test]
+    async fn scan_reads_the_inspected_image_and_not_its_tag() {
+        use axum::{http::Uri, response::IntoResponse};
+        use tower::ServiceExt;
+        const FINDINGS: &[u8] = br#"{"Results":[]}"#;
+        let scanned = Arc::new(std::sync::Mutex::new(None));
+        let created = scanned.clone();
+        let api = move |uri: Uri, body: String| {
+            let created = created.clone();
+            async move {
+                let path = uri.path();
+                if path.ends_with("/create") {
+                    let config: serde_json::Value = serde_json::from_str(&body).expect("a config");
+                    *created.lock().expect("not poisoned") =
+                        config["Cmd"].as_array().and_then(|cmd| cmd.last()).cloned();
+                }
+                if path.ends_with("/archive") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                if path.ends_with("/logs") {
+                    let mut log = vec![1, 0, 0, 0];
+                    log.extend((FINDINGS.len() as u32).to_be_bytes());
+                    log.extend(FINDINGS);
+                    return log.into_response();
+                }
+                if path.ends_with("/start") {
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                axum::Json(serde_json::json!({"Id": "scan", "Warnings": [], "StatusCode": 0}))
+                    .into_response()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(api)).await });
+        let docker =
+            bollard::Docker::connect_with_http(&address, 30, bollard::API_DEFAULT_VERSION).unwrap();
+
+        let (router, _limits) = scan_router(Some(docker));
+        let response = router
+            .oneshot(scan_request(
+                Some("node-token"),
+                serde_json::json!({"image": "temps-app:abc"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let report: ImageScanReport = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            scanned.lock().unwrap().clone(),
+            Some(serde_json::json!(report.image_id))
+        );
     }
 
     /// The image checks run before any scanner container is started, so
