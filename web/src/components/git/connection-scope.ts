@@ -11,7 +11,7 @@ export type ScopedConnection = Pick<
 
 /** Who may use a connection, as the console names it. */
 export function scopeLabel(scope: ConnectionResponse['scope']): string {
-  return scope === 'team' ? 'Everyone on this Temps' : 'Only its owner'
+  return scope === 'team' ? 'Everyone' : 'Only its owner'
 }
 
 /** A GitHub App installation, as opposed to a token or an OAuth grant. */

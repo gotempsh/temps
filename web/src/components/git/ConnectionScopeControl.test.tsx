@@ -126,6 +126,6 @@ test('a teammate sees who shared it and is offered no change', () => {
     { id: 7, role: 'user' },
     { ...TOKEN_CONNECTION, scope: 'team', shared_by: 'Ana' }
   )
-  screen.getByText('Everyone on this Temps')
+  screen.getByText('Everyone')
   expect(screen.queryByRole('button')).toBeNull()
 })

@@ -25,7 +25,7 @@ function connection(
 
 describe('scopeLabel', () => {
   it('names who may use the connection', () => {
-    expect(scopeLabel('team')).toBe('Everyone on this Temps')
+    expect(scopeLabel('team')).toBe('Everyone')
     expect(scopeLabel('personal')).toBe('Only its owner')
   })
 })
