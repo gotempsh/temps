@@ -14,7 +14,7 @@ cleanup, resource limits, migrations) and a pre-PR checklist.
 | What each crate does, its layer and consumers | [`docs/architecture/crates.md`](./docs/architecture/crates.md) (generated) |
 | A crate that follows the rules below end to end | [`crates/temps-flags`](./crates/temps-flags): `error.rs`, `services/flag_service.rs`, `handlers/{handler,types,audit}.rs`, `plugin.rs` |
 | Adding something a sandbox, an environment, a managed service, a function or a job could all have | [`docs/architecture/workload-capabilities.md`](./docs/architecture/workload-capabilities.md): write it once against `WorkloadRef`, with one adapter per kind |
-| Step-by-step recipes (skills) | [`temps-add-migration-and-entity`](./.agents/skills/temps-add-migration-and-entity/SKILL.md), [`temps-add-handler`](./.agents/skills/temps-add-handler/SKILL.md), [`temps-add-plugin`](./.agents/skills/temps-add-plugin/SKILL.md), [`temps-split-module`](./.agents/skills/temps-split-module/SKILL.md), [`temps-design-system`](./.agents/skills/temps-design-system/SKILL.md), [`start-temps`](./.agents/skills/start-temps/SKILL.md) |
+| Step-by-step recipes (skills) | [`temps-add-migration-and-entity`](./.agents/skills/temps-add-migration-and-entity/SKILL.md), [`temps-add-handler`](./.agents/skills/temps-add-handler/SKILL.md), [`temps-add-plugin`](./.agents/skills/temps-add-plugin/SKILL.md), [`temps-split-module`](./.agents/skills/temps-split-module/SKILL.md), [`temps-land-pr`](./.agents/skills/temps-land-pr/SKILL.md), [`temps-design-system`](./.agents/skills/temps-design-system/SKILL.md), [`start-temps`](./.agents/skills/start-temps/SKILL.md) |
 | Environment variables the binary reads, and why | [`docs/reference/environment-variables.md`](./docs/reference/environment-variables.md) |
 | Architecture decisions | [`docs/adr/README.md`](./docs/adr/README.md); a new ADR takes `python3 scripts/adr_index.py --next` |
 
@@ -389,6 +389,10 @@ FORCE_WEB_BUILD=1 cargo build                # debug build with the web UI
   `git commit`. Repair with `git commit --amend --no-edit -s`. Before opening or
   updating a PR, check every commit in the range
   (`git log origin/main..HEAD --format='%h%n%B%n---'`); the hooks do not add it.
+- **The goal of every PR**: fix every bug and security issue that belongs to it, move
+  unrelated issues and open decisions into follow-ups, pass CI and merge it. The
+  [`temps-land-pr`](./.agents/skills/temps-land-pr/SKILL.md) skill says how to sort
+  findings and what "ready" means; the merge rule below says who merges.
 - Read [`REVIEW.md`](./REVIEW.md) before opening the PR.
 - **See your PR through.** Opening it is not the end: wait for CI and the review
   bots (Greptile, CodeRabbit), fix or answer every finding and unresolved
