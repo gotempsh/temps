@@ -251,6 +251,187 @@ async fn a_refused_image_does_not_stop_the_run_it_was_to_replace() {
     assert_eq!(active[0].id, running[0].id);
 }
 
+/// Lets every image run by an ID of its own, and changes something about the
+/// cron during the first check.
+struct ChangesOnce {
+    db: Arc<DatabaseConnection>,
+    cron: crons::Model,
+    change: Change,
+    asked: std::sync::Mutex<Vec<(String, i32)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Another deployment, of another image, becomes the current one.
+    Deployment,
+    /// The deployment's container is replaced.
+    Container,
+    /// The cron is no longer to replace its active run.
+    Policy,
+}
+
+#[async_trait]
+impl ImageCheck for ChangesOnce {
+    async fn check(
+        &self,
+        image: &str,
+        image_use: ImageUse,
+    ) -> Result<Option<String>, ImageCheckError> {
+        let first = {
+            let mut asked = self.asked.lock().expect("not poisoned");
+            asked.push((image.to_string(), image_use.deployment_id));
+            asked.len() == 1
+        };
+        let db = self.db.as_ref();
+        if first && self.change == Change::Policy {
+            crons::Entity::update_many()
+                .col_expr(
+                    crons::Column::ConcurrencyPolicy,
+                    Expr::value(CronConcurrencyPolicy::Forbid.as_str()),
+                )
+                .filter(crons::Column::Id.eq(self.cron.id))
+                .exec(db)
+                .await
+                .expect("edited");
+        } else if first {
+            deployment_containers::Entity::update_many()
+                .col_expr(
+                    deployment_containers::Column::DeletedAt,
+                    Expr::value(Utc::now()),
+                )
+                .filter(deployment_containers::Column::DeploymentId.eq(image_use.deployment_id))
+                .exec(db)
+                .await
+                .expect("retired");
+            let deployment_id = if self.change == Change::Deployment {
+                let deployment = deployments::ActiveModel {
+                    project_id: Set(self.cron.project_id),
+                    environment_id: Set(self.cron.environment_id),
+                    slug: Set("the-next-deployment".to_string()),
+                    state: Set("deployed".to_string()),
+                    image_name: Set(Some("registry.example.test/shop:42".to_string())),
+                    metadata: Set(Some(deployments::DeploymentMetadata::default())),
+                    created_at: Set(Utc::now()),
+                    updated_at: Set(Utc::now()),
+                    ..Default::default()
+                }
+                .insert(db)
+                .await
+                .expect("deployed");
+                environments::Entity::update_many()
+                    .col_expr(
+                        environments::Column::CurrentDeploymentId,
+                        Expr::value(deployment.id),
+                    )
+                    .filter(environments::Column::Id.eq(self.cron.environment_id))
+                    .exec(db)
+                    .await
+                    .expect("current");
+                deployment.id
+            } else {
+                image_use.deployment_id
+            };
+            deployment_containers::ActiveModel {
+                deployment_id: Set(deployment_id),
+                container_id: Set("the-next-container".to_string()),
+                container_name: Set("the-next-container".to_string()),
+                container_port: Set(Some(3000)),
+                deployed_at: Set(Utc::now()),
+                created_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("started");
+        }
+        Ok(Some(format!("sha256:of-{image}")))
+    }
+}
+
+/// The answer is about one image in one deployment, and what the run takes
+/// from the cron and the deployment has to be there when it starts.
+#[tokio::test]
+async fn a_run_starts_from_the_cron_and_deployment_that_are_current_after_the_check() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let start = Utc::now();
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    service
+        .dispatch_job(&cron, start, start)
+        .await
+        .expect("dispatched");
+
+    for (minutes, change, checked) in [
+        (1, Change::Container, &["registry.example.test/shop:41"][..]),
+        (
+            2,
+            Change::Deployment,
+            &[
+                "registry.example.test/shop:41",
+                "registry.example.test/shop:42",
+            ][..],
+        ),
+        (3, Change::Policy, &["registry.example.test/shop:42"][..]),
+    ] {
+        let before = plane.list_active(&owner).await.expect("active");
+        assert_eq!(before.len(), 1, "{change:?}");
+        let check = Arc::new(ChangesOnce {
+            db: db.clone(),
+            cron: cron.clone(),
+            change,
+            asked: Default::default(),
+        });
+        let service = cron_service(&db);
+        service.set_workload_plane(plane.clone());
+        service.set_image_check(check.clone());
+        let due = start + chrono::Duration::minutes(minutes);
+        service
+            .dispatch_job(&cron, due, due)
+            .await
+            .expect("decided");
+
+        let asked = check.asked.lock().expect("not poisoned").clone();
+        let images: Vec<_> = asked.iter().map(|(image, _)| image.as_str()).collect();
+        assert_eq!(images, checked, "{change:?}");
+        let active = plane.list_active(&owner).await.expect("active");
+        assert_eq!(active.len(), 1, "{change:?}");
+        if change == Change::Policy {
+            assert_eq!(active[0].id, before[0].id, "forbid stops nothing");
+            continue;
+        }
+        let (image, deployment_id) = asked.last().expect("asked");
+        assert_eq!(active[0].name, run_name(cron.id, due), "{change:?}");
+        assert_eq!(
+            active[0].spec.artifact,
+            temps_workload::Artifact::oci(format!("sha256:of-{image}")),
+            "{change:?}"
+        );
+        assert!(
+            active[0].spec.env.imports[0].ends_with(":the-next-container"),
+            "{change:?}: {:?}",
+            active[0].spec.env.imports
+        );
+        let container = deployment_containers::Entity::find()
+            .filter(deployment_containers::Column::DeletedAt.is_null())
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("a running container");
+        assert_eq!(container.deployment_id, *deployment_id, "{change:?}");
+    }
+    let last = executions_of(db.as_ref(), cron.id).await;
+    assert!(last
+        .last()
+        .and_then(|run| run.error_message.as_deref())
+        .is_some_and(|message| message.starts_with("ConcurrencyForbidden")));
+}
+
 /// Two servers can check two runs of one cron at a time. The earlier run may
 /// be done second, and is not to stop the one that came after it.
 #[tokio::test]
@@ -325,7 +506,12 @@ async fn a_check_that_never_answers_gives_its_slot_back() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(60 * 60),
-        check_job_image(&Hangs, "shop:41", image_use),
+        check_job_image(
+            &Hangs,
+            "shop:41",
+            image_use,
+            tokio::time::Instant::now() + JOB_IMAGE_CHECK_TIMEOUT,
+        ),
     )
     .await
     .expect("the wait is bounded");

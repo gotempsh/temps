@@ -433,6 +433,17 @@ struct JobTarget {
     project_slug: String,
 }
 
+impl JobTarget {
+    fn image_use(&self, cron: &crons::Model) -> ImageUse {
+        ImageUse {
+            project_id: cron.project_id,
+            environment_id: cron.environment_id,
+            deployment_id: self.deployment_id,
+            node_id: self.container_node_id,
+        }
+    }
+}
+
 impl DatabaseCronConfigService {
     pub fn new(
         db: Arc<DbConnection>,
@@ -1711,9 +1722,10 @@ impl DatabaseCronConfigService {
                 )
                 .await;
         };
+        let cron_id = cron.id;
         let plane_error = |operation: &'static str| {
             move |e: temps_workload_plane::PlaneError| CronServiceError::WorkloadPlane {
-                cron_id: cron.id,
+                cron_id,
                 operation,
                 message: e.to_string(),
             }
@@ -1722,14 +1734,15 @@ impl DatabaseCronConfigService {
         let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
         // `checking` is when the check of the run's image began, once it is
         // over.
-        let decide = |checking: Option<time::Instant>| {
+        let decide = |cron: &crons::Model, checking: Option<time::Instant>| {
             let owner = &owner;
+            let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
+            let starting_deadline = cron.starting_deadline_seconds;
             async move {
                 let active = plane
                     .list_active(owner)
                     .await
                     .map_err(plane_error("listing active runs"))?;
-                let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
                 let mut now = now;
                 if let Some(checking) = checking {
                     // Another server may have started the next run meanwhile.
@@ -1752,26 +1765,32 @@ impl DatabaseCronConfigService {
                 let active: Vec<i64> = active.iter().map(|run| run.id).collect();
                 Ok::<_, CronServiceError>(job_dispatch_decision(
                     policy,
-                    cron.starting_deadline_seconds,
+                    starting_deadline,
                     due_at,
                     now,
                     &active,
                 ))
             }
         };
-        let mut decision = decide(None).await?;
+        let mut decision = decide(cron, None).await?;
         let mut checked = None;
+        let current_cron;
+        let mut cron = cron;
         if let (Some(check), JobDispatch::Run | JobDispatch::Replace { .. }) =
             (self.image_check.get(), &decision)
         {
             let checking = time::Instant::now();
-            let Some(run) = self.checked_run(check.as_ref(), cron, now).await? else {
+            let Some((read_again, target, image)) =
+                self.checked_run(check.as_ref(), cron, now).await?
+            else {
                 return Ok(());
             };
-            checked = Some(run);
+            checked = Some((target, image));
+            current_cron = read_again;
+            cron = &current_cron;
             // The check can take minutes: another run may have started
             // meanwhile, or the time to start this one may have passed.
-            decision = decide(Some(checking)).await?;
+            decision = decide(cron, Some(checking)).await?;
         }
         match decision {
             JobDispatch::Run => {}
@@ -1888,55 +1907,69 @@ impl DatabaseCronConfigService {
         }
     }
 
-    /// What the run starts from once its image was checked, or `None` if it
-    /// must not start; a refusal is recorded. Nothing has been stopped or
-    /// created yet.
+    /// The cron, and what its run starts from, once its image was checked, or
+    /// `None` if it must not start; a refusal is recorded. Nothing has been
+    /// stopped or created yet.
     ///
     /// The run is a new container, made from a tag that may have moved since
     /// the deployment: what the check lets through is run by its image ID.
+    ///
+    /// The cron and its environment's deployment may change during the check,
+    /// so both are read again after it. An answer is about one image in one
+    /// deployment: if another one is current by then, that one is checked.
     async fn checked_run(
         &self,
         check: &dyn ImageCheck,
         cron: &crons::Model,
         now: DateTime<Utc>,
-    ) -> Result<Option<(JobTarget, String)>, CronServiceError> {
-        let Some(target) = self.target_or_failure(cron, now).await? else {
+    ) -> Result<Option<(crons::Model, JobTarget, String)>, CronServiceError> {
+        let deadline = tokio::time::Instant::now() + JOB_IMAGE_CHECK_TIMEOUT;
+        let Some(mut target) = self.target_or_failure(cron, now).await? else {
             return Ok(None);
         };
-        let image_use = ImageUse {
-            project_id: cron.project_id,
-            environment_id: cron.environment_id,
-            deployment_id: target.deployment_id,
-            node_id: target.container_node_id,
-        };
-        let image = match check_job_image(check, &target.image, image_use).await {
-            Ok(None) => target.image.clone(),
-            Ok(Some(image_id)) => image_id,
-            Err(error) => {
-                warn!(cron_id = cron.id, %error, "job cron run refused: its image may not run");
-                self.record_job_outcome(
-                    cron,
-                    now,
-                    cron_executions::STATE_FAILED,
-                    format!("ImageRefused: {error}"),
-                )
-                .await?;
+        loop {
+            let image_use = target.image_use(cron);
+            let image = match check_job_image(check, &target.image, image_use, deadline).await {
+                Ok(None) => target.image.clone(),
+                Ok(Some(image_id)) => image_id,
+                Err(error) => {
+                    warn!(cron_id = cron.id, %error, "job cron run refused: its image may not run");
+                    self.record_job_outcome(
+                        cron,
+                        now,
+                        cron_executions::STATE_FAILED,
+                        format!("ImageRefused: {error}"),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            };
+            let Some(current_cron) = crons::Entity::find_by_id(cron.id)
+                .filter(crons::Column::DeletedAt.is_null())
+                .filter(crons::Column::Mode.eq(crons::MODE_JOB))
+                .one(self.db.as_ref())
+                .await?
+            else {
+                info!(
+                    cron_id = cron.id,
+                    "job cron was removed while its image was checked"
+                );
                 return Ok(None);
+            };
+            let Some(current) = self.target_or_failure(cron, now).await? else {
+                return Ok(None);
+            };
+            if current.image == target.image && current.image_use(cron) == image_use {
+                return Ok(Some((current_cron, current, image)));
             }
-        };
-        let still_there = crons::Entity::find_by_id(cron.id)
-            .filter(crons::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-            .is_some();
-        if !still_there {
             info!(
                 cron_id = cron.id,
-                "job cron was removed while its image was checked"
+                deployment_id = current.deployment_id,
+                "a deployment replaced the one whose image was checked for a job cron run; \
+                 checking its image"
             );
-            return Ok(None);
+            target = current;
         }
-        Ok(Some((target, image)))
     }
 
     /// The image, a running container (whose variables the run gets) and
@@ -2434,11 +2467,13 @@ pub(crate) fn after_due(
     }
 }
 
-/// Ask about the image of one `job` run, for at most [`JOB_IMAGE_CHECK_TIMEOUT`].
+/// Ask about the image of one `job` run until `deadline`, which is
+/// [`JOB_IMAGE_CHECK_TIMEOUT`] after the first question about that run.
 async fn check_job_image(
     check: &dyn ImageCheck,
     image: &str,
     image_use: ImageUse,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<String>, ImageCheckError> {
     let explained = explained_when_slow(check.check(image, image_use), async {
         info!(
@@ -2448,7 +2483,7 @@ async fn check_job_image(
             "a job cron run is waiting for the check on its image"
         );
     });
-    tokio::time::timeout(JOB_IMAGE_CHECK_TIMEOUT, explained)
+    tokio::time::timeout_at(deadline, explained)
         .await
         .unwrap_or_else(|_| {
             Err(ImageCheckError::TooSlow {
