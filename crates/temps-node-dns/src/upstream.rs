@@ -37,7 +37,7 @@ use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::Resolver;
 use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
@@ -325,11 +325,13 @@ fn error_info(request: &Request, code: ResponseCode) -> ResponseInfo {
 /// non-existent name). Returning NXDOMAIN for a NODATA makes `getaddrinfo`
 /// abandon the entire hostname — including a valid A answer it would
 /// otherwise have used — so we forward the true code. Anything that is not a
-/// negative DNS answer (transport failure, malformed response) becomes
+/// negative DNS answer (transport failure, malformed response, referral) becomes
 /// SERVFAIL so the stub resolver retries against another server.
 fn upstream_error_response_code(error: &NetError) -> ResponseCode {
     match error {
-        NetError::Dns(DnsError::NoRecordsFound(no_records)) => no_records.response_code,
+        NetError::Dns(DnsError::NoRecordsFound(no_records)) if !is_referral(no_records) => {
+            no_records.response_code
+        }
         _ => ResponseCode::ServFail,
     }
 }
@@ -339,14 +341,14 @@ fn upstream_error_response_code(error: &NetError) -> ResponseCode {
 /// SERVFAIL, or how a server that only serves its own zones turns down other
 /// names, with REFUSED or a referral (NOERROR, name servers and no SOA).
 fn is_negative_answer(qname: &Name, qtype: RecordType, error: &NetError) -> bool {
-    let no_such_record = matches!(
-        error,
-        NetError::Dns(DnsError::NoRecordsFound(no_records))
-            if no_records.response_code == ResponseCode::NXDomain
-                || no_records.soa.is_some()
-                || no_records.ns.is_none()
-    );
-    no_such_record || refused_single_label_address(qname, qtype, error)
+    matches!(error, NetError::Dns(DnsError::NoRecordsFound(no_records)) if !is_referral(no_records))
+        || refused_single_label_address(qname, qtype, error)
+}
+
+fn is_referral(no_records: &NoRecords) -> bool {
+    no_records.response_code != ResponseCode::NXDomain
+        && no_records.soa.is_none()
+        && no_records.ns.is_some()
 }
 
 /// Whether `error` is an upstream REFUSED for an A/AAAA lookup of a
@@ -398,7 +400,6 @@ mod tests {
     #[test]
     fn nodata_keeps_noerror_and_nxdomain_passes_through() {
         use hickory_proto::op::Query;
-        use hickory_resolver::net::NoRecords;
 
         // NODATA — name exists, just no record of this type (the AAAA-on-an
         // A-only-host case). MUST stay NoError; NXDOMAIN here would make
@@ -629,11 +630,15 @@ mod tests {
 
     #[tokio::test]
     async fn no_answer_from_any_upstream_is_servfail() {
-        let failing = Fake::Code(ResponseCode::ServFail);
-        let (result, public_queries) =
-            ask_host_then_public("api.example.com.", failing, failing).await;
-        assert_eq!(result, Err(ResponseCode::ServFail));
-        assert!(public_queries >= 3, "every upstream is asked");
+        for failing in [
+            Fake::Code(ResponseCode::ServFail),
+            Fake::NameServer(ResponseCode::NoError),
+        ] {
+            let (result, public_queries) =
+                ask_host_then_public("api.example.com.", failing, failing).await;
+            assert_eq!(result, Err(ResponseCode::ServFail), "{failing:?}");
+            assert!(public_queries >= 3, "every upstream is asked");
+        }
     }
 
     #[tokio::test]
