@@ -6204,6 +6204,145 @@ async fn a_job_beside_a_container_gets_credentials_as_that_container_did_until_t
     Ok(())
 }
 
+/// A worker agent on a free port: it answers a container's info the way the
+/// real one does, with its labels and without its variables.
+async fn agent_reporting_delivery(
+    under_file: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    let agent = axum::Router::new().route(
+        "/agent/containers/{id}/info",
+        axum::routing::get(
+            move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                let mut labels = HashMap::from([("sh.temps.managed".into(), "true".into())]);
+                if under_file.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::services::credential_delivery::label_delivery(
+                        &mut labels,
+                        temps_workload_env::CredentialDelivery::File,
+                    );
+                }
+                let info = temps_deployer::ContainerInfo {
+                    container_id: id.clone(),
+                    container_name: id,
+                    labels,
+                    ..Default::default()
+                };
+                axum::Json(serde_json::json!({ "success": true, "data": info, "error": null }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, agent).await;
+    });
+    Ok((address, server))
+}
+
+/// On a worker too the run follows the label of the container it runs beside,
+/// read over the agent's API, and not a setting changed since; its values are
+/// still recomputed, because the agent never returns them.
+#[tokio::test]
+async fn a_job_beside_a_worker_container_follows_the_label_its_agent_reports(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use temps_entities::environment_credential_delivery::EnvironmentCredentialDelivery;
+    use temps_entities::{env_var_environments, env_vars};
+
+    const SEEDED: &str = "seeded-worker-label-value-3b7a";
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping the worker label job import test");
+        return Ok(());
+    }
+
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    let var = env_vars::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(Some(environment.id)),
+        key: Set("APP_SECRET".to_string()),
+        value: Set(SEEDED.to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    env_var_environments::ActiveModel {
+        env_var_id: Set(var.id),
+        environment_id: Set(environment.id),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let created_under_file = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (address, agent) = agent_reporting_delivery(Arc::clone(&created_under_file)).await?;
+    let node = nodes::ActiveModel {
+        name: Set("worker-label".to_string()),
+        token_hash: Set("unused".to_string()),
+        token_encrypted: Set(Some(
+            create_test_encryption_service().encrypt(b"agent-token")?,
+        )),
+        address: Set(address),
+        private_address: Set("127.0.0.1".to_string()),
+        role: Set("worker".to_string()),
+        status: Set("active".to_string()),
+        labels: Set(serde_json::json!({})),
+        capacity: Set(serde_json::json!({})),
+        dns_resolver_consecutive_failures: Set(0),
+        build_limits: Set(None),
+        public_ingress_enabled: Set(false),
+        public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+    let mut active: deployment_containers::ActiveModel = container.clone().into();
+    active.node_id = Set(Some(node.id));
+    active.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    service.set_workflow_planner(Arc::new(planner_for_test(&db)?));
+
+    // Created under `file`; the environment is on `env` (its default) now.
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET" && file.value == SEEDED));
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert!(!vars.contains_key("APP_SECRET"), "{:?}", vars.keys());
+    assert!(vars.values().all(|value| !value.contains(SEEDED)));
+
+    // Created under `env`; the environment was switched to `file` since.
+    created_under_file.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut active: environments::ActiveModel = environment.clone().into();
+    active.credential_delivery = Set(EnvironmentCredentialDelivery::File);
+    active.update(db.as_ref()).await?;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported.secret_files.is_empty());
+    let vars: HashMap<String, String> = imported.vars.into_iter().collect();
+    assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
+
+    // A worker that stops answering: the setting decides.
+    agent.abort();
+    let _ = agent.await;
+    let imported = service
+        .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+        .await?;
+    assert!(imported
+        .secret_files
+        .iter()
+        .any(|file| file.name == "APP_SECRET"));
+    Ok(())
+}
+
 /// Insert a declared secret of `project` for every environment.
 async fn insert_declared_secret(
     db: &Arc<temps_database::DbConnection>,

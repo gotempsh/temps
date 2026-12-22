@@ -212,6 +212,24 @@ pub enum DeploymentError {
         what: String,
     },
 
+    /// The variables recomputed for a job run beside a container cannot be
+    /// delivered as files (ADR-137), e.g. a credential's name cannot be a file
+    /// name. The run is refused rather than started with the credential left
+    /// in its environment. `source` names the variable, never its value.
+    #[error(
+        "The variables of container {container_id} (deployment {deployment_id}, project \
+         {project_id}, environment {environment_id}) cannot be delivered as files to a job run: \
+         {source}"
+    )]
+    JobVariablesUndeliverable {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        container_id: String,
+        #[source]
+        source: temps_workload_env::EnvError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 }

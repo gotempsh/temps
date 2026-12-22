@@ -1098,12 +1098,12 @@ impl DeploymentService {
             declared,
             &vars.secret_names,
         )
-        .map_err(|e| {
-            DeploymentError::Other(format!(
-                "the variables of container {container_id} {placement} (deployment {}, project \
-                 {project_id}, environment {environment_id}) cannot be delivered as files: {e}",
-                deployment.id
-            ))
+        .map_err(|source| DeploymentError::JobVariablesUndeliverable {
+            project_id,
+            environment_id,
+            deployment_id: deployment.id,
+            container_id: container_id.clone(),
+            source,
         })?;
         Ok(temps_workload_plane::ImportedEnv {
             vars: delivered.env.into_iter().collect(),

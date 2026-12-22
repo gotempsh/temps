@@ -595,6 +595,12 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Declared Secrets Unavailable")
                     .with_detail(err.to_string())
             }
+            // Fixed by renaming the variable the detail names, not by a retry.
+            DeploymentError::JobVariablesUndeliverable { .. } => {
+                problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_title("Variables Cannot Be Delivered as Files")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),
@@ -3218,6 +3224,45 @@ pub(crate) mod tests {
         }
         let schemas = doc.components.expect("components").schemas;
         assert!(schemas.contains_key("AssetCachePurgeResponse"));
+    }
+
+    /// The refusal names the variable to rename and where it is, and keeps
+    /// the cause for a caller that matches on it.
+    #[test]
+    fn variables_that_cannot_be_files_answer_422_and_keep_their_cause() {
+        use crate::services::services::DeploymentError;
+        use std::error::Error;
+
+        let error = DeploymentError::JobVariablesUndeliverable {
+            project_id: 3,
+            environment_id: 5,
+            deployment_id: 9,
+            container_id: "abc123".to_string(),
+            source: temps_workload_env::EnvError::NotAFileName {
+                name: "my-api-token".to_string(),
+            },
+        };
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<temps_workload_env::EnvError>()),
+            Some(temps_workload_env::EnvError::NotAFileName { name }) if name == "my-api-token"
+        ));
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let body = serde_json::to_string(&problem.body).unwrap();
+        for part in [
+            "container abc123",
+            "deployment 9",
+            "project 3",
+            "environment 5",
+            "my-api-token",
+        ] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
     }
 
     mod lifecycle_conflict_tests {
