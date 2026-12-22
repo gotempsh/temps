@@ -1174,6 +1174,11 @@ export type AgentProxyEndpoint = {
  */
 export type AgentProxyStatus = {
     /**
+     * The local IP address the listener binds; `0.0.0.0` is every IPv4
+     * interface.
+     */
+    bind_address: string;
+    /**
      * The host agents are told to connect to, when one is known.
      */
     effective_host?: string | null;
@@ -9746,6 +9751,12 @@ export type CreateApiKeyResponse = {
      */
     project_id?: number | null;
     role_type: string;
+    /**
+     * Set only when rotating an agent key whose ended sessions the agent
+     * proxy has not confirmed are cut. The rotation stands (this response
+     * carries its new secret); this says when those sessions stop.
+     */
+    warning?: string | null;
 };
 
 export type CreateApplicationConversationRequest = {
@@ -30669,6 +30680,11 @@ export type PasswordProtectionConfig = {
 };
 
 export type PatchAgentProxySettings = {
+    /**
+     * An IP address of this server to listen on: `0.0.0.0` (every IPv4
+     * interface), `::` (every interface) or one interface's address.
+     */
+    bind_address?: string | null;
     enabled?: boolean | null;
     port?: number | null;
     public_host?: string | null;
@@ -48787,11 +48803,19 @@ export type VaultAccessEventResponse = {
  */
 export type VaultAgentProxySettings = {
     /**
+     * The local IP address the listener binds: `0.0.0.0` (the default,
+     * every IPv4 interface), `::` (every interface), or one address of this
+     * server, such as a private or VPN interface's. A stored value that is
+     * not an IP address does not parse, so the section falls back to its
+     * default (off) rather than opening a port somewhere unintended.
+     */
+    bind_address?: string;
+    /**
      * Whether the listener accepts connections.
      */
     enabled?: boolean;
     /**
-     * TCP port the listener binds on every interface.
+     * TCP port the listener binds.
      */
     port?: number;
     /**
@@ -52572,6 +52596,10 @@ export type RevokeAgentKeyErrors = {
      * Storage failure
      */
     500: unknown;
+    /**
+     * Revoked, but the agent proxy has not confirmed its sessions are cut: they stop within 30 seconds at the latest, and revoking again confirms
+     */
+    503: unknown;
 };
 
 export type RevokeAgentKeyResponses = {
@@ -60501,6 +60529,10 @@ export type DeleteApiKeyErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type DeleteApiKeyResponses = {
@@ -60589,6 +60621,10 @@ export type UpdateApiKeyErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type UpdateApiKeyResponses = {
@@ -60669,6 +60705,10 @@ export type DeactivateApiKeyErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest
+     */
+    503: unknown;
 };
 
 export type DeactivateApiKeyResponses = {
@@ -60717,7 +60757,7 @@ export type RotateApiKeyErrors = {
 
 export type RotateApiKeyResponses = {
     /**
-     * API key rotated successfully; the response contains the new plaintext secret, shown only once
+     * API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so
      */
     200: CreateApiKeyResponse;
 };
@@ -122923,7 +122963,7 @@ export type UpdateAgentProxyData = {
 
 export type UpdateAgentProxyErrors = {
     /**
-     * Invalid port or host
+     * Invalid port, host or bind address
      */
     400: unknown;
     /**
@@ -122982,7 +123022,7 @@ export type StartAgentSessionErrors = {
      */
     500: unknown;
     /**
-     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
+     * The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again
      */
     503: unknown;
 };
@@ -123068,7 +123108,7 @@ export type RenewAgentSessionErrors = {
      */
     500: unknown;
     /**
-     * The agent proxy is off, not listening or full, or did not serve the new session, which was then ended: start again
+     * The agent proxy is off, not listening or full, or did not serve the new session. An unserved session is ended, or, if ending it failed after retries, left to expire unused; the detail says which. Start again
      */
     503: unknown;
 };

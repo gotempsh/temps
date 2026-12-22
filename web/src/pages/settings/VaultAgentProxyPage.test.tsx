@@ -29,6 +29,7 @@ const off: AgentProxyStatus = {
   enabled: false,
   listening: false,
   port: 7443,
+  bind_address: '0.0.0.0',
   public_host: '',
   effective_host: 'temps.test',
   reason: 'The agent proxy is off, so agent keys cannot start sessions.',
@@ -63,6 +64,7 @@ test('off: explains the proxy, and saving turns it on with the fields sent', asy
         enabled: true,
         listening: true,
         port: Number(body.port),
+        bind_address: String(body.bind_address),
         public_host: String(body.public_host),
         effective_host: String(body.public_host),
       }
@@ -78,6 +80,7 @@ test('off: explains the proxy, and saving turns it on with the fields sent', asy
       'vault run -- claude'
     )
     expect(ui.getByText(/Effective host: temps.test/)).toBeTruthy()
+    expect(ui.getByText(/every IPv4 network interface/)).toBeTruthy()
 
     fireEvent.click(
       ui.getByRole('switch', { name: 'Accept agent connections' })
@@ -86,10 +89,19 @@ test('off: explains the proxy, and saving turns it on with the fields sent', asy
     fireEvent.change(ui.getByLabelText('Public host'), {
       target: { value: 'agents.example.com' },
     })
+    fireEvent.change(ui.getByLabelText('Bind address'), {
+      target: { value: '10.0.0.5' },
+    })
+    expect(ui.getByText(/address 10.0.0.5 only/)).toBeTruthy()
     fireEvent.click(ui.getByRole('button', { name: /Save/ }))
     await waitFor(() => expect(ui.getByText('Listening')).toBeTruthy())
     expect(bodies).toEqual([
-      { enabled: true, port: 8443, public_host: 'agents.example.com' },
+      {
+        enabled: true,
+        port: 8443,
+        public_host: 'agents.example.com',
+        bind_address: '10.0.0.5',
+      },
     ])
     expect(ui.getByText('agents.example.com:8443')).toBeTruthy()
     expect(
@@ -176,6 +188,32 @@ test('a refused read offers no retry', async () => {
     )
     expect(ui.queryByRole('button', { name: /Retry/ })).toBeNull()
     expect(ui.queryByRole('switch')).toBeNull()
+  } finally {
+    client.clear()
+    api.restore()
+  }
+})
+
+test('a bind address that is a host name or carries a port is refused before anything is sent', async () => {
+  const api = mockApi({
+    'GET /vault-agent/proxy': () => jsonResponse(off),
+  })
+  const client = mount()
+  try {
+    const ui = within(document.body)
+    await waitFor(() => expect(ui.getByLabelText('Bind address')).toBeTruthy())
+    for (const value of ['agents.example.com', '10.0.0.5:7443', '256.1.1.1']) {
+      fireEvent.change(ui.getByLabelText('Bind address'), {
+        target: { value },
+      })
+      fireEvent.click(ui.getByRole('button', { name: /Save/ }))
+      await waitFor(() =>
+        expect(
+          ui.getByText('Enter an IP address of this server, without a port')
+        ).toBeTruthy()
+      )
+    }
+    expect(api.calls.some((call) => call.method === 'PATCH')).toBe(false)
   } finally {
     client.clear()
     api.restore()

@@ -41,6 +41,7 @@ const listening: AgentProxyStatus = {
   enabled: true,
   listening: true,
   port: 7443,
+  bind_address: '0.0.0.0',
   public_host: '',
   effective_host: 'temps.test',
 }

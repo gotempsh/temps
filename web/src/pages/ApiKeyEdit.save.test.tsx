@@ -158,3 +158,66 @@ test('a key that never expires can still be saved without an expiry', async () =
   expect(sent!.expires_at ?? null).toBeNull()
   api.restore()
 })
+
+test('a save that saved nothing keeps the edits even if the key changed meanwhile', async () => {
+  let reads = 0
+  const api = mockApi({
+    // Each read differs, as when the key is used while the form is open.
+    'GET /api-keys/1': () =>
+      jsonResponse({ ...KEY, last_used_at: `2026-02-0${++reads}T00:00:00Z` }),
+    'PATCH /api-keys/1': () =>
+      jsonResponse(
+        {
+          title: 'Bad Request',
+          status: 400,
+          detail: 'API key name ci-deploy-key is already in use',
+        },
+        400
+      ),
+  })
+  const view = renderPage()
+  await rename(view, 'taken-name')
+
+  expect(await view.findByText('Failed to update API key')).toBeTruthy()
+  // Give a refetch, if any were started, the time to land.
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
+    'taken-name'
+  )
+  api.restore()
+})
+
+test('an update saved before the agent proxy confirmed its cut shows the stored key', async () => {
+  let saved = false
+  const api = mockApi({
+    'GET /api-keys/1': () =>
+      jsonResponse(saved ? { ...KEY, name: 'renamed-key' } : KEY),
+    'PATCH /api-keys/1': () => {
+      saved = true
+      return jsonResponse(
+        {
+          type: 'https://temps.sh/probs/agent-key-sessions-not-cut',
+          title: 'Agent key change saved, sessions not yet cut',
+          status: 503,
+          detail:
+            'API key 1 was updated, and that change is saved. The agent proxy has not confirmed that the sessions it ended are cut.',
+          api_key_id: 1,
+          change_saved: true,
+        },
+        503
+      )
+    },
+  })
+  const view = renderPage()
+  await rename(view, 'renamed-key')
+
+  expect(await view.findByText('Failed to update API key')).toBeTruthy()
+  const reads = () =>
+    api.calls.filter((c) => c.method === 'GET' && c.path === '/api-keys/1')
+      .length
+  await waitFor(() => expect(reads()).toBeGreaterThan(1))
+  expect((view.getByLabelText('Name') as HTMLInputElement).value).toBe(
+    'renamed-key'
+  )
+  api.restore()
+})
