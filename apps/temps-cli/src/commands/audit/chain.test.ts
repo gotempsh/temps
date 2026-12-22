@@ -321,6 +321,28 @@ describe('comparing with a copy', () => {
     expect(cut.copy!.difference).toContain('The log ends at entry 2')
   })
 
+  test('rows of the copy that no entry covers are said not to be compared', async () => {
+    const copy = exported(2)
+    copy.splice(1, 0, { type: 'unchained_row', predates_chain: true, row: row(9) })
+    copy.at(-1)!.lines += 1
+    const intact = await verifyAll(async () => page())
+    const { ok, notes, warnings } = describeResult(
+      withComparison(intact, await compare(copy, exported(2))),
+    )
+    expect(ok).toBe(true)
+    expect(notes.join(' ')).toContain('every entry of the copy, up to entry 2')
+    expect(warnings).toEqual(['1 rows in the copy have no entry and were not compared.'])
+  })
+
+  test('an entry altered to an unknown version is a change, not a reason to stop', async () => {
+    const log = exported(3)
+    log[2]!.version = 2
+    const intact = await verifyAll(async () => page())
+    const result = withComparison(intact, await compare(exported(3), log))
+    expect(result.copy!.difference).toContain('entry 2 has version 2')
+    expect(describeResult(result).ok).toBe(false)
+  })
+
   test('what the comparison finds decides, whatever the server said', async () => {
     const intact = await verifyAll(async () => page())
     const cut = withComparison(intact, await compare(exported(3), exported(2)))

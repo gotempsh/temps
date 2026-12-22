@@ -59,7 +59,7 @@ export function registerAuditCommands(program: Command): void {
   audit
     .command('verify')
     .description('Check that audit rows were not edited, removed or added')
-    .option('--against <file>', 'Also check that the log still has everything in this export')
+    .option('--against <file>', 'Also check that the log still has every entry of this export')
     .option('--json', 'Output in JSON format')
     .action(verifyAction)
 

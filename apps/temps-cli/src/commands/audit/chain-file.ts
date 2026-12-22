@@ -219,8 +219,12 @@ async function* readExport(lines: AsyncIterable<string>, report: ExportReport): 
         break
       case 'entry':
       case 'expired': {
-        if (line.version !== ENCODING_VERSION) {
-          fail(`entry version ${line.version} is newer than this CLI understands. Update it.`)
+        // Reported, not refused: an altered entry may claim any version.
+        const known = line.version === ENCODING_VERSION
+        if (!known) {
+          broken(
+            `entry ${line.seq} has version ${line.version}, which this CLI does not know. It was changed, or the server is newer than the CLI.`,
+          )
         }
         const last = line.type === 'expired' ? line.last_seq : line.seq
         // Retention merged entries while the export ran: a run that begins
@@ -232,7 +236,9 @@ async function* readExport(lines: AsyncIterable<string>, report: ExportReport): 
             broken(`entry ${line.seq} does not follow the entry before it.`)
           }
         }
-        if (line.type === 'entry') {
+        if (!known) {
+          // Nothing more can be said about it.
+        } else if (line.type === 'entry') {
           checkEntry(line as ExportedEntry, report.exportedAt, broken)
         } else if (!mayExpire(line.operation_type, line.audit_date, report.exportedAt)) {
           broken(`entries ${line.seq} to ${last} are marked as removed by retention, which would not remove them.`)

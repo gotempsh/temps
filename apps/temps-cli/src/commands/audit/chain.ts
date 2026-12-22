@@ -39,6 +39,8 @@ export interface VerificationResult {
   copy?: {
     entries: number
     head_seq: number
+    /** Rows in the copy without an entry. They are not compared. */
+    unchained_rows: number
     /** The first entry of the copy the log does not have, and why. */
     difference: string | null
     /** The first thing that does not add up within the copy itself. */
@@ -98,6 +100,7 @@ export function withComparison(
     copy: {
       entries: copy.entries,
       head_seq: copy.headSeq,
+      unchained_rows: copy.unchainedRows,
       difference: changed ?? null,
       problem: copy.problem ?? null,
     },
@@ -146,7 +149,10 @@ export function describeResult(
     } else if (result.copy.entries === 0) {
       warnings.push('The copy has no entry to compare. Use a newer one.')
     } else {
-      notes.push(`The log still has everything in the copy, up to entry ${result.copy.head_seq}.`)
+      notes.push(`The log still has every entry of the copy, up to entry ${result.copy.head_seq}.`)
+    }
+    if (result.copy.unchained_rows > 0) {
+      warnings.push(`${result.copy.unchained_rows} rows in the copy have no entry and were not compared.`)
     }
     if (result.copy.problem) warnings.push(`In the copy: ${result.copy.problem}`)
   } else if (result.status === 'intact') {

@@ -16159,7 +16159,7 @@ Check that audit rows were not edited, removed or added
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--against <file>` | Also check that the log still has everything in this export | - | No |
+| `--against <file>` | Also check that the log still has every entry of this export | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `audit export`
