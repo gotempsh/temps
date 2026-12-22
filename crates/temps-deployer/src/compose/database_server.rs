@@ -20,6 +20,8 @@ struct Server {
     /// Options that make the binary do something else and exit, or leave the
     /// foreground, which ends the container.
     exits_with: &'static [&'static str],
+    /// Short options that take a value, which can follow in the same argument.
+    short_with_value: &'static str,
 }
 
 /// The entrypoint of every image here passes a command that starts with `-` to
@@ -45,6 +47,7 @@ const SERVERS: &[Server] = &[
             "--boot",
             "--check",
         ],
+        short_with_value: "BcDdfhkNprStvW",
     },
     Server {
         repositories: &["mysql", "mariadb", "percona", "percona/percona-server"],
@@ -55,12 +58,14 @@ const SERVERS: &[Server] = &[
             "--help",
             "-?",
             "--initialize",
+            "-I",
             "--initialize-insecure",
             "--bootstrap",
             "--validate-config",
             "--daemonize",
             "-D",
         ],
+        short_with_value: "#bChLPprTtuW",
     },
     Server {
         repositories: &["redis", "valkey/valkey"],
@@ -74,6 +79,7 @@ const SERVERS: &[Server] = &[
             "--check-system",
             "--daemonize",
         ],
+        short_with_value: "",
     },
     Server {
         repositories: &["mongo", "mongodb/mongodb-community-server"],
@@ -86,6 +92,7 @@ const SERVERS: &[Server] = &[
             "--shutdown",
             "--repair",
         ],
+        short_with_value: "f",
     },
     Server {
         repositories: &["memcached"],
@@ -100,6 +107,7 @@ const SERVERS: &[Server] = &[
             "--daemon",
             "-d",
         ],
+        short_with_value: "aBbcDefIlmNnoPpRstUuY",
     },
 ];
 
@@ -193,20 +201,28 @@ impl Server {
     /// Whether `option` is one of `exits_with`, in any spelling the servers
     /// accept. A doubtful one counts, so its service is left alone.
     fn may_exit_with(&self, option: &str) -> bool {
-        if !option.starts_with('-') {
-            return false;
+        if option.starts_with("--") {
+            // MySQL takes `_` for `-` in option names, and like memcached
+            // accepts a name cut short.
+            let name = option.split('=').next().unwrap_or(option);
+            let name = name.replace('_', "-");
+            return self.exits_with.iter().any(|exits| exits.starts_with(&name));
         }
-        // MySQL takes `_` for `-` in option names.
-        let name = option.split('=').next().unwrap_or(option).replace('_', "-");
-        self.exits_with.iter().any(|exits| {
-            if exits.starts_with("--") {
-                // MySQL and memcached accept a long option cut short.
-                exits.starts_with(&name)
-            } else {
-                // Short options can be grouped (`-vd`) or carry their value
-                // (`-Cmax_connections`).
-                !name.starts_with("--") && name.contains(exits.trim_start_matches('-'))
-            }
+        // Short options can be grouped (`-vd`), and the last one can carry its
+        // value (`-Cmax_connections`, `-umemcache`).
+        option.strip_prefix('-').is_some_and(|group| {
+            group
+                .chars()
+                .find_map(|letter| {
+                    if self.exits_with.contains(&format!("-{letter}").as_str()) {
+                        Some(true)
+                    } else if self.short_with_value.contains(letter) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false)
         })
     }
 }

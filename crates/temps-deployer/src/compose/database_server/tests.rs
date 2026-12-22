@@ -92,6 +92,7 @@ fn commands_that_start_the_server_are_recognised() {
             "command: [\"postgres\", \"-c\", \"config_file=/etc/postgresql.conf\"]",
             "command: [\"-p\", 5433]",
             "command: postgres -p5433 -cmax_connections=200",
+            "command: postgres -icDateStyle=ISO -D/data/C",
             "command: -c log_directory=/logs/-C -c application_name=V",
             "command: /usr/local/bin/docker-entrypoint.sh postgres -c fsync=off",
             "command: docker-entrypoint.sh -c fsync=off",
@@ -110,6 +111,7 @@ fn commands_that_start_the_server_are_recognised() {
             "command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci",
             "command: mysqld --max_connections=500",
             "command: [\"mysqld\", \"--skip-name-resolve\"]",
+            "command: mysqld -uDB -h/var/lib/DIV",
         ],
     );
     assert_runs(true, "mariadb:11", &["command: mariadbd --verbose"]);
@@ -134,6 +136,7 @@ fn commands_that_start_the_server_are_recognised() {
         &[
             "command: --replSet rs0 --bind_ip_all",
             "command: mongod --auth",
+            "command: mongod -vf/etc/hosted.conf",
         ],
     );
     assert_runs(
@@ -143,6 +146,9 @@ fn commands_that_start_the_server_are_recognised() {
             "command: memcached -m 64",
             "command: -m 64",
             "command: memcached -m64 -vv -c1024",
+            // The letters of an attached value are not options.
+            "command: memcached -umemcache",
+            "command: memcached -vumemcache -omodern",
         ],
     );
 }
@@ -191,6 +197,7 @@ fn one_shot_commands_are_not_servers() {
             "command: mysqld --initialize-i",
             "command: mysqld --daemon",
             "command: mysqld -sD",
+            "command: mysqld -I",
         ],
     );
     assert_runs(
