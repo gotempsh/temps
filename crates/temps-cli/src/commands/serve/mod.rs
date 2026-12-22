@@ -559,6 +559,18 @@ fn ingress_listener_clash(
     }
 }
 
+/// Record a setting that a `temps serve` flag changed.
+async fn audit_serve_setting(db: &sea_orm::DatabaseConnection, setting: &str) {
+    crate::host_audit::record(
+        db,
+        &crate::host_audit::operations::SettingsUpdatedAudit {
+            actor: crate::host_audit::operations::SERVE,
+            changed_settings: vec![setting.to_string()],
+        },
+    )
+    .await;
+}
+
 /// `--wg-endpoint` / `TEMPS_WG_ENDPOINT`: a literal `ip:port` other machines
 /// can dial, held to the rules a node's endpoint is (no hostnames, no
 /// loopback, link-local, multicast or metadata addresses, no port 0).
@@ -886,15 +898,27 @@ impl ServeCommand {
             let private_addr = private_address.clone();
             let serve_config_for_addr = serve_config.clone();
             rt.block_on(async move {
-                let config_service =
-                    temps_config::ConfigService::new(serve_config_for_addr, db_for_settings);
-                if let Err(e) = config_service
+                let config_service = temps_config::ConfigService::new(
+                    serve_config_for_addr,
+                    db_for_settings.clone(),
+                );
+                // The flag is saved on every start; only a start that
+                // changes the value is audited.
+                let mut changed = false;
+                match config_service
                     .update_setting_field(|settings| {
-                        settings.multi_node.private_address = Some(private_addr);
+                        let address = Some(private_addr);
+                        changed = settings.multi_node.private_address != address;
+                        settings.multi_node.private_address = address;
                     })
                     .await
                 {
-                    tracing::error!("Failed to update private address setting: {}", e);
+                    Ok(()) if changed => {
+                        audit_serve_setting(db_for_settings.as_ref(), "multi_node.private_address")
+                            .await;
+                    }
+                    Ok(()) => {}
+                    Err(e) => tracing::error!("Failed to update private address setting: {}", e),
                 }
             });
         }
@@ -912,21 +936,29 @@ impl ServeCommand {
                 );
             }
             let config_service = temps_config::ConfigService::new(serve_config.clone(), db.clone());
+            let db_for_audit = db.clone();
             rt.block_on(async move {
                 match config_service.get_settings().await {
                     Ok(settings) if settings.multi_node.wg_endpoint == wg_endpoint => {}
                     Ok(_) => {
-                        if let Err(e) = config_service
+                        match config_service
                             .update_setting_field(|settings| {
                                 settings.multi_node.wg_endpoint = wg_endpoint;
                             })
                             .await
                         {
-                            tracing::error!(
+                            Ok(()) => {
+                                audit_serve_setting(
+                                    db_for_audit.as_ref(),
+                                    "multi_node.wg_endpoint",
+                                )
+                                .await;
+                            }
+                            Err(e) => tracing::error!(
                                 "Failed to record the --wg-endpoint setting: {}; workers keep \
                                  the previously published WireGuard endpoint",
                                 e
-                            );
+                            ),
                         }
                     }
                     Err(e) => tracing::error!(

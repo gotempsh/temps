@@ -39,6 +39,7 @@ pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
 pub mod handoff;
+pub mod host_actor;
 pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;

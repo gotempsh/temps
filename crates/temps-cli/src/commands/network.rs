@@ -27,6 +27,7 @@ use sea_orm::EntityTrait;
 use serde::Deserialize;
 
 use super::api_url::management_api_url;
+use crate::host_audit::{self, operations as audit};
 
 /// Inspect the multi-host overlay on this node and across the cluster.
 #[derive(Args)]
@@ -323,7 +324,27 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
             moved.node_name, moved.from, moved.to
         );
     }
+    let previous_network = current_network;
     let cluster_network = pool_change.config;
+    if previous_network != cluster_network {
+        let named = |config: &temps_network::allocator::ClusterNetworkConfig| {
+            format!("{}/{}", config.compute_pool_cidr, config.subnet_prefix_len)
+        };
+        host_audit::record(
+            db.as_ref(),
+            &audit::ClusterComputePoolChangedAudit {
+                actor: audit::SETUP_MULTI_NODE,
+                from: named(&previous_network),
+                to: named(&cluster_network),
+                reassigned: pool_change
+                    .reassigned
+                    .iter()
+                    .map(|moved| format!("{}: {} -> {}", moved.node_name, moved.from, moved.to))
+                    .collect(),
+            },
+        )
+        .await;
+    }
 
     let settings = temps_entities::settings::Entity::find_by_id(1)
         .one(db.as_ref())
@@ -354,6 +375,16 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
         )
         .await
         .map_err(|error| anyhow::anyhow!("could not enable the WireGuard mesh: {error}"))?;
+        host_audit::record(
+            db.as_ref(),
+            &audit::WireguardMeshEnabledAudit {
+                actor: audit::SETUP_MULTI_NODE,
+                cidr: mesh.cidr.to_string(),
+                listen_port: mesh.port,
+                node_api_port: mesh.node_api_port,
+            },
+        )
+        .await;
         println!(
             "  {} WireGuard mesh {} on UDP {} (control plane {})",
             "MESH".bright_green(),
@@ -382,6 +413,14 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
     )
     .await
     .map_err(|error| anyhow::anyhow!("multi-node control-plane setup failed: {error}"))?;
+    host_audit::record(
+        db.as_ref(),
+        &audit::ControlPlaneNetworkConfiguredAudit {
+            actor: audit::SETUP_MULTI_NODE,
+            private_address: private_address.trim().to_string(),
+        },
+    )
+    .await;
     let dns_registry = Arc::new(temps_dns::DnsRegistry::new(db.clone()));
     let services =
         temps_providers::ExternalServiceManager::new(db.clone(), encryption, docker, dns_registry);

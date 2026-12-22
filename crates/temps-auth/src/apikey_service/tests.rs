@@ -2366,3 +2366,40 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
 }
+
+/// The key and whatever its caller writes with it exist together or not at
+/// all, and the checks are those of `create_api_key`.
+#[tokio::test]
+async fn create_in_a_transaction_commits_with_the_caller() {
+    use sea_orm::TransactionTrait;
+    let (db, service, user) = setup_test_env().await;
+    let request = |name: &str, role_type: &str| CreateApiKeyRequest {
+        project_id: None,
+        environment_id: None,
+        name: name.to_string(),
+        role_type: role_type.to_string(),
+        permissions: None,
+        expires_at: None,
+    };
+    let before = key_count(&db, user.id).await;
+
+    let txn = db.connection().begin().await.unwrap();
+    service
+        .create_api_key_in(&txn, user.id, request("rolled back", "admin"))
+        .await
+        .unwrap();
+    txn.rollback().await.unwrap();
+    assert_eq!(key_count(&db, user.id).await, before);
+
+    let txn = db.connection().begin().await.unwrap();
+    let refused = service
+        .create_api_key_in(&txn, user.id, request("wrong role", "no-such-role"))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    service
+        .create_api_key_in(&txn, user.id, request("kept", "admin"))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(key_count(&db, user.id).await, before + 1);
+}

@@ -60,12 +60,28 @@ export function registerAuditCommands(program: Command): void {
 // Helpers
 // ============================================================================
 
-/** Who performed the action: display name, falling back to email, then the raw ID. */
+/** The command that made a change on the server host, for a record written there. */
+export function hostCommand(data: unknown): string | undefined {
+  const actor = (data as { actor?: { kind?: unknown; command?: unknown } } | null | undefined)
+    ?.actor
+  return actor?.kind === 'host_command' && typeof actor.command === 'string'
+    ? actor.command
+    : undefined
+}
+
+/**
+ * Who performed the action: display name, falling back to email, then the raw
+ * ID. A record without a user was written by a command run on the server host
+ * or by the server itself.
+ */
 export function formatAuditUser(log: {
   user?: AuditLogUserInfo | null
   user_id?: number | null
+  data?: unknown
 }): string {
-  return log.user ? log.user.name || log.user.email : `ID: ${log.user_id}`
+  if (log.user) return log.user.name || log.user.email
+  if (log.user_id != null) return `ID: ${log.user_id}`
+  return hostCommand(log.data) ? 'server host' : 'system'
 }
 
 /** City/country summary for the table view; `-` when nothing is known. */
@@ -182,7 +198,13 @@ async function showAuditLogAction(options: ShowOptions): Promise<void> {
   newline()
   header(`${icons.info} Audit Log #${log.id}`)
   keyValue('Operation', colors.bold(log.operation_type))
-  keyValue('User ID', log.user_id)
+  if (log.user_id != null) {
+    keyValue('User ID', log.user_id)
+  } else {
+    keyValue('Performed By', formatAuditUser(log))
+    const command = hostCommand(log.data)
+    if (command) keyValue('Command', command)
+  }
 
   if (log.user) {
     keyValue('User Name', log.user.name)

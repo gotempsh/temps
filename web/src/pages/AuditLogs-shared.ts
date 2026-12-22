@@ -78,6 +78,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'MFA_DISABLED', label: 'MFA disabled' },
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },
+      { value: 'ADMIN_MFA_RESET', label: 'MFA removed on the server host' },
     ],
   },
   {
@@ -276,6 +277,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
         value: 'EXTERNAL_SERVICE_BACKUP_RUN',
         label: 'External service backup run',
       },
+      {
+        value: 'EXTERNAL_SERVICE_RESTORE_RUN',
+        label: 'External service restore run',
+      },
     ],
   },
   {
@@ -286,6 +291,7 @@ export const OPERATION_GROUPS: OperationGroup[] = [
         value: 'BACKUP_SCHEDULE_STATUS_CHANGED',
         label: 'Backup schedule status changed',
       },
+      { value: 'CONTROL_PLANE_RESTORED', label: 'Control plane restored' },
     ],
   },
   {
@@ -299,6 +305,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'DOMAIN_ORDER_FINALIZED', label: 'Domain order finalized' },
       { value: 'DOMAIN_ORDER_CANCELLED', label: 'Domain order cancelled' },
       { value: 'DNS_CHALLENGE_SETUP', label: 'DNS challenge setup' },
+      {
+        value: 'DOMAIN_CERTIFICATE_IMPORTED',
+        label: 'Domain certificate imported',
+      },
     ],
   },
   {
@@ -377,6 +387,27 @@ export const OPERATION_GROUPS: OperationGroup[] = [
       { value: 'JOIN_TOKEN_GENERATED', label: 'Join token generated' },
       { value: 'JOIN_TOKEN_REVOKED', label: 'Join token revoked' },
       { value: 'LOGS_PURGED', label: 'Logs purged' },
+      { value: 'API_KEY_CREATED', label: 'API key created' },
+      { value: 'DNS_PROVIDER_CREATED', label: 'DNS provider created' },
+      { value: 'GIT_PROVIDER_CREATED', label: 'Git provider created' },
+      { value: 'GIT_CONNECTION_CREATED', label: 'Git account connected' },
+      {
+        value: 'GIT_CONNECTION_OWNER_CHANGED',
+        label: 'Git account owner changed',
+      },
+      {
+        value: 'CLUSTER_COMPUTE_POOL_CHANGED',
+        label: 'Cluster compute pool changed',
+      },
+      { value: 'WIREGUARD_MESH_ENABLED', label: 'WireGuard mesh enabled' },
+      {
+        value: 'CONTROL_PLANE_NETWORK_CONFIGURED',
+        label: 'Control plane network configured',
+      },
+      {
+        value: 'STATELESS_CONTROL_PLANE_BOUND',
+        label: 'Stateless control plane bound',
+      },
     ],
   },
 ]

@@ -117,3 +117,68 @@ test('a retired preview names its branch and why it closed', () => {
     'Retired the preview of branch &quot;feature/login&quot; because its pull request was merged'
   )
 })
+
+test('a change made on the server host names the command, not system', () => {
+  const markup = renderToStaticMarkup(
+    <table>
+      <tbody>
+        <AuditLogItemRow
+          id={7}
+          audit_date="1970-01-01T00:00:00Z"
+          operation_type="ADMIN_PASSWORD_RESET"
+          data={{
+            actor: {
+              kind: 'host_command',
+              command: 'temps reset-admin-password',
+            },
+            target_user_id: 1,
+            username: 'Ada',
+          }}
+        />
+      </tbody>
+    </table>
+  )
+  expect(markup).toContain('Reset the password of Ada')
+  expect(markup).toContain('Server host')
+  expect(markup).toContain('Server host · temps reset-admin-password')
+  expect(markup).not.toContain('>system<')
+})
+
+test('a record with a user is attributed to them whatever its payload says', () => {
+  const markup = renderToStaticMarkup(
+    <table>
+      <tbody>
+        <AuditLogItemRow
+          id={8}
+          audit_date="1970-01-01T00:00:00Z"
+          operation_type="SETTINGS_UPDATED"
+          user={{ id: 1, name: 'Ada', email: 'ada@example.com' }}
+          data={{ actor: { kind: 'host_command', command: 'temps setup' } }}
+        />
+      </tbody>
+    </table>
+  )
+  expect(markup).toContain('Ada')
+  expect(markup).not.toContain('Server host')
+})
+
+test.each([
+  ['started', 'Started restoring'],
+  ['completed', 'Restored'],
+  ['failed', 'Failed to restore'],
+])('a %s service restore says so', (status, verb) => {
+  const markup = renderToStaticMarkup(
+    <table>
+      <tbody>
+        <AuditLogItemRow
+          id={9}
+          audit_date="1970-01-01T00:00:00Z"
+          operation_type="EXTERNAL_SERVICE_RESTORE_RUN"
+          data={{ status, source_service_name: 'orders-db' }}
+        />
+      </tbody>
+    </table>
+  )
+  expect(markup).toContain(`${verb} external service`)
+  expect(markup).toContain('orders-db')
+})

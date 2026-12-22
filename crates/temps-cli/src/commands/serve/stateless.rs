@@ -461,6 +461,14 @@ pub async fn verify_identity(
             "INSERT INTO stateless_control_plane (id, instance_id, management_url, storage_identity, secret_verifier) VALUES (1, $1, $2, $3, $4)",
             [instance_id.into(), url.clone().into(), storage_identity.into(), verifier.into()]))
             .await.map_err(|error| StatelessStartupError::State { detail: format!("cannot persist installation identity: {error}") })?;
+        crate::host_audit::record(
+            db.as_ref(),
+            &crate::host_audit::operations::StatelessControlPlaneBoundAudit {
+                actor: crate::host_audit::operations::SERVE,
+                instance_id: instance_id.to_string(),
+            },
+        )
+        .await;
     }
     if settings.external_url.is_none() {
         config_service
@@ -469,6 +477,7 @@ pub async fn verify_identity(
             .map_err(|error| StatelessStartupError::State {
                 detail: format!("cannot persist management URL: {error}"),
             })?;
+        super::audit_serve_setting(db.as_ref(), "external_url").await;
     }
     Ok(())
 }
