@@ -50,17 +50,19 @@ const SEAL_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_VERIFICATIONS: usize = 3;
 const MAX_CONCURRENT_EXPORTS: usize = 2;
 
-/// How long reading the chain may wait for the database.
+/// How long work on the chain may wait for the database.
 #[derive(Debug, Clone, Copy)]
-struct ReadLimits {
-    /// One statement. PostgreSQL enforces it, so the work ends there as well.
+struct WaitLimits {
+    /// One statement that reads. PostgreSQL enforces it, so the work ends there
+    /// as well. Writing sets its own, in `lock_chain`.
     statement: Duration,
-    /// One page of a verification or one batch of an export, including the wait
-    /// for a connection and a server that stopped answering.
+    /// One page of a verification, or one batch of an export, of linking or of
+    /// collapsing, with its transaction. Also ends the wait for a connection and
+    /// for a server that stopped answering.
     step: Duration,
 }
 
-const READ_LIMITS: ReadLimits = ReadLimits {
+const WAIT_LIMITS: WaitLimits = WaitLimits {
     statement: Duration::from_secs(30),
     step: Duration::from_secs(60),
 };
@@ -73,7 +75,7 @@ pub struct ChainService {
     written: Arc<Notify>,
     verifications: Arc<Semaphore>,
     exports: Arc<Semaphore>,
-    read_limits: ReadLimits,
+    wait_limits: WaitLimits,
 }
 
 impl ChainService {
@@ -84,7 +86,7 @@ impl ChainService {
             written: Arc::new(Notify::new()),
             verifications: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
             exports: Arc::new(Semaphore::new(MAX_CONCURRENT_EXPORTS)),
-            read_limits: READ_LIMITS,
+            wait_limits: WAIT_LIMITS,
         }
     }
 
@@ -129,7 +131,7 @@ impl ChainService {
             .map_err(ChainError::database("open a transaction to read the chain"))?;
         txn.execute_unprepared(&format!(
             "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {}",
-            self.read_limits.statement.as_millis()
+            self.wait_limits.statement.as_millis()
         ))
         .await
         .map_err(ChainError::database("bound the time reads may take"))?;
@@ -141,7 +143,7 @@ impl ChainService {
         activity: &'static str,
         step: impl std::future::Future<Output = Result<T, ChainError>>,
     ) -> Result<T, ChainError> {
-        let limit = self.read_limits.step;
+        let limit = self.wait_limits.step;
         tokio::time::timeout(limit, step)
             .await
             .map_err(|_| ChainError::TimedOut {

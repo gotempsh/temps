@@ -45,7 +45,9 @@ impl ChainService {
     pub async fn seal_pending(&self) -> Result<u64, ChainError> {
         let mut total = 0;
         loop {
-            let sealed = self.seal_batch().await?;
+            let sealed = self
+                .within_deadline("linking audit rows", self.seal_batch())
+                .await?;
             total += sealed;
             if sealed < SEAL_BATCH_SIZE as u64 {
                 return Ok(total);

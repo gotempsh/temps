@@ -52,48 +52,60 @@ impl ChainService {
     /// entries were collapsed.
     pub async fn collapse_expired(&self) -> Result<u64, ChainError> {
         let cutoff = Utc::now() - Duration::days(PERMISSION_DENIED_RETENTION_DAYS);
-        let mut after = (DateTime::<Utc>::UNIX_EPOCH, 0);
+        let mut next = Some((DateTime::<Utc>::UNIX_EPOCH, 0));
         let mut total = 0;
-        loop {
-            let txn = self
-                .db
-                .begin()
-                .await
-                .map_err(ChainError::database("open a transaction to collapse links"))?;
-            let key = self.lock_chain(&txn).await?.key;
-            let expired = ExpiredLink::find_by_statement(statement(
-                "SELECT c.seq, c.audit_date FROM audit_chain_links c \
-                 WHERE c.kind = 'entry' AND c.operation_type = 'PERMISSION_DENIED' \
-                 AND c.audit_date < $1 AND (c.audit_date, c.seq) > ($2, $3) \
-                 AND NOT EXISTS (SELECT 1 FROM audit_logs l WHERE l.id = c.audit_log_id) \
-                 ORDER BY c.audit_date, c.seq LIMIT $4",
-                [
-                    cutoff.into(),
-                    after.0.into(),
-                    after.1.into(),
-                    COLLAPSE_BATCH_SIZE.into(),
-                ],
-            ))
-            .all(&txn)
-            .await
-            .map_err(ChainError::database("find links of expired rows"))?;
-            let Some(last) = expired.last() else {
-                return Ok(total);
-            };
-            after = (last.audit_date, last.seq);
-            let finished = expired.len() < COLLAPSE_BATCH_SIZE as usize;
-            let mut seqs: Vec<i64> = expired.iter().map(|link| link.seq).collect();
-            seqs.sort_unstable();
-            for run in contiguous_runs(&seqs) {
-                total += collapse_run(&txn, &key, run).await?;
-            }
-            txn.commit()
-                .await
-                .map_err(ChainError::database("commit collapsed links"))?;
-            if finished {
-                return Ok(total);
-            }
+        while let Some(after) = next {
+            let batch = self.collapse_batch(cutoff, after);
+            let (collapsed, last) = self
+                .within_deadline("collapsing expired links", batch)
+                .await?;
+            total += collapsed;
+            next = last;
         }
+        Ok(total)
+    }
+
+    /// One transaction of [`Self::collapse_expired`], over the links after
+    /// `after`. Returns how many it collapsed and where to go on, if anywhere.
+    async fn collapse_batch(
+        &self,
+        cutoff: DateTime<Utc>,
+        after: (DateTime<Utc>, i64),
+    ) -> Result<(u64, Option<(DateTime<Utc>, i64)>), ChainError> {
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(ChainError::database("open a transaction to collapse links"))?;
+        let key = self.lock_chain(&txn).await?.key;
+        let expired = ExpiredLink::find_by_statement(statement(
+            "SELECT c.seq, c.audit_date FROM audit_chain_links c \
+             WHERE c.kind = 'entry' AND c.operation_type = 'PERMISSION_DENIED' \
+             AND c.audit_date < $1 AND (c.audit_date, c.seq) > ($2, $3) \
+             AND NOT EXISTS (SELECT 1 FROM audit_logs l WHERE l.id = c.audit_log_id) \
+             ORDER BY c.audit_date, c.seq LIMIT $4",
+            [
+                cutoff.into(),
+                after.0.into(),
+                after.1.into(),
+                COLLAPSE_BATCH_SIZE.into(),
+            ],
+        ))
+        .all(&txn)
+        .await
+        .map_err(ChainError::database("find links of expired rows"))?;
+        let mut seqs: Vec<i64> = expired.iter().map(|link| link.seq).collect();
+        seqs.sort_unstable();
+        let mut collapsed = 0;
+        for run in contiguous_runs(&seqs) {
+            collapsed += collapse_run(&txn, &key, run).await?;
+        }
+        txn.commit()
+            .await
+            .map_err(ChainError::database("commit collapsed links"))?;
+        let full = expired.len() == COLLAPSE_BATCH_SIZE as usize;
+        let last = expired.last().filter(|_| full);
+        Ok((collapsed, last.map(|link| (link.audit_date, link.seq))))
     }
 }
 

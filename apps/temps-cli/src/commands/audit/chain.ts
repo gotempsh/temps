@@ -5,7 +5,7 @@
 
 import { once } from 'node:events'
 import { createReadStream, createWriteStream, existsSync } from 'node:fs'
-import { link, rename, rm } from 'node:fs/promises'
+import { rename, rm, writeFile } from 'node:fs/promises'
 import type { Writable } from 'node:stream'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
@@ -282,18 +282,20 @@ export async function saveExport(
 
 /** Give the file its name, unless something took that name meanwhile. */
 async function publish(partial: string, path: string): Promise<void> {
+  // A rename replaces what is there, so take the name first: creating a file
+  // that must not exist is atomic, and then the rename replaces only that one.
   try {
-    // Unlike a rename, a link never replaces what is there.
-    await link(partial, path)
+    await writeFile(path, '', { flag: 'wx', mode: 0o600 })
   } catch (error) {
-    if (existsSync(path)) {
-      throw new Error(`${path} was created while the log was exported. Choose another name with --output.`)
-    }
-    // This file system has no hard links.
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error
-    return rename(partial, path)
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    throw new Error(`${path} was created while the log was exported. Choose another name with --output.`)
   }
-  await rm(partial, { force: true })
+  try {
+    await rename(partial, path)
+  } catch (error) {
+    await rm(path, { force: true })
+    throw error
+  }
 }
 
 /** What is not in a file that was exported completely. */

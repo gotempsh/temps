@@ -1347,7 +1347,7 @@ async fn a_read_that_hangs_is_given_up() {
     let short = Duration::from_millis(200);
     for (statement, step) in [(short, long), (long, short)] {
         let mut chain = ChainService::new(fixture.db(), encryption("one"));
-        chain.read_limits = ReadLimits { statement, step };
+        chain.wait_limits = WaitLimits { statement, step };
         let chain = Arc::new(chain);
         let mut export = Box::pin(chain.clone().export().await.unwrap());
         export.try_next().await.unwrap().expect("the header");
@@ -1383,6 +1383,49 @@ async fn a_read_that_hangs_is_given_up() {
             ChainStatus::Intact
         );
     }
+    fixture.done().await;
+}
+
+/// Linking and collapsing wait for the same database. A pass that gets no
+/// answer ends, and the next one finds everything still to be done.
+#[tokio::test]
+async fn background_work_that_hangs_is_given_up_and_repeated() {
+    let Some(fixture) = Fixture::with_rows(1).await else {
+        return;
+    };
+    fixture
+        .write_denials(1, PERMISSION_DENIED_RETENTION_DAYS + 1)
+        .await;
+    fixture.chain.seal_pending().await.unwrap();
+    fixture
+        .sql("DELETE FROM audit_logs WHERE operation_type = 'PERMISSION_DENIED'")
+        .await;
+    fixture.write(1).await;
+    let mut hasty = ChainService::new(fixture.db(), encryption("one"));
+    hasty.wait_limits.step = Duration::from_millis(200);
+
+    let db = fixture.db();
+    let blocker = db.begin().await.unwrap();
+    blocker
+        .execute_unprepared("LOCK TABLE audit_chain_state IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let sealed = hasty.seal_pending().await;
+    assert!(
+        matches!(sealed, Err(ChainError::TimedOut { .. })),
+        "{sealed:?}"
+    );
+    let collapsed = hasty.collapse_expired().await;
+    assert!(
+        matches!(collapsed, Err(ChainError::TimedOut { .. })),
+        "{collapsed:?}"
+    );
+    blocker.rollback().await.unwrap();
+
+    assert_eq!(fixture.chain.seal_pending().await.unwrap(), 1);
+    assert_eq!(fixture.chain.collapse_expired().await.unwrap(), 1);
+    fixture.assert_intact(3).await;
+    drop(hasty);
     fixture.done().await;
 }
 

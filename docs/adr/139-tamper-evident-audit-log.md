@@ -47,7 +47,8 @@ into the chain, in batches of 500, holding the row lock on `audit_chain_state`.
 - Every writer is covered, including direct inserts and the previous binary
   after a rollback. No call site changes.
 - A failure to link never reaches the audited operation. The row stays queued
-  and the failure is logged. A failed audit write itself behaves as before.
+  and the failure is logged. A pass that gets no answer from the database is
+  given up after 60 s and repeated. A failed audit write itself behaves as before.
 
 `AuditService` wakes the sealer after each row, so a row is normally linked
 within milliseconds. A 10 s interval picks up rows from other writers. The
