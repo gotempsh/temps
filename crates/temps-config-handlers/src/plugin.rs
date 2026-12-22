@@ -77,23 +77,6 @@ impl TempsPlugin for ConfigPlugin {
                 ));
             }
 
-            // A control plane owns its cluster trust root independently of
-            // whether a worker has joined yet. Full `temps serve` processes
-            // pre-register the encryption service, so initialize the CA as
-            // part of startup. The standalone proxy intentionally does not
-            // carry encryption material and therefore skips this step; the
-            // control-plane process remains the sole CA owner.
-            if let Some(encryption_service) = context.get_service::<temps_core::EncryptionService>()
-            {
-                temps_config::cluster_ca::ensure_cluster_ca(&config_service, &encryption_service)
-                    .await
-                    .map_err(|error| PluginError::PluginRegistrationFailed {
-                        plugin_name: self.name().to_string(),
-                        error: format!("failed to initialize cluster CA: {error}"),
-                    })?;
-                tracing::info!("Cluster CA is initialized");
-            }
-
             // Start the cross-process settings cache invalidation listener on
             // THIS shared singleton (Postgres LISTEN/NOTIFY on `settings_change`).
             // Non-fatal on failure: the 5s cache TTL remains the safety net.
@@ -119,6 +102,28 @@ impl TempsPlugin for ConfigPlugin {
             {
                 temps_config::settings_guard::install_settings_write_guard(guard);
                 tracing::info!("A plugin checks every change to the settings before it is stored");
+            }
+
+            // A control plane owns its cluster trust root independently of
+            // whether a worker has joined yet. Full `temps serve` processes
+            // pre-register the encryption service, so initialize the CA as
+            // part of startup. The standalone proxy intentionally does not
+            // carry encryption material and therefore skips this step; the
+            // control-plane process remains the sole CA owner.
+            //
+            // The first start stores the CA in the settings, so this comes
+            // after the guard is installed. Whoever needs the CA earlier gets
+            // it from `ensure_cluster_ca` too.
+            if let Some(encryption_service) = context.get_service::<temps_core::EncryptionService>()
+            {
+                let config_service = context.require_service::<ConfigService>();
+                temps_config::cluster_ca::ensure_cluster_ca(&config_service, &encryption_service)
+                    .await
+                    .map_err(|error| PluginError::PluginRegistrationFailed {
+                        plugin_name: self.name().to_string(),
+                        error: format!("failed to initialize cluster CA: {error}"),
+                    })?;
+                tracing::info!("Cluster CA is initialized");
             }
             Ok(())
         })
@@ -369,6 +374,10 @@ mod tests {
 
         plugin
             .register_services(&context)
+            .await
+            .expect("register the config service");
+        plugin
+            .initialize_plugin_services(&context.create_plugin_context())
             .await
             .expect("control-plane startup should initialize cluster trust");
 

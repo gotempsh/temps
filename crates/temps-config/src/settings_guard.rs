@@ -124,10 +124,19 @@ pub async fn store_settings_document(
             guard.check(transaction, write),
         )
         .await
-        .map_err(|_| SettingsWriteRefusal::CheckTimedOut {
-            after: SETTINGS_WRITE_GUARD_TIMEOUT,
+        .map_err(|_| {
+            tracing::error!(
+                after = ?SETTINGS_WRITE_GUARD_TIMEOUT,
+                "Settings were not stored: the check did not answer"
+            );
+            SettingsWriteRefusal::CheckTimedOut {
+                after: SETTINGS_WRITE_GUARD_TIMEOUT,
+            }
         })?
-        .map_err(|source| SettingsWriteRefusal::CheckFailed { source })?;
+        .map_err(|source| {
+            tracing::error!(error = %source, "Settings were not stored: the check failed");
+            SettingsWriteRefusal::CheckFailed { source }
+        })?;
         match answer {
             SettingsWriteDecision::Allow => {}
             SettingsWriteDecision::Refuse { reason } => {

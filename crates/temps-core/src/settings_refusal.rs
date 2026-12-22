@@ -20,9 +20,10 @@ pub enum SettingsWriteRefusal {
     #[error("The change to the settings was refused: {reason}")]
     Refused { reason: String },
 
-    #[error(
-        "The settings were not changed, because the check that has to allow it failed: {source}"
-    )]
+    /// The source is not in the message: errors that carry a refusal are shown
+    /// to API clients as text, and the source is a plugin's own error. Whoever
+    /// makes this value logs it.
+    #[error("The settings were not changed, because the check that has to allow it failed")]
     CheckFailed {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -46,7 +47,6 @@ impl SettingsWriteRefusal {
                 .with_title("Settings Change Refused")
                 .with_detail(reason.clone()),
             Self::CheckFailed { .. } | Self::CheckTimedOut { .. } => {
-                tracing::error!(error = %self, "Settings were not stored");
                 problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
                     .with_type("https://temps.sh/probs/settings-check-unavailable")
                     .with_title("Settings Not Changed")
@@ -93,6 +93,9 @@ mod tests {
                 after: Duration::from_secs(10),
             },
         ] {
+            // Some callers show the message itself, inside an error of theirs.
+            let message = refusal.to_string();
+            assert!(!message.contains("10.0.0.1"), "{message}");
             let problem = refusal.to_problem();
             assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
             let detail = problem.body["detail"].to_string();
