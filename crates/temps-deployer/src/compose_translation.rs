@@ -3219,8 +3219,6 @@ volumes:
                 );
 
                 let restart = match m["restart"].as_str() {
-                    // Added by a generated override, not by the user's files.
-                    None if service.must_stay_running.is_some() => RestartPolicy::UnlessStopped,
                     None | Some("no") => RestartPolicy::Never,
                     Some("always") => RestartPolicy::Always,
                     Some("on-failure") => RestartPolicy::OnFailure,

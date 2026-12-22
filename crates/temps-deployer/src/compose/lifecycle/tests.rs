@@ -572,6 +572,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "failed-test".to_string(),
         has_materialized_secrets: false,
+        restart_defaults: Default::default(),
     };
 
     let failure = executor
@@ -700,6 +701,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "quick-exit".to_string(),
         has_materialized_secrets: false,
+        restart_defaults: Default::default(),
     };
 
     let failure = executor
@@ -811,6 +813,7 @@ services:
         redact_values: Vec::new(),
         secret_generation: "failed-public-port".to_string(),
         has_materialized_secrets: false,
+        restart_defaults: Default::default(),
     };
 
     let failure = executor
@@ -1371,24 +1374,32 @@ services:
     }
 }
 
-#[tokio::test]
-async fn the_default_restart_policy_does_not_hide_a_crash_at_startup() {
+/// Deploy `compose`, whose `web` crashes at startup under the default restart
+/// policy, and check that the deployment fails for `reason` without waiting for
+/// the loop.
+async fn assert_startup_crash_fails_fast(compose: &str, common: Option<&str>, reason: &str) {
     let Some(docker) = compose_runtime().await else {
         return;
     };
     let data_dir = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
     let project_name = format!("temps-it-crash-{}", uuid::Uuid::new_v4().simple());
     let _cleanup = ComposeStackCleanup::new(&project_name, data_dir.path());
-    let executor = ComposeExecutor::new(Arc::new(docker.clone()), data_dir.path().to_path_buf());
+    // `extends` is only allowed once an administrator turns its check off.
+    let executor = ComposeExecutor::new(Arc::new(docker), data_dir.path().to_path_buf())
+        .with_security_policy(temps_entities::compose_security::ComposeSecurityPolicy {
+            disabled_checks: [temps_entities::compose_security::ComposeSecurityCheck::Extends]
+                .into_iter()
+                .collect(),
+        });
 
-    let compose = format!(
-        "services:\n  web:\n    image: {RESTART_TEST_IMAGE}\n    command: [\"sh\", \"-c\", \
-         \"echo no-database-url; sleep 1; exit 3\"]\n    \
-         healthcheck: {{ test: [\"CMD\", \"true\"], interval: 60s }}\n"
-    );
-    let mut request = secrets_test_request(&project_name, &compose, HashMap::new());
+    let mut request = secrets_test_request(&project_name, compose, HashMap::new());
     request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
-    let timeout = std::time::Duration::from_secs(120);
+    if let Some(common) = common {
+        std::fs::write(checkout.path().join("common.yml"), common).unwrap();
+        request.repo_dir = Some(checkout.path().to_path_buf());
+    }
+    let timeout = std::time::Duration::from_secs(60);
     request.ready_timeout = Some(timeout);
 
     let prepared = executor.prepare_and_pull(&request).await.expect("prepare");
@@ -1399,11 +1410,49 @@ async fn the_default_restart_policy_does_not_hide_a_crash_at_startup() {
         .expect_err("a service that crashes at startup fails the deployment");
 
     assert!(
-        started.elapsed() < timeout / 2,
+        started.elapsed() < timeout,
         "waited {:?} for a crash loop",
         started.elapsed()
     );
     let message = failure.error.to_string();
-    assert!(message.contains("service 'web' exited"), "{message}");
+    assert!(message.contains(reason), "{message}");
     assert!(message.contains("no-database-url"), "{message}");
+}
+
+/// A server that prints why it cannot start and exits. Its healthcheck makes it
+/// long-running and has not answered by then.
+fn crashing_service() -> String {
+    format!(
+        "    image: {RESTART_TEST_IMAGE}\n    command: [\"sh\", \"-c\", \"echo no-database-url; \
+         sleep 1; exit 3\"]\n    healthcheck: {{ test: [\"CMD\", \"true\"], interval: 60s }}\n"
+    )
+}
+
+#[tokio::test]
+async fn the_default_restart_policy_does_not_hide_a_crash_at_startup() {
+    let compose = format!("services:\n  web:\n{}", crashing_service());
+    assert_startup_crash_fails_fast(&compose, None, "service 'web' exited").await;
+}
+
+/// `docker compose up` itself waits here, and Docker reports the health of a
+/// container that exited as unhealthy even though it starts it again.
+#[tokio::test]
+async fn a_dependency_that_crashes_at_startup_does_not_block_the_deployment() {
+    let compose = format!(
+        "services:\n  web:\n{}  front:\n    image: {RESTART_TEST_IMAGE}\n    \
+         command: [\"sleep\", \"300\"]\n    \
+         depends_on: {{ web: {{ condition: service_healthy }} }}\n",
+        crashing_service()
+    );
+    assert_startup_crash_fails_fast(&compose, None, "docker compose up failed").await;
+}
+
+/// The request still says `extends` here; only the resolved files show the
+/// healthcheck that gave the service its policy.
+#[tokio::test]
+async fn a_crash_at_startup_is_seen_when_the_service_is_inherited() {
+    let common = format!("services:\n  server:\n{}", crashing_service());
+    let compose =
+        "services:\n  web:\n    extends: { file: common.yml, service: server }\n".to_string();
+    assert_startup_crash_fails_fast(&compose, Some(&common), "service 'web' exited").await;
 }

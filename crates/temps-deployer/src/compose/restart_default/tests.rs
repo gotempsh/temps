@@ -108,6 +108,32 @@ services:
 }
 
 #[test]
+fn an_override_can_change_what_a_dependency_is_waited_for() {
+    let compose = r#"
+services:
+  web:
+    image: example/web
+    restart: always
+    depends_on: { db: { condition: service_completed_successfully } }
+  db: { image: example/db }
+"#;
+    let inline = "services: { web: { depends_on: { db: { condition: service_healthy } } } }\n";
+    assert_eq!(defaults(compose), RestartDefaults::default());
+    let changed = ComposeExecutor::restart_defaults(compose, Some(inline), &[]);
+    assert_eq!(changed.applied, set(&["db"]));
+
+    // Another service still waits for it to complete.
+    let compose = format!(
+        "{compose}  job:\n    image: example/job\n    restart: \"no\"\n    \
+         depends_on: {{ db: {{ condition: service_completed_successfully }} }}\n"
+    );
+    assert_eq!(
+        ComposeExecutor::restart_defaults(&compose, Some(inline), &[]),
+        RestartDefaults::default()
+    );
+}
+
+#[test]
 fn settings_inherited_through_merge_keys_count() {
     let compose = r#"
 x-pinned: &pinned { restart: "no" }

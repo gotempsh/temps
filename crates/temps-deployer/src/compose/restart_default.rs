@@ -24,7 +24,7 @@
 //! task that takes a while, so the ones still running once the stack is ready
 //! are named in the deployment log, with the setting that decides it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use yaml_serde::Value as YamlValue;
 
@@ -36,11 +36,11 @@ pub(crate) const DEFAULT_RESTART_POLICY: &str = "unless-stopped";
 
 /// What Temps does about the services whose Compose files set no restart policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RestartDefaults {
+pub struct RestartDefaults {
     /// Long-running services, which get [`DEFAULT_RESTART_POLICY`].
-    pub(crate) applied: BTreeSet<String>,
+    pub applied: BTreeSet<String>,
     /// Services that may be workers or one-shot tasks, left as they are.
-    pub(crate) undecided: BTreeSet<String>,
+    pub undecided: BTreeSet<String>,
 }
 
 impl RestartDefaults {
@@ -83,6 +83,9 @@ impl ComposeExecutor {
         let mut names = BTreeSet::new();
         // Services left alone without a word: their author decided.
         let mut decided = BTreeSet::new();
+        // Whether a dependent waits for a dependency to complete. A later
+        // document replaces the condition of the same pair.
+        let mut completes: BTreeMap<(String, String), bool> = BTreeMap::new();
         for document in std::iter::once(compose_content).chain(compose_override) {
             let Ok(mut root) = yaml_serde::from_str::<YamlValue>(document) else {
                 return RestartDefaults::default();
@@ -101,18 +104,25 @@ impl ComposeExecutor {
                 if sets_restart_policy(definition) {
                     decided.insert(name.to_string());
                 }
-                // A service others wait on to complete is a one-shot task,
-                // whatever else it declares.
                 let dependencies = definition.get("depends_on").and_then(YamlValue::as_mapping);
                 for (dependency, settings) in dependencies.into_iter().flatten() {
-                    if settings.get("condition").and_then(YamlValue::as_str)
-                        == Some("service_completed_successfully")
-                    {
-                        decided.extend(dependency.as_str().map(str::to_string));
+                    let condition = settings.get("condition").and_then(YamlValue::as_str);
+                    if let (Some(dependency), Some(condition)) = (dependency.as_str(), condition) {
+                        completes.insert(
+                            (name.to_string(), dependency.to_string()),
+                            condition == "service_completed_successfully",
+                        );
                     }
                 }
             }
         }
+        // A service others wait on to complete is a one-shot task, whatever
+        // else it declares.
+        decided.extend(
+            completes
+                .into_iter()
+                .filter_map(|((_, dependency), completes)| completes.then_some(dependency)),
+        );
 
         let expectations =
             Self::readiness_expectations(compose_content, compose_override, routed_services);

@@ -54,6 +54,7 @@ pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
+pub use restart_default::RestartDefaults;
 pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
@@ -529,6 +530,9 @@ pub struct PreparedComposeDeploy {
     /// candidate has started successfully.
     pub secret_generation: String,
     pub has_materialized_secrets: bool,
+    /// The restart policies written for this candidate. Taken from the resolved
+    /// files: the request may still hold an unmerged override or `extends`.
+    pub restart_defaults: RestartDefaults,
 }
 
 /// Docker Compose deployment executor.
