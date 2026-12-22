@@ -98,8 +98,10 @@ pub enum IngressError {
     SessionEnded { user_id: i32, session_id: i32 },
 }
 
-/// The console session a login grant is issued from. The grant never
-/// outlives it: see [`IngressService::insert_login_grant`].
+/// The console session a login grant is issued from. Ending that session
+/// (sign-out, revocation, a deleted user) ends the grant, whichever commits
+/// first: see [`IngressService::insert_login_grant`]. A session that runs out
+/// on its own revokes nothing, and the grant lasts until its own expiry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrantSession {
     pub user_id: i32,
@@ -1157,6 +1159,56 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(live_grants(db.as_ref(), session.user_id).await, 0);
+    }
+
+    /// A database failure while checking the session is reported as one, not
+    /// as a session that ended.
+    #[tokio::test]
+    async fn a_failed_session_check_is_not_a_session_that_ended() {
+        let user = users::Model {
+            id: 1,
+            name: "Operator".to_string(),
+            email: "operator@example.test".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user]])
+            .append_query_errors([DbErr::Custom("connection reset".into())])
+            .into_connection();
+        let result = issue(
+            &Arc::new(db),
+            GrantSession {
+                user_id: 1,
+                session_id: 2,
+            },
+        )
+        .await
+        .expect("grant task");
+        assert!(
+            matches!(
+                result,
+                Err(IngressError::Database {
+                    environment_id: 1,
+                    operation: "login grant insert",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     /// Expired sessions, sign-ins still waiting for a second factor and
