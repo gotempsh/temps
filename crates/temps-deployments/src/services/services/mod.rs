@@ -284,13 +284,16 @@ impl DeploymentService {
         let _ = self.image_admission.set(admission);
     }
 
+    /// The server's image policy, then
     /// [`crate::services::image_check::check_image`] on the host a container
-    /// is about to run on.
+    /// of a deployment that is already running is about to start on.
     pub async fn check_image_on_node(
         &self,
         image: &str,
         image_use: crate::services::image_check::ImageUse,
     ) -> Result<Option<String>, crate::services::image_check::ImageCheckError> {
+        self.check_image_of_running_deployment(image_use.environment_id, image_use.deployment_id)
+            .await?;
         let Some(admission) = self.image_admission.get() else {
             return Ok(None);
         };

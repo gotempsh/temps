@@ -221,8 +221,8 @@ pub struct DatabaseCronConfigService {
     /// that reason.
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
     /// Asked before a `job` run starts a container from the deployment's
-    /// image. Set from `initialize_plugin_services`, and only when a plugin
-    /// checks images. Unset means there is nothing to ask.
+    /// image: the image policy, then a plugin that checks images, if any. Set
+    /// from `initialize_plugin_services`, before there is a plane to run on.
     image_check: OnceLock<Arc<dyn ImageCheck>>,
     /// Results and alarms of `http` calls the database could not take when
     /// the call ended, written again on every sweep before anything is

@@ -203,6 +203,10 @@ impl DeploymentsPlugin {
                 let node_state = context.require_service::<crate::services::NodeStateService>();
                 node_state.set_plane(plane.clone());
                 node_state.start_retention(node_service);
+                // A `job` run starts a container of its own, so it is held to
+                // the image policy like a deployment. Set before the plane:
+                // no run can start without it.
+                cron_service.set_image_check(deployment_service.clone());
                 cron_service.set_workload_plane(plane.clone());
                 // Backups as jobs (Phase 9) read it from here.
                 if let Some(slot) = context.get_service::<temps_workload_plane::PlaneSlot>() {
@@ -1082,18 +1086,16 @@ impl TempsPlugin for DeploymentsPlugin {
             // An optional last check on images (e.g. from a plugin verifying
             // signatures). These start containers from a project's image: the
             // workflow for ordinary deploys, DeploymentService for rollback
-            // and promotion, the cron scheduler for `job` runs.
+            // and promotion and for `job` runs.
             if let Some(admission) =
                 context.get_service::<dyn temps_deployer::image_admission::ImageAdmission>()
             {
                 context
                     .require_service::<WorkflowExecutionService>()
                     .set_image_admission(admission.clone());
-                let deployments = context.require_service::<DeploymentService>();
-                deployments.set_image_admission(admission);
                 context
-                    .require_service::<crate::services::DatabaseCronConfigService>()
-                    .set_image_check(deployments);
+                    .require_service::<DeploymentService>()
+                    .set_image_admission(admission);
                 tracing::debug!("Image admission wired into deployments");
             }
 

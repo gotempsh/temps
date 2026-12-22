@@ -17,6 +17,8 @@ use temps_deployer::image_admission::{
 use temps_deployer::{ImageBuilder, LocalImageIdentity};
 use temps_workload_images::{ImageAdmissionError, ImageAdmissionService};
 
+use crate::services::DeploymentError;
+
 /// The server's image policy as one deployment is held to it, asked at the
 /// moment a container is about to be created. The request was checked long
 /// before: a deployment can wait for an approval while the policy changes.
@@ -137,6 +139,9 @@ pub enum ImageCheckError {
     /// The plugin's own words.
     #[error("{reason}")]
     Refused { reason: String },
+    /// The server's own image policy, or not knowing what the deployment ran.
+    #[error(transparent)]
+    NotAllowed(Box<DeploymentError>),
     #[error("Image '{image}' could not be read on {place}: {source}")]
     Unreadable {
         image: String,
@@ -149,7 +154,13 @@ pub enum ImageCheckError {
     TooSlow { image: String, minutes: u64 },
 }
 
-/// [`check_image`] for a caller that has a node id and no access to its image
+impl From<DeploymentError> for ImageCheckError {
+    fn from(error: DeploymentError) -> Self {
+        Self::NotAllowed(Box::new(error))
+    }
+}
+
+/// Every check on an image, for a caller that has a node id and no access to its image
 /// store.
 #[async_trait]
 pub trait ImageCheck: Send + Sync {

@@ -1240,6 +1240,8 @@ mod tests {
             "temps-teams",
             "temps-vulnerability-scanner",
             "temps-webhooks",
+            // Which images an environment accepts is a setting of its project.
+            "temps-workload-images",
         ];
 
         // Verify the snapshot is sorted (makes PR diffs easier to review).
@@ -1386,6 +1388,9 @@ mod tests {
             // to one project's environment: every handler narrows its
             // workflow permission to that project.
             "temps-workflows",
+            // Changing which images an environment accepts is changing its
+            // settings.
+            "temps-workload-images",
         ];
 
         let mut sorted = expected_crates.to_vec();

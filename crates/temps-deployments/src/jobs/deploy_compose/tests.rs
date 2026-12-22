@@ -94,14 +94,12 @@ async fn a_stack_with_an_image_that_has_no_digest_is_refused_under_the_rule() {
             .into_connection(),
     ));
     job.compose_content = Some(content);
-    job.environment_vars =
-        HashMap::from([("RELEASE".to_string(), "private-release".to_string())]);
-    job.image_policy =
-        ImagePolicyCheck::new(temps_workload_images::ImageAdmissionService::new(Arc::new(
-            temps_workload_images::ImageRules {
-                require_digest: Some(temps_workload_images::RuleOrigin::Server),
-            },
-        )));
+    job.environment_vars = HashMap::from([("RELEASE".to_string(), "private-release".to_string())]);
+    job.image_policy = ImagePolicyCheck::new(temps_workload_images::ImageAdmissionService::new(
+        Arc::new(temps_workload_images::ImageRules {
+            require_digest: Some(temps_workload_images::RuleOrigin::Server),
+        }),
+    ));
     let context = crate::test_utils::create_test_context("run-7".to_string(), 7, 2, 3);
 
     let error = job

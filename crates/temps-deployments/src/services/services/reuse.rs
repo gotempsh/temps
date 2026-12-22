@@ -336,6 +336,40 @@ impl DeploymentService {
             .map_err(DeploymentError::from)
     }
 
+    /// Whether a new container of a deployment that is already running (a `job`
+    /// cron's run) may start, by the image policy as it is now. Judged like a
+    /// rollback to that deployment.
+    pub(super) async fn check_image_of_running_deployment(
+        &self,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> Result<(), DeploymentError> {
+        // Without a rule nothing about the deployment has to be known.
+        if !self.image_policy.rules(environment_id).await?.restricts() {
+            return Ok(());
+        }
+        let (deployment, project) = deployments::Entity::find_by_id(deployment_id)
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .find_also_related(projects::Entity)
+            .one(self.db.as_ref())
+            .await?
+            .and_then(|(deployment, project)| Some((deployment, project?)))
+            .ok_or_else(|| {
+                DeploymentError::NotFound(format!(
+                    "Deployment {deployment_id} not found in environment {environment_id}"
+                ))
+            })?;
+        let Some(image_name) = deployment.image_name.as_deref() else {
+            return Ok(());
+        };
+        let origin = deployment_asset_origin(self.db.as_ref(), &deployment).await?;
+        let provenance = self
+            .reuse_image_provenance(&project, &deployment, origin.deployment_id, image_name)
+            .await?;
+        self.check_reused_image(environment_id, &deployment, &provenance, image_name)
+            .await
+    }
+
     /// What the origin deployment's build recorded about the workers holding
     /// `image_name`, for a rollback/promotion that must reach those workers.
     ///

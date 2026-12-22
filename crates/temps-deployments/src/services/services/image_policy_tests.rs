@@ -19,6 +19,7 @@ use super::tests::{
     configure_test_service_for_http_readiness, create_deployment_service_for_test, setup_test_data,
 };
 use super::{DeploymentError, DeploymentService};
+use crate::services::image_check::{ImageCheck, ImageCheckError, ImageUse};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -195,5 +196,57 @@ async fn a_tag_is_refused_when_it_is_requested() -> TestResult {
     service
         .check_requested_image(environment.id, PINNED)
         .await?;
+    Ok(())
+}
+
+/// A `job` cron starts a new container of what is already deployed. No plugin
+/// has to be installed for the policy to be asked.
+#[tokio::test]
+async fn a_job_run_is_held_to_the_policy() -> TestResult {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, deployment) = image_deployment(&db, None).await?;
+    let mut service = create_deployment_service_for_test(db.clone());
+    let image_use = ImageUse {
+        project_id: project.id,
+        environment_id: environment.id,
+        deployment_id: deployment.id,
+        node_id: None,
+    };
+
+    assert_eq!(service.check(TAG, image_use).await?, None, "no rule");
+
+    require_digest_in(&mut service, environment.id);
+    let error = service
+        .check(TAG, image_use)
+        .await
+        .expect_err("a tag without a recorded digest must be refused");
+    let ImageCheckError::NotAllowed(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_no_recorded_digest(&error, deployment.id);
+
+    // Not knowing what is deployed is not permission either.
+    let unknown = ImageUse {
+        deployment_id: deployment.id + 1,
+        ..image_use
+    };
+    assert!(service.check(TAG, unknown).await.is_err());
+
+    let mut recorded: deployments::ActiveModel = deployment.clone().into();
+    recorded.resolved_image = Set(Some(PINNED.to_string()));
+    recorded.update(db.as_ref()).await?;
+    assert_eq!(service.check(PINNED, image_use).await?, None);
+
+    // An image built here came from no registry and has no digest there.
+    let mut built: deployments::ActiveModel = deployment.into();
+    built.resolved_image = Set(None);
+    built.image_name = Set(Some("shop-7:latest".to_string()));
+    built.metadata = Set(Some(deployments::DeploymentMetadata {
+        deployment_source_type: Some(temps_entities::source_type::SourceType::Git),
+        ..Default::default()
+    }));
+    built.update(db.as_ref()).await?;
+    assert_eq!(service.check("shop-7:latest", image_use).await?, None);
     Ok(())
 }
