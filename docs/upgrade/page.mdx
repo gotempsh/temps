@@ -472,6 +472,19 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
 
 If you upgraded without `--pre-migration-backup`, restore the backup you took yourself in step 4 instead.
 
+### Single sign-on after a rollback {{ anchor: true, id: 'single-sign-on-after-a-rollback' }}
+
+This applies when you go back from a release with **Confirm admin access** on its SSO providers to one without it.
+
+**If you roll back only the binary**, the older release does not apply the newer sign-in rules: a sign-in links to an account by email, a privileged role in a provider's claims is granted at once, administrators who sign in through SSO without a second factor are not asked to set one up, and new sessions last seven days. If you rely on those rules, do one of these **before** you start the older binary:
+
+- Turn the provider off, after checking that an administrator can sign in with a password.
+- Or remove the provider's mappings to privileged roles, and set its default role to `user`.
+
+When you start the newer release again, its links, provider switches and session lifetime are still there. Check the list of administrators and the pending SSO role requests on the **Users** page: roles granted in between stay.
+
+**If you restore the database**, sign-in state is what it was when the backup was taken. Repeat any SSO link reset, provider change or sign-out you made after the upgrade.
+
 ---
 
 ## Upgrading the database

@@ -53,11 +53,44 @@ no binding there after the upgrade, so its next sign-in through it links again
 by email (step 2). Every provider that existed before the upgrade has
 `confirm_privileged_roles` off (D3), so D2 does not hold that link, and an
 administrator who used both providers keeps signing in through either. That pair stays as the identity used last, which
-provider teardown and the Cloud session re-check read; no decision in D1 does.
+provider teardown and the Cloud session re-check read. D1 reads it in one
+case: a release without the new table can still be serving sign-ins while or
+after the migration runs, and records them on `users` only. A sign-in whose
+subject has no binding adopts such a pair when the account has no binding at
+that provider, which is what the migration does with it. An existing binding
+always outranks it.
+
+A credential the callback issues is tied to the binding's row, not only to its
+subject: an identity that was reset and linked again meanwhile is a new row,
+and a credential from before the reset does not survive it.
 
 A table, not more columns on `users`, because an account can sign in through
 more than one provider and each binding must survive a sign-in through the
 other.
+
+A subject means something only to the party that issued it, so an edit that
+changes who the provider vouches for unlinks everyone at it, ends their
+sessions, challenges and preview grants, and withdraws their role requests, in
+the transaction that saves the edit. Which edits do:
+
+| Edit | Unlinks |
+|---|---|
+| `issuer_url` to another issuer, tenant or realm | yes: the same subject there is another person |
+| `issuer_url` spelled differently (host case, default port, trailing slash) | no: the same issuer |
+| `client_id` at Microsoft Entra ID | yes: its subjects are per application, so no linked user could sign in again |
+| `client_id` elsewhere | no: the issuer keeps a person's subject across clients. A provider configured for pairwise subjects is the exception and cannot be told apart from here; its users are refused (`identity_mismatch`) until their link is reset, never signed in as someone else |
+| secret, scopes, claims, default role, JIT, email trust, confirmation, name, template | no: none of them says who a person is |
+
+Such an edit is refused with 409 and the number of linked users until it is
+sent with `unlink_users: true`; the console asks, and the CLI has
+`--unlink-users`. The server decides, so no client compares issuers itself. A
+sign-in whose token was verified before the edit is refused after it: it holds
+the provider row shared and compares it with the one it was verified against.
+Temps Cloud moving console access to another issuer unlinks the same way,
+without the question: nobody is editing it here.
+
+Disabling a provider ends the same things and keeps the links; enabling it
+again lets the same people sign in.
 
 ### D2. On a provider that confirms privileged access, a privileged account is not linked by a sign-in alone
 
@@ -66,9 +99,12 @@ On a provider with `confirm_privileged_roles` (D3), step 2 is refused
 `user_sso_link_permits`: the account holder allowing it from a signed-in
 session (`POST /users/me/sso-link/allow`, a sensitive action that needs a
 recent identity check), or an administrator resetting the account's link
-(`DELETE /users/{user_id}/sso-link`, which removes its bindings, ends its
-sessions and cancels a pending first-login password change). A permit lasts
-60 minutes and is deleted in the statement that spends it.
+(`DELETE /users/{user_id}/sso-link/{provider_id}`, which removes its binding
+there, ends its sessions and cancels a pending first-login password change). Both
+name the provider: allowing the company directory to link says nothing about
+who holds the same address at another one, so no other provider can spend the
+permit, and an edit that points the provider at another issuer removes it. A
+permit lasts 60 minutes and is deleted in the statement that spends it.
 
 Every credential the SSO callback issues (a session, a pending MFA challenge,
 or the password-change credential an account with a temporary password gets
@@ -94,9 +130,17 @@ yesterday.
 
 `oidc_providers.confirm_privileged_roles`. When true, a sign-in whose claims
 resolve to a privileged role the account does not hold gets the provider's
-unprivileged role, and `sso_role_elevations` keeps the request (one per user,
-replaced by the next sign-in) until an administrator confirms or dismisses it
-from the Users page; confirming leaves the user with exactly the requested
+unprivileged role, and `sso_role_elevations` keeps the request (one per user)
+until an administrator confirms or dismisses it from the Users page. A request
+has an id. A sign-in through the same provider asking for the same roles keeps
+it; any other replaces the request and its id. Confirming and dismissing name
+the id the administrator saw and answer 409 when it was replaced, so nobody
+grants a request they did not read. A request ends with the access it came
+from: resetting the user's link, signing the user out everywhere as an
+administrator, granting or removing one of their roles by hand (the later
+decision), deleting the user, and disabling, re-pointing or deleting the
+provider all withdraw it, and a request of a disabled provider cannot be
+confirmed. Confirming leaves the user with exactly the requested
 role, and D2 applies. Confirming removes every other role the user holds,
 including roles outside the standard set (the seeded `demo` role; no code
 assigns one), where a sign-in's role sync removes only standard roles. That is
@@ -112,6 +156,20 @@ without a second factor. The column defaults to **false**, so
 every existing provider grants what its claims say and links as it did; a provider created afterwards defaults
 to true in the API and the console. The Cloud-managed provider is exempt: it
 admits administrators only, so holding the role would lock everyone out.
+
+A sign-in never removes the admin role from the last active administrator:
+the role stays, and a warning and an audit entry (`SSO_LAST_ADMIN_ROLE_KEPT`)
+say so. Otherwise a provider that stopped sending a claim would leave nobody to
+confirm the request that brings the role back. Taking an administrator away
+(a sign-in, a role removal, a user deletion) holds a lock on the `admin` role
+row, so two of them cannot each count on the other.
+
+What decides who can sign in or with what role takes `users:manage` in
+addition to `settings:write`: creating a provider, role mappings, and changing
+any provider field except its name and template, or enabling it. Those fields
+can create an administrator, which is what `users:manage` guards when a user
+is created directly. `settings:write` alone still renames a provider and turns
+it off.
 
 ### D4. `require_mfa_for_admins` covers single sign-on
 
@@ -147,6 +205,12 @@ the sign-in's role sync, so a failed sync leaves neither a link nor its audit
 entry, and the callback runs to completion when the browser disconnects. Refusals are also logged at
 `warn!` under `temps_auth::oidc::abuse`.
 
+Audit entries are best effort, as everywhere in Temps: the change commits
+first, and a failed audit write is logged and does not undo it. Undoing it
+would mean an administrator cannot revoke access while the audit store fails.
+What is guaranteed is that a client that disconnects cannot come between the
+two: the change and its entry run on a task of their own.
+
 ### D7. The assistant cannot reach any of it
 
 The eleven operations are in `EXCLUDED` in the assistant's API tool policy:
@@ -161,12 +225,55 @@ person must not hold or end another's access.
   is the takeover D1 closes. The legitimate case (a person whose directory
   account was recreated) is the administrator's "Reset SSO link" on the Users
   page, and the login page says so.
+- **Changed for API keys and other principals that hold `settings:write`
+  without `users:manage`** (platform administrators): they can no longer
+  create a provider or change one's sign-in rules or role mappings. Use a
+  key that also holds `users:manage` for those.
+- **Changed for provider edits:** pointing a provider at another issuer now
+  asks first and unlinks its users.
 - **Changed only when configured:** D2 and D3 on providers with the switch on
   (new providers default to it), D4 with `require_mfa_for_admins` on, D5's
   lifetime when an administrator changes it.
 - Sessions issued before the upgrade show no issue time.
-- `down` drops the new tables and columns; the previous binary reads none of
-  them and finds `users.oidc_provider_id`/`oidc_subject` where it left them.
+- **Rolling back only the binary turns these protections off.** The previous
+  release starts against this schema but reads none of it, so sign-ins follow
+  its rules again; see below.
+
+### Rolling back
+
+Temps never runs a migration's `down`: migrations only go forward, and an
+older binary leaves the newer tables in place. An operator has two ways back.
+
+**The database and the binary** (the full rollback in the upgrade guide,
+`docs/upgrade/page.mdx`): links, open requests, permits and sessions are again
+what they were when the backup was taken. Links reset or removed since then are
+back, and so are sessions ended since then that have not expired: repeat those
+decisions after the restore.
+
+**Only the binary**, a stopgap. While it serves:
+
+- a sign-in with a matching email links the account to the identity it carries,
+  also on an account whose link was reset or removed with an issuer change;
+- a privileged role in a claim is granted at once, also on a provider with
+  `confirm_privileged_roles` on, and `require_mfa_for_admins` does not make an
+  administrator without a second factor set one up at an SSO sign-in;
+- sessions it issues last seven days, and sessions cannot be listed or ended
+  one by one; sessions already issued keep their expiry.
+
+Before starting it, an operator who relies on these either disables the
+provider (the previous release honours that; keep an administrator who can sign
+in with a password) or removes its privileged role mappings and default role.
+
+Starting this release again applies the stored bindings, switches and session
+lifetime unchanged. An identity linked meanwhile is adopted only for an account
+with no binding at that provider; where one exists, the binding wins. Roles
+granted meanwhile stay, and requests opened before the rollback are still
+listed: review the administrators and those requests.
+
+`down` exists for tests and development. It drops the bindings (all but the
+identity each account used last, which `users` still holds), open permits and
+requests, the switch and the session issue times, and none of them can be
+rebuilt.
 
 ## Not decided here
 
