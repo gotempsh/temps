@@ -126,4 +126,12 @@ describe('topologyRoleSignature', () => {
       ])
     ).not.toBe(before)
   })
+
+  test('changes when a worker first reports its architecture', () => {
+    // Until then the status says its builds have to wait.
+    const joined = { ...node(1, {}), architecture: null }
+    expect(
+      topologyRoleSignature([{ ...joined, architecture: 'linux/arm64' }])
+    ).not.toBe(topologyRoleSignature([joined]))
+  })
 })
