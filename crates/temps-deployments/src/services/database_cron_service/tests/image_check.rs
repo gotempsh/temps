@@ -4,6 +4,7 @@
 //! The optional check on the image of a `job` run.
 
 use super::*;
+use sea_orm::ConnectionTrait;
 
 /// A run starts a container of its own, so its image is checked like a
 /// replica's, and it runs the image that was checked.
@@ -25,8 +26,7 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
         }
     }
 
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -85,9 +85,11 @@ async fn a_job_run_uses_the_checked_image_and_a_refused_one_does_not_start() {
 
 /// What happens to a cron while its image is being checked.
 enum Meanwhile {
-    /// Another server starts a run of it.
-    AnotherRun(Box<(DatabaseCronConfigService, crons::Model)>),
+    /// Another server starts the run of it due at this time.
+    AnotherRun(Box<(DatabaseCronConfigService, crons::Model, DateTime<Utc>)>),
     Time(Duration),
+    /// The table of runs cannot be read for this long after the check.
+    BusyDatabase(Arc<DatabaseConnection>, Duration),
     Removed(Arc<DatabaseConnection>, i32),
 }
 
@@ -97,10 +99,20 @@ impl ImageCheck for Meanwhile {
         match self {
             Self::AnotherRun(run) => run
                 .0
-                .dispatch_job(&run.1, Utc::now(), Utc::now())
+                .dispatch_job(&run.1, run.2, run.2)
                 .await
                 .expect("another run"),
             Self::Time(time) => tokio::time::sleep(*time).await,
+            Self::BusyDatabase(db, time) => {
+                let (busy, time) = (db.begin().await.expect("begun"), *time);
+                busy.execute_unprepared("LOCK TABLE workloads IN ACCESS EXCLUSIVE MODE")
+                    .await
+                    .expect("locked");
+                tokio::spawn(async move {
+                    tokio::time::sleep(time).await;
+                    busy.commit().await.expect("released");
+                });
+            }
             Self::Removed(db, cron) => {
                 crons::Entity::update_many()
                     .col_expr(crons::Column::DeletedAt, Expr::value(Utc::now()))
@@ -117,8 +129,7 @@ impl ImageCheck for Meanwhile {
 /// A check can take minutes, so whether the run may start is decided after it.
 #[tokio::test]
 async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -140,7 +151,12 @@ async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
             Some("MissedStartingDeadline"),
         ),
         (
-            Meanwhile::AnotherRun(Box::new((another_server, cron.clone()))),
+            Meanwhile::BusyDatabase(db.clone(), Duration::from_millis(1500)),
+            0,
+            Some("MissedStartingDeadline"),
+        ),
+        (
+            Meanwhile::AnotherRun(Box::new((another_server, cron.clone(), now))),
             1,
             Some("ConcurrencyForbidden"),
         ),
@@ -154,6 +170,8 @@ async fn a_run_does_not_start_on_what_was_true_before_its_image_was_checked() {
         }
         let due = match meanwhile {
             Meanwhile::Time(_) => due,
+            // A second to spare, which only the wait for the table uses up.
+            Meanwhile::BusyDatabase(..) => due + chrono::Duration::seconds(1),
             _ => now,
         };
         let service = cron_service(&db);
@@ -202,8 +220,7 @@ async fn a_refused_image_does_not_stop_the_run_it_was_to_replace() {
             })
         }
     }
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database_or_skip().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -232,6 +249,61 @@ async fn a_refused_image_does_not_stop_the_run_it_was_to_replace() {
     let active = plane.list_active(&owner).await.expect("active");
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, running[0].id);
+}
+
+/// Two servers can check two runs of one cron at a time. The earlier run may
+/// be done second, and is not to stop the one that came after it.
+#[tokio::test]
+async fn a_slow_check_does_not_let_a_run_replace_a_later_one() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Replace).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let due = Utc::now();
+    let mut stopped = None;
+    for (other_due, replaced) in [
+        (due - chrono::Duration::minutes(1), true),
+        (due + chrono::Duration::minutes(1), false),
+    ] {
+        if let Some(run) = stopped {
+            plane
+                .delete(run, "Test", "the next case starts without a run")
+                .await
+                .expect("deleted");
+        }
+        let another_server = cron_service(&db);
+        another_server.set_workload_plane(plane.clone());
+        let service = cron_service(&db);
+        service.set_workload_plane(plane.clone());
+        service.set_image_check(Arc::new(Meanwhile::AnotherRun(Box::new((
+            another_server,
+            cron.clone(),
+            other_due,
+        )))));
+        service
+            .dispatch_job(&cron, due, due)
+            .await
+            .expect("decided");
+
+        let active = plane.list_active(&owner).await.expect("active");
+        assert_eq!(active.len(), 1, "{other_due}");
+        let expected = if replaced { due } else { other_due };
+        assert_eq!(active[0].name, run_name(cron.id, expected));
+        stopped = Some(active[0].id);
+    }
+    let executions = executions_of(db.as_ref(), cron.id).await;
+    let skipped: Vec<_> = executions
+        .iter()
+        .filter(|run| run.state.as_deref() == Some(cron_executions::STATE_SKIPPED))
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0]
+        .error_message
+        .as_deref()
+        .is_some_and(|message| message.starts_with("Superseded")));
 }
 
 /// A run waits for the answer in one of the few slots all crons share.

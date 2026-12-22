@@ -29,8 +29,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::jobs::configure_crons::{CronConfig, CronConfigError, CronConfigService};
 use crate::services::cron_jobs::{
-    deployment_container_import, insert_running, job_dispatch_decision, job_spec, run_name,
-    CronJobColumns, JobDispatch, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
+    deployment_container_import, insert_running, is_due_after, job_dispatch_decision, job_spec,
+    run_name, CronJobColumns, JobDispatch, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
 };
 use crate::services::deployment_token_service::DeploymentTokenService;
 use crate::services::image_check::{explained_when_slow, ImageCheck, ImageCheckError, ImageUse};
@@ -1720,17 +1720,36 @@ impl DatabaseCronConfigService {
         };
 
         let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
-        let decide = |now: DateTime<Utc>| {
+        // `checking` is when the check of the run's image began, once it is
+        // over.
+        let decide = |checking: Option<time::Instant>| {
             let owner = &owner;
             async move {
-                let active: Vec<i64> = plane
+                let active = plane
                     .list_active(owner)
                     .await
-                    .map_err(plane_error("listing active runs"))?
-                    .into_iter()
-                    .map(|run| run.id)
-                    .collect();
+                    .map_err(plane_error("listing active runs"))?;
                 let policy = CronConcurrencyPolicy::from_stored(&cron.concurrency_policy);
+                let mut now = now;
+                if let Some(checking) = checking {
+                    // Another server may have started the next run meanwhile.
+                    // `replace` stops earlier runs, never a later one.
+                    let later = active.iter().find(|run| is_due_after(&run.name, due_at));
+                    if let (CronConcurrencyPolicy::Replace, Some(later)) = (policy, later) {
+                        return Ok(JobDispatch::Skip {
+                            reason: "Superseded",
+                            message: format!(
+                                "the run due at {} was skipped: a later run started while its \
+                                 image was being checked (workload {})",
+                                due_at.to_rfc3339(),
+                                later.id
+                            ),
+                        });
+                    }
+                    // Read last, so that the wait for the database counts.
+                    now += chrono::Duration::from_std(checking.elapsed()).unwrap_or_default();
+                }
+                let active: Vec<i64> = active.iter().map(|run| run.id).collect();
                 Ok::<_, CronServiceError>(job_dispatch_decision(
                     policy,
                     cron.starting_deadline_seconds,
@@ -1740,20 +1759,19 @@ impl DatabaseCronConfigService {
                 ))
             }
         };
-        let mut decision = decide(now).await?;
+        let mut decision = decide(None).await?;
         let mut checked = None;
         if let (Some(check), JobDispatch::Run | JobDispatch::Replace { .. }) =
             (self.image_check.get(), &decision)
         {
-            let started = time::Instant::now();
+            let checking = time::Instant::now();
             let Some(run) = self.checked_run(check.as_ref(), cron, now).await? else {
                 return Ok(());
             };
             checked = Some(run);
             // The check can take minutes: another run may have started
             // meanwhile, or the time to start this one may have passed.
-            let waited = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
-            decision = decide(now + waited).await?;
+            decision = decide(Some(checking)).await?;
         }
         match decision {
             JobDispatch::Run => {}
