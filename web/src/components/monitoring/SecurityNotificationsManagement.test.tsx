@@ -313,6 +313,6 @@ test('lost notifications are summarised, and nothing is shown when none were los
       })
     )
   ).toBe(
-    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 2 did not reach every approved destination or recipient, 1 failed with an error. The audit log has the record of each change.'
+    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 2 did not reach every approved destination or recipient, 1 failed with an error. Check the audit log for them.'
   )
 })

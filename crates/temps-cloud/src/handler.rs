@@ -321,9 +321,6 @@ async fn update_cloud_features(
         permission_guard!(auth, NotificationProvidersWrite);
         permission_guard!(auth, NotificationProvidersCreate);
     }
-    if request.notifications_enabled == Some(false) {
-        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_FEATURES_OPERATION).await;
-    }
     let change = state
         .service
         .change_feature_switches(
@@ -332,6 +329,7 @@ async fn update_cloud_features(
             request.notifications_enabled,
             request.console_access_enabled,
             temps_core::BackupScheduleAuthority::from_instance_admin(auth.is_instance_admin()),
+            tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_FEATURES_OPERATION),
         )
         .await
         .map_err(problem)?;
@@ -362,11 +360,14 @@ async fn enroll_cloud(
             .detail("Enrollment code cannot be empty")
             .build());
     }
-    // The code may link another account in place of the one linked now.
-    tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_CONNECTED_OPERATION).await;
     let (result, backup_outcome, enrollment) = state
         .service
-        .enroll(&request.enrollment_code, enrollment_backup_authority(&auth))
+        .enroll(
+            &request.enrollment_code,
+            enrollment_backup_authority(&auth),
+            // The code may link another account in place of the one linked now.
+            tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_CONNECTED_OPERATION),
+        )
         .await
         .map_err(problem)?;
     let receives_security_events =
@@ -714,17 +715,14 @@ async fn disconnect_cloud(
     permission_guard!(auth, BackupsWrite);
     permission_guard!(auth, BackupsDelete);
     require_managed_schedule_admin(&auth)?;
-    let notified = state.service.feature_switches().notifications;
-    tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION).await;
-    let (result, backup_credential_revoked, console_oidc_revoked) = state
+    let disconnection = state
         .service
-        .disconnect(temps_core::BackupScheduleAuthority::from_instance_admin(
-            auth.is_instance_admin(),
-        ))
+        .disconnect(
+            temps_core::BackupScheduleAuthority::from_instance_admin(auth.is_instance_admin()),
+            tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION),
+        )
         .await
         .map_err(problem)?;
-    // They may have been turned on since the first look.
-    let notified = notified || state.service.feature_switches().notifications;
     audit(
         &state,
         &auth,
@@ -732,10 +730,10 @@ async fn disconnect_cloud(
         CLOUD_DISCONNECTED_OPERATION,
         None,
         None,
-        notified && state.security_destination.is_approved().await,
+        disconnection.previous.notifications && state.security_destination.is_approved().await,
     )
     .await;
-    if backup_credential_revoked {
+    if disconnection.backup_credential_revoked {
         audit(
             &state,
             &auth,
@@ -747,7 +745,7 @@ async fn disconnect_cloud(
         )
         .await;
     }
-    if console_oidc_revoked {
+    if disconnection.console_oidc_revoked {
         audit(
             &state,
             &auth,
@@ -759,7 +757,7 @@ async fn disconnect_cloud(
         )
         .await;
     }
-    Ok(Json(result))
+    Ok(Json(disconnection.status))
 }
 
 fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
@@ -801,8 +799,8 @@ pub async fn cloud_receives_security_events(
 
 /// Tell Temps Cloud, through the link as it is now, that `operation` takes
 /// security notifications away from it: afterwards nothing can be sent there.
-/// Asked for whatever the switches say, which another change may be turning
-/// on: the destination itself does nothing when Cloud does not receive them.
+/// The service runs it under its lock, so that no other change turns them on
+/// in between. The destination does nothing when Cloud does not receive them.
 async fn tell_cloud_before_leaving(
     state: &CloudState,
     auth: &temps_auth::AuthContext,

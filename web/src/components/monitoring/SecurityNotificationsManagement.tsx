@@ -211,11 +211,11 @@ export function SecurityNotificationsManagement({
         <CardHeader>
           <CardTitle>What is sent</CardTitle>
           <CardDescription>
-            One that waits during a restart or a long outage is lost. The{' '}
+            One that waits during a restart or a long outage is lost. Check the{' '}
             <Link to="/audit-logs" className={linkClass}>
               audit log
             </Link>{' '}
-            is the record of these changes.
+            too.
           </CardDescription>
         </CardHeader>
         <CardContent className="divide-y p-0">

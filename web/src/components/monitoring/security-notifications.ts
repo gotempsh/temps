@@ -87,5 +87,5 @@ export function securityNotificationLosses(
     data.failed_events > 0 && `${data.failed_events} failed with an error`,
   ].filter((part): part is string => typeof part === 'string')
   if (parts.length === 0) return null
-  return `Since the server started: ${parts.join(', ')}. The audit log has the record of each change.`
+  return `Since the server started: ${parts.join(', ')}. Check the audit log for them.`
 }

@@ -40,7 +40,7 @@ pub use handler::{
 pub use plugin::CloudPlugin;
 pub use scoped_credentials::{CloudScopedCredentialMinter, MAX_SCOPED_CREDENTIAL_LIFETIME};
 pub use service::{
-    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudFeatureChange,
-    CloudService, CloudServiceError, CloudStatus, ManagedBackupOutcome, ManagedBackupSetup,
-    ManagedBackupSetupAction, ManagedBackupSetupStatus,
+    BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudDisconnection,
+    CloudFeatureChange, CloudService, CloudServiceError, CloudStatus, ManagedBackupOutcome,
+    ManagedBackupSetup, ManagedBackupSetupAction, ManagedBackupSetupStatus,
 };

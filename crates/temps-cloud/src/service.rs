@@ -8,6 +8,7 @@ use std::{
 
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::Serialize;
+use std::future::Future;
 use std::sync::OnceLock;
 use temps_cloud_client::{
     BackendUrl, CloudError, CloudFeatureSwitches, CloudLink, ConsoleDispatchSlot,
@@ -192,6 +193,16 @@ pub struct CloudStatus {
     /// open its console over the console-proxy tunnel.
     pub console_access_enabled: bool,
     pub managed_backup_setup: ManagedBackupSetup,
+}
+
+/// What [`CloudService::disconnect`] did.
+#[derive(Debug, Clone)]
+pub struct CloudDisconnection {
+    pub status: CloudStatus,
+    /// The switches the link had.
+    pub previous: CloudFeatureSwitches,
+    pub backup_credential_revoked: bool,
+    pub console_oidc_revoked: bool,
 }
 
 /// What [`CloudService::change_feature_switches`] did.
@@ -1057,9 +1068,16 @@ impl CloudService {
         console_access: Option<bool>,
         authority: BackupScheduleAuthority,
     ) -> Result<CloudStatus, CloudServiceError> {
-        self.change_feature_switches(telemetry, backups, notifications, console_access, authority)
-            .await
-            .map(|change| change.status)
+        self.change_feature_switches(
+            telemetry,
+            backups,
+            notifications,
+            console_access,
+            authority,
+            async {},
+        )
+        .await
+        .map(|change| change.status)
     }
 
     /// Only an explicit backup change may reconcile the managed source.
@@ -1067,6 +1085,9 @@ impl CloudService {
     ///
     /// Answers the switches this change found and left, for its audit record:
     /// read outside, they could be of another change made at the same time.
+    ///
+    /// `before_notifications_off` runs first when the change turns Cloud
+    /// notifications off, while no other change can turn them on or off.
     pub async fn change_feature_switches(
         &self,
         telemetry: Option<bool>,
@@ -1074,11 +1095,15 @@ impl CloudService {
         notifications: Option<bool>,
         console_access: Option<bool>,
         authority: BackupScheduleAuthority,
+        before_notifications_off: impl Future<Output = ()> + Send,
     ) -> Result<CloudFeatureChange, CloudServiceError> {
         if backups.is_some() && !authority.is_instance_admin() {
             return Err(CloudServiceError::ManagedBackupAdminRequired);
         }
         let _update = self.feature_update_lock.lock().await;
+        if notifications == Some(false) {
+            before_notifications_off.await;
+        }
         let backup_guard = if backups.is_some() {
             Some(self.managed_backup_reconcile_lock.lock().await)
         } else {
@@ -1319,12 +1344,16 @@ impl CloudService {
     /// A settings writer can link an instance without managed backups.
     /// Replacing a link that controls a destination requires backup authority
     /// before the credential is redeemed, including when export is paused.
+    ///
+    /// `before_link` runs while the link, if any, is still the old one; see
+    /// [`Self::enroll_link`].
     pub async fn enroll(
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
+        before_link: impl Future<Output = ()> + Send,
     ) -> Result<(CloudStatus, ManagedBackupOutcome, EnrollmentKind), CloudServiceError> {
-        let enrollment = self.enroll_link(code, authority).await?;
+        let enrollment = self.enroll_link(code, authority, before_link).await?;
         let backup_outcome = self
             .provision_managed_backups_after_enrollment(authority)
             .await;
@@ -1346,12 +1375,19 @@ impl CloudService {
     /// `cloud.backend_url`, pointing the link at it, and redeeming the code --
     /// so a concurrent `TEMPS_CLOUD_BACKEND_URL` bootstrap cannot repoint the
     /// settings row at a different backend halfway through.
+    ///
+    /// Also takes [`Self::feature_update_lock`], so no feature change comes
+    /// between `before_link`, which can still reach the account linked until
+    /// now, and the new link.
     pub async fn enroll_link(
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
+        before_link: impl Future<Output = ()> + Send,
     ) -> Result<EnrollmentKind, CloudServiceError> {
         let _enrollment = self.enrollment_lock.lock().await;
+        let _update = self.feature_update_lock.lock().await;
+        before_link.await;
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         self.configure_link_for_enrollment(authority).await?;
         self.link
@@ -1671,20 +1707,22 @@ impl CloudService {
         }
     }
 
-    /// Disconnect this instance and remove any Cloud-managed backup source.
-    /// Returns whether a managed source was found and removed, so the caller
-    /// can decide whether to audit a credential revocation.
     /// Disconnects this instance, releasing everything the link provisioned.
-    /// Returns `(status, backup_credential_revoked, console_oidc_revoked)` so
-    /// the caller can audit each independently.
+    /// Answers what was revoked, so the caller can audit each independently.
+    ///
+    /// `before_disconnect` runs first, while the link still works and no
+    /// other change can touch the feature switches.
     pub async fn disconnect(
         &self,
         authority: BackupScheduleAuthority,
-    ) -> Result<(CloudStatus, bool, bool), CloudServiceError> {
+        before_disconnect: impl Future<Output = ()> + Send,
+    ) -> Result<CloudDisconnection, CloudServiceError> {
         if !authority.is_instance_admin() {
             return Err(CloudServiceError::ManagedBackupAdminRequired);
         }
         let _update = self.feature_update_lock.lock().await;
+        let previous = self.link.feature_switches();
+        before_disconnect.await;
         let _backup = self.managed_backup_reconcile_lock.lock().await;
         if !self.link.is_linked() {
             // Nothing to revoke, so nothing to release either: the answer
@@ -1725,7 +1763,12 @@ impl CloudService {
         let removed = self.remove_managed_backup_source().await?;
         self.set_managed_backup_setup(default_managed_backup_setup(false));
         let status = self.status().await?;
-        Ok((status, removed, console_oidc_revoked))
+        Ok(CloudDisconnection {
+            status,
+            previous,
+            backup_credential_revoked: removed,
+            console_oidc_revoked,
+        })
     }
 
     async fn has_managed_backup_source(&self) -> Result<bool, CloudServiceError> {
@@ -2489,7 +2532,7 @@ mod tests {
         let (_dir, service) = linked_cloud_service(db);
         let scoped = BackupScheduleAuthority::Scoped;
         assert!(matches!(
-            service.disconnect(scoped).await,
+            service.disconnect(scoped, async {}).await,
             Err(CloudServiceError::ManagedBackupAdminRequired)
         ));
         assert!(service.link.is_linked());
@@ -2544,7 +2587,9 @@ mod tests {
     }
 
     /// A change that waits for another one reports the switches that one left,
-    /// not the ones it saw when it was asked for.
+    /// not the ones it saw when it was asked for, and what it does before
+    /// turning notifications off sees them too: told any earlier, Cloud would
+    /// not have been receiving yet and would never hear that it was cut off.
     #[tokio::test]
     async fn a_feature_change_reports_the_switches_it_replaced() {
         let now = chrono::Utc::now();
@@ -2567,6 +2612,7 @@ mod tests {
         };
         service.link.set_feature_switches(switches(false)).unwrap();
 
+        let on_when_told = std::sync::OnceLock::new();
         let guard = service.feature_update_lock.lock().await;
         let mut waiting = Box::pin(service.change_feature_switches(
             None,
@@ -2574,6 +2620,11 @@ mod tests {
             Some(false),
             None,
             BackupScheduleAuthority::InstanceAdmin,
+            async {
+                on_when_told
+                    .set(service.feature_switches().notifications)
+                    .expect("told once");
+            },
         ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting)
@@ -2588,6 +2639,62 @@ mod tests {
         let change = waiting.await.unwrap();
         assert!(change.previous.notifications);
         assert!(!change.current.notifications);
+        assert_eq!(on_when_told.get(), Some(&true));
+    }
+
+    /// Like a feature change, a disconnect and a new link wait for the change
+    /// in progress before telling the account they take away.
+    #[tokio::test]
+    async fn leaving_an_account_tells_it_only_once_other_changes_are_done() {
+        for relink in [false, true] {
+            // The rest of the operation finds an empty database and fails.
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            );
+            let (_temp, service) = linked_cloud_service(db);
+            let state_when_told = std::sync::OnceLock::new();
+            let tell = async {
+                state_when_told
+                    .set((
+                        service.feature_switches().notifications,
+                        service.link.is_linked(),
+                    ))
+                    .expect("told once");
+            };
+            let admin = BackupScheduleAuthority::InstanceAdmin;
+            let guard = service.feature_update_lock.lock().await;
+            let mut waiting = Box::pin(async {
+                if relink {
+                    service
+                        .enroll_link("other-account", admin, tell)
+                        .await
+                        .err()
+                } else {
+                    service.disconnect(admin, tell).await.err()
+                }
+            });
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting)
+                    .await
+                    .is_err(),
+                "relink {relink}: must wait for the change in progress"
+            );
+            assert_eq!(state_when_told.get(), None, "relink {relink}");
+            service
+                .link
+                .set_feature_switches(CloudFeatureSwitches {
+                    notifications: true,
+                    ..CloudFeatureSwitches::default()
+                })
+                .unwrap();
+            drop(guard);
+            assert!(waiting.await.is_some());
+            assert_eq!(
+                state_when_told.get(),
+                Some(&(true, true)),
+                "relink {relink}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3839,7 +3946,7 @@ mod tests {
         service.set_oidc_service(oidc);
 
         let error = service
-            .disconnect(BackupScheduleAuthority::InstanceAdmin)
+            .disconnect(BackupScheduleAuthority::InstanceAdmin, async {})
             .await
             .expect_err("a failed console-provider revocation must fail the disconnect");
         assert!(
@@ -4009,7 +4116,7 @@ mod bootstrap_backend_url_tests {
                 true,
             );
             let result = service
-                .enroll_link("test-enrollment", BackupScheduleAuthority::Scoped)
+                .enroll_link("test-enrollment", BackupScheduleAuthority::Scoped, async {})
                 .await;
             if existing || enabled {
                 assert!(matches!(
@@ -4104,7 +4211,11 @@ mod bootstrap_backend_url_tests {
             let service = Arc::clone(&service);
             async move {
                 service
-                    .enroll_link("SLOW-operator-code", BackupScheduleAuthority::InstanceAdmin)
+                    .enroll_link(
+                        "SLOW-operator-code",
+                        BackupScheduleAuthority::InstanceAdmin,
+                        async {},
+                    )
                     .await
             }
         });
