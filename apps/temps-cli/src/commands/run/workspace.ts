@@ -1413,6 +1413,17 @@ export function applyPatchFile(
   saveTo?: string,
 ): { ok: boolean; message: string; repeated?: boolean; partial?: boolean } {
   if (statSync(file).size === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
+  // Already applied, typically by hand from the copy saved after a conflict.
+  // Asked before applying: a patch whose lines repeat would apply again.
+  let inCheckout = false
+  try {
+    inCheckout = patchCheckoutState(root, file) === 'after'
+  } catch {
+    // Unreadable as a patch, or a file that cannot be read: git reports it.
+  }
+  if (inCheckout) {
+    return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
+  }
   // Checked first, which writes nothing: a failure after a passed check (a
   // read-only directory, a full disk) can have written some files already.
   const fits = spawnSync('git', ['apply', '--binary', '--check', file], { cwd: root, stdio: 'ignore' }).status === 0
@@ -1422,22 +1433,13 @@ export function applyPatchFile(
     const files = stat.status === 0 ? stat.stdout.split('\n').filter((l) => l.trim() !== '').length : 0
     return { ok: true, message: `Applied ${files} changed file(s) from the sandbox.` }
   }
-  // Already applied, typically by hand from the copy saved after a
-  // conflict: the checkout has these changes, so the sync can move on.
-  const reverse = spawnSync('git', ['apply', '--binary', '--reverse', '--check', file], { cwd: root, encoding: 'utf8' })
-  let inCheckout = false
   let partial = false
-  if (reverse.status === 0 || fits) {
+  if (fits) {
     try {
-      const state = patchCheckoutState(root, file)
-      inCheckout = state === 'after'
-      partial = fits && state === 'neither'
+      partial = patchCheckoutState(root, file) !== 'before'
     } catch {
-      partial = fits
+      partial = true
     }
-  }
-  if (inCheckout) {
-    return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
   }
   const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)
   const repeated =

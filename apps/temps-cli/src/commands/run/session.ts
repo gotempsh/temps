@@ -213,10 +213,27 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     // socket (TCP then pushes back on the sandbox) until it catches up.
     const highWater = Math.max(1, opts.outputHighWater ?? OUTPUT_HIGH_WATER)
     let paused = false
+    let stallTimer: ReturnType<typeof setTimeout> | undefined
+    const behind = () => [stdout, stderr].filter((o) => !o.abandoned && o.pending >= highWater)
     const onTaken = () => {
-      if (!paused || stdout.pending >= highWater || stderr.pending >= highWater) return
+      if (!paused) return
+      clearTimeout(stallTimer)
+      if (behind().length > 0) {
+        watchStall()
+        return
+      }
       paused = false
       if (!settled) socket.resume()
+    }
+    // While paused the agent's exit cannot arrive either, so a reader that
+    // takes nothing at all is given up on: the rest of its output is dropped
+    // and the run carries on to its end and its final sync.
+    const watchStall = () => {
+      stallTimer = setTimeout(() => {
+        for (const output of behind()) output.abandoned = true
+        opts.log('temps run: the reader of the output stopped reading; dropping the rest of it.')
+        onTaken()
+      }, outputLimits.abandonMs)
     }
     const stdout = new LocalOutput(process.stdout, onTaken)
     const stderr = new LocalOutput(process.stderr, onTaken)
@@ -224,9 +241,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const out = map ? map.push(buf) : buf
       if (out.length === 0) return
       output.write(out)
-      if (paused || output.pending < highWater) return
+      if (paused || settled || behind().length === 0) return
       paused = true
       socket.pause()
+      watchStall()
     }
     const flush = (output: LocalOutput, map: StreamRewriter | undefined) => {
       const rest = map?.flush()
@@ -427,6 +445,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       if (stopTimer) clearTimeout(stopTimer)
       if (stopRetry) clearInterval(stopRetry)
       if (readyTimer) clearTimeout(readyTimer)
+      clearTimeout(stallTimer)
     }
     const finish = async (err?: Error) => {
       if (settled) return
@@ -449,6 +468,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const allDrained = async (stallMs: number) =>
         (await Promise.all([stdout.drained(stallMs), stderr.drained(stallMs)])).every(Boolean)
       if (!(await allDrained(outputLimits.settleMs))) opts.onOutputPending?.(allDrained)
+      // Never a success when part of the output was dropped.
+      if (stdout.abandoned || stderr.abandoned) code = code || 1
       if (err) {
         reject(err)
         return
@@ -633,7 +654,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
 export const outputLimits = {
   /** Before the end of the run goes on (the final sync). */
   settleMs: 10_000,
-  /** Before `temps run` exits without delivering the rest. */
+  /** Without any progress, before the rest of the output is given up on. */
   abandonMs: 5 * 60_000,
 }
 
@@ -645,6 +666,8 @@ export const outputLimits = {
  */
 class LocalOutput {
   pending = 0
+  /** Its reader was given up on: nothing more is written, so it sees a clean cut. */
+  abandoned = false
   private readonly waiting = new Set<() => void>()
 
   constructor(
@@ -653,6 +676,7 @@ class LocalOutput {
   ) {}
 
   write(buf: Buffer): void {
+    if (this.abandoned) return
     this.pending += buf.length
     // Also called when the write fails (the reader closed the pipe).
     this.stream.write(buf, () => {
@@ -664,7 +688,7 @@ class LocalOutput {
 
   /** True once everything was taken; false after `stallMs` in which nothing was. */
   drained(stallMs: number): Promise<boolean> {
-    if (this.pending === 0) return Promise.resolve(true)
+    if (this.pending === 0 || this.abandoned) return Promise.resolve(this.pending === 0)
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout>
       const done = (ok: boolean) => {

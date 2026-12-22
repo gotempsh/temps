@@ -718,6 +718,49 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     }
   })
 
+  test('a reader that stops while the socket is paused does not keep the exit from arriving', async () => {
+    const saved = { ...outputLimits }
+    outputLimits.settleMs = 100
+    outputLimits.abandonMs = 200
+    let pendingAsked = false
+    let writes = 0
+    try {
+      const r = await session(
+        (ws) => {
+          ws.send(Buffer.from(READY_MARKER))
+          ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('first;')))
+          setTimeout(() => {
+            ws.send(encodeOutputFrame(FRAME_STDOUT, 1, Buffer.from('second;')))
+            ws.send(encodeOutputFrame(FRAME_EXIT, 2, Buffer.from('0')))
+            ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+            ws.close()
+          }, 50)
+        },
+        {
+          outputHighWater: 1,
+          // Never drains.
+          stdoutWrite: () => {
+            writes++
+            return false
+          },
+          onOutputPending: () => {
+            pendingAsked = true
+          },
+        },
+      )
+      expect(r.result.programExited).toBe(true)
+      expect(r.result.lost).toBe(false)
+      // The agent succeeded, but its output was cut.
+      expect(r.result.code).toBe(1)
+      expect(writes).toBe(1)
+      expect(pendingAsked).toBe(true)
+      expect(r.logs.join('\n')).toContain('dropping the rest of it')
+    } finally {
+      Object.assign(outputLimits, saved)
+      process.stdout.emit('drain')
+    }
+  })
+
   test('a stop signal leaves after the grace period even if the stop request never returns', async () => {
     const started = Date.now()
     const r = await session(

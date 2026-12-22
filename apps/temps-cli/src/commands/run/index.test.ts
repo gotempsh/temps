@@ -663,6 +663,14 @@ test('a lost create still running past the wait is reported with how to remove i
   expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
 })
 
+test('a sandbox still being created is not stopped, only named', async () => {
+  creation = { sandbox_id: 'sbx_new', status: 'running' }
+  const msg = await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', { waitMs: 50, pollMs: 10 })
+  expect(msg).toContain('still creating sandbox sbx_new')
+  expect(msg).toContain('temps sandbox rm sbx_new')
+  expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
+})
+
 test('a lookup the server never answers does not outlast the wait for a lost create', async () => {
   creationHangs = true
   const started = Date.now()

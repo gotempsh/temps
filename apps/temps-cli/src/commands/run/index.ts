@@ -404,6 +404,14 @@ export async function settleLostCreate(
   if (!last) return unknown
   if (last.status === 'failed' && !last.sandbox_id) return 'The create failed on the server; no sandbox was left.'
   if (!last.sandbox_id) return unknown
+  // Its id exists before its container does: a stop now can find nothing to
+  // stop and still succeed, and the create would then start it anyway.
+  if (last.status === 'running') {
+    return (
+      `The server is still creating sandbox ${last.sandbox_id}; remove it with ` +
+      `\`temps sandbox rm ${last.sandbox_id}\` once it is ready.`
+    )
+  }
   return removeNewSandbox(a, last.sandbox_id)
 }
 
@@ -872,7 +880,8 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   if (outputPending && !(await outputPending(outputLimits.abandonMs))) {
     if (sessionError) log(`temps run: ${sessionError.message}`)
     log('temps run: the reader of the output stopped reading; leaving without delivering the rest.')
-    process.exitCode = sessionError ? 1 : result.code
+    // Never a success: the reader has only part of the output.
+    process.exitCode = sessionError ? 1 : result.code || 1
     processControl.exit(process.exitCode)
     return
   }

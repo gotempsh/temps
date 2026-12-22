@@ -63,7 +63,7 @@ import {
   writeState,
 } from './workspace'
 import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
-import { applyingFiles, type SandboxOps, syncOnce } from './sync'
+import { applyingFiles, conflictPatchFile, type SandboxOps, syncOnce } from './sync'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -1687,6 +1687,27 @@ describe('syncOnce', () => {
     writeFileSync(join(t.box, 'a.txt'), 'one\nagent\nlater\n')
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nagent\nlater\n')
+  })
+
+  test('a patch applied by hand is not applied again, even when its lines repeat', async () => {
+    const t = setup()
+    const same = 'same\n'.repeat(20)
+    for (const dir of [t.root, t.box]) writeFileSync(join(dir, 'r.txt'), same)
+    expect(sh(t.box, baselineScript(t.box)).code).toBe(0)
+    writeFileSync(join(t.box, 'r.txt'), 'same\n'.repeat(19))
+    writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+    writeFileSync(join(t.root, 'a.txt'), 'local\n')
+    expect(await t.sync()).toBe(false)
+    // The user drops the local edit and applies the saved patch.
+    writeFileSync(join(t.root, 'a.txt'), 'one\n')
+    execFileSync('git', ['-C', t.root, 'apply', conflictPatchFile(t.pendingFile)])
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'r.txt'), 'utf8')).toBe('same\n'.repeat(19))
+    // One change only, so nothing else in the patch stops a second apply.
+    writeFileSync(join(t.box, 'r.txt'), 'same\n'.repeat(18))
+    writeFileSync(join(t.root, 'r.txt'), 'same\n'.repeat(18))
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'r.txt'), 'utf8')).toBe('same\n'.repeat(18))
   })
 
   test('a truncated piece is refused and nothing is applied', async () => {
