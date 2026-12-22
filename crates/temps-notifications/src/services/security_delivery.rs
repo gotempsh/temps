@@ -598,8 +598,18 @@ mod tests {
 
     /// The lookup of a webhook's host counts against the time limit, so one
     /// that hangs does not hold up the destinations behind it.
-    #[tokio::test]
-    async fn loading_a_webhook_counts_against_its_time_limit() {
+    #[test]
+    fn loading_a_webhook_counts_against_its_time_limit() {
+        // Lookups run on the blocking threads. The only one is kept busy, so
+        // this lookup cannot answer until `release` is dropped.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || released.recv());
+
         let encryption = encryption();
         let mut webhook = email_provider(&encryption, 1, 1, "ops@example.test");
         webhook.provider_type = "webhook".to_string();
@@ -609,12 +619,20 @@ mod tests {
         let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
         let service = NotificationService::new(Arc::new(db), encryption);
 
-        // No lookup answers in no time at all.
-        let sent = service
-            .send_through_provider(&webhook, &notice(), std::time::Duration::ZERO)
-            .await;
+        let sent = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                service.send_through_provider(
+                    &webhook,
+                    &notice(),
+                    std::time::Duration::from_millis(50),
+                ),
+            )
+            .await
+        });
+        drop(release);
 
-        assert!(matches!(sent, Ok(Sent::TimedOut)), "{:?}", sent.err());
+        assert!(matches!(sent, Ok(Ok(Sent::TimedOut))));
     }
 
     /// The approvals of `providers`, each read with its provider.
