@@ -675,11 +675,14 @@ async fn complete_oidc_login(
     if user.must_change_password {
         let reset_token = state
             .auth_service
-            .create_required_password_change_token(&user)
+            .create_oidc_password_change_token(&user, provider.id)
             .await
             .map_err(|error| match error {
                 crate::auth_service::UserAuthError::CredentialsChanged { user_id } => {
                     OidcError::CredentialsChanged { user_id }
+                }
+                crate::auth_service::UserAuthError::OidcSignInEnded { provider_id, .. } => {
+                    OidcError::ProviderRevokedDuringLogin { provider_id }
                 }
                 error => OidcError::DiscoveryFailed {
                     issuer: provider.issuer_url.clone(),

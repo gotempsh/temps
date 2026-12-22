@@ -1038,9 +1038,10 @@ impl UserService {
         &self,
         user_id: i32,
     ) -> Result<temps_entities::users::Model, UserServiceError> {
-        // The soft delete and the revocation of the user's Temps-login
-        // ingress grants commit together: a deleted user must not keep
-        // opening protected environments on a cookie minted earlier. The row
+        // The soft delete and the end of everything the user was issued
+        // commit together: sessions, pending password changes and resets, and
+        // Temps-login ingress grants. None of it works on a deleted account,
+        // and none of it may come back when the account is restored. The row
         // lock, the one `update_user` and `restore_user` take, makes the
         // address encoded below the one the row holds when the delete
         // commits, not one a concurrent edit has since replaced.
@@ -1062,20 +1063,22 @@ impl UserService {
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(Some(now));
         user_update.email = Set(deleted_email);
+        user_update.password_reset_token = Set(None);
+        user_update.password_reset_expires = Set(None);
 
         let deleted_user = user_update.update(&transaction).await?;
-        let revoked = crate::ingress_grants::revoke_for_user(&transaction, user_id)
+        let revoked = revoke_sessions_except(&transaction, user_id, None)
             .await
-            .map_err(|e| UserServiceError::IngressGrantRevocation {
-                user_id,
-                operation: "deleting the user",
-                reason: e.to_string(),
+            .map_err(|e| UserServiceError::Database {
+                reason: format!(
+                    "Failed to end the sessions and ingress login grants of user {user_id} while deleting the user: {e}"
+                ),
             })?;
         transaction.commit().await?;
 
         info!(
-            "Soft deleted user with id: {}, email changed to prevent duplicates; revoked {} ingress login grant(s)",
-            user_id, revoked
+            "Soft deleted user with id: {}, email changed to prevent duplicates; ended {} session(s) and {} ingress login grant(s)",
+            user_id, revoked.sessions, revoked.ingress_grants
         );
         Ok(deleted_user)
     }
@@ -1433,6 +1436,11 @@ impl UserService {
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(None);
         user_update.email = Set(email.clone());
+        // Deletion ended everything the user was issued, but a sign-in still
+        // in progress at that moment, or an older release that did not, can
+        // have left something behind. The account comes back without it.
+        user_update.password_reset_token = Set(None);
+        user_update.password_reset_expires = Set(None);
         user_update.updated_at = Set(Utc::now());
         user_update.update(&transaction).await.map_err(|error| {
             match email_taken_or(error, &email) {
@@ -1442,6 +1450,13 @@ impl UserService {
                 other => other,
             }
         })?;
+        revoke_sessions_except(&transaction, user_id, None)
+            .await
+            .map_err(|e| UserServiceError::Database {
+                reason: format!(
+                    "Failed to end the sessions and ingress login grants of user {user_id} while restoring the user: {e}"
+                ),
+            })?;
 
         let user_with_roles = user_with_roles_in(&transaction, user_id).await?;
         transaction.commit().await?;
@@ -2718,6 +2733,86 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// Deleting an account ends what it was issued, and restoring it does not
+    /// bring back what a sign-in still in progress left behind. Another
+    /// account's sessions and credentials are not touched.
+    #[tokio::test]
+    async fn deleting_and_restoring_a_user_leave_no_credential_behind() {
+        use crate::auth_service::PasswordTokenPurpose::FirstLogin;
+        use sea_orm::PaginatorTrait;
+        let Some(db) = mfa_db().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let session = |user_id: i32, token: String, mfa_pending: bool| {
+            temps_entities::sessions::ActiveModel {
+                user_id: Set(user_id),
+                session_token: Set(token),
+                expires_at: Set(Utc::now() + chrono::Duration::days(1)),
+                mfa_pending: Set(mfa_pending),
+                ..Default::default()
+            }
+        };
+        let mut users = Vec::new();
+        for name in ["leaver", "bystander"] {
+            let user = temps_entities::users::ActiveModel {
+                email: Set(format!("{name}@example.com")),
+                name: Set(name.to_string()),
+                email_verified: Set(true),
+                must_change_password: Set(true),
+                password_reset_token: Set(Some(FirstLogin.stored_value(name))),
+                password_reset_expires: Set(Some(Utc::now() + chrono::Duration::minutes(15))),
+                ..Default::default()
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+            for pending in [false, true] {
+                session(user.id, format!("{name}-{pending}"), pending)
+                    .insert(conn)
+                    .await
+                    .unwrap();
+            }
+            let grant = crate::ingress_grants::test_support::live_grant(&db.db, user.id).await;
+            users.push((user.id, grant));
+        }
+        let [(leaver, leaver_grant), (bystander, bystander_grant)] = users[..] else {
+            panic!("two users");
+        };
+        let sessions_of = |user_id: i32| {
+            temps_entities::sessions::Entity::find()
+                .filter(temps_entities::sessions::Column::UserId.eq(user_id))
+                .count(conn)
+        };
+
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.delete_user(leaver).await.unwrap();
+        assert_eq!(sessions_of(leaver).await.unwrap(), 0);
+        let deleted = stored_user(&db, leaver).await;
+        assert_eq!(deleted.password_reset_token, None);
+        assert_eq!(deleted.password_reset_expires, None);
+        assert!(crate::ingress_grants::test_support::is_revoked(&db.db, leaver_grant).await);
+
+        // Written by a sign-in that overlapped the deletion.
+        session(leaver, "late".to_string(), true)
+            .insert(conn)
+            .await
+            .unwrap();
+        let mut late: temps_entities::users::ActiveModel = deleted.into();
+        late.password_reset_token = Set(Some(FirstLogin.stored_value("late")));
+        late.update(conn).await.unwrap();
+        service.restore_user(leaver).await.unwrap();
+        assert_eq!(sessions_of(leaver).await.unwrap(), 0);
+        assert_eq!(stored_user(&db, leaver).await.password_reset_token, None);
+
+        assert_eq!(sessions_of(bystander).await.unwrap(), 2);
+        assert_eq!(
+            stored_user(&db, bystander).await.password_reset_token,
+            Some(FirstLogin.stored_value("bystander"))
+        );
+        assert!(!crate::ingress_grants::test_support::is_revoked(&db.db, bystander_grant).await);
     }
 
     #[tokio::test]

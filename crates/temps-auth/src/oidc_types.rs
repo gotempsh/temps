@@ -137,7 +137,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Default, Clone, Deserialize, ToSchema)]
 pub struct UpdateOidcProviderRequest {
     pub name: Option<String>,
     pub issuer_url: Option<String>,

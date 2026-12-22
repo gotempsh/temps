@@ -1123,15 +1123,17 @@ pub async fn login(
                     .await
                     .map_err(|error| {
                         // An admin reset replaced the password this request
-                        // verified: the credential it presented is no longer
-                        // valid, so answer exactly as for a wrong password.
+                        // verified, or the account was deleted: the credential
+                        // it presented is no longer valid, so answer exactly
+                        // as for a wrong password.
                         if matches!(
                             error,
                             crate::auth_service::UserAuthError::CredentialsChanged { .. }
+                                | crate::auth_service::UserAuthError::UserNotFound
                         ) {
                             warn!(
                                 user_id = user.id,
-                                "Password changed after verification; refusing password-change session"
+                                "Password changed or account deleted after verification; refusing password-change session"
                             );
                             return problem_new(StatusCode::UNAUTHORIZED)
                                 .with_title("Invalid Credentials")

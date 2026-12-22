@@ -18,6 +18,7 @@ use openidconnect::{
     EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, IssuerUrl, Nonce,
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope, TokenResponse,
 };
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -25,6 +26,7 @@ use sea_orm::{
 };
 use tokio::sync::Mutex;
 
+use crate::auth_service::PasswordTokenPurpose;
 use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
@@ -73,6 +75,9 @@ type ConfiguredCoreClient = CoreClient<
 
 struct CachedClient {
     metadata: CoreProviderMetadata,
+    /// The issuer the metadata was fetched from. An entry is only served to a
+    /// provider that still names it.
+    issuer_url: String,
     /// Decrypted client secret, kept in memory next to the metadata so
     /// `core_client_for_provider` doesn't have to round-trip
     /// `EncryptionService::decrypt_string` on every authorize / token-exchange
@@ -85,6 +90,16 @@ struct CachedClient {
     /// invalidation was skipped), we treat the cache entry as stale.
     client_secret_ciphertext: String,
     cached_at: Instant,
+}
+
+/// Discovery results by provider ID.
+#[derive(Default)]
+struct DiscoveryCache {
+    entries: HashMap<i32, CachedClient>,
+    /// How many times an entry was invalidated. A discovery compares it
+    /// around its last look at the provider's row, so a change committed in
+    /// between is never followed by storing what the old row named.
+    invalidations: u64,
 }
 
 /// A reqwest `Resolve` implementation that calls the system DNS resolver and
@@ -210,7 +225,7 @@ pub struct OidcService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<EncryptionService>,
     user_service: Arc<UserService>,
-    discovery_cache: Mutex<HashMap<i32, CachedClient>>,
+    discovery_cache: Mutex<DiscoveryCache>,
     /// HTTP client used for every outbound call to the IdP
     /// (discovery and token exchange). openidconnect 4.x lets us
     /// own this and thread it through `discover_async` and
@@ -325,7 +340,7 @@ impl OidcService {
             db,
             encryption_service,
             user_service,
-            discovery_cache: Mutex::new(HashMap::new()),
+            discovery_cache: Mutex::new(DiscoveryCache::default()),
             http_client,
         }
     }
@@ -339,10 +354,11 @@ impl OidcService {
         metadata: CoreProviderMetadata,
         client_secret: &str,
     ) {
-        self.discovery_cache.lock().await.insert(
+        self.discovery_cache.lock().await.entries.insert(
             provider.id,
             CachedClient {
                 metadata,
+                issuer_url: provider.issuer_url.clone(),
                 client_secret: client_secret.to_string(),
                 client_secret_ciphertext: provider.client_secret_encrypted.clone(),
                 cached_at: Instant::now(),
@@ -448,7 +464,7 @@ impl OidcService {
         .insert(self.db.as_ref())
         .await?;
 
-        self.discovery_cache.lock().await.remove(&provider.id);
+        self.invalidate_discovery(provider.id).await;
         Ok(provider)
     }
 
@@ -532,18 +548,23 @@ impl OidcService {
             active.trust_idp_email = Set(trust_idp_email);
         }
 
-        let updated = active.update(self.db.as_ref()).await?;
-        self.discovery_cache.lock().await.remove(&provider_id);
-
+        // One transaction: a provider is never disabled while what it issued
+        // stays usable. The update locks the provider row before any user or
+        // session row, the order sign-in takes them in.
+        let txn = self.db.begin().await?;
+        let updated = active.update(&txn).await?;
         if disabling {
-            Self::revoke_sessions_for_provider(self.db.as_ref(), provider_id).await?;
+            Self::revoke_sessions_for_provider(&txn, provider_id).await?;
         }
+        txn.commit().await?;
+        self.invalidate_discovery(provider_id).await;
 
         Ok(updated)
     }
 
     /// Delete every active `sessions` row owned by a user linked to
-    /// `provider_id`. Used when a provider is deleted or disabled so
+    /// `provider_id`, and the first-login password change any of them has
+    /// pending. Used when a provider is deleted or disabled so
     /// SSO-linked users lose access immediately rather than at
     /// session-cookie expiry. Best-effort: a DB failure logs and
     /// returns the error so the caller can decide whether to surface
@@ -558,6 +579,9 @@ impl OidcService {
         conn: &C,
         provider_id: i32,
     ) -> Result<(), OidcError> {
+        let password_changes_revoked =
+            Self::clear_first_login_credentials(conn, provider_id, None).await?;
+
         // Single-statement: DELETE … WHERE user_id IN (SELECT …).
         // Sea-ORM has no first-class subquery DELETE; raw SQL is
         // both safer (one round-trip, one lock) and clearer here.
@@ -586,10 +610,48 @@ impl OidcService {
             provider_id = provider_id,
             sessions_revoked = result.rows_affected(),
             ingress_grants_revoked = grants_revoked,
-            "Revoked SSO sessions and ingress login grants for provider"
+            password_changes_revoked,
+            "Revoked SSO sessions, ingress login grants and pending first-login password changes for provider"
         );
 
         Ok(())
+    }
+
+    /// Clear the first-login password-change credential of the users linked
+    /// to `provider_id`, or only of those linked by one of `subjects`. An SSO
+    /// sign-in to an account with a temporary password hands out that
+    /// credential instead of a session, and it sets the account's password.
+    ///
+    /// The stored value does not say which sign-in issued it, so one issued
+    /// after a password sign-in goes too; that user signs in again. An
+    /// email-reset token proves control of the mailbox, not of the provider,
+    /// and is kept.
+    ///
+    /// Call it before deleting sessions in the same transaction: user rows
+    /// are locked before session rows everywhere.
+    async fn clear_first_login_credentials<C: ConnectionTrait>(
+        conn: &C,
+        provider_id: i32,
+        subjects: Option<&[String]>,
+    ) -> Result<u64, OidcError> {
+        let mut clear = users::Entity::update_many()
+            .col_expr(
+                users::Column::PasswordResetToken,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                users::Column::PasswordResetExpires,
+                Expr::value(Option::<chrono::DateTime<Utc>>::None),
+            )
+            .filter(users::Column::OidcProviderId.eq(provider_id))
+            .filter(
+                users::Column::PasswordResetToken
+                    .starts_with(PasswordTokenPurpose::FirstLogin.prefix()),
+            );
+        if let Some(subjects) = subjects {
+            clear = clear.filter(users::Column::OidcSubject.is_in(subjects));
+        }
+        Ok(clear.exec(conn).await?.rows_affected)
     }
 
     /// Users that have logged in via this provider (matched by
@@ -650,7 +712,7 @@ impl OidcService {
             .await?;
         txn.commit().await?;
 
-        self.discovery_cache.lock().await.remove(&provider_id);
+        self.invalidate_discovery(provider_id).await;
         Ok(())
     }
 
@@ -862,7 +924,6 @@ impl OidcService {
 
         let provider = match existing {
             Some(existing) => {
-                let provider_id = existing.id;
                 // SECURITY: only ever converges the row that is *already*
                 // `managed_by_cloud` — an ordinary provider is never adopted
                 // into managed status (that would silently take an operator's
@@ -874,9 +935,7 @@ impl OidcService {
                 active.client_secret_encrypted = Set(encrypted_secret);
                 active.enabled = Set(true);
                 active.trust_idp_email = Set(false);
-                let updated = active.update(&txn).await?;
-                self.discovery_cache.lock().await.remove(&provider_id);
-                updated
+                active.update(&txn).await?
             }
             None => {
                 oidc_providers::ActiveModel {
@@ -921,6 +980,8 @@ impl OidcService {
 
         Self::sync_managed_cloud_role_mappings(&txn, provider.id).await?;
         txn.commit().await?;
+        // After the commit: see `invalidate_discovery`.
+        self.invalidate_discovery(provider.id).await;
         Ok(provider)
     }
 
@@ -997,7 +1058,7 @@ impl OidcService {
             .exec(&txn)
             .await?;
         txn.commit().await?;
-        self.discovery_cache.lock().await.remove(&provider.id);
+        self.invalidate_discovery(provider.id).await;
         Ok(true)
     }
 
@@ -1622,8 +1683,9 @@ impl OidcService {
     ) -> Result<(CoreProviderMetadata, String), OidcError> {
         if !force_refresh {
             let cache = self.discovery_cache.lock().await;
-            if let Some(entry) = cache.get(&provider.id) {
+            if let Some(entry) = cache.entries.get(&provider.id) {
                 if entry.cached_at.elapsed() < DISCOVERY_CACHE_TTL
+                    && entry.issuer_url == provider.issuer_url
                     && entry.client_secret_ciphertext == provider.client_secret_encrypted
                 {
                     return Ok((entry.metadata.clone(), entry.client_secret.clone()));
@@ -1660,17 +1722,56 @@ impl OidcService {
                 reason: format!("failed to decrypt client secret: {e}"),
             })?;
 
-        self.discovery_cache.lock().await.insert(
-            provider.id,
+        self.store_discovery(
+            provider,
             CachedClient {
                 metadata: metadata.clone(),
+                issuer_url: provider.issuer_url.clone(),
                 client_secret: client_secret.clone(),
                 client_secret_ciphertext: provider.client_secret_encrypted.clone(),
                 cached_at: Instant::now(),
             },
-        );
+        )
+        .await?;
 
         Ok((metadata, client_secret))
+    }
+
+    /// Cache what a discovery for `provider` returned, unless the provider
+    /// was changed or removed while the request was running: `provider` is the
+    /// row as it was before the request, and its issuer may not be the
+    /// provider's any more.
+    ///
+    /// The row is read without holding the cache lock. A change that commits
+    /// after that read invalidates the cache afterwards, which either removes
+    /// the entry stored here or is seen in `invalidations` and stops it.
+    async fn store_discovery(
+        &self,
+        provider: &oidc_providers::Model,
+        entry: CachedClient,
+    ) -> Result<(), OidcError> {
+        let invalidations = self.discovery_cache.lock().await.invalidations;
+        let unchanged = oidc_providers::Entity::find_by_id(provider.id)
+            .one(self.db.as_ref())
+            .await?
+            .is_some_and(|current| {
+                current.issuer_url == provider.issuer_url
+                    && current.client_secret_encrypted == provider.client_secret_encrypted
+            });
+        let mut cache = self.discovery_cache.lock().await;
+        if unchanged && cache.invalidations == invalidations {
+            cache.entries.insert(provider.id, entry);
+        }
+        Ok(())
+    }
+
+    /// Forget what was discovered for a provider that was changed or removed.
+    /// Call it after the change commits: a discovery that read the row before
+    /// the commit could otherwise store its result after this.
+    async fn invalidate_discovery(&self, provider_id: i32) {
+        let mut cache = self.discovery_cache.lock().await;
+        cache.entries.remove(&provider_id);
+        cache.invalidations = cache.invalidations.wrapping_add(1);
     }
 
     async fn fetch_provider_metadata(
@@ -3611,6 +3712,363 @@ mod tests {
                 .is_none(),
             "the session created by the losing callback must be deleted again"
         );
+    }
+
+    /// An account with a temporary password and a password-change credential
+    /// of `purpose`, linked to `provider_id` with its name as the subject.
+    async fn user_changing_password(
+        db: &DatabaseConnection,
+        name: &str,
+        provider_id: Option<i32>,
+        purpose: PasswordTokenPurpose,
+    ) -> i32 {
+        users::ActiveModel {
+            name: Set(name.to_string()),
+            email: Set(format!("{name}@example.com")),
+            email_verified: Set(true),
+            must_change_password: Set(true),
+            password_reset_token: Set(Some(purpose.stored_value(name))),
+            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+            oidc_provider_id: Set(provider_id),
+            oidc_subject: Set(provider_id.map(|_| name.to_string())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test user must insert")
+        .id
+    }
+
+    async fn holds_credential(db: &DatabaseConnection, user_id: i32) -> bool {
+        let user = users::Entity::find_by_id(user_id)
+            .one(db)
+            .await
+            .expect("query must succeed")
+            .expect("user must exist");
+        assert_eq!(
+            user.password_reset_token.is_some(),
+            user.password_reset_expires.is_some()
+        );
+        user.password_reset_token.is_some()
+    }
+
+    /// Every way of ending a provider's access ends the first-login password
+    /// changes its users have pending. Another provider's user, a local user
+    /// and an email reset keep theirs.
+    #[tokio::test]
+    async fn ending_a_providers_access_ends_pending_first_login_password_changes() {
+        use PasswordTokenPurpose::{EmailReset, FirstLogin};
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let other = service
+            .create_provider(ordinary_provider_request(
+                "Other",
+                "https://other.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let elsewhere = user_changing_password(conn, "elsewhere", Some(other.id), FirstLogin).await;
+        let local = user_changing_password(conn, "local", None, FirstLogin).await;
+
+        for ending in ["disable", "delete", "revoke", "cloud-logout", "cloud-all"] {
+            let managed = matches!(ending, "revoke" | "cloud-logout" | "cloud-all");
+            let provider = if managed {
+                service
+                    .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+                    .await
+            } else {
+                service
+                    .create_provider(ordinary_provider_request(
+                        ending,
+                        &format!("https://{ending}.example.com"),
+                    ))
+                    .await
+            }
+            .expect("provider must be created");
+            let name = |kind: &str| format!("{kind}-{ending}");
+            let first_login =
+                user_changing_password(conn, &name("first"), Some(provider.id), FirstLogin).await;
+            let colleague =
+                user_changing_password(conn, &name("colleague"), Some(provider.id), FirstLogin)
+                    .await;
+            let email_reset =
+                user_changing_password(conn, &name("reset"), Some(provider.id), EmailReset).await;
+
+            match ending {
+                "disable" => {
+                    service
+                        .update_provider(
+                            provider.id,
+                            UpdateOidcProviderRequest {
+                                enabled: Some(false),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("disable must succeed");
+                }
+                "delete" => service
+                    .delete_provider(provider.id)
+                    .await
+                    .expect("delete must succeed"),
+                "revoke" => assert!(service
+                    .revoke_managed_cloud_provider()
+                    .await
+                    .expect("revoke must succeed")),
+                // No session behind any of them: the credential is all a
+                // sign-in to such an account gets.
+                "cloud-logout" => {
+                    service
+                        .end_cloud_sessions(provider.id, Some(&[name("first")]))
+                        .await
+                        .expect("logout must succeed");
+                }
+                _ => {
+                    service
+                        .end_all_cloud_sessions()
+                        .await
+                        .expect("ending all must succeed");
+                }
+            }
+
+            assert!(!holds_credential(conn, first_login).await, "{ending}");
+            assert_eq!(
+                holds_credential(conn, colleague).await,
+                ending == "cloud-logout",
+                "{ending}: a logout names one user"
+            );
+            assert!(holds_credential(conn, email_reset).await, "{ending}");
+            assert!(holds_credential(conn, elsewhere).await, "{ending}");
+            assert!(holds_credential(conn, local).await, "{ending}");
+        }
+    }
+
+    /// Disabling and ending access are one change: when the second half
+    /// fails the provider is still enabled, so the administrator sees the
+    /// failure and nothing is half done.
+    #[tokio::test]
+    async fn a_provider_is_not_disabled_when_ending_its_access_fails() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .create_provider(ordinary_provider_request(
+                "Atomic",
+                "https://atomic.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let user = user_changing_password(
+            db.db.as_ref(),
+            "atomic",
+            Some(provider.id),
+            PasswordTokenPurpose::FirstLogin,
+        )
+        .await;
+        db.db
+            .execute_unprepared("ALTER TABLE ingress_login_grants RENAME TO unavailable_grants")
+            .await
+            .expect("rename must succeed");
+
+        service
+            .update_provider(
+                provider.id,
+                UpdateOidcProviderRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the failure must reach the caller");
+
+        let provider = service.get_provider(provider.id).await.expect("provider");
+        assert!(provider.enabled);
+        assert!(holds_credential(db.db.as_ref(), user).await);
+    }
+
+    fn discovered(provider: &oidc_providers::Model) -> CachedClient {
+        use openidconnect::core::{
+            CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
+        };
+        let issuer = &provider.issuer_url;
+        CachedClient {
+            metadata: CoreProviderMetadata::new(
+                IssuerUrl::new(issuer.clone()).unwrap(),
+                openidconnect::AuthUrl::new(format!("{issuer}/authorize")).unwrap(),
+                openidconnect::JsonWebKeySetUrl::new(format!("{issuer}/jwks")).unwrap(),
+                vec![openidconnect::ResponseTypes::new(vec![
+                    CoreResponseType::Code,
+                ])],
+                vec![CoreSubjectIdentifierType::Public],
+                vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+                openidconnect::EmptyAdditionalProviderMetadata {},
+            ),
+            issuer_url: issuer.clone(),
+            client_secret: "secret".to_string(),
+            client_secret_ciphertext: provider.client_secret_encrypted.clone(),
+            cached_at: Instant::now(),
+        }
+    }
+
+    async fn is_cached(service: &OidcService, provider_id: i32) -> bool {
+        service
+            .discovery_cache
+            .lock()
+            .await
+            .entries
+            .contains_key(&provider_id)
+    }
+
+    /// A discovery that was running while the provider changed holds the row
+    /// from before the change. What it fetched is not stored.
+    #[tokio::test]
+    async fn metadata_of_an_old_issuer_is_not_stored_for_a_changed_provider() {
+        let Some((_db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let before = service
+            .create_provider(ordinary_provider_request(
+                "Moved",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(is_cached(&service, before.id).await);
+
+        let after = service
+            .update_provider(
+                before.id,
+                UpdateOidcProviderRequest {
+                    issuer_url: Some("https://new.example.com".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update must succeed");
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&after, discovered(&after))
+            .await
+            .expect("store must succeed");
+        assert!(is_cached(&service, after.id).await);
+
+        service
+            .delete_provider(after.id)
+            .await
+            .expect("delete must succeed");
+        service
+            .store_discovery(&after, discovered(&after))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, after.id).await);
+
+        // The Cloud-managed provider changes through its own path.
+        let before = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud-old.example.com"))
+            .await
+            .expect("upsert must succeed");
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        service
+            .upsert_managed_cloud_provider(managed_config("https://cloud-new.example.com"))
+            .await
+            .expect("upsert must succeed");
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, before.id).await);
+    }
+
+    /// The change commits after the discovery's last look at the row: the
+    /// row still looked right, and only the invalidation shows the change.
+    #[tokio::test]
+    async fn a_change_between_the_last_look_and_storing_keeps_the_old_metadata_out() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .create_provider(ordinary_provider_request(
+                "Raced",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let service = Arc::new(service);
+
+        // Hold up the discovery's read of the row.
+        let hold = db.db.begin().await.expect("transaction must start");
+        hold.execute_unprepared("LOCK TABLE oidc_providers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock must succeed");
+        let mut storing = {
+            let (service, provider) = (service.clone(), provider.clone());
+            tokio::spawn(async move {
+                service
+                    .store_discovery(&provider, discovered(&provider))
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut storing)
+                .await
+                .is_err(),
+            "the discovery must be waiting to read the row"
+        );
+        service.invalidate_discovery(provider.id).await;
+        hold.rollback().await.expect("rollback must succeed");
+
+        storing
+            .await
+            .expect("task must finish")
+            .expect("store must succeed");
+        assert!(!is_cached(&service, provider.id).await);
+    }
+
+    /// An entry left by a change that skipped this process's invalidation is
+    /// not served for the new issuer.
+    #[tokio::test]
+    async fn cached_metadata_is_only_served_for_the_issuer_it_came_from() {
+        let Some((_db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let mut provider = service
+            .create_provider(ordinary_provider_request(
+                "Served",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        service
+            .store_discovery(&provider, discovered(&provider))
+            .await
+            .expect("store must succeed");
+        service
+            .fetch_provider_metadata(&provider, false)
+            .await
+            .expect("the issuer's own metadata is served from the cache");
+
+        // An address discovery refuses to contact, so only the cache could
+        // answer.
+        provider.issuer_url = "https://127.0.0.1".to_string();
+        assert!(service
+            .fetch_provider_metadata(&provider, false)
+            .await
+            .is_err());
     }
 
     /// SECURITY: a login that already redirected to the IdP must not be able

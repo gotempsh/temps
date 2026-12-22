@@ -278,14 +278,17 @@ impl OidcService {
 
     /// Delete Cloud-issued sessions of the users linked to `subjects` through
     /// managed provider `provider_id` (all of them for `None`), and revoke
-    /// those users' ingress login grants, in one transaction. Returns how many
-    /// sessions went.
+    /// those users' ingress login grants, in one transaction. A first-login
+    /// password change they have pending ends too, with or without a session:
+    /// it is what a sign-in gets instead of one. Returns how many sessions
+    /// went.
     pub async fn end_cloud_sessions(
         &self,
         provider_id: i32,
         subjects: Option<&[String]>,
     ) -> Result<u64, OidcError> {
         let txn = self.db.begin().await?;
+        Self::clear_first_login_credentials(&txn, provider_id, subjects).await?;
         let session_origin = origin(provider_id);
         let users: Vec<i32> = match subjects {
             Some(subjects) => {

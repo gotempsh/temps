@@ -207,7 +207,7 @@ pub(crate) enum PasswordTokenPurpose {
 }
 
 impl PasswordTokenPurpose {
-    fn prefix(self) -> &'static str {
+    pub(crate) fn prefix(self) -> &'static str {
         match self {
             PasswordTokenPurpose::EmailReset => "email-reset:",
             PasswordTokenPurpose::FirstLogin => "first-login:",
@@ -244,6 +244,23 @@ impl PasswordTokenPurpose {
 /// keeps working and nothing scans.
 pub(crate) fn stored_session_token(presented: &str) -> String {
     temps_core::crypto::sha256_hex(presented)
+}
+
+/// Whether OIDC provider `provider_id` exists and is enabled, read under a
+/// shared lock held until the transaction ends. Removing or disabling the
+/// provider waits for that lock and then ends what this transaction issued, or
+/// commits first and is seen here.
+async fn lock_live_oidc_provider(
+    transaction: &sea_orm::DatabaseTransaction,
+    provider_id: i32,
+) -> Result<bool, sea_orm::DbErr> {
+    Ok(
+        temps_entities::oidc_providers::Entity::find_by_id(provider_id)
+            .lock_shared()
+            .one(transaction)
+            .await?
+            .is_some_and(|provider| provider.enabled),
+    )
 }
 
 pub struct AuthService {
@@ -607,11 +624,7 @@ impl AuthService {
                         "Restart OIDC login to verify the issuing provider.".into(),
                     )
                 })?;
-            let provider = temps_entities::oidc_providers::Entity::find_by_id(provider_id)
-                .lock_shared()
-                .one(&transaction)
-                .await?;
-            if !provider.is_some_and(|provider| provider.enabled) {
+            if !lock_live_oidc_provider(&transaction, provider_id).await? {
                 return Err(AuthError::Unauthorized(
                     "The OIDC provider was revoked. Please log in again.".into(),
                 ));
@@ -690,6 +703,12 @@ impl AuthService {
                             user_id: pending.user_id,
                         })?;
                     let user_id = user.id;
+                    // A deleted account has nothing to sign in to, so the
+                    // challenge is over: its factor is not checked, enrolled
+                    // or counted against.
+                    if user.deleted_at.is_some() {
+                        return Err(MfaChallengeError::InvalidOrExpiredSession);
+                    }
 
                     // Re-read the challenge now that the user lock serializes every
                     // writer: its failure count is current, and a challenge a
@@ -1137,14 +1156,55 @@ impl AuthService {
         &self,
         verified: &temps_entities::users::Model,
     ) -> Result<String, UserAuthError> {
+        self.issue_password_change_token(verified, None).await
+    }
+
+    /// [`Self::create_required_password_change_token`] for a user who signed
+    /// in through OIDC provider `provider_id`. Refused with
+    /// [`UserAuthError::OidcSignInEnded`] when the provider was removed or
+    /// disabled, or no longer signs this user in: ending the provider's access
+    /// clears the credentials it can see, so none may be issued after it. The
+    /// provider row stays locked until the credential commits, as in
+    /// [`Self::create_oidc_session`].
+    pub(crate) async fn create_oidc_password_change_token(
+        &self,
+        verified: &temps_entities::users::Model,
+        provider_id: i32,
+    ) -> Result<String, UserAuthError> {
+        self.issue_password_change_token(verified, Some(provider_id))
+            .await
+    }
+
+    async fn issue_password_change_token(
+        &self,
+        verified: &temps_entities::users::Model,
+        oidc_provider_id: Option<i32>,
+    ) -> Result<String, UserAuthError> {
         let user_id = verified.id;
         let transaction = self.db.begin().await?;
+        if let Some(provider_id) = oidc_provider_id {
+            if !lock_live_oidc_provider(&transaction, provider_id).await? {
+                return Err(UserAuthError::OidcSignInEnded {
+                    user_id,
+                    provider_id,
+                });
+            }
+        }
         let user = temps_entities::users::Entity::find_by_id(user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .lock_exclusive()
             .one(&transaction)
             .await?
             .ok_or(UserAuthError::UserNotFound)?;
 
+        if let Some(provider_id) = oidc_provider_id {
+            if user.oidc_provider_id != Some(provider_id) {
+                return Err(UserAuthError::OidcSignInEnded {
+                    user_id,
+                    provider_id,
+                });
+            }
+        }
         if user.password_hash != verified.password_hash {
             return Err(UserAuthError::CredentialsChanged { user_id });
         }
@@ -1176,6 +1236,7 @@ impl AuthService {
                 temps_entities::users::Column::PasswordResetToken
                     .eq(PasswordTokenPurpose::FirstLogin.stored_value(token)),
             )
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
             .await?
             .ok_or(UserAuthError::InvalidToken)?;
@@ -1350,6 +1411,8 @@ impl AuthService {
                             temps_entities::users::Column::PasswordResetToken
                                 .eq(PasswordTokenPurpose::FirstLogin.stored_value(&request.token)),
                         )
+                        // As in `reset_password`: never on a deleted account.
+                        .filter(temps_entities::users::Column::DeletedAt.is_null())
                         .lock_exclusive()
                         .one(transaction)
                         .await?
@@ -1614,6 +1677,7 @@ impl AuthService {
         // Find user by verification token
         let user = temps_entities::users::Entity::find()
             .filter(temps_entities::users::Column::EmailVerificationToken.eq(token))
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
             .await?
             .ok_or(UserAuthError::InvalidToken)?;
@@ -1825,6 +1889,10 @@ pub enum UserAuthError {
     PasswordChangeNotRequired { user_id: i32 },
     #[error("Password of user {user_id} changed after it was verified")]
     CredentialsChanged { user_id: i32 },
+    #[error(
+        "OIDC provider {provider_id} no longer signs in user {user_id}: it was removed, disabled or unlinked while the sign-in was in progress"
+    )]
+    OidcSignInEnded { user_id: i32, provider_id: i32 },
     #[error("New password must differ from the temporary password")]
     SamePassword,
     #[error("Failed to determine roles for user {user_id}: {reason}")]
@@ -2881,6 +2949,166 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.password_hash, before.password_hash);
+    }
+
+    /// The delete clears these credentials; each is put back on the deleted
+    /// row here, as a sign-in still in progress could leave it.
+    #[tokio::test]
+    async fn no_pending_credential_is_redeemed_for_a_deleted_account() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "gone@example.test", "Temporary123!").await;
+        let mut update: users::ActiveModel = user.into();
+        update.must_change_password = Set(true);
+        update.mfa_secret = Set(Some("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string()));
+        let user = update.update(db.db.as_ref()).await.unwrap();
+        let token = auth_service
+            .create_required_password_change_token(&user)
+            .await
+            .unwrap();
+        auth_service
+            .required_password_change_user(&token)
+            .await
+            .expect("the credential works while the account exists");
+
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        let deleted = user_service.delete_user(user.id).await.unwrap();
+        assert_eq!(deleted.password_reset_token, None);
+
+        let mut update: users::ActiveModel = deleted.into();
+        update.password_reset_token =
+            Set(Some(PasswordTokenPurpose::FirstLogin.stored_value(&token)));
+        update.password_reset_expires = Set(Some(Utc::now() + Duration::minutes(15)));
+        update.email_verified = Set(false);
+        update.email_verification_token = Set(Some("verify-gone".to_string()));
+        update.email_verification_expires = Set(Some(Utc::now() + Duration::hours(1)));
+        let before = update.update(db.db.as_ref()).await.unwrap();
+        let challenge = auth_service
+            .create_mfa_session(user.id, "password")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            auth_service.required_password_change_user(&token).await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service
+                .reset_required_password(ResetPasswordRequest {
+                    token,
+                    new_password: "NewPassword123!".to_string(),
+                })
+                .await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service.verify_email("verify-gone").await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service
+                .verify_mfa_challenge(&challenge, "000000")
+                .await,
+            Err(MfaChallengeError::InvalidOrExpiredSession)
+        ));
+        assert!(matches!(
+            auth_service
+                .create_required_password_change_token(&user)
+                .await,
+            Err(UserAuthError::UserNotFound)
+        ));
+        let after = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before, "nothing about the deleted account changed");
+    }
+
+    /// An SSO sign-in to an account with a temporary password gets its
+    /// credential only while the provider signs that user in. A sign-in that
+    /// overlaps the shutdown waits for it and is then refused, so nothing is
+    /// issued after the shutdown cleared what it could see.
+    #[tokio::test]
+    async fn an_oidc_password_change_is_not_issued_once_the_provider_stops_signing_in() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let auth_service = Arc::new(auth_service);
+        let provider = |name: &str| temps_entities::oidc_providers::ActiveModel {
+            name: Set(name.to_string()),
+            issuer_url: Set(format!("https://{name}.example.com")),
+            client_id: Set("client".to_string()),
+            client_secret_encrypted: Set("sealed".to_string()),
+            scopes: Set("openid".to_string()),
+            enabled: Set(true),
+            template: Set("generic".to_string()),
+            group_claim: Set("groups".to_string()),
+            role_claim: Set("roles".to_string()),
+            default_role: Set("user".to_string()),
+            ..Default::default()
+        };
+        let issuing = provider("issuing").insert(db.db.as_ref()).await.unwrap();
+        let other = provider("other").insert(db.db.as_ref()).await.unwrap();
+        let user = create_test_user(&db.db, "sso@example.test", "Temporary123!").await;
+        let mut update: users::ActiveModel = user.into();
+        update.must_change_password = Set(true);
+        update.oidc_provider_id = Set(Some(issuing.id));
+        let user = update.update(db.db.as_ref()).await.unwrap();
+
+        let token = auth_service
+            .create_oidc_password_change_token(&user, issuing.id)
+            .await
+            .unwrap();
+        let stored = || async {
+            users::Entity::find_by_id(user.id)
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .password_reset_token
+        };
+        let issued = Some(PasswordTokenPurpose::FirstLogin.stored_value(&token));
+        assert_eq!(stored().await, issued);
+
+        // The user is linked to another provider by now.
+        assert!(matches!(
+            auth_service
+                .create_oidc_password_change_token(&user, other.id)
+                .await,
+            Err(UserAuthError::OidcSignInEnded { user_id, provider_id })
+                if user_id == user.id && provider_id == other.id
+        ));
+
+        // The provider is being disabled, and the change is not committed.
+        let shutdown = db.db.begin().await.unwrap();
+        let mut disabled: temps_entities::oidc_providers::ActiveModel = issuing.clone().into();
+        disabled.enabled = Set(false);
+        disabled.update(&shutdown).await.unwrap();
+        let mut sign_in = {
+            let (auth_service, user) = (auth_service.clone(), user.clone());
+            tokio::spawn(async move {
+                auth_service
+                    .create_oidc_password_change_token(&user, issuing.id)
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut sign_in)
+                .await
+                .is_err(),
+            "issuing must wait for the shutdown"
+        );
+        shutdown.commit().await.unwrap();
+        assert!(matches!(
+            sign_in.await.unwrap(),
+            Err(UserAuthError::OidcSignInEnded { provider_id, .. }) if provider_id == issuing.id
+        ));
+        assert_eq!(stored().await, issued, "no new credential was stored");
     }
 
     #[tokio::test]
