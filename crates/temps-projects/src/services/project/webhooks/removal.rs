@@ -29,8 +29,9 @@ const REMOVE_ONE_FOR: std::time::Duration = std::time::Duration::from_secs(45);
 /// Longest telling administrators about one webhook may take.
 const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// When a removal is repeated because administrators could not be told.
-const NOTICE_RETRY: chrono::Duration = chrono::Duration::hours(1);
+/// When a webhook that would be given up is tried again because no
+/// administrator received the notice.
+const NOTICE_RETRY: chrono::Duration = chrono::Duration::days(1);
 
 /// Failures after which administrators are told.
 const NOTIFY_AFTER: i32 = 6;
@@ -57,6 +58,15 @@ enum Removal {
     Gone,
     /// Its creation was never answered and it is not there yet.
     MayStillAppear,
+}
+
+/// What is recorded about an attempt that did not remove its webhook.
+struct Attempt<'a> {
+    state: WebhookState,
+    attempts: i32,
+    delay: chrono::Duration,
+    reason: Option<&'a str>,
+    reported_at: Option<chrono::DateTime<Utc>>,
 }
 
 impl RepositoryWebhooks {
@@ -116,68 +126,61 @@ impl RepositoryWebhooks {
                 return self.forget(row).await;
             }
             Ok(Removal::MayStillAppear) => {
-                return self
-                    .record(
-                        row,
-                        WebhookState::Removing,
-                        row.attempts,
-                        chrono::Duration::minutes(2),
-                        None,
-                    )
-                    .await;
+                let attempt = Attempt {
+                    state: WebhookState::Removing,
+                    attempts: row.attempts,
+                    delay: chrono::Duration::minutes(2),
+                    reason: None,
+                    reported_at: row.reported_at,
+                };
+                return self.record(row, attempt).await;
             }
             Err(error) => error,
         };
         let attempts = row.attempts.saturating_add(1);
         let give_up = matches!(error, WebhookError::NoAccess { .. }) || attempts >= GIVE_UP_AFTER;
         let reason = error.to_string();
-        // Told before the outcome is recorded: nothing looks at an abandoned
-        // webhook again, so one nobody heard about must not become one.
-        if (give_up || attempts == NOTIFY_AFTER)
-            && !self.tell_administrators(row, &reason, give_up).await
-        {
-            return self
-                .record(
-                    row,
-                    WebhookState::Removing,
-                    row.attempts,
-                    NOTICE_RETRY,
-                    Some(&reason),
-                )
-                .await;
-        }
-        let state = if give_up {
-            WebhookState::Abandoned
-        } else {
-            WebhookState::Removing
+        let mut attempt = Attempt {
+            state: WebhookState::Removing,
+            attempts,
+            delay: retry_delay(attempts),
+            reason: Some(&reason),
+            reported_at: row.reported_at,
         };
-        self.record(row, state, attempts, retry_delay(attempts), Some(&reason))
-            .await;
+        if give_up || (attempts >= NOTIFY_AFTER && row.reported_at.is_none()) {
+            let received = self.tell_administrators(row, &reason, give_up).await;
+            if received {
+                attempt.reported_at = Some(Utc::now());
+            }
+            if give_up && received {
+                attempt.state = WebhookState::Abandoned;
+            } else if give_up {
+                // Nothing looks at an abandoned webhook again, so one nobody
+                // heard about must not become one.
+                attempt.attempts = row.attempts;
+                attempt.delay = NOTICE_RETRY;
+            }
+        }
         warn!(
             project_id = row.project_id,
             registration_id = row.id,
             attempts,
-            give_up,
+            given_up = attempt.state == WebhookState::Abandoned,
             error = %reason,
             "Could not remove a repository webhook that is no longer used"
         );
+        self.record(row, attempt).await;
     }
 
-    async fn record(
-        &self,
-        row: &Registration,
-        state: WebhookState,
-        attempts: i32,
-        delay: chrono::Duration,
-        reason: Option<&str>,
-    ) {
+    async fn record(&self, row: &Registration, attempt: Attempt<'_>) {
         if let Err(error) = registrations::record_attempt(
             self.db.as_ref(),
             row.id,
-            state,
-            attempts,
-            Utc::now() + delay,
-            reason,
+            attempt.state,
+            attempt.attempts,
+            Utc::now() + attempt.delay,
+            attempt.reason,
+            attempt.reported_at,
         )
         .await
         {
@@ -223,7 +226,7 @@ impl RepositoryWebhooks {
     }
 
     /// Tell administrators about a webhook they may have to delete by hand.
-    /// `false` when that failed and has to be tried again.
+    /// `false` when nobody received it.
     async fn tell_administrators(&self, row: &Registration, reason: &str, gave_up: bool) -> bool {
         let provider = HookProvider::parse(&row.provider_type)
             .map_or(row.provider_type.as_str(), |provider| provider.label());
@@ -250,7 +253,7 @@ impl RepositoryWebhooks {
                 message,
                 "No notification service to report an unused repository webhook"
             );
-            return true;
+            return false;
         };
         let notification = NotificationData {
             title: "Unused repository webhook could not be removed".to_string(),
@@ -267,14 +270,22 @@ impl RepositoryWebhooks {
             bypass_throttling: true,
             ..NotificationData::default()
         };
-        let failure =
-            match tokio::time::timeout(NOTICE_FOR, notifications.send_notification(notification))
-                .await
-            {
-                Ok(Ok(())) => return true,
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => format!("not sent within {} seconds", NOTICE_FOR.as_secs()),
-            };
+        let sending = async {
+            // Without a destination, sending only adds to the history.
+            if notifications.is_configured().await? {
+                notifications
+                    .send_notification_confirmed(notification)
+                    .await
+            } else {
+                Ok(false)
+            }
+        };
+        let failure = match tokio::time::timeout(NOTICE_FOR, sending).await {
+            Ok(Ok(true)) => return true,
+            Ok(Ok(false)) => "no notification destination received it".to_string(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("not sent within {} seconds", NOTICE_FOR.as_secs()),
+        };
         error!(
             project_id = row.project_id,
             registration_id = row.id,

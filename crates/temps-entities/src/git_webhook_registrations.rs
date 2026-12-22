@@ -54,6 +54,8 @@ pub struct Model {
     pub next_attempt_at: DateTimeUtc,
     /// Why the last attempt failed, with credentials removed.
     pub last_error: Option<String>,
+    /// When administrators last received a notice about it.
+    pub reported_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

@@ -14,7 +14,8 @@
 //!   stays staged belongs to a save that never finished and is removed.
 //! - `active`: the webhook its project uses.
 //! - `removing`: to be deleted at the provider, retried until that works.
-//! - `abandoned`: Temps gave up deleting it; `last_error` says why.
+//! - `abandoned`: Temps gave up deleting it; `last_error` says why, and
+//!   `reported_at` when administrators received that.
 //!
 //! A table rather than columns on `projects`: a project can have several at
 //! once (the one in use, one being created, old ones being removed), and the
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS git_webhook_registrations (
     attempts integer NOT NULL DEFAULT 0,
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
     last_error text,
+    reported_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT git_webhook_registrations_state CHECK (

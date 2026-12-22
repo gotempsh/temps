@@ -1425,10 +1425,29 @@ async fn a_replayed_held_change_moves_the_webhook_or_leaves_everything_alone() {
     }
 }
 
+/// Why a notice reaches nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unheard {
+    NoDestination,
+    /// Sent, and refused by every destination.
+    NotReceived,
+    Failed,
+}
+
 #[derive(Default)]
 struct RecordedNotifications {
-    sent: Mutex<Vec<temps_core::notifications::NotificationData>>,
-    refuse: std::sync::atomic::AtomicBool,
+    received: Mutex<Vec<temps_core::notifications::NotificationData>>,
+    unheard: Mutex<Option<Unheard>>,
+}
+
+impl RecordedNotifications {
+    fn count(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
+    fn fail(&self, unheard: Option<Unheard>) {
+        *self.unheard.lock().unwrap() = unheard;
+    }
 }
 
 #[async_trait::async_trait]
@@ -1440,35 +1459,52 @@ impl NotificationService for RecordedNotifications {
         Ok(())
     }
 
+    /// Like the real one, successful even when nobody received it.
     async fn send_notification(
         &self,
         notification: temps_core::notifications::NotificationData,
     ) -> Result<(), temps_core::notifications::NotificationError> {
-        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(
+        self.send_notification_confirmed(notification)
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_notification_confirmed(
+        &self,
+        notification: temps_core::notifications::NotificationData,
+    ) -> Result<bool, temps_core::notifications::NotificationError> {
+        let unheard = *self.unheard.lock().unwrap();
+        match unheard {
+            None => {
+                self.received.lock().unwrap().push(notification);
+                Ok(true)
+            }
+            Some(Unheard::NotReceived) => Ok(false),
+            Some(Unheard::Failed) => Err(
                 temps_core::notifications::NotificationError::ServiceUnavailable(
                     "injected".to_string(),
                 ),
-            );
+            ),
+            Some(Unheard::NoDestination) => panic!("sent without a destination"),
         }
-        self.sent.lock().unwrap().push(notification);
-        Ok(())
     }
 
     async fn is_configured(&self) -> Result<bool, temps_core::notifications::NotificationError> {
-        Ok(true)
+        Ok(*self.unheard.lock().unwrap() != Some(Unheard::NoDestination))
     }
 }
 
+/// Once while removal keeps failing and once when it is given up, however
+/// long it takes until somebody receives either.
 #[tokio::test]
-async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
+async fn administrators_are_told_about_every_webhook_that_cannot_be_removed() {
     let Some(fixture) = fixture().await else {
         return;
     };
     let told = Arc::new(RecordedNotifications::default());
     let _ = fixture.service.webhooks.notifications.set(told.clone());
     for provider in HookProvider::ALL {
-        told.sent.lock().unwrap().clear();
+        told.received.lock().unwrap().clear();
         let (forge, connection_id) = fixture.forge(provider).await;
         let name = provider.as_str();
         let project = fixture
@@ -1479,24 +1515,44 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
             .save(Request::Settings, &project, &format!("{name}-next"))
             .await
             .unwrap();
-        assert!(told.sent.lock().unwrap().is_empty(), "{name}: too early");
-        for _ in 0..7 {
+        for _ in 0..4 {
             fixture.run_worker_when_due().await;
         }
+        assert_eq!(told.count(), 0, "{name}: too early");
+        let unused = || async {
+            let rows = fixture.registrations(project.id).await;
+            rows.into_iter()
+                .find(|row| row.state != WebhookState::Active)
+                .expect("the unused webhook is recorded")
+        };
+
+        // The sixth failure is reported, by the next one if nobody heard.
+        told.fail(Some(Unheard::NotReceived));
+        fixture.run_worker_when_due().await;
+        let row = unused().await;
+        assert_eq!((row.attempts, row.reported_at), (6, None), "{name}");
+        told.fail(None);
+        for _ in 0..2 {
+            fixture.run_worker_when_due().await;
+            assert_eq!(told.count(), 1, "{name}");
+        }
+        let row = unused().await;
+        assert_eq!(row.attempts, 8, "{name}");
+        assert!(row.reported_at.is_some(), "{name}");
         {
-            let told = told.sent.lock().unwrap();
-            assert_eq!(told.len(), 1, "{name}: {told:?}");
+            let received = told.received.lock().unwrap();
             assert!(
-                told[0].message.contains(&format!("{name}-current")),
+                received[0].message.contains(&format!("{name}-current")),
                 "{}",
-                told[0].message
+                received[0].message
             );
-            assert!(!told[0].message.contains(ACCESS_TOKEN));
+            assert!(!received[0].message.contains(ACCESS_TOKEN));
             // Not merged with the alert about another webhook.
-            assert!(told[0].bypass_throttling, "{name}");
+            assert!(received[0].bypass_throttling, "{name}");
         }
 
-        // Without a connection there is nothing left to delete it with.
+        // Without a connection there is nothing left to delete it with. It is
+        // given up only once somebody has heard.
         fixture
             .sql(&format!(
                 "UPDATE git_webhook_registrations SET connection_id = NULL \
@@ -1504,27 +1560,24 @@ async fn administrators_are_told_once_about_a_webhook_that_cannot_be_removed() {
                 project.id
             ))
             .await;
-        // Not given up until administrators have been told.
-        told.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        for unheard in [
+            Unheard::NoDestination,
+            Unheard::NotReceived,
+            Unheard::Failed,
+        ] {
+            told.fail(Some(unheard));
+            fixture.run_worker_when_due().await;
+            let row = unused().await;
+            assert_eq!(row.state, WebhookState::Removing, "{name} {unheard:?}");
+            assert_eq!(row.attempts, 8, "{name} {unheard:?}");
+            assert_eq!(told.count(), 1, "{name} {unheard:?}");
+        }
+        told.fail(None);
         fixture.run_worker_when_due().await;
-        told.refuse
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(told.sent.lock().unwrap().len(), 1, "{name}");
-        let rows = fixture.registrations(project.id).await;
-        assert!(
-            rows.iter().any(|row| row.state == WebhookState::Removing),
-            "{name}: {rows:?}"
-        );
-
-        fixture.run_worker_when_due().await;
-        let rows = fixture.registrations(project.id).await;
-        let abandoned: Vec<_> = rows
-            .iter()
-            .filter(|row| row.state == WebhookState::Abandoned)
-            .collect();
-        assert_eq!(abandoned.len(), 1, "{name}: {rows:?}");
-        assert!(abandoned[0].last_error.is_some(), "{name}");
-        assert_eq!(told.sent.lock().unwrap().len(), 2, "{name}");
+        let row = unused().await;
+        assert_eq!(row.state, WebhookState::Abandoned, "{name}");
+        assert!(row.last_error.is_some(), "{name}");
+        assert_eq!(told.count(), 2, "{name}");
         // Given up: the worker leaves it alone.
         assert_eq!(fixture.run_worker_when_due().await, 0, "{name}");
     }

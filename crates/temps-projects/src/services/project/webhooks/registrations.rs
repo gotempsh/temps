@@ -223,6 +223,7 @@ pub(super) async fn record_attempt<C: ConnectionTrait>(
     attempts: i32,
     next_attempt_at: DateTime<Utc>,
     last_error: Option<&str>,
+    reported_at: Option<DateTime<Utc>>,
 ) -> Result<(), DbErr> {
     rows::Entity::update_many()
         .col_expr(rows::Column::State, Expr::value(state))
@@ -232,6 +233,7 @@ pub(super) async fn record_attempt<C: ConnectionTrait>(
             rows::Column::LastError,
             Expr::value(last_error.map(str::to_string)),
         )
+        .col_expr(rows::Column::ReportedAt, Expr::value(reported_at))
         .col_expr(rows::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(rows::Column::Id.eq(id))
         .filter(rows::Column::State.eq(WebhookState::Removing))

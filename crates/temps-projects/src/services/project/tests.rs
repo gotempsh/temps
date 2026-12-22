@@ -641,11 +641,13 @@ async fn a_github_webhook_nothing_can_remove_stays_recorded_after_the_project_de
             .unwrap();
         assert_eq!(recorded.len(), 1, "{slug}");
         assert_eq!(recorded[0].hook_id.as_deref(), Some("11"), "{slug}");
+        // No administrator has received the notice, so it is not given up.
         assert_eq!(
             recorded[0].state,
-            registrations::WebhookState::Abandoned,
+            registrations::WebhookState::Removing,
             "{slug}"
         );
+        assert_eq!(recorded[0].reported_at, None, "{slug}");
         assert!(recorded[0].last_error.is_some(), "{slug}");
     }
 }
