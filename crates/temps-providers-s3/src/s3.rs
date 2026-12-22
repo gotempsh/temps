@@ -912,12 +912,12 @@ echo '[restore] complete'"#;
             networking_config,
             exposed_ports: Some(Vec::from([MINIO_API_CONTAINER_PORT.to_string()])),
             env: Some(server_spec.env),
-            labels: Some(
+            labels: Some(crate::utils::pinned_labels(
                 container_labels
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-            ),
+            )),
             cmd: server_spec.cmd,
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {

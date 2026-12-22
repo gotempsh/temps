@@ -1475,6 +1475,18 @@ impl DeployComposeJob {
             self.deployment_id.to_string(),
         );
         labels.insert("sh.temps.managed".to_string(), "true".to_string());
+        // Over anything the Compose file or an image says: these decide which
+        // network policy the containers are under.
+        labels.insert(
+            temps_workload::labels::KIND.to_string(),
+            temps_workload::WorkloadKind::Deployment
+                .as_str()
+                .to_string(),
+        );
+        labels.insert(
+            temps_workload::labels::OWNER_ID.to_string(),
+            self.deployment_id.to_string(),
+        );
 
         // Confine user-supplied paths to the repo checkout / project directory
         // so a project writer cannot escape the intended work directory.

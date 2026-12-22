@@ -1002,6 +1002,7 @@ impl PostgresUpgradeOrchestrator {
 
         let cfg = bollard::models::ContainerCreateBody {
             image: Some(row.from_image.clone()),
+            labels: Some(crate::utils::pinned_labels(Default::default())),
             env: Some(env_vars),
             host_config: Some(bollard::models::HostConfig {
                 mounts: Some(vec![
@@ -1265,6 +1266,7 @@ impl PostgresUpgradeOrchestrator {
 
         let cfg = bollard::models::ContainerCreateBody {
             image: Some(row.to_image.clone()),
+            labels: Some(crate::utils::pinned_labels(Default::default())),
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string(), psql_cmd]),
             host_config: Some(bollard::models::HostConfig {
                 mounts: Some(vec![bollard::models::Mount {

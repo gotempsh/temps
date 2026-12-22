@@ -54,6 +54,9 @@
       },
       "Image": "gotempsh/mongodb-walg:8.0",
       "Labels": {
+        "sh.temps.environment": "",
+        "sh.temps.kind": "",
+        "sh.temps.owner_id": "",
         "temps.env_overrides": "",
         "temps.name": "golden",
         "temps.service": "mongodb"

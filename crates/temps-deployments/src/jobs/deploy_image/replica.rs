@@ -101,6 +101,18 @@ fn replica_labels(context: &WorkflowContext, service_name: &str) -> HashMap<Stri
         "sh.temps.deploy_id".to_string(),
         context.deployment_id.to_string(),
     );
+    // Said here, not left to the image: Docker copies an image's labels to
+    // its containers, and these two decide whose traffic it is.
+    labels.insert(
+        temps_workload::labels::KIND.to_string(),
+        temps_workload::WorkloadKind::Deployment
+            .as_str()
+            .to_string(),
+    );
+    labels.insert(
+        temps_workload::labels::OWNER_ID.to_string(),
+        context.deployment_id.to_string(),
+    );
     labels
 }
 
@@ -3280,6 +3292,9 @@ mod tests {
             labels["sh.temps.environment"],
             context.environment_id.to_string()
         );
+        // Set here so the image's own cannot stand in for them.
+        assert_eq!(labels[temps_workload::labels::KIND], "deployment");
+        assert_eq!(labels[temps_workload::labels::OWNER_ID], "7");
     }
 
     /// #2462: a replica Temps stops (one kept for a failed deployment's

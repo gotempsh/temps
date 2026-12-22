@@ -52,13 +52,13 @@ const FENCE_STOP_TIMEOUT_SECS: i32 = 30;
 
 /// Labels to attach to every restore helper container.
 pub fn restore_helper_labels(target_container: &str) -> HashMap<String, String> {
-    HashMap::from([
+    temps_workload::labels::pinned(HashMap::from([
         (KIND_LABEL.to_string(), RESTORE_HELPER_KIND.to_string()),
         (
             RESTORE_TARGET_LABEL.to_string(),
             target_container.to_string(),
         ),
-    ])
+    ]))
 }
 
 /// Labels to attach to a scratch volume a restore into `target_container`
@@ -435,6 +435,17 @@ mod tests {
         assert_eq!(before, 2, "the helper starts with both of its volumes");
         assert!(!anonymous_survived, "the anonymous volume must go with it");
         assert_eq!(after, 1, "the named volume must survive");
+    }
+
+    /// A helper runs the service's own image, whose labels Docker would
+    /// otherwise copy to it.
+    #[test]
+    fn a_helper_takes_no_identity_from_its_image() {
+        let labels = restore_helper_labels("postgres-orders");
+        assert_eq!(labels[KIND_LABEL], RESTORE_HELPER_KIND);
+        for key in temps_workload::labels::IDENTITY {
+            assert!(labels.contains_key(key), "{key}");
+        }
     }
 
     #[test]

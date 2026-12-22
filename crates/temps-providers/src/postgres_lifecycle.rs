@@ -514,7 +514,7 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
             image: Some(image.to_string()),
             exposed_ports: Some(vec!["5432/tcp".to_string()]),
             env: Some(env_vars),
-            labels: Some(labels),
+            labels: Some(crate::utils::pinned_labels(labels)),
             cmd: Some(upgraded_container_cmd(
                 cfg.max_connections,
                 server_tls.is_some(),

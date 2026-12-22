@@ -1581,7 +1581,7 @@ impl ExternalServiceManager {
             // localhost socket.
             exposed_ports: Some(exposed_ports),
             host_config: Some(cluster_host_config),
-            labels: Some(HashMap::from([
+            labels: Some(crate::utils::pinned_labels(HashMap::from([
                 ("sh.temps.managed".to_string(), "true".to_string()),
                 ("sh.temps.service".to_string(), "true".to_string()),
                 (
@@ -1592,7 +1592,7 @@ impl ExternalServiceManager {
                     "sh.temps.service.name".to_string(),
                     container_name.to_string(),
                 ),
-            ])),
+            ]))),
             ..Default::default()
         };
 

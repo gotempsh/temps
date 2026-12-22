@@ -132,11 +132,11 @@ impl HelperOutcome {
 
 /// Labels identifying a helper.
 pub fn helper_labels(run_id: i32, service_id: i32) -> HashMap<String, String> {
-    HashMap::from([
+    temps_workload::labels::pinned(HashMap::from([
         (KIND_LABEL.to_string(), DATA_IMPORT_HELPER_KIND.to_string()),
         (RUN_LABEL.to_string(), run_id.to_string()),
         (SERVICE_LABEL.to_string(), service_id.to_string()),
-    ])
+    ]))
 }
 
 /// Where a helper must run to reach `target_container`, and the host name it
@@ -642,6 +642,9 @@ mod tests {
         );
         assert_eq!(labels.get(RUN_LABEL).map(String::as_str), Some("42"));
         assert_eq!(labels.get(SERVICE_LABEL).map(String::as_str), Some("7"));
+        for key in temps_workload::labels::IDENTITY {
+            assert!(labels.contains_key(key), "{key} is not left to the image");
+        }
     }
 
     #[test]

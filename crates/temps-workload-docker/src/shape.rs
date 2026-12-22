@@ -424,7 +424,15 @@ pub fn diff(expected: &ContainerShape, actual: &ContainerShape) -> Vec<ShapeDiff
 
     let mut missing = BTreeMap::new();
     let mut found = BTreeMap::new();
+    // An identity label pinned to nothing says the same as an absent one, so
+    // a container created before labels were pinned is not a difference.
+    let pinned_empty = |key: &str, value: &str| {
+        value.is_empty() && temps_workload::labels::IDENTITY.contains(&key)
+    };
     for (key, value) in &expected.labels {
+        if pinned_empty(key, value) && !actual.labels.contains_key(key) {
+            continue;
+        }
         match actual.labels.get(key) {
             Some(observed) if observed == value => {}
             observed => {
@@ -438,7 +446,7 @@ pub fn diff(expected: &ContainerShape, actual: &ContainerShape) -> Vec<ShapeDiff
     for (key, value) in &actual.labels {
         let ours = TEMPS_LABEL_PREFIXES.iter().any(|p| key.starts_with(p))
             && !key.starts_with(IMAGE_PROVENANCE_PREFIX);
-        if ours && !expected.labels.contains_key(key) {
+        if ours && !expected.labels.contains_key(key) && !pinned_empty(key, value) {
             found.insert(key.clone(), value.clone());
         }
     }
@@ -657,6 +665,25 @@ mod tests {
             labels.actual.contains("sh.temps.service=true"),
             "{labels:?}"
         );
+    }
+
+    /// A database created before the identity labels were pinned is not
+    /// recreated for them; one whose image set such a label is reported.
+    #[test]
+    fn an_identity_label_pinned_to_nothing_equals_an_absent_one() {
+        let body = body();
+        let old = ContainerShape::from_create_body(&body);
+        let mut pinned = body.clone();
+        temps_workload::labels::pin_identity(pinned.labels.get_or_insert_with(Default::default));
+        let pinned = ContainerShape::from_create_body(&pinned);
+        assert!(diff(&pinned, &old).is_empty(), "{:?}", diff(&pinned, &old));
+        assert!(diff(&old, &pinned).is_empty(), "{:?}", diff(&old, &pinned));
+
+        let mut claimed = old.clone();
+        claimed
+            .labels
+            .insert(temps_workload::labels::ENVIRONMENT.into(), "7".into());
+        assert_eq!(diff(&pinned, &claimed).len(), 1);
     }
 
     /// A container inherits its image's labels; the build provenance Temps

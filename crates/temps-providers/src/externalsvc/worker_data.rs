@@ -882,14 +882,14 @@ pub(crate) async fn stream_helper_to_s3(
                 entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
                 cmd: Some(vec![script]),
                 env: Some(env),
-                labels: Some(
+                labels: Some(crate::utils::pinned_labels(
                     [
                         ("sh.temps.kind".to_string(), "backup".to_string()),
                         ("sh.temps.backup_of".to_string(), container.to_string()),
                     ]
                     .into_iter()
                     .collect(),
-                ),
+                )),
                 attach_stdout: Some(true),
                 attach_stderr: Some(true),
                 tty: Some(false),

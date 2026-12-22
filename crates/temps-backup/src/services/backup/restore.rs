@@ -811,10 +811,9 @@ async fn recover_catalog(
         image: Some(image),
         entrypoint: Some(vec!["sleep".into()]),
         cmd: Some(vec!["infinity".into()]),
-        labels: Some(std::collections::HashMap::from([(
-            "temps.backup_cleanup_id".into(),
-            attempt.clone(),
-        )])),
+        labels: Some(temps_workload::labels::pinned(
+            std::collections::HashMap::from([("temps.backup_cleanup_id".into(), attempt.clone())]),
+        )),
         host_config: Some(bollard::models::HostConfig {
             volumes_from: Some(vec![container.into()]),
             network_mode: Some("none".into()),

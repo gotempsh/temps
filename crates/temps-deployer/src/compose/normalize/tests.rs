@@ -68,7 +68,7 @@ fn short_form_ports_are_rewritten_to_an_ephemeral_loopback_port() {
         let [rewrite] = normalized.rewrites.as_slice() else {
             panic!("{entry}: expected exactly one rewrite, got {normalized:?}");
         };
-        assert_eq!(rewrite.check, PolicyCheck::PublishedPorts);
+        assert_eq!(rewrite.check, Some(PolicyCheck::PublishedPorts));
         assert_eq!(rewrite.service, "web");
         assert_eq!(rewrite.field, "ports");
         assert!(rewrite.after.contains(expected), "{:?}", rewrite);
@@ -139,7 +139,7 @@ fn long_form_ports_get_a_loopback_host_ip_and_lose_the_fixed_host_port() {
     let [rewrite] = normalized.rewrites.as_slice() else {
         panic!("expected one rewrite, got {normalized:?}");
     };
-    assert_eq!(rewrite.check, PolicyCheck::PublishedPorts);
+    assert_eq!(rewrite.check, Some(PolicyCheck::PublishedPorts));
     assert!(rewrite.before.contains("published: 8080"), "{rewrite:?}");
     assert!(rewrite.before.contains("host_ip: 0.0.0.0"), "{rewrite:?}");
     assert!(rewrite.after.contains("host_ip: 127.0.0.1"), "{rewrite:?}");
@@ -168,7 +168,7 @@ fn container_name_becomes_an_alias_on_the_default_network() {
     let [rewrite] = normalized.rewrites.as_slice() else {
         panic!("expected one rewrite, got {normalized:?}");
     };
-    assert_eq!(rewrite.check, PolicyCheck::ContainerName);
+    assert_eq!(rewrite.check, Some(PolicyCheck::ContainerName));
     assert_eq!(rewrite.field, "container_name");
     assert!(rewrite.before.contains("app_db"), "{rewrite:?}");
     assert!(rewrite.after.contains("alias 'app_db'"), "{rewrite:?}");
@@ -269,7 +269,7 @@ fn container_name_is_dropped_without_an_alias_when_no_owned_network_can_carry_it
         let [rewrite] = normalized.rewrites.as_slice() else {
             panic!("{why}: expected one rewrite, got {normalized:?}");
         };
-        assert_eq!(rewrite.check, PolicyCheck::ContainerName, "{why}");
+        assert_eq!(rewrite.check, Some(PolicyCheck::ContainerName), "{why}");
         assert!(rewrite.after.is_empty(), "{why}: {rewrite:?}");
         let message = rewrite.message();
         assert!(message.contains("removed `container_name`"), "{why}: {message}");
@@ -312,14 +312,20 @@ fn a_disabled_check_is_not_rewritten() {
         .normalize_for_policy(content)
         .unwrap();
     assert_eq!(ports_only.rewrites.len(), 1);
-    assert_eq!(ports_only.rewrites[0].check, PolicyCheck::PublishedPorts);
+    assert_eq!(
+        ports_only.rewrites[0].check,
+        Some(PolicyCheck::PublishedPorts)
+    );
     assert!(ports_only.content.contains("container_name: app_db"));
 
     let names_only = executor_with_checks_disabled(&[PolicyCheck::PublishedPorts])
         .normalize_for_policy(content)
         .unwrap();
     assert_eq!(names_only.rewrites.len(), 1);
-    assert_eq!(names_only.rewrites[0].check, PolicyCheck::ContainerName);
+    assert_eq!(
+        names_only.rewrites[0].check,
+        Some(PolicyCheck::ContainerName)
+    );
     assert!(names_only.content.contains("5432:5432"));
 }
 
@@ -423,4 +429,39 @@ fn project_owned_networks_exclude_external_and_shared_ones() {
     let implicit = ComposeExecutor::project_owned_networks(&parse("services: {web: {image: w}}"));
     assert_eq!(implicit.len(), 1);
     assert!(implicit.contains("default"));
+}
+
+/// The labels Temps identifies a container by are not the file's to set, in
+/// either form, whichever checks an administrator disabled; every other
+/// label stays.
+#[test]
+fn labels_only_temps_may_set_are_removed_and_reported() {
+    for content in [
+        "services:\n  web:\n    image: nginx\n    labels:\n      sh.temps.kind: service\n      sh.temps.owner_id: \"4\"\n      team: core\n",
+        "services:\n  web:\n    image: nginx\n    labels:\n      - sh.temps.kind=service\n      - sh.temps.owner_id=4\n      - team=core\n",
+    ] {
+        let normalized = executor_with_checks_disabled(&[
+            PolicyCheck::PublishedPorts,
+            PolicyCheck::ContainerName,
+        ])
+            .normalize_for_policy(content)
+            .unwrap();
+        assert!(!normalized.content.contains("sh.temps."), "{}", normalized.content);
+        assert!(normalized.content.contains("team"), "{}", normalized.content);
+        assert_eq!(normalized.rewrites.len(), 2);
+        let message = normalized.rewrites[0].message();
+        assert!(
+            message.contains("service 'web'") && message.contains("sh.temps.kind"),
+            "{message}"
+        );
+    }
+    let own = "services:\n  web:\n    image: nginx\n    labels:\n      sh.temps.image.team: core\n";
+    assert!(executor_with_checks_disabled(&[
+        PolicyCheck::PublishedPorts,
+        PolicyCheck::ContainerName,
+    ])
+    .normalize_for_policy(own)
+    .unwrap()
+    .rewrites
+    .is_empty());
 }

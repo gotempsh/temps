@@ -142,8 +142,8 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
         .await
         .is_err());
     let legacy_body = bodies(&legacy).pop().expect("one legacy create");
-    assert!(
-        legacy_body["Labels"].get("sh.temps.kind").is_none(),
+    assert_eq!(
+        legacy_body["Labels"]["sh.temps.kind"], "",
         "legacy mode sends the engine's own request"
     );
     let legacy_request: ContainerCreateBody =

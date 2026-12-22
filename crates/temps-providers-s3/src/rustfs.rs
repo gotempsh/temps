@@ -1204,12 +1204,12 @@ impl RustfsService {
             networking_config,
             exposed_ports: Some(Vec::from(["9000/tcp".to_string(), "9001/tcp".to_string()])),
             env: Some(env_vars.iter().map(|s| s.as_str().to_string()).collect()),
-            labels: Some(
+            labels: Some(crate::utils::pinned_labels(
                 container_labels
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-            ),
+            )),
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {
                     name: Some(bollard::models::RestartPolicyNameEnum::ALWAYS),

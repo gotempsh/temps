@@ -1025,7 +1025,7 @@ async fn run_docker_pg_dump(
         entrypoint: Some(vec!["pg_dump".to_string()]),
         cmd: Some(args),
         env: password.map(|password| vec![format!("PGPASSWORD={password}")]),
-        labels: Some(labels),
+        labels: Some(temps_workload::labels::pinned(labels)),
         host_config: Some(bollard::models::HostConfig {
             // Same as the control-plane engine: reach the database by the
             // address this process reaches it by.

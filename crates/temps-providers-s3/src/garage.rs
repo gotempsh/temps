@@ -1193,7 +1193,7 @@ impl GarageService {
                 format!("{GARAGE_ADMIN_PORT}/tcp"),
             ]),
             env: Some(garage_container_env(config)),
-            labels: Some(labels),
+            labels: Some(crate::utils::pinned_labels(labels)),
             host_config: Some(host_config),
             ..Default::default()
         };

@@ -695,7 +695,7 @@ impl MongodbService {
             exposed_ports: Some(Vec::from(["27017/tcp".to_string()])),
             env: Some(env_vars.iter().map(|s| s.to_string()).collect()),
             cmd: cmd_override,
-            labels: Some(container_labels),
+            labels: Some(crate::utils::pinned_labels(container_labels)),
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {
                     name: Some(bollard::models::RestartPolicyNameEnum::ALWAYS),

@@ -5,7 +5,7 @@
 //! existing `sh.temps.*` labels. Logs, metrics, the metadata-egress rules
 //! and the reconciler find containers by these.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{WorkloadKind, WorkloadRef};
 
@@ -18,25 +18,60 @@ pub const REVISION: &str = "sh.temps.revision";
 /// The id of the product object that owns the workload.
 pub const OWNER_ID: &str = "sh.temps.owner_id";
 
-/// The environment a deployment replica serves. Network policy subjects
-/// `deployment/N` name environment N, not deployment N.
+/// The environment an instance belongs to: a deployment replica, a Compose
+/// service, a scheduled run. Network policy subjects `deployment/N` name
+/// environment N, not deployment N.
 pub const ENVIRONMENT: &str = "sh.temps.environment";
 
-/// The workload network policy names an instance by: its owner, except
-/// that a deployment replica is named by its environment (the
-/// [`ENVIRONMENT`] label). `None` for a replica without one, which policy
-/// cannot name.
+/// The labels network policy reads a container's identity from.
+///
+/// Docker copies an image's labels to its containers unless the create
+/// request sets the same key, so a container Temps creates without one of
+/// these is identified by whatever its image says. [`pin_identity`] sets
+/// the ones a creation path has no value for.
+pub const IDENTITY: [&str; 3] = [KIND, OWNER_ID, ENVIRONMENT];
+
+/// Sets every [`IDENTITY`] label missing from `labels` to the empty string,
+/// which names nothing. Call it on the labels of every container Temps
+/// creates from an image someone else chose.
+pub fn pin_identity(labels: &mut HashMap<String, String>) {
+    for key in IDENTITY {
+        labels.entry(key.to_string()).or_default();
+    }
+}
+
+/// `labels` with [`pin_identity`] applied, for a create request built in
+/// place.
+pub fn pinned(mut labels: HashMap<String, String>) -> HashMap<String, String> {
+    pin_identity(&mut labels);
+    labels
+}
+
+/// Labels only Temps sets: the `sh.temps.` namespace, without the
+/// `sh.temps.image.` one an image build may carry.
+pub fn is_reserved(key: &str) -> bool {
+    key.starts_with("sh.temps.") && !key.starts_with("sh.temps.image.")
+}
+
+/// The workload network policy names an instance by: the environment in its
+/// [`ENVIRONMENT`] label when it has one, whatever kind of workload runs it
+/// (a replica, a scheduled run), else its owner. A sandbox is always its
+/// owner. `None` for a replica without the label, which policy cannot name.
 pub fn policy_subject(
     owner: WorkloadRef,
     labels: &BTreeMap<String, String>,
 ) -> Option<WorkloadRef> {
-    if owner.kind != WorkloadKind::Deployment {
+    if owner.kind == WorkloadKind::Sandbox {
         return Some(owner);
     }
-    labels
+    let environment = labels
         .get(ENVIRONMENT)
         .and_then(|id| id.parse::<i64>().ok())
-        .map(|id| WorkloadRef::new(WorkloadKind::Deployment, id))
+        .map(|id| WorkloadRef::new(WorkloadKind::Deployment, id));
+    match owner.kind {
+        WorkloadKind::Deployment => environment,
+        _ => environment.or(Some(owner)),
+    }
 }
 
 /// The systemd slice the instances of `subject` run under, so their cgroup
@@ -75,10 +110,37 @@ mod tests {
         assert_eq!(policy_subject(replica, &BTreeMap::new()), None);
         let service = WorkloadRef::new(WorkloadKind::Service, 3);
         assert_eq!(policy_subject(service, &BTreeMap::new()), Some(service));
+        let run = WorkloadRef::new(WorkloadKind::Job, 9);
+        assert_eq!(
+            policy_subject(run, &labels),
+            Some(WorkloadRef::new(WorkloadKind::Deployment, 7)),
+            "a scheduled run follows its environment's policy"
+        );
+        assert_eq!(policy_subject(run, &BTreeMap::new()), Some(run));
         assert_eq!(
             workload_slice(WorkloadRef::new(WorkloadKind::Sandbox, 7)),
             "temps-sandbox-7.slice"
         );
+    }
+
+    #[test]
+    fn pinning_fills_only_what_is_missing() {
+        let mut labels = HashMap::from([(KIND.to_string(), "service".to_string())]);
+        pin_identity(&mut labels);
+        assert_eq!(labels[KIND], "service");
+        assert_eq!(labels[OWNER_ID], "");
+        assert_eq!(labels[ENVIRONMENT], "");
+        assert_eq!(labels.len(), IDENTITY.len());
+    }
+
+    #[test]
+    fn only_the_image_namespace_is_open_to_images() {
+        for key in IDENTITY {
+            assert!(is_reserved(key), "{key}");
+        }
+        assert!(is_reserved("sh.temps.project_id"));
+        assert!(!is_reserved("sh.temps.image.project_id"));
+        assert!(!is_reserved("traefik.enable"));
     }
 
     #[test]
