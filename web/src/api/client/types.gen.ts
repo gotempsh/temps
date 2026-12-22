@@ -3460,6 +3460,12 @@ export type AppSettings = {
      */
     preview_gateway?: PreviewGatewaySettings;
     /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
+    /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
      * `environment_hostname_template`.
@@ -22127,6 +22133,11 @@ export type HeartbeatResponse = {
      */
     labels_refused?: string | null;
     message: string;
+    /**
+     * The private server setting: the node stops the calls Temps makes on
+     * its own. Absent from older servers, which have no such setting.
+     */
+    private_server: boolean;
     status: string;
 };
 
@@ -29916,6 +29927,80 @@ export type OtelS3ArchiveSettingsMasked = {
 };
 
 /**
+ * One declared destination and whether it can be contacted now.
+ */
+export type OutboundConnection = OutboundDestination & {
+    /**
+     * The private server setting is on and stops this one.
+     */
+    stopped: boolean;
+};
+
+/**
+ * Every address Temps contacts, and whether this server is private.
+ */
+export type OutboundConnectionsResponse = {
+    /**
+     * What Temps contacts, most automatic first.
+     */
+    destinations: Array<OutboundConnection>;
+    /**
+     * Temps stops the calls marked `stopped_by_private_server`.
+     */
+    private_server: boolean;
+    /**
+     * The address entered for this server, when one is.
+     */
+    public_address?: string | null;
+};
+
+/**
+ * One declared destination.
+ */
+export type OutboundDestination = {
+    /**
+     * Hostnames (or addresses) contacted, as a firewall needs them. A leading
+     * `*.` stands for any one label.
+     */
+    hosts: Array<string>;
+    /**
+     * Stable name. For a call the private server setting stops, the
+     * [`OutboundCall`]'s name.
+     */
+    id: string;
+    /**
+     * Ports and protocol, e.g. `443/tcp`.
+     */
+    ports: Array<string>;
+    /**
+     * Why, and what is lost without it.
+     */
+    purpose: string;
+    /**
+     * What stops it.
+     */
+    stopped_by: string;
+    /**
+     * Whether the private server setting stops it.
+     */
+    stopped_by_private_server: boolean;
+    /**
+     * What Temps does there.
+     */
+    title: string;
+    trigger: OutboundTrigger;
+    /**
+     * When it happens.
+     */
+    when: string;
+};
+
+/**
+ * What makes Temps contact an address.
+ */
+export type OutboundTrigger = 'automatic' | 'configured' | 'on_request';
+
+/**
  * Outlier detection algorithm.
  */
 export type OutlierAlgorithm = 'dbscan' | 'scaled_dbscan' | 'mad' | 'scaled_mad';
@@ -33090,6 +33175,24 @@ export type PrivateNetworkOption = {
      */
     problem?: string | null;
     tailscale: boolean;
+};
+
+/**
+ * Whether this server stops the calls it makes on its own, and the address
+ * it would otherwise have asked a third party for.
+ */
+export type PrivateServerSettings = {
+    /**
+     * Stop update checks, usage statistics, list downloads and address
+     * lookups. What an operator connected (a Git provider, certificates,
+     * container images) keeps working.
+     */
+    enabled?: boolean;
+    /**
+     * The address DNS records should point at. When it is set, no third
+     * party is asked for it, private or not.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -44943,7 +45046,7 @@ export type TelemetryStatusResponse = {
 /**
  * What decided the current telemetry state.
  */
-export type TelemetryStatusSource = 'environment' | 'admin_setting' | 'default' | 'unavailable';
+export type TelemetryStatusSource = 'environment' | 'private_server' | 'admin_setting' | 'default' | 'unavailable';
 
 /**
  * Why an interval opened.
@@ -48186,6 +48289,22 @@ export type UpdatePreviewAccessBody = {
      * its network address. Empty = any client address.
      */
     allowed_cidrs: Array<string>;
+};
+
+/**
+ * The setting to store.
+ */
+export type UpdatePrivateServerRequest = {
+    /**
+     * Stop the calls Temps makes on its own.
+     */
+    enabled: boolean;
+    /**
+     * The IPv4 or IPv6 address DNS records should point at. Left out or
+     * `null`, no address is stored: a private server then has to be told it
+     * wherever it is needed.
+     */
+    public_address?: string | null;
 };
 
 /**
@@ -51678,6 +51797,12 @@ export type AppSettingsWritable = {
      * to match; the generic settings update preserves the stored value.
      */
     preview_gateway?: PreviewGatewaySettings;
+    /**
+     * Whether this server stops the calls it makes on its own, and its public
+     * address. Owned by `PUT /settings/private-server`, which validates and
+     * audits it; the generic settings update preserves the stored value.
+     */
+    private_server?: PrivateServerSettings;
     /**
      * Label for an environment named `production`, when it should differ
      * (e.g. `{project}` for `app.example.com`). `None` uses
@@ -116789,6 +116914,37 @@ export type UpdateOnboardingResponses = {
 
 export type UpdateOnboardingResponse = UpdateOnboardingResponses[keyof UpdateOnboardingResponses];
 
+export type GetOutboundConnectionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/outbound-connections';
+};
+
+export type GetOutboundConnectionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be read
+     */
+    500: unknown;
+};
+
+export type GetOutboundConnectionsResponses = {
+    /**
+     * The declared destinations
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type GetOutboundConnectionsResponse = GetOutboundConnectionsResponses[keyof GetOutboundConnectionsResponses];
+
 export type GetPreviewDomainStatusData = {
     body?: never;
     path?: never;
@@ -116917,6 +117073,41 @@ export type PutPrivateIngressResponses = {
 };
 
 export type PutPrivateIngressResponse = PutPrivateIngressResponses[keyof PutPrivateIngressResponses];
+
+export type UpdatePrivateServerData = {
+    body: UpdatePrivateServerRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/private-server';
+};
+
+export type UpdatePrivateServerErrors = {
+    /**
+     * The address is not one this server can be reached at
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The setting could not be written
+     */
+    500: unknown;
+};
+
+export type UpdatePrivateServerResponses = {
+    /**
+     * The stored setting and what it stops
+     */
+    200: OutboundConnectionsResponse;
+};
+
+export type UpdatePrivateServerResponse = UpdatePrivateServerResponses[keyof UpdatePrivateServerResponses];
 
 export type GetPublicIngressStatusData = {
     body?: never;

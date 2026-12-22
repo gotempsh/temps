@@ -7156,6 +7156,14 @@
             },
             "description": "Workspace preview gateway settings (single shared container per node).\nOwned by `PATCH /preview-gateway/settings` and\n`POST /preview-gateway/upgrade`, which change the gateway's containers\nto match; the generic settings update preserves the stored value."
           },
+          "private_server": {
+            "$ref": "#/components/schemas/PrivateServerSettings",
+            "default": {
+              "enabled": false,
+              "public_address": null
+            },
+            "description": "Whether this server stops the calls it makes on its own, and its public\naddress. Owned by `PUT /settings/private-server`, which validates and\naudits it; the generic settings update preserves the stored value."
+          },
           "production_hostname_template": {
             "default": null,
             "description": "Label for an environment named `production`, when it should differ\n(e.g. `{project}` for `app.example.com`). `None` uses\n`environment_hostname_template`.",
@@ -46554,6 +46562,10 @@
           "message": {
             "type": "string"
           },
+          "private_server": {
+            "description": "The private server setting: the node stops the calls Temps makes on\nits own. Absent from older servers, which have no such setting.",
+            "type": "boolean"
+          },
           "status": {
             "type": "string"
           }
@@ -46562,7 +46574,8 @@
           "status",
           "message",
           "instances_accepted",
-          "labels_pending"
+          "labels_pending",
+          "private_server"
         ],
         "type": "object"
       },
@@ -63437,6 +63450,122 @@
         ],
         "type": "object"
       },
+      "OutboundConnection": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/OutboundDestination"
+          },
+          {
+            "properties": {
+              "stopped": {
+                "description": "The private server setting is on and stops this one.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "stopped"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One declared destination and whether it can be contacted now."
+      },
+      "OutboundConnectionsResponse": {
+        "description": "Every address Temps contacts, and whether this server is private.",
+        "properties": {
+          "destinations": {
+            "description": "What Temps contacts, most automatic first.",
+            "items": {
+              "$ref": "#/components/schemas/OutboundConnection"
+            },
+            "type": "array"
+          },
+          "private_server": {
+            "description": "Temps stops the calls marked `stopped_by_private_server`.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "description": "The address entered for this server, when one is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "private_server",
+          "destinations"
+        ],
+        "type": "object"
+      },
+      "OutboundDestination": {
+        "additionalProperties": false,
+        "description": "One declared destination.",
+        "properties": {
+          "hosts": {
+            "description": "Hostnames (or addresses) contacted, as a firewall needs them. A leading\n`*.` stands for any one label.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable name. For a call the private server setting stops, the\n[`OutboundCall`]'s name.",
+            "type": "string"
+          },
+          "ports": {
+            "description": "Ports and protocol, e.g. `443/tcp`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "purpose": {
+            "description": "Why, and what is lost without it.",
+            "type": "string"
+          },
+          "stopped_by": {
+            "description": "What stops it.",
+            "type": "string"
+          },
+          "stopped_by_private_server": {
+            "description": "Whether the private server setting stops it.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "What Temps does there.",
+            "type": "string"
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/OutboundTrigger"
+          },
+          "when": {
+            "description": "When it happens.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "trigger",
+          "hosts",
+          "ports",
+          "purpose",
+          "when",
+          "stopped_by",
+          "stopped_by_private_server"
+        ],
+        "type": "object"
+      },
+      "OutboundTrigger": {
+        "description": "What makes Temps contact an address.",
+        "enum": [
+          "automatic",
+          "configured",
+          "on_request"
+        ],
+        "type": "string"
+      },
       "OutlierAlgorithm": {
         "description": "Outlier detection algorithm.",
         "enum": [
@@ -68995,6 +69124,25 @@
           "tailscale",
           "admit"
         ],
+        "type": "object"
+      },
+      "PrivateServerSettings": {
+        "description": "Whether this server stops the calls it makes on its own, and the address\nit would otherwise have asked a third party for.",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Stop update checks, usage statistics, list downloads and address\nlookups. What an operator connected (a Git provider, certificates,\ncontainer images) keeps working.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "default": null,
+            "description": "The address DNS records should point at. When it is set, no third\nparty is asked for it, private or not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ProbeLocationView": {
@@ -93876,6 +94024,7 @@
         "description": "What decided the current telemetry state.",
         "enum": [
           "environment",
+          "private_server",
           "admin_setting",
           "default",
           "unavailable"
@@ -100581,6 +100730,27 @@
         "required": [
           "access",
           "allowed_cidrs"
+        ],
+        "type": "object"
+      },
+      "UpdatePrivateServerRequest": {
+        "additionalProperties": false,
+        "description": "The setting to store.",
+        "properties": {
+          "enabled": {
+            "description": "Stop the calls Temps makes on its own.",
+            "type": "boolean"
+          },
+          "public_address": {
+            "description": "The IPv4 or IPv6 address DNS records should point at. Left out or\n`null`, no address is stored: a private server then has to be told it\nwherever it is needed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled"
         ],
         "type": "object"
       },
@@ -215583,6 +215753,41 @@
         ]
       }
     },
+    "/settings/outbound-connections": {
+      "get": {
+        "operationId": "get_outbound_connections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The declared destinations"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Every address Temps contacts by itself or for something connected to it:\nwhat for, when, and what stops it. Usable as a firewall allow-list.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/settings/preview-domain/status": {
       "get": {
         "description": "`local_only` (`localhost`, `localho.st`), `unresolved` (a name under it\ndoes not resolve), `no_way_in` (it resolves, but to nothing this install\nserves publicly) or `usable`. Recomputed when the setting, the tunnels or\nthe nodes' public ingress change, and every 30 minutes.",
@@ -215724,6 +215929,55 @@
           }
         ],
         "summary": "Serve private addresses from this machine.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/private-server": {
+      "put": {
+        "description": "While it is on, Temps does not check for updates, send usage statistics,\ndownload lists and databases, or ask a third party for its own address.\nIt applies at once in every control-plane process, and on a worker with\nits next heartbeat. What an operator connected keeps working.",
+        "operationId": "update_private_server",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePrivateServerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundConnectionsResponse"
+                }
+              }
+            },
+            "description": "The stored setting and what it stops"
+          },
+          "400": {
+            "description": "The address is not one this server can be reached at"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The setting could not be written"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Switch the private server setting on or off.",
         "tags": [
           "Settings"
         ]

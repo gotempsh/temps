@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-18
+> Generated on: 2026-12-22
 
 ## Installation
 
@@ -3204,6 +3204,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `outbound` - List every address this server contacts and what stops it, or make the server private
 
 ### `settings show` (alias: `get`)
 
@@ -3404,6 +3405,21 @@ Generate and send the weekly digest now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings outbound`
+
+List every address this server contacts and what stops it, or make the server private
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowlist` | Print only host and ports, for a firewall | - | No |
+| `--private` | Stop the calls Temps makes on its own (updates, usage data, downloaded lists, address lookups) | - | No |
+| `--public` | Allow them again | - | No |
+| `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
+| `--clear-public-address` | Forget the address | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `platform` (alias: `plat`)

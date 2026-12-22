@@ -37,6 +37,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   on_demand_tls: ['deployment_url_mode', 'enabled', 'hourly_cap', 'max_concurrent', 'zone'],
   otel_ingest: ['enable_anomaly_detection', 'enable_health_compute', 'quota_gb_per_project', 'rate_limit_requests', 'rate_limit_window_secs', 's3_archive'],
   preview_gateway: ['auto_upgrade', 'container_name', 'enabled', 'host_port', 'image', 'shared_secret'],
+  private_server: ['enabled', 'public_address'],
   rate_limiting: ['blacklist_ips', 'enabled', 'max_requests_per_hour', 'max_requests_per_minute', 'whitelist_ips'],
   request_timeouts: ['default_http_timeout_seconds', 'default_sse_idle_timeout_seconds', 'default_websocket_idle_timeout_seconds', 'max_request_timeout_seconds'],
   screenshots: ['enabled', 'provider', 'url'],
