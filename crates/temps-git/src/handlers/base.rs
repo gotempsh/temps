@@ -1387,17 +1387,13 @@ pub async fn update_connection(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, GitConnectionsWrite);
 
-    let previous = state
-        .git_provider_manager
-        .get_connection(connection_id)
-        .await?;
     let connection = match request.scope {
         Some(scope) => {
             let changer = ScopeChanger {
                 user_id: auth.user_id(),
                 is_admin: auth.is_instance_admin(),
             };
-            let updated = state
+            let (updated, previous_scope) = state
                 .git_provider_manager
                 .set_connection_scope(changer, connection_id, scope)
                 .await?;
@@ -1407,13 +1403,18 @@ pub async fn update_connection(
                 &metadata,
                 connection_id,
                 &updated.account_name,
-                previous.scope,
+                previous_scope,
                 updated.scope,
             )
             .await;
             updated
         }
-        None => previous,
+        None => {
+            state
+                .git_provider_manager
+                .get_connection(connection_id)
+                .await?
+        }
     };
 
     Ok(Json(

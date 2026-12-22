@@ -1162,6 +1162,12 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
         return;
     };
     let replacer = h.row().await.user_id.expect("the fixture has an owner");
+    h.db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (0, 'System', 'internal@example.test', now(), now()) ON CONFLICT DO NOTHING",
+    )
+    .await
+    .unwrap();
     let mut app: git_provider_connections::ActiveModel = h.row().await.into();
     app.installation_id = Set(Some("4242".to_string()));
     app.user_id = Set(Some(0));
@@ -1192,6 +1198,47 @@ async fn an_app_given_a_token_belongs_to_whoever_entered_it() {
     let row = h.row().await;
     assert_eq!(row.scope, GitConnectionScope::Team);
     assert_eq!(row.owner_id(), Some(replacer), "a rotation keeps the owner");
+}
+
+/// The owner shares the connection while someone else's token is replacing its
+/// credential. The share waits for the row and then sees the new owner, so it
+/// cannot share a token that is no longer theirs.
+#[tokio::test]
+async fn a_former_owner_cannot_share_a_token_entered_meanwhile() {
+    let Some(h) = Harness::start().await else {
+        return;
+    };
+    let former = h.row().await.user_id.expect("the fixture has an owner");
+    h.db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) \
+         VALUES (7002, 'New owner', 'new-owner@example.test', now(), now())",
+    )
+    .await
+    .unwrap();
+
+    let replacement = h.db.begin().await.unwrap();
+    let mut owned: git_provider_connections::ActiveModel = h.row().await.into();
+    owned.user_id = Set(Some(7002));
+    owned.update(&replacement).await.unwrap();
+
+    let changer = ScopeChanger {
+        user_id: former,
+        is_admin: false,
+    };
+    let (shared, ()) = tokio::join!(
+        h.manager
+            .set_connection_scope(changer, CONNECTION_ID, GitConnectionScope::Team),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            replacement.commit().await.unwrap();
+        }
+    );
+
+    assert!(
+        matches!(shared, Err(ScopeChangeError::NotOwnerOrAdmin { .. })),
+        "{shared:?}"
+    );
+    assert_eq!(h.row().await.scope, GitConnectionScope::Personal);
 }
 
 /// Both updates read the row before their validation request, so they start from

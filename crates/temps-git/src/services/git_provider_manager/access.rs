@@ -342,37 +342,45 @@ impl GitProviderManager {
     }
 
     /// Set who may use connection `connection_id`, under
-    /// [`check_scope_change`]. Returns the connection as stored afterwards.
+    /// [`check_scope_change`]. Returns the connection as stored afterwards,
+    /// with the scope it had.
+    ///
+    /// The rule is checked on the locked row: an app given a token changes
+    /// owner, and the former owner must not share the new owner's token.
     pub async fn set_connection_scope(
         &self,
         changer: ScopeChanger,
         connection_id: i32,
         scope: GitConnectionScope,
-    ) -> Result<git_provider_connections::Model, ScopeChangeError> {
+    ) -> Result<(git_provider_connections::Model, GitConnectionScope), ScopeChangeError> {
         let database = |source| ScopeChangeError::Database {
             connection_id,
             source,
         };
+        let txn = self.db.begin().await.map_err(database)?;
         let connection = git_provider_connections::Entity::find_by_id(connection_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await
             .map_err(database)?
             .ok_or(ScopeChangeError::NotFound { connection_id })?;
         check_scope_change(&connection, changer, scope)?;
-        if connection.scope == scope {
-            return Ok(connection);
+        let previous = connection.scope;
+        if previous == scope {
+            return Ok((connection, previous));
         }
         let mut update: git_provider_connections::ActiveModel = connection.into();
         update.scope = Set(scope);
         update.updated_at = Set(chrono::Utc::now());
-        let updated = update.update(self.db.as_ref()).await.map_err(database)?;
+        let updated = update.update(&txn).await.map_err(database)?;
+        txn.commit().await.map_err(database)?;
         info!(
             connection_id,
             user_id = changer.user_id,
             scope = %scope,
             "Changed who may use a git connection"
         );
-        Ok(updated)
+        Ok((updated, previous))
     }
 }
 
