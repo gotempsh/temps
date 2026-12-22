@@ -81,6 +81,8 @@ impl CertificateProvider for UnusedCertificateProvider {
 #[derive(Default)]
 struct RecordingAudit {
     operations: Mutex<Vec<String>>,
+    /// Each operation's serialized payload, in the same order.
+    payloads: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -93,6 +95,7 @@ impl AuditLogger for RecordingAudit {
             .lock()
             .unwrap()
             .push(operation.operation_type());
+        self.payloads.lock().unwrap().push(operation.serialize()?);
         Ok(())
     }
 }
@@ -1058,5 +1061,439 @@ async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
     assert_eq!(
         events,
         [temps_core::telemetry::TelemetryEventKind::SslCertificateFailed.as_str()]
+    );
+}
+
+/// Provider that fails order creation immediately, so the HTTP create-domain
+/// path returns its stored row without leaving the test network.
+struct FailingProvisionProvider;
+
+#[async_trait]
+impl CertificateProvider for FailingProvisionProvider {
+    async fn provision(
+        &self,
+        _domain: &str,
+        _challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        Err(ProviderError::Acme(
+            "simulated provisioning failure".to_string(),
+        ))
+    }
+
+    async fn complete_challenge(
+        &self,
+        _domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        unimplemented!("create-domain test never completes a challenge")
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01, ChallengeType::Dns01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!(
+                "Docker unavailable; skipping create-domain normalization router test: {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/domains")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"domain":"example.com ."}"#))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
+    request.extensions_mut().insert(metadata());
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["domain"], "example.com");
+
+    // The handler's challenge request and re-read found the stored row under
+    // the canonical name; the simulated provider error is persisted on it.
+    let row = temps_entities::domains::Entity::find()
+        .filter(temps_entities::domains::Column::Domain.eq("example.com"))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("normalized domain row exists");
+    assert_eq!(row.domain, "example.com");
+    assert!(row
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("simulated provisioning failure")));
+
+    // A later, separate lookup with the spelling the operator typed (what
+    // `temps domains status --domain` sends) still finds the stored row.
+    let mut lookup = Request::builder()
+        .method(Method::GET)
+        .uri("/domains/by-host/Example.COM")
+        .body(Body::empty())
+        .unwrap();
+    lookup
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsRead]));
+    lookup.extensions_mut().insert(metadata());
+    let response = router.oneshot(lookup).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["id"], row.id);
+    assert_eq!(json["domain"], "example.com");
+}
+
+/// `DELETE /domains/{domain}` deletes only the row stored with exactly that
+/// spelling: other capitals and a trailing dot are `404` and delete nothing
+/// (a retried delete never reaches another row). The audit entry records the
+/// row deleted (its id and stored name) next to the spelling the request
+/// used. An unrelated row is untouched.
+#[tokio::test]
+async fn delete_domain_http_audits_the_row_it_deleted() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping delete-domain audit router test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let stored = domain_service
+        .create_domain("app.example.com", "http-01")
+        .await
+        .expect("create domain");
+    let neighbour = domain_service
+        .create_domain("other.example.com", "http-01")
+        .await
+        .expect("create neighbour domain");
+    let audit = Arc::new(RecordingAudit::default());
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: audit.clone(),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+    let delete = |uri: &'static str| {
+        let mut request = Request::builder()
+            .method(Method::DELETE)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(auth(vec![temps_auth::Permission::DomainsDelete]));
+        request.extensions_mut().insert(metadata());
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap().status() }
+    };
+
+    assert_eq!(
+        delete("/domains/App.Example.COM.").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        temps_entities::domains::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        delete("/domains/app.example.com").await,
+        StatusCode::NO_CONTENT
+    );
+
+    let rows = temps_entities::domains::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![neighbour.id],
+        "only the stored app.example.com row was deleted: {rows:?}"
+    );
+
+    assert_eq!(*audit.operations.lock().unwrap(), ["DOMAIN_DELETED"]);
+    let payloads = audit.payloads.lock().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+    assert_eq!(payload["domain_id"], stored.id, "{payload}");
+    assert_eq!(payload["domain"], "app.example.com", "{payload}");
+    assert_eq!(payload["requested"], "app.example.com", "{payload}");
+}
+
+/// Records which names the CA was asked about; issues at once on completion.
+#[derive(Default)]
+struct NamedProvider(Mutex<Vec<String>>);
+
+#[async_trait]
+impl CertificateProvider for NamedProvider {
+    async fn provision(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        self.0.lock().unwrap().push(format!("provision {domain}"));
+        Ok(ProvisioningResult::Challenge(ChallengeData {
+            challenge_type: challenge,
+            domain: domain.to_string(),
+            token: "challenge-token".to_string(),
+            key_authorization: "challenge-token.thumbprint".to_string(),
+            validation_url: Some(VALIDATION_URL.to_string()),
+            dns_txt_records: vec![],
+            order_url: Some(format!("https://acme.test/order/{domain}")),
+        }))
+    }
+
+    async fn complete_challenge(
+        &self,
+        domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        self.0.lock().unwrap().push(format!("complete {domain}"));
+        Ok(Certificate {
+            id: 0,
+            domain: domain.to_string(),
+            certificate_pem: format!("certificate for {domain}"),
+            private_key_pem: format!("key for {domain}"),
+            expiration_time: chrono::Utc::now() + chrono::Duration::days(90),
+            last_renewed: None,
+            is_wildcard: false,
+            verification_method: "http-01".to_string(),
+            status: temps_domains::tls::CertificateStatus::Active,
+        })
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, domain: &str) -> Result<(), ProviderError> {
+        self.0.lock().unwrap().push(format!("cancel {domain}"));
+        Ok(())
+    }
+}
+
+/// An order created, finalized and cancelled for domain id N acts on row N
+/// alone, even when its name resolves to another row (a legacy spelling
+/// next to the canonical one): the canonical row's order, certificate and
+/// status are never touched.
+#[tokio::test]
+async fn order_actions_by_id_act_on_that_row_and_never_on_its_namesake() {
+    use sea_orm::EntityTrait;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping order-by-id router test: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(NamedProvider::default());
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    // The canonical row first (create_domain refuses a case-only
+    // duplicate); the legacy row is one an earlier version stored.
+    let canonical = domain_service
+        .create_domain("app.example.com", "http-01")
+        .await
+        .expect("canonical row");
+    let legacy = temps_entities::domains::ActiveModel {
+        domain: Set("App.Example.COM".to_string()),
+        status: Set("pending".to_string()),
+        is_wildcard: Set(false),
+        verification_method: Set("http-01".to_string()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("legacy row");
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider.clone()).unwrap()),
+        repository: repository.clone(),
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+    let call = |method: Method, uri: String| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(auth(vec![
+            Permission::DomainsRead,
+            Permission::DomainsWrite,
+        ]));
+        request.extensions_mut().insert(metadata());
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    let canonical_untouched = || async {
+        let row = temps_entities::domains::Entity::find_by_id(canonical.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row, canonical, "the canonical row was changed");
+        assert!(repository
+            .find_acme_order_by_domain(canonical.id)
+            .await
+            .unwrap()
+            .is_none());
+    };
+
+    let (status, body) = call(Method::POST, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(repository
+        .find_acme_order_by_domain(legacy.id)
+        .await
+        .unwrap()
+        .is_some());
+    canonical_untouched().await;
+
+    let (status, body) = call(
+        Method::POST,
+        format!("/domains/{}/order/finalize", legacy.id),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let issued = temps_entities::domains::Entity::find_by_id(legacy.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        issued.certificate.as_deref(),
+        Some("certificate for App.Example.COM")
+    );
+    canonical_untouched().await;
+
+    let (status, body) = call(Method::POST, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let (status, body) = call(Method::DELETE, format!("/domains/{}/order", legacy.id)).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(repository
+        .find_acme_order_by_domain(legacy.id)
+        .await
+        .unwrap()
+        .is_none());
+    canonical_untouched().await;
+    assert_eq!(
+        *provider.0.lock().unwrap(),
+        [
+            "provision App.Example.COM",
+            "complete App.Example.COM",
+            "provision App.Example.COM",
+            "cancel App.Example.COM",
+        ]
     );
 }

@@ -74,10 +74,17 @@ impl TailscaleOps for LiveOps {
         run_id: i32,
         node_id: i32,
         address_id: &str,
+        changed_at: temps_core::DBDateTime,
     ) -> Result<ServeRelease, String> {
-        serve_entries::release(self.deps.db.as_ref(), run_id, node_id, address_id)
-            .await
-            .map_err(text)
+        serve_entries::release(
+            self.deps.db.as_ref(),
+            run_id,
+            node_id,
+            address_id,
+            changed_at,
+        )
+        .await
+        .map_err(text)
     }
 
     async fn forget_serve_entry(&self, entry_id: i32) -> Result<(), String> {
@@ -159,6 +166,33 @@ impl TailscaleOps for LiveOps {
 
     async fn service_entries(&self, name: &str) -> Result<Vec<ServiceEntryHost>, String> {
         serve_entries::for_service(self.deps.db.as_ref(), name)
+            .await
+            .map_err(text)
+    }
+
+    async fn node_serves(&self, node_id: i32, hostname: &str) -> Result<bool, String> {
+        serve_entries::serves_on(self.deps.db.as_ref(), node_id, hostname)
+            .await
+            .map_err(text)
+    }
+
+    async fn nodes_serving(
+        &self,
+        run_id: i32,
+        hostname: &str,
+        changed_at: temps_core::DBDateTime,
+        address_ids: &[String],
+    ) -> Result<Vec<String>, String> {
+        // The run's own addresses: those its journal names that are still
+        // its own, and the one attached to its own environment now. Never
+        // another project's, which may have taken the hostname since, or
+        // been given the very address the journal names (a reassigned
+        // domain keeps its id): undo then finds it moved.
+        let mut ids = self.still_own_address_ids(address_ids).await?;
+        if let Some(own) = self.own_address(hostname).await? {
+            ids.push(temps_core::worker_ingress::private_address_id(true, own.id));
+        }
+        serve_entries::nodes_serving(self.deps.db.as_ref(), run_id, hostname, changed_at, &ids)
             .await
             .map_err(text)
     }

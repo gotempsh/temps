@@ -505,7 +505,19 @@ impl TlsService {
             } else {
                 std::collections::HashMap::new()
             };
+            let shadowed = self.shadowed_candidates(&batch).await?;
             for stored_cert in &batch {
+                if shadowed.contains(&stored_cert.id) {
+                    // Its name resolves to another row now (a legacy spelling
+                    // next to the canonical row): the proxy serves that row,
+                    // and renewing by name would replace its certificate.
+                    warn!(
+                        domain_id = stored_cert.id,
+                        domain = %stored_cert.domain,
+                        "Skipping renewal: another row is served under this name"
+                    );
+                    continue;
+                }
                 let mut cert = stored_cert.clone();
                 let policy = policies.get(&cert.id);
                 if let Some(policy) = policy.filter(|_| cert.verification_method != "manual") {
@@ -633,6 +645,49 @@ impl TlsService {
         String::new()
     }
 
+    /// The ids of `batch` rows whose name now resolves, by the rule the proxy
+    /// serves by (`domains::served_rows`), to another stored row: renewing
+    /// one would act on (or by name, replace) that other row's certificate.
+    /// A name with no row found, or several legacy rows, shadows nothing.
+    async fn shadowed_candidates(
+        &self,
+        batch: &[Certificate],
+    ) -> Result<std::collections::HashSet<i32>, TlsError> {
+        use sea_orm::{EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+        use temps_entities::domains;
+        let Some(db) = &self.db else {
+            return Ok(std::collections::HashSet::new());
+        };
+        let names: Vec<String> = batch
+            .iter()
+            .map(|cert| domains::normalize_name(&cert.domain))
+            .collect();
+        let rows: Vec<(i32, String)> = domains::Entity::find()
+            .select_only()
+            .column(domains::Column::Id)
+            .column(domains::Column::Domain)
+            .filter(domains::stored_under_any_spelling(names))
+            .order_by_asc(domains::Column::Id)
+            .into_tuple()
+            .all(db.as_ref())
+            .await
+            .map_err(|e| {
+                TlsError::Operation(format!(
+                    "Failed to read which rows renewal candidates resolve to: {e}"
+                ))
+            })?;
+        let served = domains::served_rows(rows, |(_, name)| name.as_str());
+        Ok(batch
+            .iter()
+            .filter(|cert| {
+                served
+                    .get(&domains::normalize_name(&cert.domain))
+                    .is_some_and(|(id, _)| *id != cert.id)
+            })
+            .map(|cert| cert.id)
+            .collect())
+    }
+
     async fn handle_http01_renewal(&self, cert: &Certificate, report: &mut RenewalReport) {
         let days_remaining = cert.days_until_expiry();
         info!(
@@ -738,7 +793,7 @@ impl TlsService {
     ) {
         // Step 1: Persist a new ACME order while keeping any usable certificate active.
         let challenge = match domain_service
-            .request_challenge_unreported(&cert.domain, email, ChallengeType::Http01)
+            .request_challenge_unreported(cert.id, email, ChallengeType::Http01)
             .await
         {
             Ok(challenge) => challenge,
@@ -778,7 +833,7 @@ impl TlsService {
 
         // Step 3: Accept the challenge and finalize the persisted order.
         match domain_service
-            .complete_challenge_unreported(&cert.domain, email)
+            .complete_challenge_unreported(cert.id, email)
             .await
         {
             Ok(_renewed) => {
@@ -3923,6 +3978,102 @@ mod tests {
             verification_method: verification_method.to_string(),
             status: CertificateStatus::Active,
         }
+    }
+
+    /// The scheduler pages rows by id. A legacy row whose name now resolves
+    /// to the canonical row (the one the proxy serves) is not renewed: by
+    /// name that renewal would replace the canonical row's certificate, here
+    /// an imported one, with an HTTP-01 order of the legacy row's policy.
+    #[tokio::test]
+    async fn renewal_never_replaces_the_row_a_shadowed_candidate_names() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+        use temps_entities::{domains, settings};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping shadowed renewal test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.clone();
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "shadowed-renewal-test",
+        ));
+        let repository = Arc::new(DefaultCertificateRepository::new(
+            db.clone(),
+            encryption.clone(),
+        ));
+        let provider = Arc::new(MockCertificateProvider::new());
+        let domain_service = Arc::new(crate::DomainService::new(
+            db.clone(),
+            provider.clone(),
+            repository.clone(),
+            encryption.clone(),
+        ));
+        let row = |name: &str, certificate: &str, method: &str, days: i64| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            certificate: Set(Some(certificate.to_string())),
+            private_key: Set(Some(encryption.encrypt_string("a key").unwrap())),
+            expiration_time: Set(Some(chrono::Utc::now() + chrono::Duration::days(days))),
+            status: Set("active".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set(method.to_string()),
+            ..Default::default()
+        };
+        let legacy = row("App.Example.TEST", "legacy certificate", "http-01", 5)
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        let canonical = row("app.example.test", "imported certificate", "manual", 60)
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        let mut app_settings = temps_config::AppSettings::default();
+        app_settings.letsencrypt.email = Some("acme@example.com".to_string());
+        settings::ActiveModel {
+            id: Set(1),
+            data: Set(serde_json::to_value(app_settings).unwrap()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let config_dir = std::env::temp_dir().join(format!(
+            "temps-shadowed-renewal-config-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(dns_renewal_test_server_config(config_dir)),
+            db.clone(),
+        ));
+        let service = TlsService::new(repository, provider)
+            .unwrap()
+            .with_db(db.clone())
+            .with_config_service(config_service)
+            .with_domain_service(domain_service);
+
+        let report = service.check_and_renew_certificates(30).await.unwrap();
+
+        let now = domains::Entity::find_by_id(canonical.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.certificate.as_deref(), Some("imported certificate"));
+        assert_eq!(now.verification_method, "manual");
+        assert!(report.auto_renewed.is_empty(), "{:?}", report.auto_renewed);
+        let legacy_now = domains::Entity::find_by_id(legacy.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy_now.certificate.as_deref(),
+            Some("legacy certificate")
+        );
     }
 
     #[tokio::test]

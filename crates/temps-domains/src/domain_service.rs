@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
@@ -589,6 +590,9 @@ impl DomainService {
         domain_name: &str,
         challenge_type: &str,
     ) -> Result<domains::Model, DomainServiceError> {
+        let domain_name = normalize_domain_name(domain_name);
+        let domain_name = domain_name.as_str();
+
         info!(
             "Creating domain: {} with challenge type: {}",
             domain_name, challenge_type
@@ -614,16 +618,17 @@ impl DomainService {
             }
         };
 
-        // Check if domain already exists
+        // Check if domain already exists. Compare case-insensitively: rows
+        // written before names were normalized may still be stored with
+        // their original spelling (`Example.COM`), and a new lowercase row
+        // next to one would start a second certificate lifecycle for the
+        // same DNS name.
         if let Some(_existing) = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(domain_name))
             .one(self.db.as_ref())
             .await?
         {
-            return Err(DomainServiceError::InvalidDomain(format!(
-                "Domain {} already exists",
-                domain_name
-            )));
+            return Err(duplicate_domain_error(domain_name));
         }
 
         // Create new domain record with specified challenge type
@@ -645,7 +650,13 @@ impl DomainService {
             ..Default::default()
         };
 
-        let domain = new_domain.insert(self.db.as_ref()).await?;
+        // A concurrent create of the same canonical name can pass the check
+        // above too; the unique index refuses the second insert, which is
+        // reported as the same duplicate, not as a database failure.
+        let domain = new_domain
+            .insert(self.db.as_ref())
+            .await
+            .map_err(|e| domain_insert_error(domain_name, e))?;
 
         debug!(
             "Domain created successfully: {} with ID: {} using {} challenge",
@@ -733,17 +744,19 @@ impl DomainService {
         .await
     }
 
-    /// [`Self::request_challenge`] without `ssl_certificate_failed` telemetry,
-    /// for the renewal scheduler, which reports every renewal outcome itself
-    /// (including failures before an ACME order exists).
+    /// [`Self::request_challenge_for_id`] without `ssl_certificate_failed`
+    /// telemetry, for the renewal scheduler, which reports every renewal
+    /// outcome itself (including failures before an ACME order exists). By
+    /// id: the scheduler pages rows by id, and the row it read is the one it
+    /// renews, never another its name resolves to.
     pub(crate) async fn request_challenge_unreported(
         &self,
-        domain_name: &str,
+        domain_id: i32,
         user_email: &str,
         challenge: ChallengeType,
     ) -> Result<ChallengeData, DomainServiceError> {
         self.request_challenge_with(
-            DomainLookup::Name(domain_name),
+            DomainLookup::Id(domain_id),
             user_email,
             false,
             Some(challenge),
@@ -1162,9 +1175,7 @@ impl DomainService {
         target: DomainLookup<'_>,
     ) -> Result<domains::Model, DomainServiceError> {
         match target {
-            DomainLookup::Name(name) => domains::Entity::find()
-                .filter(domains::Column::Domain.eq(name))
-                .one(self.db.as_ref())
+            DomainLookup::Name(name) => find_domain_row_by_name(self.db.as_ref(), name)
                 .await?
                 .ok_or_else(|| DomainServiceError::NotFound(name.to_string())),
             DomainLookup::Id(id) => domains::Entity::find_by_id(id)
@@ -1184,15 +1195,15 @@ impl DomainService {
             .await
     }
 
-    /// [`Self::complete_challenge`] without `ssl_certificate_failed`
+    /// [`Self::complete_challenge_for_id`] without `ssl_certificate_failed`
     /// telemetry, for the renewal scheduler (see
     /// [`Self::request_challenge_unreported`]).
     pub(crate) async fn complete_challenge_unreported(
         &self,
-        domain_name: &str,
+        domain_id: i32,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false, None)
+        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, false, None)
             .await
     }
 
@@ -1539,11 +1550,25 @@ impl DomainService {
         &self,
         domain_name: &str,
     ) -> Result<Option<domains::Model>, DomainServiceError> {
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?;
-        Ok(domain)
+        find_domain_row_by_name(self.db.as_ref(), domain_name).await
+    }
+
+    /// The row `domain_name` names, resolved like [`Self::get_domain`], or a
+    /// new one [`Self::create_domain`] writes when no spelling of the name is
+    /// stored. A legacy row stored with other capitals (`App.Example.com`) is
+    /// reused, so a caller that would otherwise create the canonical name next
+    /// to it is not refused as a duplicate on every retry.
+    pub async fn find_or_create_domain(
+        &self,
+        domain_name: &str,
+        challenge_type: &str,
+    ) -> Result<FoundOrCreatedDomain, DomainServiceError> {
+        if let Some(existing) = find_domain_row_by_name(self.db.as_ref(), domain_name).await? {
+            return Ok(FoundOrCreatedDomain::Found(existing));
+        }
+        self.create_domain(domain_name, challenge_type)
+            .await
+            .map(FoundOrCreatedDomain::Created)
     }
 
     /// Get domain by ID
@@ -1603,10 +1628,7 @@ impl DomainService {
         domain_name: &str,
     ) -> Result<Option<ChallengeData>, DomainServiceError> {
         // Get domain to find its ID
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?;
+        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name).await?;
 
         if let Some(domain) = domain {
             // Find ACME order
@@ -1636,7 +1658,7 @@ impl DomainService {
                 };
 
                 return Ok(Some(ChallengeData {
-                    domain: domain_name.to_string(),
+                    domain: domain.domain.clone(),
                     challenge_type: authorizations["challenge_type"]
                         .as_str()
                         .unwrap_or("http-01")
@@ -1655,28 +1677,129 @@ impl DomainService {
         Ok(None)
     }
 
-    /// Delete a domain
-    pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
+    /// Delete one domain and its certificates.
+    ///
+    /// Only the row stored with exactly `domain_name` is deleted, by its
+    /// primary key: a delete never folds case or trims a spelling to reach
+    /// another row. A legacy row kept with its capitals (`App.Example.com`)
+    /// is deleted by that spelling; the `app.example.com` row next to it
+    /// only by its own. So a delete retried after its response was lost is
+    /// `NotFound`, never a delete of the other row and its certificate.
+    ///
+    /// The row is read `FOR UPDATE` and deleted in one transaction with the
+    /// ACME certificate copies stored under the name it has while locked: a
+    /// write that renames it at the same moment (an import moving it to its
+    /// canonical name, its copies with it) either lands first, and the
+    /// spelling no longer finds it, or waits until the row and its copies
+    /// are gone. No private key is left behind under the other name.
+    ///
+    /// Returns the row that was deleted, so the caller can record which one
+    /// (its id and stored name) rather than the spelling it was asked for.
+    pub async fn delete_domain(
+        &self,
+        domain_name: &str,
+    ) -> Result<domains::Model, DomainServiceError> {
+        use sea_orm::QuerySelect;
         info!("Deleting domain: {}", domain_name);
 
-        // Delete from domains table
-        let result = domains::Entity::delete_many()
+        let txn = self.db.begin().await?;
+        let domain = domains::Entity::find()
             .filter(domains::Column::Domain.eq(domain_name))
-            .exec(self.db.as_ref())
-            .await?;
-
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let result = domains::Entity::delete_by_id(domain.id).exec(&txn).await?;
         if result.rows_affected == 0 {
             return Err(DomainServiceError::NotFound(domain_name.to_string()));
         }
 
         // Clean up related data - acme_orders will be deleted via ON DELETE CASCADE
         tls_acme_certificates::Entity::delete_many()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain_name))
-            .exec(self.db.as_ref())
+            .filter(tls_acme_certificates::Column::Domain.eq(domain.domain.as_str()))
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
 
-        info!("Domain deleted successfully: {}", domain_name);
-        Ok(())
+        info!(
+            domain_id = domain.id,
+            domain = %domain.domain,
+            requested = %domain_name,
+            "Domain deleted successfully"
+        );
+        Ok(domain)
+    }
+
+    /// Delete the `domains` row a caller created itself, and nothing else:
+    /// the row with id `domain_id`, together with the certificates stored
+    /// under that row's exact name. A primary key is never reused, so a row
+    /// someone created later under any spelling of `name` is never reached;
+    /// a caller that never kept the id cannot prove which row it made and
+    /// must not call this.
+    ///
+    /// The row is left alone, and [`CreatedDomainRemoval::Replaced`] says
+    /// why, when it is no longer the one the caller made: its name changed,
+    /// or it now holds an imported certificate (`verification_method =
+    /// manual`), which replaced the one the caller ordered. The row is read
+    /// `FOR UPDATE` and deleted only while it still matches what was read,
+    /// so an import committing at the same moment either lands first and
+    /// is seen, or waits and finds the row gone; it is never deleted after
+    /// it landed. A row already gone is [`CreatedDomainRemoval::AlreadyGone`].
+    pub async fn delete_created_domain(
+        &self,
+        domain_id: i32,
+        name: &str,
+    ) -> Result<CreatedDomainRemoval, DomainServiceError> {
+        use sea_orm::QuerySelect;
+        let txn = self.db.begin().await?;
+        let Some(row) = domains::Entity::find_by_id(domain_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
+            return Ok(CreatedDomainRemoval::AlreadyGone);
+        };
+        if normalize_domain_name(&row.domain) != normalize_domain_name(name) {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("it is now named {} instead of {name}", row.domain),
+            });
+        }
+        if row.verification_method == "manual" {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!(
+                    "it now holds a certificate imported for {} after it was created",
+                    row.domain
+                ),
+            });
+        }
+        // The guard travels with the delete too: whatever wrote the row
+        // since it was read leaves it in place.
+        let deleted = domains::Entity::delete_many()
+            .filter(domains::Column::Id.eq(row.id))
+            .filter(domains::Column::Domain.eq(row.domain.as_str()))
+            .filter(domains::Column::VerificationMethod.ne("manual"))
+            .filter(domains::Column::UpdatedAt.eq(row.updated_at))
+            .exec(&txn)
+            .await?;
+        if deleted.rows_affected == 0 {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("{} changed while undo was removing it", row.domain),
+            });
+        }
+        tls_acme_certificates::Entity::delete_many()
+            .filter(tls_acme_certificates::Column::Domain.eq(row.domain.as_str()))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        info!(
+            domain_id = row.id,
+            domain = %row.domain,
+            "Deleted the domain row its creator asked to remove"
+        );
+        Ok(CreatedDomainRemoval::Deleted { domain_id: row.id })
     }
 
     /// Cancel an existing ACME order for a domain and allow creating a new one
@@ -1685,14 +1808,29 @@ impl DomainService {
         &self,
         domain_name: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        info!("Canceling order and resetting domain: {}", domain_name);
+        self.cancel_order_with(DomainLookup::Name(domain_name))
+            .await
+    }
+
+    /// [`Self::cancel_order`] for the row with id `domain_id`, never another
+    /// row its name resolves to (see [`Self::request_challenge_for_id`]).
+    pub async fn cancel_order_for_id(
+        &self,
+        domain_id: i32,
+    ) -> Result<domains::Model, DomainServiceError> {
+        self.cancel_order_with(DomainLookup::Id(domain_id)).await
+    }
+
+    async fn cancel_order_with(
+        &self,
+        target: DomainLookup<'_>,
+    ) -> Result<domains::Model, DomainServiceError> {
+        info!("Canceling order and resetting domain: {}", target);
 
         // Find the domain
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let domain = self.find_domain(target).await?;
+        let domain_name_owned = domain.domain.clone();
+        let domain_name = domain_name_owned.as_str();
 
         // Clean up ACME order if exists
         if let Some(order) = self.repository.find_acme_order_by_domain(domain.id).await? {
@@ -2100,10 +2238,16 @@ impl DomainService {
             return Ok(covered);
         }
 
+        // Names are compared in their canonical form, each judged by the row
+        // the certificate loader serves for it (`domains::served_rows`): a
+        // row an earlier version stored with capitals (`App.Example.COM`)
+        // covers the lowercase host when it is that row, and never when a
+        // lowercase row without a certificate is.
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
+            let canonical: Vec<String> = chunk.iter().map(|h| normalize_domain_name(h)).collect();
             let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 3);
-            for host in chunk {
+            for host in &canonical {
                 candidates.push(host.clone());
                 candidates.extend(wildcard_parent(host));
                 candidates.extend(domains::base_name_wildcard(host));
@@ -2111,62 +2255,85 @@ impl DomainService {
             candidates.sort();
             candidates.dedup();
 
-            let served: std::collections::HashSet<String> = domains::Entity::find()
+            let rows = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
-                .filter(domains::Column::Domain.is_in(candidates))
-                .filter(domains::Column::Certificate.is_not_null())
-                .filter(domains::Column::PrivateKey.is_not_null())
-                .into_tuple::<String>()
+                .expr_as(
+                    Expr::col(domains::Column::Certificate)
+                        .is_not_null()
+                        .and(Expr::col(domains::Column::PrivateKey).is_not_null()),
+                    "serves",
+                )
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(candidates),
+                )
+                .order_by_asc(domains::Column::Id)
+                .into_tuple::<(String, bool)>()
                 .all(self.db.as_ref())
-                .await?
-                .into_iter()
-                .collect();
+                .await?;
+            let served: std::collections::HashSet<String> =
+                domains::served_rows(rows, |(name, _)| name.as_str())
+                    .into_iter()
+                    .filter(|(_, (_, serves))| *serves)
+                    .map(|(name, _)| name)
+                    .collect();
 
             // Hosts only a base-name wildcard could cover, by that wildcard.
-            let mut by_base_name: Vec<(&String, String)> = Vec::new();
-            for host in chunk {
+            let mut by_base_name: Vec<(&String, &String, String)> = Vec::new();
+            for (requested, host) in chunk.iter().zip(&canonical) {
                 let by_wildcard = wildcard_parent(host).is_some_and(|w| served.contains(&w));
                 if served.contains(host) || by_wildcard {
-                    covered.insert(host.clone());
+                    covered.insert(requested.clone());
                 } else if let Some(wildcard) =
                     domains::base_name_wildcard(host).filter(|w| served.contains(w))
                 {
-                    by_base_name.push((host, wildcard));
+                    by_base_name.push((requested, host, wildcard));
                 }
             }
             if by_base_name.is_empty() {
                 continue;
             }
 
-            let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
+            let mut wildcards: Vec<String> =
+                by_base_name.iter().map(|(_, _, w)| w.clone()).collect();
             wildcards.sort();
             wildcards.dedup();
             // Only an unexpired certificate covers the base name: an expired
             // (or undated) one must not stop the apex getting its own order,
             // which is what happened before the base-name rule existed.
             let now = Utc::now();
-            let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
+            let wildcard_rows = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
                 .column(domains::Column::Certificate)
+                .expr_as(
+                    Expr::col(domains::Column::PrivateKey).is_not_null(),
+                    "has_key",
+                )
                 .column(domains::Column::ExpirationTime)
-                .filter(domains::Column::Domain.is_in(wildcards))
-                .filter(domains::Column::Certificate.is_not_null())
-                .filter(domains::Column::PrivateKey.is_not_null())
-                .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
+                .filter(
+                    Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).is_in(wildcards),
+                )
+                .order_by_asc(domains::Column::Id)
+                .into_tuple::<(String, Option<String>, bool, Option<DateTime<Utc>>)>()
                 .all(self.db.as_ref())
-                .await?
-                .into_iter()
-                .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
-                .map(|(domain, pem, _)| (domain, pem))
-                .collect();
-            for (host, wildcard) in by_base_name {
+                .await?;
+            let certificates: std::collections::HashMap<String, String> =
+                domains::served_rows(wildcard_rows, |(name, _, _, _)| name.as_str())
+                    .into_iter()
+                    .filter_map(|(name, (_, pem, has_key, expires))| {
+                        (has_key && expires.is_some_and(|at| at > now))
+                            .then_some(pem)
+                            .flatten()
+                            .map(|pem| (name, pem))
+                    })
+                    .collect();
+            for (requested, host, wildcard) in by_base_name {
                 let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
                     temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
                 });
                 if lists_host {
-                    covered.insert(host.clone());
+                    covered.insert(requested.clone());
                 }
             }
         }
@@ -2192,11 +2359,11 @@ impl DomainService {
             )));
         }
 
-        match domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
-            .one(self.db.as_ref())
-            .await?
-        {
+        // The row the name means under any spelling (`find_by_name`): a
+        // legacy row stored with capitals is this host's record, so a
+        // lowercase row is never created next to it, where it would be
+        // preferred over the legacy row and shadow its certificate.
+        match find_domain_row_by_name(self.db.as_ref(), hostname).await? {
             Some(existing) => {
                 // If the domain already has an active certificate, don't re-issue.
                 // This prevents burning LE rate limits when concurrent TLS handshakes
@@ -2238,7 +2405,7 @@ impl DomainService {
             }
             None => {
                 let new_domain = domains::ActiveModel {
-                    domain: Set(hostname.to_string()),
+                    domain: Set(normalize_domain_name(hostname)),
                     status: Set("on_demand_issuing".to_string()),
                     is_wildcard: Set(false),
                     verification_method: Set("http-01".to_string()),
@@ -2337,8 +2504,15 @@ impl DomainService {
     ) -> Result<DateTime<Utc>, DomainServiceError> {
         use sea_orm::QuerySelect;
         let txn = self.db.begin().await?;
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
+        // The row `begin_on_demand_issuing` used, by the same rule: a legacy
+        // row stored with capitals is this host's record, so its failure,
+        // backoff and rate-limit deadline are saved on it. Locked by its id
+        // and read again under the lock, so concurrent failures all count.
+        let id = find_domain_row_by_name(&txn, hostname)
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(hostname.to_string()))?
+            .id;
+        let domain = domains::Entity::find_by_id(id)
             .lock_exclusive()
             .one(&txn)
             .await?
@@ -2496,8 +2670,10 @@ impl DomainService {
             }
         };
 
+        // Stored canonical (no trailing dot), the form
+        // `latest_on_demand_attempt` looks up and `domains` rows carry.
         let row = on_demand_cert_attempts::ActiveModel {
-            hostname: Set(hostname.to_string()),
+            hostname: Set(normalize_domain_name(hostname)),
             trigger: Set("tls_callback".to_string()),
             challenge_served: Set(Some(challenge_served)),
             acme_request_sent: Set(Some(acme_request_sent)),
@@ -2520,13 +2696,20 @@ impl DomainService {
 
     /// Fetch the most recent on-demand cert attempt for a hostname (used by the
     /// console "Certificates" surface and `temps domain cert-status`).
+    ///
+    /// `hostname` is normalized like the name attempts are recorded under
+    /// ([`normalize_domain_name`]); an attempt recorded before that, under
+    /// the SNI name with its trailing dot, is found too.
     pub async fn latest_on_demand_attempt(
         &self,
         hostname: &str,
     ) -> Result<Option<on_demand_cert_attempts::Model>, DomainServiceError> {
+        let canonical = normalize_domain_name(hostname);
+        let dotted = format!("{canonical}.");
         let row = on_demand_cert_attempts::Entity::find()
-            .filter(on_demand_cert_attempts::Column::Hostname.eq(hostname))
+            .filter(on_demand_cert_attempts::Column::Hostname.is_in([canonical, dotted]))
             .order_by_desc(on_demand_cert_attempts::Column::CreatedAt)
+            .order_by_desc(on_demand_cert_attempts::Column::Id)
             .one(self.db.as_ref())
             .await?;
         Ok(row)
@@ -2600,14 +2783,21 @@ impl DomainService {
     /// `domains` row state (if any) plus the most recent audit attempt (if any).
     /// Backs `GET /domains/by-host/{hostname}/cert-status` and
     /// `temps domain cert-status` (ADR-018 §5).
+    ///
+    /// `hostname` is resolved like every other by-name lookup
+    /// ([`find_domain_row_by_name`]), so `App.Example.com` finds the
+    /// `app.example.com` row `create_domain` stored. Attempts are recorded
+    /// under the canonical SNI name, so they are looked up by the canonical
+    /// form of `hostname`.
+    ///
+    /// This is read-only, so a name matching several legacy spellings is
+    /// not refused: it reports the canonical row if one exists, else the
+    /// oldest spelling, and the latest attempt either way.
     pub async fn on_demand_cert_status(
         &self,
         hostname: &str,
     ) -> Result<OnDemandCertStatus, DomainServiceError> {
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
-            .one(self.db.as_ref())
-            .await?;
+        let domain = find_domain_row_for_status(self.db.as_ref(), hostname).await?;
         let latest_attempt = self.latest_on_demand_attempt(hostname).await?;
         Ok(OnDemandCertStatus {
             domain,
@@ -2654,6 +2844,115 @@ impl DomainService {
     }
 }
 
+/// Find the `domains` row a caller means by `name`, by the one rule the
+/// proxy, ACME challenge publishing, certificate import and reachability
+/// share ([`temps_entities::domains::find_by_name`]):
+///
+/// 1. the row stored under the canonical form of `name`
+///    ([`normalize_domain_name`]), so `App.Example.com` finds the
+///    `app.example.com` row `create_domain` wrote;
+/// 2. else the one row whose name equals it ignoring case (a legacy
+///    `App.Example.com` row written before names were normalized).
+///
+/// Several legacy rows and no canonical one is refused rather than guessed:
+/// acting on the wrong row would order or replace another domain's
+/// certificate, and the proxy serves none of them either.
+pub async fn find_domain_row_by_name<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<Option<domains::Model>, DomainServiceError> {
+    match domains::find_by_name(db, name).await? {
+        domains::NameMatch::None => Ok(None),
+        domains::NameMatch::One(row) => Ok(Some(row)),
+        domains::NameMatch::Ambiguous { first, second } => {
+            Err(DomainServiceError::InvalidDomain(format!(
+                "Domain name {name} matches several stored domains ({first} and {second}, \
+                 maybe more) and none is stored as {}; remove the duplicate by its id",
+                normalize_domain_name(name)
+            )))
+        }
+    }
+}
+
+/// Give `row`, a row an import is about to overwrite, its canonical name
+/// when an earlier version stored it with other capitals: returns that name
+/// for the caller to write in the same update (`None` when it already has
+/// it), and moves the ACME certificates stored under the old spelling with
+/// it, so deleting the row later still removes them. Nothing is moved onto a
+/// name that already has its own.
+///
+/// [`find_domain_row_by_name`] returns a legacy row only when no row holds
+/// the canonical name, so the rename collides with nothing; a row created
+/// under it meanwhile makes the update fail on the unique name. Run it in
+/// the caller's transaction, with the update.
+///
+/// Every consumer that matches a name exactly (on-demand coverage, the
+/// proxy's redirect check, an edge node's certificate store) then finds the
+/// imported certificate under the name it is asked for.
+pub async fn take_canonical_name<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    row: &domains::Model,
+) -> Result<Option<String>, DomainServiceError> {
+    let canonical = normalize_domain_name(&row.domain);
+    if canonical == row.domain {
+        return Ok(None);
+    }
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE tls_acme_certificates SET domain = $2 WHERE domain = $1 \
+         AND NOT EXISTS (SELECT 1 FROM tls_acme_certificates WHERE domain = $2)",
+        [row.domain.clone().into(), canonical.clone().into()],
+    ))
+    .await?;
+    Ok(Some(canonical))
+}
+
+/// The `domains` row a status read reports for `name`: what
+/// [`find_domain_row_by_name`] resolves, except that several legacy
+/// spellings of the name are not refused but resolved to the oldest one
+/// (lowest id), so the answer is stable. Only for read-only reports; anything
+/// that acts on the row must use [`find_domain_row_by_name`].
+async fn find_domain_row_for_status<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<Option<domains::Model>, DomainServiceError> {
+    match find_domain_row_by_name(db, name).await {
+        Err(DomainServiceError::InvalidDomain(_)) => Ok(domains::Entity::find()
+            .filter(
+                Expr::expr(Func::lower(Expr::col(domains::Column::Domain)))
+                    .eq(normalize_domain_name(name).as_str()),
+            )
+            .order_by_asc(domains::Column::Id)
+            .one(db)
+            .await?),
+        other => other,
+    }
+}
+
+/// The error `create_domain` returns when a row for `domain_name` exists.
+fn duplicate_domain_error(domain_name: &str) -> DomainServiceError {
+    DomainServiceError::InvalidDomain(format!("Domain {} already exists", domain_name))
+}
+
+/// Map the error of inserting the row for `domain_name`: a unique violation
+/// means another request created the same name first, so it is the same
+/// duplicate `create_domain` reports for an existing row. Any other database
+/// error is returned unchanged.
+fn domain_insert_error(domain_name: &str, error: sea_orm::DbErr) -> DomainServiceError {
+    match error.sql_err() {
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => duplicate_domain_error(domain_name),
+        _ => DomainServiceError::Database(error),
+    }
+}
+
+/// Normalize a DNS name to its canonical lowercase form: trim surrounding
+/// whitespace, strip trailing dots and whitespace until stable, and
+/// ASCII-lowercase. Wildcard prefixes (`*.`) are preserved. The one
+/// definition is [`temps_entities::domains::normalize_name`].
+pub fn normalize_domain_name(name: &str) -> String {
+    domains::normalize_name(name)
+}
+
 #[derive(Debug, Clone)]
 pub struct ChallengeData {
     pub domain: String,
@@ -2674,6 +2973,26 @@ pub struct ChallengeData {
 pub struct OnDemandAttemptWithDomain {
     pub attempt: on_demand_cert_attempts::Model,
     pub domain: Option<domains::Model>,
+}
+
+/// What [`DomainService::delete_created_domain`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedDomainRemoval {
+    /// The row and its certificates were deleted.
+    Deleted { domain_id: i32 },
+    /// No such row is left: nothing to delete.
+    AlreadyGone,
+    /// The row is no longer the one its creator made, so it was kept.
+    Replaced { domain_id: i32, reason: String },
+}
+
+/// What [`DomainService::find_or_create_domain`] did for a name.
+#[derive(Debug, Clone)]
+pub enum FoundOrCreatedDomain {
+    /// A row already stored under some spelling of the name.
+    Found(domains::Model),
+    /// A row created for the name just now.
+    Created(domains::Model),
 }
 
 /// Current on-demand cert status for a single hostname: the authoritative
@@ -4066,6 +4385,149 @@ mod tests {
             .is_empty());
     }
 
+    /// A row an earlier version stored with capitals serves the lowercase
+    /// host (the proxy finds it ignoring case), so it covers that host: an
+    /// exact legacy row and a legacy wildcard alike.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_counts_legacy_mixed_case_rows() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "App.Legacy.EXAMPLE.com", true).await;
+        insert_served_cert(db.as_ref(), "*.Apps.Example.COM", true).await;
+
+        let hosts: Vec<String> = ["app.legacy.example.com", "web.apps.example.com"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+        assert!(covered.contains("app.legacy.example.com"), "{covered:?}");
+        assert!(covered.contains("web.apps.example.com"), "{covered:?}");
+    }
+
+    /// A host counts as covered only by the row the certificate loader
+    /// serves for it: a pending lowercase row without a certificate is that
+    /// row, so a legacy capitalized row's certificate beside it does not
+    /// cover the host, and on-demand issuance is not skipped.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_judges_the_row_tls_serves() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "App.Example.com", true).await;
+        domains::ActiveModel {
+            domain: Set("app.example.com".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("pending lowercase row");
+
+        let covered = service
+            .find_covered_hostnames(&["app.example.com".to_string()])
+            .await
+            .expect("coverage query should succeed");
+        assert!(covered.is_empty(), "{covered:?}");
+    }
+
+    async fn rows_named(db: &DatabaseConnection, name: &str) -> Vec<domains::Model> {
+        domains::Entity::find()
+            .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(name))
+            .all(db)
+            .await
+            .expect("query rows")
+    }
+
+    /// On-demand pre-provisioning of a host whose certificate sits on a
+    /// legacy mixed-case row orders nothing and creates no empty lowercase
+    /// row, which the proxy would prefer over the legacy row, shadowing its
+    /// certificate.
+    #[tokio::test]
+    async fn test_on_demand_creates_no_row_beside_a_legacy_mixed_case_certificate() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert(db.as_ref(), "Legacy.Example.COM", true).await;
+        service
+            .provision_on_demand(
+                "legacy.example.com",
+                "ops@example.com",
+                &TestBudget::unlimited(),
+            )
+            .await
+            .expect("an already covered host needs nothing");
+        let rows = rows_named(db.as_ref(), "legacy.example.com").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].domain, "Legacy.Example.COM");
+
+        // The recheck right before an order goes by the same rule.
+        let err = service
+            .begin_on_demand_issuing("legacy.example.com")
+            .await
+            .expect_err("the legacy row's certificate is active");
+        assert!(
+            matches!(err, DomainServiceError::CertificateAlreadyActive(_)),
+            "got {err:?}"
+        );
+        assert_eq!(rows_named(db.as_ref(), "legacy.example.com").await.len(), 1);
+    }
+
+    /// An on-demand failure for a host whose record is a legacy row stored
+    /// with capitals is saved on that row: its backoff, failure count and
+    /// rate-limit deadline persist, so retries keep their growing delay.
+    #[tokio::test]
+    async fn test_on_demand_failure_on_a_legacy_mixed_case_row_keeps_its_backoff() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "challenge failed: incorrect key authorization".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        domains::ActiveModel {
+            domain: Set("Legacy.Example.COM".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("legacy row");
+        let reused = service
+            .begin_on_demand_issuing("legacy.example.com")
+            .await
+            .expect("the legacy row is reused");
+        assert_eq!(reused.domain, "Legacy.Example.COM");
+
+        let deadline = Utc::now() + Duration::hours(3);
+        let until = service
+            .mark_on_demand_failed(
+                "legacy.example.com",
+                "too many certificates already issued",
+                "rate_limited",
+                Some(deadline),
+            )
+            .await
+            .expect("the failure is saved on the legacy row");
+        let rows = rows_named(db.as_ref(), "legacy.example.com").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, reused.id);
+        assert_eq!(rows[0].status, "on_demand_failed");
+        assert_eq!(rows[0].on_demand_failure_streak, 1);
+        assert_eq!(rows[0].on_demand_backoff_until, Some(until));
+        assert_eq!(until, deadline.trunc_subsecs(6));
+    }
+
     /// Seed a served row whose certificate lists `names`, valid for 60 days.
     async fn insert_served_cert_listing(db: &DatabaseConnection, domain: &str, names: &[&str]) {
         insert_served_cert_listing_expiring(
@@ -5379,6 +5841,711 @@ mod tests {
         assert!(!service.is_valid_domain("example"));
         assert!(!service.is_valid_domain("-example.com"));
         assert!(!service.is_valid_domain("example-.com"));
+    }
+
+    /// A migrated database and a `DomainService` over it for the
+    /// create-domain normalization tests. `None` (with the reason printed)
+    /// only when no container runtime is available; any other setup failure
+    /// (migration, schema, image) fails the test.
+    async fn normalization_test_service(
+        test_name: &str,
+    ) -> Option<(temps_test_utils::TestDatabase, DomainService)> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping {test_name} test: {error}");
+                return None;
+            }
+            Err(error) => panic!("failed to create test database for {test_name}: {error}"),
+        };
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+            test_db.db.clone(),
+            encryption_service.clone(),
+        ));
+        let service = DomainService::new(
+            test_db.db.clone(),
+            Arc::new(MockProvider),
+            repository,
+            encryption_service,
+        );
+        Some((test_db, service))
+    }
+
+    /// A row stored before names were normalized keeps its original
+    /// spelling. Creating that name again, in any case, must report the
+    /// duplicate instead of inserting a second (lowercase) row that would
+    /// start a parallel certificate lifecycle for the same DNS name.
+    #[tokio::test]
+    async fn test_create_domain_rejects_legacy_mixed_case_row() {
+        let Some((test_db, service)) =
+            normalization_test_service("legacy mixed-case duplicate").await
+        else {
+            return;
+        };
+
+        // Seed the legacy row directly, bypassing create_domain.
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        for spelling in [
+            "Legacy.Example.TEST",
+            "legacy.example.test",
+            "LEGACY.EXAMPLE.TEST.",
+        ] {
+            let err = service
+                .create_domain(spelling, "http-01")
+                .await
+                .unwrap_err();
+            match err {
+                DomainServiceError::InvalidDomain(message) => {
+                    assert_eq!(message, "Domain legacy.example.test already exists");
+                }
+                other => panic!("expected the duplicate error for {spelling:?}, got: {other:?}"),
+            }
+        }
+
+        let rows = domains::Entity::find()
+            .all(test_db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "no second row was inserted: {rows:?}");
+        assert_eq!(rows[0].id, legacy.id);
+        assert_eq!(rows[0].domain, "Legacy.Example.TEST");
+
+        // A different name next to the legacy row is still created.
+        let other = service
+            .create_domain("Other.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(other.domain, "other.example.test");
+    }
+
+    /// Every by-name lookup finds a row `create_domain` stored in canonical
+    /// form under any spelling of its name, finds a lone legacy row under
+    /// any spelling, and refuses to guess between several legacy spellings.
+    #[tokio::test]
+    async fn test_by_name_lookups_resolve_canonical_and_legacy_rows() {
+        let Some((test_db, service)) =
+            normalization_test_service("by-name lookup resolution").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let legacy_row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+
+        let created = service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "app.example.test");
+        for spelling in ["App.Example.TEST", "app.example.test", "APP.EXAMPLE.TEST."] {
+            let found = service.get_domain(spelling).await.unwrap();
+            assert_eq!(
+                found.map(|row| row.id),
+                Some(created.id),
+                "get_domain({spelling:?}) finds the canonical row"
+            );
+        }
+
+        // A legacy spelling next to the canonical row: every spelling,
+        // its own included, means the canonical row, the one the proxy
+        // serves for the name.
+        let legacy = legacy_row("APP.Example.TEST").insert(db).await.unwrap();
+        assert_eq!(
+            service
+                .get_domain("APP.Example.TEST")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(created.id)
+        );
+        assert_eq!(
+            service
+                .get_domain("App.Example.TEST")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(created.id)
+        );
+
+        // A lone legacy row is found by any spelling of its name.
+        let lone = legacy_row("Lone.Example.TEST").insert(db).await.unwrap();
+        assert_eq!(
+            service
+                .get_domain("lone.example.test")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(lone.id)
+        );
+
+        // Two legacy spellings and no canonical row: refused under every
+        // spelling, its own included, not guessed.
+        legacy_row("Twin.Example.TEST").insert(db).await.unwrap();
+        legacy_row("TWIN.Example.TEST").insert(db).await.unwrap();
+        for spelling in ["twin.example.test", "Twin.Example.TEST"] {
+            let err = service.get_domain(spelling).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::InvalidDomain(m) if m.contains("several stored domains")),
+                "{spelling:?}: {err:?}"
+            );
+        }
+
+        // A name nobody stored is not found.
+        assert!(service
+            .get_domain("absent.example.test")
+            .await
+            .unwrap()
+            .is_none());
+
+        // A spelling no row is stored under deletes nothing; each row goes
+        // only by its own spelling, and the legacy row sharing the name
+        // ignoring case survives.
+        assert!(matches!(
+            service.delete_domain("App.Example.TEST").await,
+            Err(DomainServiceError::NotFound(_))
+        ));
+        service.delete_domain("app.example.test").await.unwrap();
+        assert!(domains::Entity::find_by_id(created.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(domains::Entity::find_by_id(legacy.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    fn delete_test_row(name: &str) -> domains::ActiveModel {
+        domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("active".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn delete_test_cert(name: &str) -> tls_acme_certificates::ActiveModel {
+        tls_acme_certificates::ActiveModel {
+            domain: Set(name.to_string()),
+            certificate: Set(format!("cert for {name}")),
+            private_key: Set(format!("key for {name}")),
+            expires_at: Set(Utc::now() + Duration::days(60)),
+            issued_at: Set(Utc::now()),
+            ..Default::default()
+        }
+    }
+
+    /// The ids of the `domains` rows and certificates left.
+    async fn remaining(db: &DatabaseConnection) -> (Vec<i32>, Vec<i32>) {
+        let rows = domains::Entity::find()
+            .order_by_asc(domains::Column::Id)
+            .all(db)
+            .await
+            .unwrap();
+        let certs = tls_acme_certificates::Entity::find()
+            .order_by_asc(tls_acme_certificates::Column::Id)
+            .all(db)
+            .await
+            .unwrap();
+        (
+            rows.into_iter().map(|r| r.id).collect(),
+            certs.into_iter().map(|c| c.id).collect(),
+        )
+    }
+
+    /// A name typed with other capitals, or a trailing dot, deletes nothing:
+    /// a delete reaches only the row stored with exactly its spelling. The
+    /// row stored lowercase goes, with its certificate, by its own name.
+    #[tokio::test]
+    async fn test_delete_domain_by_other_capitals_deletes_nothing() {
+        let Some((test_db, service)) = normalization_test_service("delete by capitals").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        delete_test_row("app.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+        delete_test_cert("app.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+        let other = delete_test_row("other.example.test")
+            .insert(db)
+            .await
+            .unwrap();
+
+        let all = remaining(db).await;
+        assert!(matches!(
+            service.delete_domain("App.Example.TEST.").await,
+            Err(DomainServiceError::NotFound(_))
+        ));
+        assert_eq!(remaining(db).await, all);
+        service.delete_domain("app.example.test").await.unwrap();
+
+        assert_eq!(remaining(db).await, (vec![other.id], vec![]));
+    }
+
+    /// A canonical row and a legacy row differing only in capitals, each
+    /// with a certificate, deleted in either order. Each spelling deletes
+    /// the row stored exactly so, with its certificate, and nothing else;
+    /// the canonical spelling retried is then `NotFound` and never reaches
+    /// the legacy row.
+    #[tokio::test]
+    async fn test_delete_domain_deletes_the_exact_spelling_in_either_order() {
+        let Some((test_db, service)) =
+            normalization_test_service("delete exact spelling first").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let pair = |canonical: &'static str, legacy: &'static str| async move {
+            let c = delete_test_row(canonical).insert(db).await.unwrap();
+            let c_cert = delete_test_cert(canonical).insert(db).await.unwrap();
+            let l = delete_test_row(legacy).insert(db).await.unwrap();
+            let l_cert = delete_test_cert(legacy).insert(db).await.unwrap();
+            ((c.id, c_cert.id), (l.id, l_cert.id))
+        };
+
+        // Legacy spelling first: only the legacy row goes.
+        let ((c, c_cert), (_, _)) = pair("shop.example.test", "Shop.Example.TEST").await;
+        service.delete_domain("Shop.Example.TEST").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![c], vec![c_cert]));
+        // The same request retried (its response was lost) is NotFound: it
+        // never falls back to the canonical row and its certificate.
+        let err = service
+            .delete_domain("Shop.Example.TEST")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DomainServiceError::NotFound(n) if n == "Shop.Example.TEST"),
+            "{err:?}"
+        );
+        assert_eq!(remaining(db).await, (vec![c], vec![c_cert]));
+        // Then the canonical spelling, and its retries find nothing.
+        service.delete_domain("shop.example.test").await.unwrap();
+        for retry in ["shop.example.test", "shop.example.test."] {
+            let err = service.delete_domain(retry).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::NotFound(n) if n == retry),
+                "{retry:?}: {err:?}"
+            );
+        }
+        assert_eq!(remaining(db).await, (vec![], vec![]));
+
+        // Canonical spelling first: only the canonical row goes, and no
+        // retry under it, or any spelling but the legacy one, reaches the
+        // legacy row.
+        let ((_, _), (l, l_cert)) = pair("cart.example.test", "Cart.Example.TEST").await;
+        service.delete_domain("cart.example.test").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![l], vec![l_cert]));
+        for retry in [
+            "cart.example.test",
+            "CART.example.test",
+            "cart.example.test.",
+        ] {
+            let err = service.delete_domain(retry).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::NotFound(n) if n == retry),
+                "a retried delete as {retry:?} is NotFound: {err:?}"
+            );
+        }
+        assert_eq!(
+            remaining(db).await,
+            (vec![l], vec![l_cert]),
+            "the legacy row and its certificate survive every retry"
+        );
+        service.delete_domain("Cart.Example.TEST").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![], vec![]));
+    }
+
+    /// A delete racing a write that renames the row (an import moving a
+    /// legacy row to its canonical name, its ACME copy with it) never leaves
+    /// that copy, with its private key, behind: either the rename lands
+    /// first and the old spelling finds nothing, or the row and its copy go
+    /// together.
+    #[tokio::test]
+    async fn test_delete_domain_racing_a_rename_leaves_no_certificate_copy() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let Some((test_db, service)) = normalization_test_service("delete racing rename").await
+        else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let row = delete_test_row("Race.Example.TEST")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        delete_test_cert("Race.Example.TEST")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+
+        // The rename holds the row while it moves the row and its copy.
+        let rename = db.begin().await.unwrap();
+        rename
+            .execute_unprepared(&format!(
+                "UPDATE domains SET domain = 'race.example.test' WHERE id = {}",
+                row.id
+            ))
+            .await
+            .unwrap();
+        rename
+            .execute_unprepared(
+                "UPDATE tls_acme_certificates SET domain = 'race.example.test' \
+                 WHERE domain = 'Race.Example.TEST'",
+            )
+            .await
+            .unwrap();
+        let service = Arc::new(service);
+        let deleting = {
+            let service = service.clone();
+            tokio::spawn(async move { service.delete_domain("Race.Example.TEST").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        rename.commit().await.unwrap();
+        let deleted = deleting.await.unwrap();
+
+        let (rows, copies) = remaining(db.as_ref()).await;
+        match deleted {
+            Ok(_) => assert_eq!((rows, copies), (vec![], vec![]), "a copy was left behind"),
+            Err(DomainServiceError::NotFound(_)) => {
+                assert_eq!(rows, vec![row.id]);
+                assert_eq!(copies.len(), 1);
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    /// `cert-status` for a name with several legacy spellings and no
+    /// canonical row still answers: the oldest spelling's row and the
+    /// latest attempt, instead of the ambiguity error by-name actions return.
+    #[tokio::test]
+    async fn test_on_demand_cert_status_reports_an_ambiguous_name() {
+        let Some((test_db, service)) =
+            normalization_test_service("cert-status ambiguous name").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        let oldest = row("Twin.Example.TEST").insert(db).await.unwrap();
+        row("TWIN.example.test").insert(db).await.unwrap();
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("twin.example.test".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        // Acting on the name is still refused...
+        assert!(service.get_domain("twin.example.test").await.is_err());
+        // ...but its status is reported, the same way every time.
+        for _ in 0..2 {
+            let status = service
+                .on_demand_cert_status("twin.example.test")
+                .await
+                .unwrap();
+            assert_eq!(status.domain.map(|r| r.id), Some(oldest.id));
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("failed")
+            );
+        }
+    }
+
+    /// An attempt for an SNI name ending in a dot is recorded under the
+    /// canonical name and found by any spelling; one recorded with the dot
+    /// before that is found too.
+    #[tokio::test]
+    async fn test_on_demand_attempt_for_a_trailing_dot_name_is_found() {
+        let Some((test_db, service)) = normalization_test_service("cert-status trailing dot").await
+        else {
+            return;
+        };
+        service
+            .record_on_demand_outcome("dot.example.test.", false, false, None, None, Utc::now())
+            .await;
+        let stored = on_demand_cert_attempts::Entity::find()
+            .all(test_db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|a| a.hostname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dot.example.test"]
+        );
+        for spelling in ["dot.example.test", "dot.example.test.", "Dot.Example.TEST."] {
+            let status = service.on_demand_cert_status(spelling).await.unwrap();
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("issued"),
+                "cert-status({spelling:?}) finds the attempt"
+            );
+        }
+
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("old.example.test.".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        let status = service
+            .on_demand_cert_status("old.example.test")
+            .await
+            .unwrap();
+        assert_eq!(
+            status.latest_attempt.map(|a| a.outcome).as_deref(),
+            Some("failed")
+        );
+    }
+
+    /// A legacy row stored with other capitals is reused, not refused as a
+    /// duplicate; a name nobody stored gets a new canonical row.
+    #[tokio::test]
+    async fn test_find_or_create_domain_reuses_a_legacy_spelling() {
+        let Some((test_db, service)) =
+            normalization_test_service("find or create by spelling").await
+        else {
+            return;
+        };
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("dns-01".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        match service
+            .find_or_create_domain("legacy.example.test", "dns-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Found(row) => assert_eq!(row.id, legacy.id),
+            other => panic!("expected the legacy row, got {other:?}"),
+        }
+
+        let created = match service
+            .find_or_create_domain("New.Example.TEST", "http-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Created(row) => row,
+            other => panic!("expected a new row, got {other:?}"),
+        };
+        assert_eq!(created.domain, "new.example.test");
+        assert_eq!(created.verification_method, "http-01");
+
+        // Asked again under another spelling, the new row is found.
+        match service
+            .find_or_create_domain("NEW.example.test", "http-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Found(row) => assert_eq!(row.id, created.id),
+            other => panic!("expected the created row, got {other:?}"),
+        }
+    }
+
+    /// `cert-status` for a name typed with capitals finds the row
+    /// `create_domain` stored lowercase, and the attempt the proxy recorded
+    /// under the lowercased SNI name.
+    #[tokio::test]
+    async fn test_on_demand_cert_status_finds_a_domain_by_any_spelling() {
+        let Some((test_db, service)) = normalization_test_service("cert-status by spelling").await
+        else {
+            return;
+        };
+        let created = service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "app.example.test");
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("app.example.test".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        for spelling in ["App.Example.TEST", "app.example.test", "APP.EXAMPLE.TEST."] {
+            let status = service.on_demand_cert_status(spelling).await.unwrap();
+            assert_eq!(
+                status.domain.map(|row| row.id),
+                Some(created.id),
+                "cert-status({spelling:?}) finds the stored row"
+            );
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("failed"),
+                "cert-status({spelling:?}) finds the recorded attempt"
+            );
+        }
+
+        let absent = service
+            .on_demand_cert_status("Absent.Example.TEST")
+            .await
+            .unwrap();
+        assert!(absent.domain.is_none());
+        assert!(absent.latest_attempt.is_none());
+    }
+
+    /// Two concurrent creates of one canonical name can both pass the
+    /// existence check; the unique index refuses the second insert. That
+    /// refusal is the same duplicate error, while any other database error
+    /// stays a database error.
+    #[tokio::test]
+    async fn test_domain_insert_error_maps_unique_violation_to_duplicate() {
+        let Some((test_db, _service)) =
+            normalization_test_service("insert unique-violation mapping").await
+        else {
+            return;
+        };
+        let row = || domains::ActiveModel {
+            domain: Set("race.example.test".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        row().insert(test_db.db.as_ref()).await.unwrap();
+        // The insert the losing request makes, after its check passed.
+        let conflict = row().insert(test_db.db.as_ref()).await.unwrap_err();
+
+        match domain_insert_error("race.example.test", conflict) {
+            DomainServiceError::InvalidDomain(message) => {
+                assert_eq!(message, "Domain race.example.test already exists");
+            }
+            other => panic!("expected the duplicate error, got: {other:?}"),
+        }
+
+        let unrelated = sea_orm::DbErr::Custom("connection reset".to_string());
+        assert!(matches!(
+            domain_insert_error("race.example.test", unrelated),
+            DomainServiceError::Database(sea_orm::DbErr::Custom(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_create_domain_normalizes_and_deduplicates() {
+        let Some((_test_db, service)) =
+            normalization_test_service("create-domain normalization").await
+        else {
+            return;
+        };
+
+        // Mixed-case input is stored normalized and not marked wildcard.
+        let created = service
+            .create_domain("Example.COM", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "example.com");
+        assert!(!created.is_wildcard);
+
+        // Case-only duplicate is rejected with the normalized name in the message.
+        let duplicate = service
+            .create_domain("example.com", "http-01")
+            .await
+            .unwrap_err();
+        match duplicate {
+            DomainServiceError::InvalidDomain(message) => {
+                assert_eq!(message, "Domain example.com already exists");
+            }
+            other => panic!("expected InvalidDomain, got: {other:?}"),
+        }
+        assert!(service
+            .create_domain("EXAMPLE.COM", "http-01")
+            .await
+            .is_err());
+
+        // Wildcard input keeps its `*.` prefix and is normalized.
+        let wildcard = service
+            .create_domain("*.Example.COM", "dns-01")
+            .await
+            .unwrap();
+        assert_eq!(wildcard.domain, "*.example.com");
+        assert!(wildcard.is_wildcard);
+
+        // Trailing dot and surrounding whitespace are normalized before validation.
+        let trailing_dot = service
+            .create_domain("  Trailing.Example.COM.  ", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(trailing_dot.domain, "trailing.example.com");
+
+        // Mixed trailing dots/whitespace normalize stably (idempotent helper).
+        assert_eq!(normalize_domain_name("example.com ."), "example.com");
+        assert_eq!(
+            normalize_domain_name(&normalize_domain_name("example.com .")),
+            "example.com"
+        );
+        let spaced_dot = service
+            .create_domain("Spaced.Example.COM .", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(spaced_dot.domain, "spaced.example.com");
+
+        // Invalid inputs are still rejected.
+        for invalid in [
+            "",
+            ".leading.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+        ] {
+            let err = service.create_domain(invalid, "http-01").await.unwrap_err();
+            assert!(
+                matches!(err, DomainServiceError::InvalidDomain(_)),
+                "expected InvalidDomain for {invalid:?}, got: {err:?}"
+            );
+        }
     }
 
     /// Build a minimal domain model for `fallback_status_for` tests, varying only

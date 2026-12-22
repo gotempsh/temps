@@ -57,6 +57,146 @@ pub fn base_name_wildcard(host: &str) -> Option<String> {
     }
 }
 
+/// The canonical form of a DNS name, the one a `domains` row is stored
+/// under: surrounding whitespace trimmed, trailing dots (and whitespace
+/// between them) stripped until stable, ASCII-lowercased. A wildcard prefix
+/// (`*.`) is kept. Idempotent.
+pub fn normalize_name(name: &str) -> String {
+    let mut normalized = name.trim();
+    loop {
+        let trimmed = normalized.trim_end_matches('.').trim_end();
+        if trimmed == normalized {
+            break;
+        }
+        normalized = trimmed;
+    }
+    normalized.to_ascii_lowercase()
+}
+
+/// What a name resolves to among the `domains` rows sharing it ignoring
+/// case ([`pick_by_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameMatch<T> {
+    /// No row is stored under any spelling of the name.
+    None,
+    /// The one row the name means.
+    One(T),
+    /// No row is stored under the canonical name and several legacy rows
+    /// differ from it only in case. Nothing may guess between them: the
+    /// proxy serves none of them and every writer refuses.
+    Ambiguous { first: String, second: String },
+}
+
+impl<T> NameMatch<T> {
+    /// The row, when exactly one is meant.
+    pub fn one(self) -> Option<T> {
+        match self {
+            NameMatch::One(row) => Some(row),
+            NameMatch::None | NameMatch::Ambiguous { .. } => None,
+        }
+    }
+}
+
+/// The one rule for which `domains` row a hostname means, shared by the
+/// proxy (certificates and HTTP-01 challenges), certificate import, ACME
+/// orders and reachability so they cannot disagree:
+///
+/// 1. the row stored under the canonical name ([`normalize_name`]);
+/// 2. else the single row whose name equals it ignoring ASCII case (a row
+///    written before names were normalized keeps its capitals,
+///    `App.Example.com`);
+/// 3. else nothing, or [`NameMatch::Ambiguous`] when several legacy rows
+///    match: never two rows.
+///
+/// `rows` are candidates in a stable order (the query's, by id); rows whose
+/// name is not the canonical name ignoring case are ignored.
+pub fn pick_by_name<T>(
+    canonical: &str,
+    rows: impl IntoIterator<Item = T>,
+    name_of: impl Fn(&T) -> &str,
+) -> NameMatch<T> {
+    let mut legacy: Vec<T> = Vec::new();
+    for row in rows {
+        let name = name_of(&row);
+        if name == canonical {
+            return NameMatch::One(row);
+        }
+        if name.eq_ignore_ascii_case(canonical) {
+            legacy.push(row);
+        }
+    }
+    let mut legacy = legacy.into_iter();
+    match (legacy.next(), legacy.next()) {
+        (None, _) => NameMatch::None,
+        (Some(row), None) => NameMatch::One(row),
+        (Some(first), Some(second)) => NameMatch::Ambiguous {
+            first: name_of(&first).to_string(),
+            second: name_of(&second).to_string(),
+        },
+    }
+}
+
+/// Of `rows` (stored rows in a stable order, the query's by id), the one each
+/// name means by [`pick_by_name`], keyed by the canonical name: the row the
+/// proxy's certificate loader serves for that name, and so the only one a
+/// coverage check, the HTTPS-redirect cache or an edge node may count. A
+/// name several legacy rows share, none stored in lowercase, means none of
+/// them, as the loader serves none.
+pub fn served_rows<T>(
+    rows: impl IntoIterator<Item = T>,
+    name_of: impl Fn(&T) -> &str,
+) -> std::collections::HashMap<String, T> {
+    let mut by_name: std::collections::HashMap<String, Vec<T>> = std::collections::HashMap::new();
+    for row in rows {
+        by_name
+            .entry(normalize_name(name_of(&row)))
+            .or_default()
+            .push(row);
+    }
+    by_name
+        .into_iter()
+        .filter_map(|(name, rows)| match pick_by_name(&name, rows, &name_of) {
+            NameMatch::One(row) => Some((name, row)),
+            NameMatch::None | NameMatch::Ambiguous { .. } => None,
+        })
+        .collect()
+}
+
+/// The filter selecting every row any of `canonical_names` could resolve to
+/// under [`pick_by_name`]: `lower(domain) IN (...)`. Pass canonical names.
+pub fn stored_under_any_spelling<I>(canonical_names: I) -> sea_orm::sea_query::SimpleExpr
+where
+    I: IntoIterator<Item = String>,
+{
+    use sea_orm::sea_query::{Expr, Func};
+    Expr::expr(Func::lower(Expr::col(Column::Domain))).is_in(canonical_names)
+}
+
+/// The `domains` row `name` means, by [`pick_by_name`], in one query.
+pub async fn find_by_name<C: ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<NameMatch<Model>, DbErr> {
+    use sea_orm::{QueryOrder, QuerySelect};
+    let canonical = normalize_name(name);
+    if canonical.is_empty() {
+        return Ok(NameMatch::None);
+    }
+    // The canonical row sorts first; two rows are enough to tell one legacy
+    // spelling from several.
+    let rows = Entity::find()
+        .filter(stored_under_any_spelling([canonical.clone()]))
+        .order_by(
+            Expr::col(Column::Domain).eq(canonical.clone()),
+            sea_orm::Order::Desc,
+        )
+        .order_by_asc(Column::Id)
+        .limit(2)
+        .all(db)
+        .await?;
+    Ok(pick_by_name(&canonical, rows, |row| row.domain.as_str()))
+}
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "domains")]
 pub struct Model {
@@ -164,6 +304,59 @@ impl ActiveModelBehavior for ActiveModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each name is served by one row, chosen as the certificate loader
+    /// chooses: the canonical row, else the single legacy spelling, else
+    /// none when several legacy spellings share it.
+    #[test]
+    fn each_name_is_served_by_the_row_the_loader_picks() {
+        let rows = vec![
+            (1, "App.Example.com"),
+            (2, "app.example.com"),
+            (3, "Legacy.Example.COM"),
+            (4, "Twin.Example.com"),
+            (5, "TWIN.example.com"),
+        ];
+        let served = served_rows(rows, |row| row.1);
+        assert_eq!(served.get("app.example.com").map(|r| r.0), Some(2));
+        assert_eq!(served.get("legacy.example.com").map(|r| r.0), Some(3));
+        assert!(!served.contains_key("twin.example.com"), "{served:?}");
+        assert_eq!(served.len(), 2);
+    }
+
+    #[test]
+    fn a_name_is_normalized_to_its_stored_form() {
+        assert_eq!(normalize_name(" App.Example.COM. "), "app.example.com");
+        assert_eq!(normalize_name("*.Example.com.. ."), "*.example.com");
+        assert_eq!(normalize_name("."), "");
+        let once = normalize_name("Mixed.Case. ");
+        assert_eq!(normalize_name(&once), once);
+    }
+
+    #[test]
+    fn a_name_means_the_canonical_row_then_one_legacy_row_never_two() {
+        let pick =
+            |rows: &[&'static str]| pick_by_name("app.example.com", rows.iter().copied(), |r| r);
+        assert_eq!(pick(&[]), NameMatch::None);
+        assert_eq!(pick(&["other.example.com"]), NameMatch::None);
+        assert_eq!(
+            pick(&["App.Example.com"]),
+            NameMatch::One("App.Example.com")
+        );
+        // The canonical row wins over a legacy spelling, in any order.
+        assert_eq!(
+            pick(&["App.Example.com", "app.example.com"]),
+            NameMatch::One("app.example.com")
+        );
+        assert_eq!(
+            pick(&["APP.example.com", "App.Example.com"]),
+            NameMatch::Ambiguous {
+                first: "APP.example.com".to_string(),
+                second: "App.Example.com".to_string(),
+            }
+        );
+        assert_eq!(pick(&["APP.example.com", "App.Example.com"]).one(), None);
+    }
 
     #[test]
     fn a_wildcard_covers_exactly_one_label() {

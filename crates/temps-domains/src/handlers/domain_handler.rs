@@ -10,8 +10,8 @@ use super::types::{
     RenewalAttemptResponse, SetupDnsChallengeRequest, SetupDnsChallengeResponse, TxtRecord,
 };
 use crate::domain_service::{
-    CertificateRenewalMode, DomainCertificateSettings, DomainCertificateSettingsResponse,
-    DomainSort, DomainSortDirection,
+    normalize_domain_name, CertificateRenewalMode, DomainCertificateSettings,
+    DomainCertificateSettingsResponse, DomainSort, DomainSortDirection,
 };
 use crate::tls::models::DNS_CLEANUP_PLAN_KEY;
 use crate::tls::repository::ConditionalOrderWrite;
@@ -306,6 +306,35 @@ enum DnsCleanupError {
         #[source]
         source: ReceiptWriteError,
     },
+}
+
+/// Audit entry for `DELETE /domains/{domain}`: the row that was deleted (its
+/// id and stored name) and the spelling the request named it by, which can
+/// differ (`App.Example.com` deletes the stored `app.example.com` row).
+#[derive(Debug, Clone, serde::Serialize)]
+struct DomainDeletedAudit {
+    context: AuditContext,
+    domain_id: i32,
+    domain: String,
+    requested: String,
+}
+
+impl AuditOperation for DomainDeletedAudit {
+    fn operation_type(&self) -> String {
+        "DOMAIN_DELETED".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
 }
 
 impl AuditOperation for DomainAudit {
@@ -678,24 +707,30 @@ async fn create_domain(
             .build());
     }
 
+    let domain_name = normalize_domain_name(&request.domain);
+
     info!(
         "Creating new domain: {} with challenge type: {} for user: {}",
-        request.domain, request.challenge_type, user_email
+        domain_name, request.challenge_type, user_email
     );
 
     // Step 1: Create the domain in the database
     let domain = app_state
         .domain_service
-        .create_domain(&request.domain, &request.challenge_type)
+        .create_domain(&domain_name, &request.challenge_type)
         .await
         .map_err(|e| {
-            error!("Failed to create domain {}: {}", request.domain, e);
+            error!("Failed to create domain {}: {}", domain_name, e);
             e
         })?;
 
+    // Use the canonical name stored on the row for every post-create lookup
+    // and audit entry so mixed-case/spacing input can never diverge from it.
+    let domain_name = domain.domain.clone();
+
     info!(
         "Domain created successfully: {} with ID: {}",
-        request.domain, domain.id
+        domain_name, domain.id
     );
 
     // Audit log
@@ -705,7 +740,7 @@ async fn create_domain(
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
-        domain: request.domain.clone(),
+        domain: domain_name.clone(),
         action: "DOMAIN_CREATED".to_string(),
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -715,27 +750,27 @@ async fn create_domain(
     // Step 2: Automatically request challenge for the domain
     match app_state
         .domain_service
-        .request_challenge(&request.domain, user_email)
+        .request_challenge(&domain_name, user_email)
         .await
     {
         Ok(challenge_data) => {
             info!(
                 "Challenge automatically requested for domain: {}. Challenge type: {}",
-                request.domain, challenge_data.challenge_type
+                domain_name, challenge_data.challenge_type
             );
             start_dns01_automation(&app_state, domain.id, &challenge_data, user_email);
 
             // Get updated domain with challenge information
             let updated_domain = app_state
                 .domain_service
-                .get_domain(&request.domain)
+                .get_domain(&domain_name)
                 .await
                 .map_err(|e| {
-                    error!("Failed to get updated domain {}: {}", request.domain, e);
+                    error!("Failed to get updated domain {}: {}", domain_name, e);
                     e
                 })?
                 // Just created, so only a concurrent delete can make this miss.
-                .ok_or_else(|| DomainServiceError::NotFound(request.domain.clone()))?;
+                .ok_or_else(|| DomainServiceError::NotFound(domain_name.clone()))?;
 
             Ok((
                 StatusCode::CREATED,
@@ -745,12 +780,12 @@ async fn create_domain(
         Err(e) => {
             error!(
                 "Failed to request challenge for domain {}: {}",
-                request.domain, e
+                domain_name, e
             );
             // Domain is still created, just challenge failed
             info!(
                 "Domain {} created but challenge request failed - can be retried later",
-                request.domain
+                domain_name
             );
             // `request_challenge` stored the failure (`last_error`,
             // `failure_cause`) on the row after `domain` was read; answer with
@@ -762,7 +797,7 @@ async fn create_domain(
                 Err(read_err) => {
                     warn!(
                         "Failed to re-read domain {} (ID {}) after its challenge request failed: {}",
-                        request.domain, domain.id, read_err
+                        domain_name, domain.id, read_err
                     );
                     domain
                 }
@@ -1370,9 +1405,12 @@ async fn finalize_order(
         );
         domain_model
     } else {
+        // By the requested id: its name may resolve to another row (a
+        // legacy spelling next to the canonical one), whose order this
+        // request never read.
         app_state
             .domain_service
-            .complete_challenge(&domain_name, user_email)
+            .complete_challenge_for_id(domain_id, user_email)
             .await
             .map_err(|e| {
                 error!("Failed to finalize order for domain {}: {}", domain_name, e);
@@ -1694,7 +1732,7 @@ async fn cancel_domain_order(
 
     let domain = app_state
         .domain_service
-        .cancel_order(&domain_name)
+        .cancel_order_for_id(domain_id)
         .await
         .map_err(|e| {
             error!("Failed to cancel order for domain {}: {}", domain_name, e);
@@ -1756,7 +1794,7 @@ async fn delete_domain(
 
     info!("Deleting domain: {} for user: {}", domain, auth.user_id());
 
-    app_state
+    let deleted = app_state
         .domain_service
         .delete_domain(&domain)
         .await
@@ -1765,17 +1803,21 @@ async fn delete_domain(
             e
         })?;
 
-    info!("Domain {} deleted successfully", domain);
+    info!(
+        "Domain {} (ID {}) deleted successfully",
+        deleted.domain, deleted.id
+    );
 
-    // Audit log
-    let audit = DomainAudit {
+    // Audit the row that was deleted, not only the spelling requested.
+    let audit = DomainDeletedAudit {
         context: AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
-        domain: domain.clone(),
-        action: "DOMAIN_DELETED".to_string(),
+        domain_id: deleted.id,
+        domain: deleted.domain,
+        requested: domain,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
@@ -2456,7 +2498,7 @@ async fn create_or_recreate_order(
     // Request challenge from Let's Encrypt
     let challenge_data = app_state
         .domain_service
-        .request_challenge(&domain_name, user_email)
+        .request_challenge_for_id(domain_id, user_email)
         .await
         .map_err(|e| {
             error!("Failed to create order for domain {}: {}", domain_name, e);
@@ -3668,7 +3710,7 @@ pub(crate) async fn authorize_dns_automation_request(
 }
 
 fn normalize_dns_name(name: &str) -> String {
-    name.trim().trim_end_matches('.').to_ascii_lowercase()
+    normalize_domain_name(name)
 }
 
 pub(crate) fn validate_dns_automation_request(

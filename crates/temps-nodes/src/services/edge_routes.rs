@@ -5,7 +5,7 @@
 //! serves static files, and (for edge nodes only) their TLS certificates,
 //! encrypted to the polling node's key.
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_config::AppSettings;
@@ -284,10 +284,13 @@ impl EdgeRouteService {
             return Ok(None);
         };
 
-        // Include "active_renewal_failed": those domains still hold a valid cert that
-        // edge nodes must keep serving until it actually expires.
-        let active_domains = domains::Entity::find()
-            .filter(domains::Column::Status.is_in(domains::CERT_SERVING_STATUSES))
+        // Every row, whatever its status: which row a name means is decided
+        // among all its spellings first, by the rule the proxy's TLS loader
+        // uses (`domains::served_rows`), so a node gets one certificate per
+        // name and never a legacy capitalized row's (possibly expired) one in
+        // place of the row TLS serves. Only then is the status checked.
+        let all_domains = domains::Entity::find()
+            .order_by_asc(domains::Column::Id)
             .all(self.db.as_ref())
             .await
             .map_err(|source| {
@@ -309,6 +312,20 @@ impl EdgeRouteService {
                 return Ok(None);
             }
         };
+
+        // Include "active_renewal_failed": those domains still hold a valid cert that
+        // edge nodes must keep serving until it actually expires.
+        let mut active_domains: Vec<domains::Model> =
+            domains::served_rows(all_domains, |row| row.domain.as_str())
+                .into_iter()
+                .filter(|(_, row)| domains::CERT_SERVING_STATUSES.contains(&row.status.as_str()))
+                .map(|(name, mut row)| {
+                    row.domain = name;
+                    row
+                })
+                .collect();
+        // A stable order, so an unchanged set of certificates syncs unchanged.
+        active_domains.sort_by_key(|row| row.id);
 
         let mut bundles = Vec::new();
 
@@ -461,8 +478,9 @@ mod tests {
     }
 
     fn certificate(domain: &str, encrypted_key: Option<String>) -> domains::Model {
+        static NEXT_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
         serde_json::from_value(serde_json::json!({
-            "id": 1,
+            "id": NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             "domain": domain,
             "certificate": "CERT",
             "private_key": encrypted_key,
@@ -692,5 +710,49 @@ mod tests {
         );
         assert!(!bundle.ciphertext.contains("PRIVATE KEY"));
         assert!(!certificates.ephemeral_public_key.is_empty());
+    }
+
+    /// A name stored under two spellings goes to the node once, from the row
+    /// the proxy's TLS loader serves (the lowercase one), never from a legacy
+    /// capitalized row whose certificate may have expired; and a name whose
+    /// served row is not in a serving state is not sent at all.
+    #[tokio::test]
+    async fn each_name_is_sent_once_from_the_row_tls_serves() {
+        let encryption =
+            temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap();
+        let key = encryption.encrypt_string("PRIVATE KEY").unwrap();
+        let mut legacy = certificate("App.Example.TEST", Some(key.clone()));
+        legacy.certificate = Some("EXPIRED CERT".to_string());
+        legacy.status = "active_renewal_failed".to_string();
+        let mut current = certificate("app.example.test", Some(key.clone()));
+        current.certificate = Some("CURRENT CERT".to_string());
+        let old_spelling = certificate("Pending.Example.TEST", Some(key.clone()));
+        let mut pending = certificate("pending.example.test", Some(key));
+        pending.status = "pending".to_string();
+        let service = service(empty_tables(mock()).append_query_results([vec![
+            legacy,
+            current,
+            old_spelling,
+            pending,
+        ]]));
+
+        let table = service
+            .route_table(&node("edge", Some(encoded_public_key())))
+            .await
+            .unwrap();
+
+        let certificates = table.certificates.expect("one certificate is deliverable");
+        let sent: Vec<&str> = certificates
+            .bundles
+            .iter()
+            .map(|bundle| bundle.domain.as_str())
+            .collect();
+        assert_eq!(sent, ["app.example.test"]);
+        let bundle = &certificates.bundles[0];
+        assert_eq!(bundle.domain, "app.example.test");
+        assert_eq!(
+            bundle.fingerprint,
+            temps_core::ecies::cert_fingerprint("CURRENT CERT")
+        );
     }
 }

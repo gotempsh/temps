@@ -11,7 +11,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use colored::Colorize;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, Set};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1940,63 +1940,16 @@ async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     println!("{} Connecting to database...", "→".bright_blue());
     let db = establish_connection(database.url()).await?;
 
-    // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(&cmd.domain))
-        .one(db.as_ref())
-        .await?;
-
-    let is_wildcard = cmd.domain.starts_with("*.");
-
-    if let Some(existing_domain) = existing {
-        if !cmd.force {
-            return Err(anyhow::anyhow!(
-                "Domain '{}' already exists. Use --force to overwrite.",
-                cmd.domain
-            ));
-        }
-
-        println!(
-            "{} Updating existing domain certificate...",
-            "→".bright_yellow()
-        );
-
-        // Update existing domain
-        let mut domain_update: domains::ActiveModel = existing_domain.into();
-        domain_update.certificate = Set(Some(certificate_pem.clone()));
-        domain_update.private_key = Set(Some(encrypted_private_key));
-        domain_update.expiration_time = Set(Some(expiration_time));
-        domain_update.status = Set("active".to_string());
-        domain_update.last_renewed = Set(Some(Utc::now()));
-        // An imported certificate ends any failed ACME or on-demand streak.
-        domain_update.clear_certificate_failure();
-        domain_update.verification_method = Set("manual".to_string());
-        domain_update.updated_at = Set(Utc::now());
-
-        domain_update.update(db.as_ref()).await?;
-    } else {
-        println!(
-            "{} Creating new domain with certificate...",
-            "→".bright_blue()
-        );
-
-        // Create new domain
-        let new_domain = domains::ActiveModel {
-            domain: Set(cmd.domain.clone()),
-            certificate: Set(Some(certificate_pem.clone())),
-            private_key: Set(Some(encrypted_private_key)),
-            expiration_time: Set(Some(expiration_time)),
-            status: Set("active".to_string()),
-            is_wildcard: Set(is_wildcard),
-            verification_method: Set("manual".to_string()),
-            last_renewed: Set(Some(Utc::now())),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-
-        new_domain.insert(db.as_ref()).await?;
-    }
+    let stored = store_imported_certificate(
+        db.as_ref(),
+        &cmd.domain,
+        cmd.force,
+        &certificate_pem,
+        encrypted_private_key,
+        expiration_time,
+    )
+    .await?;
+    let is_wildcard = stored.domain.starts_with("*.");
 
     println!();
     println!(
@@ -2012,7 +1965,7 @@ async fn execute_import(cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     println!(
         "  {} {}",
         "Domain:".bright_white(),
-        cmd.domain.bright_cyan()
+        stored.domain.bright_cyan()
     );
     println!(
         "  {} {}",
@@ -2169,9 +2122,310 @@ fn validate_private_key(key_pem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `domains` row a certificate import wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportedDomainRow {
+    id: i32,
+    domain: String,
+    created: bool,
+}
+
+/// Store an imported certificate on the `domains` row `requested` names.
+///
+/// The row is found the way the API finds it and the proxy serves it
+/// ([`temps_domains::find_domain_row_by_name`]): the row stored under the
+/// canonical lowercase name, else the one legacy row stored with other
+/// capitals. An existing row is replaced only with
+/// `force`; a new row is stored under the canonical name, as `POST /domains`
+/// stores it, so the two never hold one hostname under two spellings.
+async fn store_imported_certificate<C: sea_orm::ConnectionTrait + sea_orm::TransactionTrait>(
+    db: &C,
+    requested: &str,
+    force: bool,
+    certificate_pem: &str,
+    encrypted_private_key: String,
+    expiration_time: DateTime<Utc>,
+) -> anyhow::Result<ImportedDomainRow> {
+    let existing = temps_domains::find_domain_row_by_name(db, requested)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to look up domain '{}': {}", requested, e))?;
+
+    if let Some(existing_domain) = existing {
+        if !force {
+            return Err(anyhow::anyhow!(
+                "Domain '{}' already exists. Use --force to overwrite.",
+                existing_domain.domain
+            ));
+        }
+
+        println!(
+            "{} Updating existing domain certificate...",
+            "→".bright_yellow()
+        );
+
+        let id = existing_domain.id;
+        // A legacy row stored with other capitals takes the canonical name
+        // in the same update, so every consumer that matches a name exactly
+        // finds the certificate under the name it is asked for.
+        let txn = db.begin().await?;
+        let renamed = temps_domains::take_canonical_name(&txn, &existing_domain)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to rename domain '{}' to its lowercase form: {}",
+                    existing_domain.domain,
+                    e
+                )
+            })?;
+        let domain = renamed
+            .clone()
+            .unwrap_or_else(|| existing_domain.domain.clone());
+        let mut domain_update: domains::ActiveModel = existing_domain.into();
+        if let Some(canonical) = renamed {
+            domain_update.domain = Set(canonical);
+        }
+        domain_update.certificate = Set(Some(certificate_pem.to_string()));
+        domain_update.private_key = Set(Some(encrypted_private_key));
+        domain_update.expiration_time = Set(Some(expiration_time));
+        domain_update.status = Set("active".to_string());
+        domain_update.last_renewed = Set(Some(Utc::now()));
+        // An imported certificate ends any failed ACME or on-demand streak.
+        domain_update.clear_certificate_failure();
+        domain_update.verification_method = Set("manual".to_string());
+        domain_update.updated_at = Set(Utc::now());
+
+        domain_update.update(&txn).await?;
+        txn.commit().await?;
+        return Ok(ImportedDomainRow {
+            id,
+            domain,
+            created: false,
+        });
+    }
+
+    println!(
+        "{} Creating new domain with certificate...",
+        "→".bright_blue()
+    );
+
+    let domain = temps_domains::normalize_domain_name(requested);
+    let new_domain = domains::ActiveModel {
+        domain: Set(domain.clone()),
+        certificate: Set(Some(certificate_pem.to_string())),
+        private_key: Set(Some(encrypted_private_key)),
+        expiration_time: Set(Some(expiration_time)),
+        status: Set("active".to_string()),
+        is_wildcard: Set(domain.starts_with("*.")),
+        verification_method: Set("manual".to_string()),
+        last_renewed: Set(Some(Utc::now())),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    };
+
+    let row = new_domain.insert(db).await?;
+    Ok(ImportedDomainRow {
+        id: row.id,
+        domain: row.domain,
+        created: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `temps domain import` resolves the hostname the way the API does: a
+    /// name registered through `POST /domains` (stored lowercase) is the row
+    /// it updates under any spelling, never a second row next to it, and a
+    /// new row is stored canonical too. An unrelated row stays untouched.
+    #[tokio::test]
+    async fn certificate_import_updates_the_registered_row_under_any_spelling() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping certificate import test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let pending = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        // As `POST /domains` stores `App.Example.TEST`.
+        let registered = pending("app.example.test").insert(db).await.unwrap();
+        let neighbour = pending("other.example.test").insert(db).await.unwrap();
+        let expires = Utc::now() + chrono::Duration::days(30);
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB-test\n-----END CERTIFICATE-----\n";
+
+        let refused = store_imported_certificate(
+            db,
+            "App.Example.TEST",
+            false,
+            pem,
+            "encrypted".to_string(),
+            expires,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("'app.example.test' already exists"),
+            "{refused}"
+        );
+
+        let updated = store_imported_certificate(
+            db,
+            "App.Example.TEST",
+            true,
+            pem,
+            "encrypted".to_string(),
+            expires,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            updated,
+            ImportedDomainRow {
+                id: registered.id,
+                domain: "app.example.test".to_string(),
+                created: false,
+            }
+        );
+        let rows = domains::Entity::find().all(db).await.unwrap();
+        assert_eq!(rows.len(), 2, "no second row was inserted: {rows:?}");
+        let row = rows.iter().find(|r| r.id == registered.id).unwrap();
+        assert_eq!(row.status, "active");
+        assert_eq!(row.verification_method, "manual");
+        assert_eq!(row.certificate.as_deref(), Some(pem));
+        let untouched = rows.iter().find(|r| r.id == neighbour.id).unwrap();
+        assert_eq!(untouched.status, "pending");
+        assert!(untouched.certificate.is_none());
+
+        let created = store_imported_certificate(
+            db,
+            "*.New.Example.TEST.",
+            false,
+            pem,
+            "encrypted".to_string(),
+            expires,
+        )
+        .await
+        .unwrap();
+        assert!(created.created);
+        assert_eq!(created.domain, "*.new.example.test");
+        let stored = domains::Entity::find()
+            .filter(domains::Column::Domain.eq("*.new.example.test"))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("canonical row");
+        assert!(stored.is_wildcard);
+    }
+
+    /// A certificate imported under the lowercase name onto the only row for
+    /// it, a legacy one stored with capitals, is the one the proxy serves
+    /// for that name: import and the proxy resolve a name to a row by the
+    /// same rule.
+    #[tokio::test]
+    async fn a_certificate_imported_onto_a_legacy_row_is_served_by_the_proxy() {
+        use sea_orm::EntityTrait;
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping legacy import test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        // An ACME certificate an earlier order stored under its spelling.
+        temps_entities::tls_acme_certificates::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            certificate: Set("old acme cert".to_string()),
+            private_key: Set("old acme key".to_string()),
+            expires_at: Set(Utc::now() + chrono::Duration::days(10)),
+            issued_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let encryption = std::sync::Arc::new(
+            temps_core::EncryptionService::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+        );
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["legacy.example.test".to_string()]).unwrap();
+        let encrypted_key = encryption
+            .encrypt_string(&signing_key.serialize_pem())
+            .unwrap();
+
+        let imported = store_imported_certificate(
+            db,
+            "legacy.example.test",
+            true,
+            &cert.pem(),
+            encrypted_key,
+            Utc::now() + chrono::Duration::days(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.id, legacy.id, "the legacy row is the one updated");
+        assert!(!imported.created);
+        // It takes the canonical name with the certificate, so consumers
+        // that match a name exactly find it: one row, spelled in lowercase.
+        assert_eq!(imported.domain, "legacy.example.test");
+        let rows = domains::Entity::find().all(db).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, legacy.id);
+        assert_eq!(rows[0].domain, "legacy.example.test");
+        assert_eq!(rows[0].verification_method, "manual");
+        // Its ACME certificates move with it, so deleting the row later
+        // still removes them.
+        let acme: Vec<String> = temps_entities::tls_acme_certificates::Entity::find()
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.domain)
+            .collect();
+        assert_eq!(acme, vec!["legacy.example.test"]);
+
+        let loader =
+            temps_proxy::tls_cert_loader::CertificateLoader::new(test_db.db.clone(), encryption);
+        let served = loader
+            .load_certificate("legacy.example.test")
+            .await
+            .unwrap()
+            .expect("the proxy serves the imported certificate");
+        assert_eq!(served.0[0].as_ref(), cert.der().as_ref());
+    }
 
     /// A pending answer without TXT records is an HTTP-01 challenge: the hint
     /// is the order to finalize, never DNS records to add; with records, the

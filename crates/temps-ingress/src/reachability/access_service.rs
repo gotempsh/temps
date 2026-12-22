@@ -83,7 +83,7 @@ fn holds_access_app(entry: &JournalEntry, provider_id: i32) -> bool {
     };
     *id == provider_id
         && match entry.state {
-            JournalState::Absent => false,
+            JournalState::Absent | JournalState::Kept => false,
             JournalState::Conflict => !entry.unwritten,
             JournalState::Pending | JournalState::Done => true,
         }

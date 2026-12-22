@@ -40,7 +40,8 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use temps_entities::{domains, project_custom_domains};
 
@@ -550,7 +551,7 @@ pub fn generated_hosts(external_url: Option<&str>, force_https: Option<bool>) ->
 /// A `domains` row without its key, which the judgment does not need: only
 /// whether both are stored. The certificate is read only to learn whether a
 /// wildcard lists its base name, then dropped.
-#[derive(Debug, FromQueryResult)]
+#[derive(Debug, Clone, FromQueryResult)]
 struct CertificateRow {
     domain: String,
     status: String,
@@ -567,6 +568,10 @@ pub async fn stored_certificates(
     db: &DatabaseConnection,
     hosts: &[String],
 ) -> Result<Vec<(String, StoredCertificate)>, DbErr> {
+    let names: Vec<String> = names_to_read(hosts)
+        .iter()
+        .map(|name| domains::normalize_name(name))
+        .collect();
     let rows = domains::Entity::find()
         .select_only()
         .column(domains::Column::Domain)
@@ -581,11 +586,28 @@ pub async fn stored_certificates(
                 .and(domains::Column::PrivateKey.is_not_null()),
             "served",
         )
-        .filter(domains::Column::Domain.is_in(names_to_read(hosts)))
+        .filter(domains::stored_under_any_spelling(names.iter().cloned()))
+        .order_by_asc(domains::Column::Id)
         .into_model::<CertificateRow>()
         .all(db)
         .await?;
-    Ok(rows
+    // Each name judged by the row the proxy serves for it
+    // (`domains::pick_by_name`): a legacy row stored with capitals counts,
+    // under the name it serves; several such rows serve nothing.
+    // A row equals at most one of the distinct canonical names ignoring
+    // case, so no row is picked twice.
+    let picked: Vec<CertificateRow> = names
+        .iter()
+        .filter_map(|name| {
+            domains::pick_by_name(name, rows.iter(), |row| row.domain.as_str())
+                .one()
+                .map(|row| CertificateRow {
+                    domain: name.clone(),
+                    ..row.clone()
+                })
+        })
+        .collect();
+    Ok(picked
         .into_iter()
         .map(|row| {
             let lists_base_name = row.domain.strip_prefix("*.").is_some_and(|base| {

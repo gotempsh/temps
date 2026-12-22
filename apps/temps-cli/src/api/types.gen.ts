@@ -24747,7 +24747,7 @@ export type JournalEntry = {
     unwritten?: boolean;
 };
 
-export type JournalState = 'pending' | 'done' | 'absent' | 'conflict';
+export type JournalState = 'pending' | 'done' | 'absent' | 'conflict' | 'kept';
 
 /**
  * A single event in the visitor journey timeline
@@ -37540,6 +37540,7 @@ export type RunResource = {
     type: 'address_audience';
 } | {
     domain: string;
+    domain_id?: number | null;
     type: 'certificate';
 } | {
     aud: string;
@@ -45691,7 +45692,15 @@ export type UnavailableSource = {
  */
 export type UndoResult = {
     error?: string | null;
+    /**
+     * Set when undo left the resource in place on purpose, with why and
+     * what the user can do about it; it was not removed.
+     */
+    kept?: string | null;
     label: string;
+    /**
+     * The resource is settled: removed, put back, or kept on purpose.
+     */
     ok: boolean;
     resource: RunResource;
 };

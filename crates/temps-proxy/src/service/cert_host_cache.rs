@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use arc_swap::ArcSwap;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{EntityTrait, QueryOrder};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,10 +63,11 @@ pub struct CertHostSnapshot {
 ///
 /// ## Consistency with the TLS cert loader (WS2)
 ///
-/// No status filter is applied — any row with both `certificate` and `private_key`
-/// populated can serve TLS (matching the `tls_cert_loader.rs` philosophy of not
-/// filtering by status during re-issuance). This means the redirect check is
-/// consistent with what the TLS layer will actually serve.
+/// No status filter is applied — the row a name means (`domains::served_rows`,
+/// the TLS loader's rule) serves TLS whenever it holds both `certificate` and
+/// `private_key` (matching the `tls_cert_loader.rs` philosophy of not filtering
+/// by status during re-issuance). This means the redirect check is consistent
+/// with what the TLS layer will actually serve.
 pub struct CertHostCache {
     db: Arc<DbConnection>,
     snapshot: Arc<ArcSwap<CertHostSnapshot>>,
@@ -82,21 +83,31 @@ impl CertHostCache {
         }
     }
 
-    /// Reload the cert-host snapshot from the database. Executes a single
-    /// `SELECT domain FROM domains WHERE certificate IS NOT NULL AND private_key
-    /// IS NOT NULL` and splits results into exact vs wildcard sets.
+    /// Reload the cert-host snapshot from the database in a single query and
+    /// split the names whose served row holds a certificate and a private key
+    /// into exact vs wildcard sets.
     pub async fn refresh(&self) -> Result<(), CertHostCacheError> {
+        // Every row, with or without a certificate: which row a name means is
+        // decided among all its spellings before asking whether that row can
+        // serve, exactly as the TLS loader does (`domains::find_by_name`). A
+        // lowercase row still waiting for its certificate is the row the
+        // loader picks, so a legacy capitalized row's certificate beside it
+        // must not turn the redirect on.
         let rows = domains::Entity::find()
-            .filter(domains::Column::Certificate.is_not_null())
-            .filter(domains::Column::PrivateKey.is_not_null())
+            .order_by_asc(domains::Column::Id)
             .all(self.db.as_ref())
             .await?;
 
         let mut exact = HashSet::new();
         let mut wildcard = HashSet::new();
 
-        for row in rows {
-            if let Some(base) = row.domain.strip_prefix("*.") {
+        // Keyed by the canonical name, normalized here, once per refresh, so
+        // the per-request lookup stays a plain set probe.
+        for (name, row) in domains::served_rows(rows, |row| row.domain.as_str()) {
+            if row.certificate.is_none() || row.private_key.is_none() {
+                continue;
+            }
+            if let Some(base) = name.strip_prefix("*.") {
                 // The TLS loader serves a wildcard's base name from it when
                 // the certificate lists that name (`example.com` from
                 // `*.example.com`), so the redirect must agree. Parsed here,
@@ -106,9 +117,9 @@ impl CertHostCache {
                 }) {
                     exact.insert(base.to_string());
                 }
-                wildcard.insert(row.domain);
+                wildcard.insert(name);
             } else {
-                exact.insert(row.domain);
+                exact.insert(name);
             }
         }
 
@@ -297,6 +308,52 @@ mod tests {
         assert!(cache.has_cert_for_host("example.com"));
         // Wildcard entry matches subdomain.
         assert!(cache.has_cert_for_host("api.example.com"));
+    }
+
+    /// A row an earlier version stored with capitals serves the lowercase
+    /// host over TLS, so it turns the HTTPS redirect on for that host too,
+    /// exact and wildcard alike.
+    #[tokio::test]
+    async fn test_refresh_keys_legacy_mixed_case_rows_by_their_lowercase_name() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                cert_domain("App.Example.TEST"),
+                cert_domain("*.Apps.Example.TEST"),
+            ]])
+            .into_connection();
+
+        let cache = CertHostCache::new(Arc::new(db));
+        cache.refresh().await.expect("refresh should succeed");
+
+        assert!(cache.has_cert_for_host("app.example.test"));
+        assert!(cache.has_cert_for_host("web.apps.example.test"));
+    }
+
+    /// The redirect follows the row the TLS loader serves: a lowercase row
+    /// still waiting for its certificate is that row, so a legacy capitalized
+    /// row's certificate beside it does not cover the host, and neither does
+    /// a name two legacy rows share.
+    #[tokio::test]
+    async fn test_refresh_counts_only_the_row_tls_serves() {
+        let mut pending = cert_domain("app.example.test");
+        pending.certificate = None;
+        pending.private_key = None;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                cert_domain("App.Example.TEST"),
+                pending,
+                cert_domain("Twin.Example.TEST"),
+                cert_domain("TWIN.example.test"),
+                cert_domain("Solo.Example.TEST"),
+            ]])
+            .into_connection();
+
+        let cache = CertHostCache::new(Arc::new(db));
+        cache.refresh().await.expect("refresh should succeed");
+
+        assert!(!cache.has_cert_for_host("app.example.test"));
+        assert!(!cache.has_cert_for_host("twin.example.test"));
+        assert!(cache.has_cert_for_host("solo.example.test"));
     }
 
     /// After a second refresh with updated data, the old snapshot is fully
