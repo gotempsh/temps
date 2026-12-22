@@ -181,12 +181,9 @@ async fn to_removing<C: ConnectionTrait>(
         .await
 }
 
-/// Take up to `limit` webhooks that are due for removal, staged ones whose
-/// save never finished included, and reserve them for [`REMOVAL_LEASE`].
-pub(super) async fn claim_due<C: ConnectionTrait>(
-    conn: &C,
-    limit: i64,
-) -> Result<Vec<Registration>, DbErr> {
+/// Take the webhook due for removal longest, staged ones whose save never
+/// finished included, and reserve it for [`REMOVAL_LEASE`].
+pub(super) async fn claim_due<C: ConnectionTrait>(conn: &C) -> Result<Option<Registration>, DbErr> {
     use sea_orm::FromQueryResult;
     let now = Utc::now();
     rows::Model::find_by_statement(sea_orm::Statement::from_sql_and_values(
@@ -197,11 +194,11 @@ pub(super) async fn claim_due<C: ConnectionTrait>(
              SELECT id FROM git_webhook_registrations \
              WHERE state IN ('staged', 'removing') AND next_attempt_at <= $2 \
              ORDER BY next_attempt_at, id \
-             LIMIT $3 FOR UPDATE SKIP LOCKED) \
+             LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING *",
-        [(now + REMOVAL_LEASE).into(), now.into(), limit.into()],
+        [(now + REMOVAL_LEASE).into(), now.into()],
     ))
-    .all(conn)
+    .one(conn)
     .await
 }
 
@@ -215,10 +212,12 @@ pub(super) async fn forget<C: ConnectionTrait>(conn: &C, id: i64) -> Result<(), 
         .map(|_| ())
 }
 
-/// Record that a removal has to be tried again, or was given up.
+/// Record that the removal of `claimed` has to be tried again, or was given up.
+/// Does nothing once its lease ended and somebody else claimed it: their result
+/// is the newer one.
 pub(super) async fn record_attempt<C: ConnectionTrait>(
     conn: &C,
-    id: i64,
+    claimed: &Registration,
     state: WebhookState,
     attempts: i32,
     next_attempt_at: DateTime<Utc>,
@@ -235,7 +234,8 @@ pub(super) async fn record_attempt<C: ConnectionTrait>(
         )
         .col_expr(rows::Column::ReportedAt, Expr::value(reported_at))
         .col_expr(rows::Column::UpdatedAt, Expr::value(Utc::now()))
-        .filter(rows::Column::Id.eq(id))
+        .filter(rows::Column::Id.eq(claimed.id))
+        .filter(rows::Column::NextAttemptAt.eq(claimed.next_attempt_at))
         .filter(rows::Column::State.eq(WebhookState::Removing))
         .exec(conn)
         .await

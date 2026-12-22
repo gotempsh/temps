@@ -18,16 +18,13 @@ const REMOVE_NOW_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 /// How often the worker looks for webhooks to remove.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Webhooks the worker claims at a time. They are removed one after another
-/// within the lease, so a slow provider cannot fan out.
-const BATCH: i64 = 5;
-
-/// Longest one removal may take. [`BATCH`] of them, each with a notice, fit in
-/// the lease.
+/// Longest one removal may take.
 const REMOVE_ONE_FOR: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Longest telling administrators about one webhook may take.
-const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest telling administrators about one webhook may take. Destinations are
+/// tried one after another, so this has room for several that do not answer.
+/// Together with [`REMOVE_ONE_FOR`] it fits in the lease.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// When a webhook that would be given up is tried again because no
 /// administrator received the notice.
@@ -175,7 +172,7 @@ impl RepositoryWebhooks {
     async fn record(&self, row: &Registration, attempt: Attempt<'_>) {
         if let Err(error) = registrations::record_attempt(
             self.db.as_ref(),
-            row.id,
+            row,
             attempt.state,
             attempt.attempts,
             Utc::now() + attempt.delay,
@@ -298,16 +295,13 @@ impl RepositoryWebhooks {
     /// Remove every webhook that is due. Returns how many were tried.
     pub(super) async fn remove_due(&self) -> Result<usize, sea_orm::DbErr> {
         let mut tried = 0;
-        loop {
-            let due = registrations::claim_due(self.db.as_ref(), BATCH).await?;
-            if due.is_empty() {
-                return Ok(tried);
-            }
-            tried += due.len();
-            for row in &due {
-                self.remove(row).await;
-            }
+        // One at a time: each has its own lease, and a slow provider cannot
+        // fan out.
+        while let Some(row) = registrations::claim_due(self.db.as_ref()).await? {
+            tried += 1;
+            self.remove(&row).await;
         }
+        Ok(tried)
     }
 
     /// Run the worker for as long as the process does. Several control planes

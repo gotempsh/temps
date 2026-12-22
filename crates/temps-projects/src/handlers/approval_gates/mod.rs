@@ -415,6 +415,47 @@ where
     Ok(Some(checked))
 }
 
+/// Refuse a save that moves a connected project to another repository or
+/// connection when `granted`, the caller's permission to use Git connections,
+/// refuses it. Such a save registers and deletes webhooks with the
+/// connection's own credential, so writing the project is not enough.
+///
+/// Sending the repository a project already has is no move: clients resend
+/// every field. The source that was decided from is returned, and the write
+/// refuses if the project moved in between. A caller who has the permission
+/// costs no read.
+pub(super) async fn check_repository_move<L, Fut, W>(
+    granted: Result<(), Problem>,
+    load_current: L,
+    wanted: W,
+) -> Result<Option<crate::services::CheckedSource>, Problem>
+where
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<CurrentProject, Problem>>,
+    W: FnOnce(&ProjectSource) -> ProjectSource,
+{
+    let Err(refusal) = granted else {
+        return Ok(None);
+    };
+    let current = load_current().await?.source;
+    let wanted = wanted(&current);
+    let connected =
+        current.git_provider_connection_id.is_some() || wanted.git_provider_connection_id.is_some();
+    let moves = (
+        current.git_provider_connection_id,
+        &current.repo_owner,
+        &current.repo_name,
+    ) != (
+        wanted.git_provider_connection_id,
+        &wanted.repo_owner,
+        &wanted.repo_name,
+    );
+    if connected && moves {
+        return Err(refusal);
+    }
+    Ok(Some(crate::services::CheckedSource::from(&current)))
+}
+
 /// Whether `POST /projects/{id}/settings` asks [`change_project_source`],
 /// which reads the project's source when the policy wants a second person
 /// and hands it to the write; the write refuses under its row lock if the

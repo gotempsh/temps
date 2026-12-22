@@ -1583,6 +1583,57 @@ async fn administrators_are_told_about_every_webhook_that_cannot_be_removed() {
     }
 }
 
+/// A worker that outlived its lease does not undo what the next one recorded.
+#[tokio::test]
+async fn a_result_recorded_after_the_lease_ended_changes_nothing() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let db = fixture.db.as_ref();
+    let staged = registrations::stage(
+        db,
+        1,
+        fixture.forge(HookProvider::GitHub).await.1,
+        HookProvider::GitHub,
+        providers::HookRepository {
+            owner: OWNER,
+            name: "example",
+        },
+        "marker",
+    )
+    .await
+    .unwrap();
+    let end_lease =
+        "UPDATE git_webhook_registrations SET next_attempt_at = now() - interval '1 second'";
+    let mut claims = Vec::new();
+    for _ in 0..2 {
+        fixture.sql(end_lease).await;
+        claims.push(registrations::claim_due(db).await.unwrap().unwrap());
+    }
+    assert_eq!(registrations::claim_due(db).await.unwrap(), None);
+    let told = chrono::Utc::now();
+    for (claim, attempts, reported_at) in [(&claims[1], 7, Some(told)), (&claims[0], 1, None)] {
+        registrations::record_attempt(
+            db,
+            claim,
+            WebhookState::Removing,
+            attempts,
+            told + chrono::Duration::hours(1),
+            Some("refused"),
+            reported_at,
+        )
+        .await
+        .unwrap();
+    }
+    let row = rows::Entity::find_by_id(staged.id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.attempts, 7);
+    assert!(row.reported_at.is_some());
+}
+
 /// Everything a settings save sets, with the last write of the save failing.
 #[tokio::test]
 async fn a_settings_save_that_fails_late_saves_none_of_its_settings() {

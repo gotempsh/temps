@@ -1302,3 +1302,69 @@ fn a_project_state_follows_its_settings_and_ignores_its_bookkeeping() {
     attacked["attack_mode"] = true.into();
     assert_ne!(settings_state(attacked), held);
 }
+
+/// Moving a connected project uses the connection's credential on webhooks,
+/// which writing the project does not grant.
+#[tokio::test]
+async fn moving_a_connected_repository_needs_the_git_permissions() {
+    let refusal = || {
+        Err(temps_core::problemdetails::new(StatusCode::FORBIDDEN)
+            .with_title("Insufficient Permissions"))
+    };
+    let unconnected = ProjectSource {
+        git_provider_connection_id: None,
+        ..git_source("main")
+    };
+    let check = |granted, current: ProjectSource, wanted: ProjectSource| {
+        check_repository_move(
+            granted,
+            || async { Ok(project(current, "v1")) },
+            move |_| wanted,
+        )
+    };
+    let elsewhere = |source: ProjectSource| ProjectSource {
+        repo_name: "other-repository".to_string(),
+        ..source
+    };
+    for wanted in [
+        elsewhere(git_source("main")),
+        ProjectSource {
+            repo_owner: "other-owner".to_string(),
+            ..git_source("main")
+        },
+        ProjectSource {
+            git_provider_connection_id: Some(9),
+            ..git_source("main")
+        },
+        // Disconnecting deletes the webhook.
+        unconnected.clone(),
+    ] {
+        let problem = check(refusal(), git_source("main"), wanted.clone())
+            .await
+            .expect_err("the caller may not use the connection");
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN, "{wanted:?}");
+        assert_eq!(
+            check(Ok(()), git_source("main"), wanted).await.unwrap(),
+            None
+        );
+    }
+    let problem = check(refusal(), unconnected.clone(), git_source("main"))
+        .await
+        .expect_err("connecting uses the connection too");
+    assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+
+    // No webhook is involved in these. The write is bound to what was read.
+    for (current, wanted) in [
+        (git_source("main"), git_source("main")),
+        (git_source("main"), git_source("next")),
+        (unconnected.clone(), elsewhere(unconnected)),
+    ] {
+        let checked = check(refusal(), current.clone(), wanted.clone())
+            .await
+            .unwrap_or_else(|problem| panic!("{wanted:?}: {problem:?}"));
+        assert_eq!(
+            checked,
+            Some(crate::services::CheckedSource::from(&current))
+        );
+    }
+}

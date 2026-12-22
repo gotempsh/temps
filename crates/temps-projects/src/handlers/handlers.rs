@@ -1711,6 +1711,25 @@ pub async fn update_project(
             ))
             .build());
     }
+    let wanted_source =
+        |current: &super::approval_gates::ProjectSource| super::approval_gates::ProjectSource {
+            repo_owner: project
+                .repo_owner
+                .clone()
+                .unwrap_or_else(|| current.repo_owner.clone()),
+            repo_name: project
+                .repo_name
+                .clone()
+                .unwrap_or_else(|| current.repo_name.clone()),
+            branch: project.main_branch.clone(),
+            ..current.clone()
+        };
+    let unmoved_source = super::approval_gates::check_repository_move(
+        require_git_settings_permissions(&auth),
+        || super::approval_gates::current_source(&state.project_service, id),
+        wanted_source,
+    )
+    .await?;
     // This update rewrites the repository and the branch; when it changes
     // either, it is a change of source.
     let checked_source = super::approval_gates::change_project_source(
@@ -1723,20 +1742,10 @@ pub async fn update_project(
         },
         id,
         || super::approval_gates::current_source(&state.project_service, id),
-        |current| super::approval_gates::ProjectSource {
-            repo_owner: project
-                .repo_owner
-                .clone()
-                .unwrap_or_else(|| current.repo_owner.clone()),
-            repo_name: project
-                .repo_name
-                .clone()
-                .unwrap_or_else(|| current.repo_name.clone()),
-            branch: project.main_branch.clone(),
-            ..current.clone()
-        },
+        wanted_source,
     )
-    .await?;
+    .await?
+    .or(unmoved_source);
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -2345,6 +2354,19 @@ pub async fn update_project_settings(
     permission_guard!(auth, ProjectsWrite);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
+    let unmoved_source = if settings.git_provider_connection_id.is_some()
+        || settings.repo_owner.is_some()
+        || settings.repo_name.is_some()
+    {
+        super::approval_gates::check_repository_move(
+            require_git_settings_permissions(&auth),
+            || super::approval_gates::current_source(&state.project_service, project_id),
+            |current| super::approval_gates::settings_save_source(&settings, current),
+        )
+        .await?
+    } else {
+        None
+    };
     // A settings save that names a repository, a connection or a branch
     // other than the project's is a change of source; one that sets the
     // preview environments toggle is checked against the source it read.
@@ -2365,7 +2387,8 @@ pub async fn update_project_settings(
             .await?
         } else {
             None
-        };
+        }
+        .or(unmoved_source);
 
     let saved = super::save_task::run_save(project_id, async move {
         // Capture the pre-update state only when a field that audits its previous
