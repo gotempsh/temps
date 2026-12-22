@@ -19,7 +19,7 @@
  * process cwd does not say which workspace an agent belongs to.
  */
 
-import { accessSync, constants, existsSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** Opt in per provider: any provider id ending in this suffix. */
@@ -35,9 +35,20 @@ export function wantsSandbox(provider: string, labels: Readonly<Record<string, s
   return provider.endsWith(PROVIDER_SUFFIX) || labels[LABEL_KEY] === LABEL_VALUE
 }
 
-/** Whether `dir` is in a git checkout: a `.git` (a file in a worktree) there or above. */
+/**
+ * Whether `dir` is in a git checkout: a `.git` (a file in a worktree) there
+ * or above. Above where the directory really is, as git and the CLI see it:
+ * a symlink into a checkout's subdirectory is in that checkout, and one
+ * leading out of a checkout is not.
+ */
 function inGitCheckout(dir: string): boolean {
-  for (let d = resolve(dir); ; d = dirname(d)) {
+  let start = resolve(dir)
+  try {
+    start = realpathSync(start)
+  } catch {
+    // A directory that does not exist (yet) is judged by its name.
+  }
+  for (let d = start; ; d = dirname(d)) {
     if (existsSync(join(d, '.git'))) return true
     if (dirname(d) === d) return false
   }

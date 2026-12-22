@@ -475,7 +475,12 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       // back, unless the reader has stopped taking it.
       const allDrained = async (stallMs: number) =>
         (await Promise.all([stdout.drained(stallMs), stderr.drained(stallMs)])).every(Boolean)
-      if (!(await allDrained(outputLimits.settleMs))) opts.onOutputPending?.(allDrained)
+      // A reader that closes its end while the run goes on to its final sync
+      // empties the queue at once (every write fails), having taken only part
+      // of the output: that is not delivered either.
+      const delivered = async (stallMs: number) =>
+        (await allDrained(stallMs)) && !stdout.abandoned && !stderr.abandoned
+      if (!(await allDrained(outputLimits.settleMs))) opts.onOutputPending?.(delivered)
       // Never a success when part of the output was dropped.
       if (stdout.abandoned || stderr.abandoned) code = code || 1
       if (err) {

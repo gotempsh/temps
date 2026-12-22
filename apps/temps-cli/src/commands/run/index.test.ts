@@ -61,6 +61,8 @@ let creation: { sandbox_id: string | null; status: string } | null = null
 let createBodies: Array<Record<string, unknown>> = []
 /** The scripts run through `/exec`. */
 const execScripts: string[] = []
+/** Called with each `/exec` script; the answer waits for what it returns. */
+let beforeExecAnswer: ((script: string) => Promise<void> | undefined) | undefined
 const server = createServer((req: IncomingMessage, res) => {
   // Read the whole body before answering: a response sent first can cut it off.
   let body = ''
@@ -108,8 +110,13 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
     return
   }
   if (req.method === 'POST' && req.url === '/v1/sandboxes/sbx_new/exec') {
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ exit_code: 0, stdout: '', stderr: '' }))
+    const answer = () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ exit_code: 0, stdout: '', stderr: '' }))
+    }
+    const wait = beforeExecAnswer?.(execScripts.at(-1) ?? '')
+    if (wait) void wait.then(answer)
+    else answer()
     return
   }
   if (req.method === 'POST' && req.url === '/v1/sandboxes' && createDelayMs > 0) {
@@ -137,8 +144,9 @@ let envFrames: string[] = []
 let tabFailsBeforeStart = false
 /** The work directory the server reports. */
 let sandboxCwd = '/home/temps/workspace'
-/** The agent prints this many bytes and exits 7. */
+/** The agent prints this many bytes and exits with `agentExits`. */
 let agentPrints = 0
+let agentExits = 7
 const wss = new WebSocketServer({ noServer: true })
 server.on('upgrade', (req: IncomingMessage, socket, head) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
@@ -164,8 +172,8 @@ server.on('upgrade', (req: IncomingMessage, socket, head) => {
         const piece = Buffer.alloc(32 * 1024, 'x')
         let seq = 0
         for (let sent = 0; sent < agentPrints; sent += piece.length) ws.send(encodeOutputFrame(FRAME_STDOUT, seq++, piece))
-        ws.send(encodeOutputFrame(FRAME_EXIT, seq, Buffer.from('7')))
-        ws.send(JSON.stringify({ type: 'exit', code: 7 }))
+        ws.send(encodeOutputFrame(FRAME_EXIT, seq, Buffer.from(String(agentExits))))
+        ws.send(JSON.stringify({ type: 'exit', code: agentExits }))
         ws.close()
         return
       }
@@ -179,8 +187,10 @@ afterAll(() => server.close())
 
 let home: string
 let savedHome: string | undefined
+let savedExitCode: typeof process.exitCode
 beforeEach(() => {
   savedHome = process.env.HOME
+  savedExitCode = process.exitCode
   home = mkdtempSync(join(tmpdir(), 'temps-run-home-'))
   process.env.HOME = home
   calls.length = 0
@@ -191,6 +201,8 @@ beforeEach(() => {
   launchThenDrop = false
   tabFailsBeforeStart = false
   agentPrints = 0
+  agentExits = 7
+  beforeExecAnswer = undefined
   sandboxCwd = '/home/temps/workspace'
   creationHangs = false
   writeBodies = []
@@ -202,6 +214,10 @@ beforeEach(() => {
 afterEach(() => {
   process.env.HOME = savedHome
   rmSync(home, { recursive: true, force: true })
+  // `runAction` and `pullAction` report through `process.exitCode`, which
+  // would otherwise become this test run's own exit status. Assigning
+  // `undefined` does not clear it under Bun, hence the 0.
+  process.exitCode = savedExitCode ?? 0
 })
 
 test('a sandbox created with --no-upload is not linked to the directory or synced', async () => {
@@ -782,7 +798,6 @@ test('a tab whose command fails before starting the agent syncs nothing', async 
     // Only the staged command's cleanup ran, no sync.
     expect(execScripts).toHaveLength(1)
   } finally {
-    process.exitCode = 0
     process.env.TEMPS_API_URL = saved.url
     process.env.TEMPS_TOKEN = saved.token
     if (saved.url === undefined) delete process.env.TEMPS_API_URL
@@ -1102,4 +1117,57 @@ test('a reader that closes the output loses only the output: the run ends normal
   expect(out.stderr).toContain('the reader of the output closed it (EPIPE)')
   expect(out).toMatchObject({ code: 7, synced: true })
   expect(await run(true)).toMatchObject({ code: 7, synced: true })
+}, 40_000)
+
+test('a reader that closes the output during the final sync does not make the run a success', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const ws = identifyWorkspace(repo, `${api.baseUrl}/api`)
+  writeState({
+    [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl: `${api.baseUrl}/api`, createdAt: '' },
+  })
+  // More than a pipe holds, less than makes the session stop reading the
+  // sandbox: the agent's exit arrives with output still queued.
+  agentPrints = 1024 * 1024
+  agentExits = 0
+  const entry = join(home, 'entry.ts')
+  writeFileSync(
+    entry,
+    `import { runAction } from ${JSON.stringify(join(import.meta.dir, 'index.ts'))}\n` +
+      `import { outputLimits } from ${JSON.stringify(join(import.meta.dir, 'session.ts'))}\n` +
+      'outputLimits.settleMs = 200\nawait runAction("sh", [], {})\n',
+  )
+  // As shipped: the CLI is bundled for, and runs on, Node.
+  const built = await Bun.build({ entrypoints: [entry], target: 'node', format: 'esm', outdir: join(home, 'dist') })
+  expect(built.success).toBe(true)
+  const child = spawn('node', [join(home, 'dist', 'entry.js')], {
+    cwd: repo,
+    env: { ...process.env, HOME: home, TEMPS_API_URL: `${api.baseUrl}/api`, TEMPS_TOKEN: api.apiKey },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr.on('data', (d: Buffer) => (stderr += d.toString()))
+  // Nobody reads stdout; it closes once the final sync is under way, and the
+  // sync ends only after the run has noticed.
+  let closedDuringSync = false
+  beforeExecAnswer = (script) => {
+    if (closedDuringSync || !script.includes('refs/temps-run/baseline')) return undefined
+    closedDuringSync = true
+    child.stdout.destroy()
+    return new Promise((r) => setTimeout(r, 500))
+  }
+  const code = await new Promise<number | string | null>((r) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      r('hung')
+    }, 15_000)
+    child.on('exit', (c) => {
+      clearTimeout(timer)
+      r(c)
+    })
+  })
+  expect(closedDuringSync).toBe(true)
+  expect(stderr).toContain('the reader of the output closed it (EPIPE)')
+  // The agent exited 0, but its reader has only part of what it printed.
+  expect(code).toBe(1)
 }, 40_000)

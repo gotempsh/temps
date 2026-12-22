@@ -499,13 +499,11 @@ pub async fn terminal(
     // the attach is refused here, before the client sends them.
     let await_session_env = params.session_env.unwrap_or(false);
     let provider = state.sandbox_service.registry().provider();
-    let attachment = bounded_attach(&id, ATTACH_TIMEOUT, async {
-        if await_session_env {
-            provider.attach_pty_sealed(&handle).await
-        } else {
-            provider.attach_pty(&handle).await
-        }
-    })
+    let attachment = bounded_attach(
+        &id,
+        ATTACH_TIMEOUT,
+        attach_for_session(provider, &handle, await_session_env),
+    )
     .await?
     .map_err(|e| attach_failure_problem(&id, handle.backend, e))?;
 
@@ -1062,6 +1060,20 @@ fn attach_failure_problem(
                     sandbox_id, unexpected
                 ))
         }
+    }
+}
+
+/// Attach the terminal's byte channel: the sealed one when the client is
+/// about to send variables through it, the plain one otherwise.
+async fn attach_for_session(
+    provider: &dyn temps_sandbox_providers::SandboxProvider,
+    handle: &temps_sandbox_providers::SandboxHandle,
+    await_session_env: bool,
+) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError> {
+    if await_session_env {
+        provider.attach_pty_sealed(handle).await
+    } else {
+        provider.attach_pty(handle).await
     }
 }
 
@@ -1623,5 +1635,164 @@ mod tests {
         // The agent clamps this, but sending an absurd value would be a
         // pointless round trip. 64 KiB matches the agent's ring size.
         assert_eq!(REPLAY_BYTES, 64 * 1024);
+    }
+
+    /// A provider on a worker node that says which attach it was asked for.
+    struct AttachRecorder;
+
+    #[async_trait::async_trait]
+    impl temps_sandbox_providers::SandboxProvider for AttachRecorder {
+        async fn attach_pty(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "plain attach"))
+        }
+
+        async fn attach_pty_sealed(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "sealed attach"))
+        }
+
+        async fn create(
+            &self,
+            config: temps_sandbox_providers::SandboxCreateConfig,
+        ) -> Result<temps_sandbox_providers::SandboxHandle, temps_agent_core::error::AgentError>
+        {
+            Err(temps_agent_core::error::AgentError::Validation {
+                message: format!("not exercised: create for run {}", config.run_id),
+            })
+        }
+
+        async fn exec(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _command: Vec<String>,
+            _environment: HashMap<String, String>,
+            _on_output: Option<temps_agent_core::OnEventCallback>,
+        ) -> Result<temps_sandbox_providers::SandboxExecResult, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "exec"))
+        }
+
+        async fn is_alive(
+            &self,
+            _handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<bool, temps_agent_core::error::AgentError> {
+            Ok(true)
+        }
+
+        async fn write_file(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _path: &str,
+            _contents: &[u8],
+            _mode: u32,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "write_file"))
+        }
+
+        async fn read_file(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _path: &str,
+        ) -> Result<Vec<u8>, temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "read_file"))
+        }
+
+        async fn write_directory(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _local_dir: &std::path::Path,
+            _target_path: &str,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "write_directory"))
+        }
+
+        async fn kill_processes(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _pattern: &str,
+            _signal: temps_sandbox_providers::KillSignal,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "kill_processes"))
+        }
+
+        async fn destroy(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _purge_volumes: bool,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "destroy"))
+        }
+
+        async fn recover(
+            &self,
+            _run_id: i32,
+        ) -> Result<
+            Option<temps_sandbox_providers::SandboxHandle>,
+            temps_agent_core::error::AgentError,
+        > {
+            Ok(None)
+        }
+
+        fn name(&self) -> &str {
+            "attach-recorder"
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn image_status(
+            &self,
+        ) -> Result<(bool, String), temps_agent_core::error::AgentError> {
+            Ok((true, String::new()))
+        }
+
+        async fn rebuild_image(&self) -> Result<String, temps_agent_core::error::AgentError> {
+            Ok(String::new())
+        }
+    }
+
+    fn not_exercised(
+        handle: &temps_sandbox_providers::SandboxHandle,
+        what: &str,
+    ) -> temps_agent_core::error::AgentError {
+        temps_agent_core::error::AgentError::Validation {
+            message: format!("{what} asked of {}", handle.sandbox_name),
+        }
+    }
+
+    /// The client of a `session_env` terminal sends credentials as its first
+    /// frame, so on a worker node that terminal must be the sealed one, and
+    /// an ordinary terminal must stay the plain one (which older worker
+    /// agents still serve).
+    #[tokio::test]
+    async fn a_terminal_that_awaits_session_variables_asks_for_the_sealed_attach() {
+        let handle = temps_sandbox_providers::SandboxHandle {
+            node_id: Some(7),
+            sandbox_id: "c".into(),
+            sandbox_name: "temps-sandbox-x".into(),
+            work_dir: std::path::PathBuf::from("/workspace"),
+            backend: temps_sandbox_providers::SandboxBackend::Docker,
+            image: String::new(),
+            conditions: Vec::new(),
+        };
+        for (await_session_env, asked) in [(true, "sealed attach"), (false, "plain attach")] {
+            let Err(error) = attach_for_session(&AttachRecorder, &handle, await_session_env).await
+            else {
+                panic!("the recorder attached (session_env={await_session_env})");
+            };
+            assert_eq!(
+                error.to_string(),
+                not_exercised(&handle, asked).to_string(),
+                "session_env={await_session_env}"
+            );
+        }
     }
 }

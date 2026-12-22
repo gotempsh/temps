@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -52,6 +52,30 @@ test('launchWrap does not ask for syncing outside git, which the CLI would refus
   const dir = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
   dirs.push(dir)
   expect(launchWrap('/usr/local/bin/temps', dir)).toEqual(['/usr/local/bin/temps', 'run', '--workspace', dir, '--'])
+})
+
+test('launchWrap goes by where a symlinked directory really is', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+  const plain = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+  dirs.push(repo, plain)
+  writeFileSync(join(repo, '.git'), 'gitdir: /elsewhere\n')
+  mkdirSync(join(repo, 'packages', 'app'), { recursive: true })
+  // Outside any checkout by name, in one in fact: git and the CLI sync it.
+  const into = join(plain, 'app')
+  symlinkSync(join(repo, 'packages', 'app'), into)
+  expect(launchWrap('/usr/local/bin/temps', into)).toEqual([
+    '/usr/local/bin/temps',
+    'run',
+    '--workspace',
+    into,
+    '--sync-every',
+    '5',
+    '--',
+  ])
+  // In a checkout by name, outside one in fact: the CLI would refuse to sync it.
+  const out = join(repo, 'scratch')
+  symlinkSync(plain, out)
+  expect(launchWrap('/usr/local/bin/temps', out)).toEqual(['/usr/local/bin/temps', 'run', '--workspace', out, '--'])
 })
 
 describe('findTemps', () => {
