@@ -1159,7 +1159,7 @@ fn refuse_assistant_supplied_service_secrets(
     responses(
         (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
         (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
-        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
@@ -1196,6 +1196,19 @@ pub async fn create_project(
                 Use source_type 'docker_image' or 'static_files' for Git-less deployments.",
             ));
     }
+
+    // A project deploys through its connection's credential: attaching one
+    // needs read access through it (the caller's own, or one shared with the
+    // team), checked before anything is created.
+    state
+        .project_service
+        .authorize_git_connection_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            None,
+            project.git_provider_connection_id,
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
@@ -2241,7 +2254,7 @@ pub async fn delete_project(
     responses(
         (status = 200, description = "Project settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden, or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
+        (status = 403, description = "Forbidden; switching to a git connection that is someone else's and not shared (`code: connection_not_shared`); or the slug being claimed or given up is reserved for host Docker access and only an instance admin may move it (ADR 045)"),
         (status = 404, description = "Project not found"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 500, description = "Internal server error")
@@ -2292,6 +2305,18 @@ pub async fn update_project_settings(
     } else {
         None
     };
+
+    // Switching the project to another git connection uses that connection;
+    // keeping the current one is not checked.
+    state
+        .project_service
+        .authorize_git_connection_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(project_id),
+            settings.git_provider_connection_id,
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let update = state
         .project_service
@@ -2429,7 +2454,7 @@ pub async fn update_automatic_deploy(
     responses(
         (status = 200, description = "Git settings updated successfully", body = ProjectResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden, or switching to a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
@@ -2458,6 +2483,20 @@ pub async fn update_git_settings(
         "Updating git settings for project: {} (branch: {}, repo: {}/{})",
         project_id, settings.main_branch, settings.repo_owner, settings.repo_name
     );
+
+    // Switching the project to another git connection uses that connection;
+    // keeping the current one (the console sends it with every save) is not
+    // checked, so a project on someone else's personal connection stays
+    // editable.
+    state
+        .project_service
+        .authorize_git_connection_change(
+            &temps_git::ConnectionCaller::from_auth(&auth),
+            Some(project_id),
+            settings.git_provider_connection_id,
+        )
+        .await
+        .map_err(Problem::from)?;
 
     let updated_project = state
         .project_service
@@ -3989,7 +4028,7 @@ pub async fn create_project_from_template(
             .git_provider_manager
             .create_repository_and_push_template(
                 connection_id,
-                auth.user_id(),
+                &temps_git::ConnectionCaller::from_auth(&auth),
                 repository_name,
                 request.repository_owner.as_deref(),
                 Some(&format!("Created from template: {}", template.name)),

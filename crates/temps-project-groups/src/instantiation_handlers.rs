@@ -582,12 +582,17 @@ pub async fn instantiate_template(
             ));
         }
         permission_guard!(auth, GitConnectionsRead);
-        // The fork runs later; a connection that is missing or not the
-        // caller's must fail now, before the project is created.
+        // The fork runs later; a connection the caller may not write through
+        // (missing, someone else's and not shared) must fail now, before the
+        // project is created.
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
             .await
             .map_err(Problem::from)?;
     }
@@ -1065,7 +1070,11 @@ pub async fn retry_instantiation(
         state
             .engine
             .git
-            .get_connection_for_user(fork.git_provider_connection_id, auth.user_id())
+            .authorize(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                fork.git_provider_connection_id,
+                temps_git::ConnectionAccess::Write,
+            )
             .await
             .map_err(Problem::from)?;
     }

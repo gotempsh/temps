@@ -19,6 +19,10 @@ pub enum GitProviderManagerError {
     #[error("Database error: {0}")]
     DatabaseError(#[from] sea_orm::DbErr),
 
+    /// The caller may not use the connection ([`GitProviderManager::authorize`]).
+    #[error(transparent)]
+    ConnectionAccess(#[from] super::access::ConnectionAccessError),
+
     #[error("Provider error: {0}")]
     ProviderError(#[from] GitProviderError),
 

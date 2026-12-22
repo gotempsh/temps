@@ -2984,6 +2984,12 @@ impl AutofixService {
                 )
                 .await;
         };
+        // The push and the pull request act as the owner, with the owner's
+        // current permissions, through a connection they connected or one
+        // shared with the team.
+        let caller = temps_git::ConnectionCaller::from_auth(
+            &self.owner_authorization(incident.project_id, owner).await?,
+        );
         if !collected.deleted.is_empty() {
             return self
                 .fall_back_to_patch(
@@ -3038,7 +3044,7 @@ impl AutofixService {
         let pushed = git
             .commit_files_for_user(
                 target.connection_id,
-                owner,
+                &caller,
                 target.repo_owner,
                 target.repo_name,
                 Some(&branch),
@@ -3078,7 +3084,7 @@ impl AutofixService {
         let pull_request = git
             .open_pull_request_for_user(
                 target.connection_id,
-                owner,
+                &caller,
                 target.repo_owner,
                 target.repo_name,
                 &title,
@@ -3303,6 +3309,10 @@ impl PatchFile {
 /// that should fail the push.
 fn pull_request_refusal(error: &GitProviderManagerError, main_branch: &str) -> Option<String> {
     match error {
+        // The project's connection is someone else's and not shared, or the
+        // owner lost the permission: the patch is still useful, and the
+        // reason says who can share the connection.
+        GitProviderManagerError::ConnectionAccess(error) => Some(error.to_string()),
         GitProviderManagerError::FilesChangedSince { paths, .. } => Some(format!(
             "{} changed on {main_branch} since the crashing commit, so pushing the fixed files would undo those edits",
             paths.join(", ")
@@ -4105,6 +4115,19 @@ mod tests {
             status: "protected".into(),
         };
         assert_eq!(pull_request_refusal(&rejected, "main"), None);
+    }
+
+    #[test]
+    fn a_connection_the_owner_may_not_use_sends_the_fix_out_as_a_patch() {
+        let not_shared = GitProviderManagerError::ConnectionAccess(
+            temps_git::ConnectionAccessError::NotShared {
+                connection_id: 3,
+                account_name: "example-account".into(),
+                owner: Some("Ana".into()),
+            },
+        );
+        let reason = pull_request_refusal(&not_shared, "main").expect("falls back to a patch");
+        assert!(reason.contains("Ask Ana to share it"), "{reason}");
     }
 
     #[test]

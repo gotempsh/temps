@@ -64,6 +64,7 @@ use temps_core::docker_socket_grant::DeployCaller;
 mod create;
 mod deletion;
 mod delivery;
+mod git_connection_access;
 mod git_settings;
 mod guards;
 mod hosting;

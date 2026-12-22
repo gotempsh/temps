@@ -277,6 +277,8 @@ const CONNECTION = {
   provider_id: 3,
   account_name: 'acme',
   account_type: 'organization',
+  scope: 'team',
+  access: { read: true, write: true },
   is_active: true,
   is_expired: false,
   syncing: false,

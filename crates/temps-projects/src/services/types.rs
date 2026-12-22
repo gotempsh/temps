@@ -542,6 +542,10 @@ pub enum ProjectError {
     #[error("Git provider connection {connection_id} not found or not accessible")]
     GitProviderConnectionNotFound { connection_id: i32 },
 
+    /// The caller may not attach this git connection to a project.
+    #[error(transparent)]
+    GitConnectionAccess(#[from] temps_git::ConnectionAccessError),
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 

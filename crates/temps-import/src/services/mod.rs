@@ -24,6 +24,10 @@ pub enum ImportServiceError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 
+    /// The caller may not use the selected repository's git connection.
+    #[error(transparent)]
+    ConnectionAccess(#[from] temps_git::ConnectionAccessError),
+
     #[error("Session not found: {0}")]
     SessionNotFound(String),
 
@@ -56,6 +60,7 @@ pub type ImportServiceResult<T> = Result<T, ImportServiceError>;
 impl From<ImportServiceError> for Problem {
     fn from(error: ImportServiceError) -> Self {
         match error {
+            ImportServiceError::ConnectionAccess(error) => Problem::from(error),
             ImportServiceError::SessionNotFound(msg) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Session Not Found")
                 .with_detail(msg),

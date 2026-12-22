@@ -100,6 +100,8 @@ pub(super) fn connection_fixture(id: i32, user_id: Option<i32>) -> git_provider_
         credential_generation: 0,
         token_refresh_lease_id: None,
         token_refresh_lease_expires_at: None,
+        scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+        team_id: None,
         created_at: now,
         updated_at: now,
     }

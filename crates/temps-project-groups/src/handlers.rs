@@ -1801,7 +1801,7 @@ pub async fn get_group_repository(
     responses(
         (status = 200, description = "Repository set and written through to every project that follows it; see `services` for per-project outcomes", body = SetGroupRepositoryResponse),
         (status = 400, description = "Connection, repository or branch not usable"),
-        (status = 403, description = "Insufficient permissions, or no access to every project in the group"),
+        (status = 403, description = "Insufficient permissions, no access to every project in the group, or a git connection that is someone else's and not shared (`code: connection_not_shared`)"),
         (status = 404, description = "Project group not found"),
         (status = 409, description = "A project started following the group's repository while the request was being authorized, so it was not checked, or another request is changing the group's repository right now; nothing was changed. Retry the request"),
         (status = 429, description = "Too many repository changes are being written through at once on this server; nothing was changed. Retry shortly"),
@@ -1830,6 +1830,16 @@ pub async fn set_group_repository(
     require_access_to_all_members(&group, &hidden)?;
     let authorized_followers = require_write_on_followers(&state, &auth, &group).await?;
 
+    if let Some(connection_id) = req.git_provider_connection_id {
+        state
+            .repository
+            .authorize_connection_change(
+                &temps_git::ConnectionCaller::from_auth(&auth),
+                &group.group,
+                connection_id,
+            )
+            .await?;
+    }
     let source = match (req.git_provider_connection_id, req.public_provider) {
         (Some(connection_id), None) => RepositorySource::Connection(connection_id),
         (None, Some(provider)) => RepositorySource::Public(provider),

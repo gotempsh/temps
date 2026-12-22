@@ -157,7 +157,7 @@ async fn discover_workloads(
         (status = 200, description = "Import plan created", body = CreatePlanResponse),
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
+        (status = 403, description = "Insufficient permissions, or the repository's git connection is someone else's and not shared (`code: connection_not_shared`)"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -172,7 +172,7 @@ async fn create_plan(
     let result = state
         .import_orchestrator
         .create_plan(
-            auth.user_id(),
+            &temps_git::ConnectionCaller::from_auth(&auth),
             request.source,
             request.workload_id,
             &request.credentials,

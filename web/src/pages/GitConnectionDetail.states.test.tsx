@@ -35,6 +35,8 @@ const connection = {
   provider_id: 3,
   account_name: 'example-org',
   account_type: 'Organization',
+  scope: 'team',
+  access: { read: true, write: true },
   consecutive_health_failures: 0,
   has_authenticated_credentials: true,
   health_status: 'healthy',

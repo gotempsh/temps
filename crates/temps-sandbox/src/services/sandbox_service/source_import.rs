@@ -845,6 +845,9 @@ fn basic_auth_username(auth_config: serde_json::Value) -> Option<String> {
 pub(super) enum SeedConnectionAuthority {
     /// The caller owns the connection: any repository at its provider.
     CallerOwned,
+    /// Someone else connected it and shared it with the team: any repository
+    /// it reaches, with the narrowest credential it can give.
+    SharedWithTeam,
     /// The project-derived seed of the project's own repository.
     ProjectRepository,
 }
@@ -875,40 +878,64 @@ fn require_active_connection(
     }
 }
 
-fn connection_not_owned(connection_id: i32) -> SandboxError {
+fn connection_not_usable(connection_id: i32) -> SandboxError {
     SandboxError::Validation {
-        message: format!("Git connection {connection_id} is not owned by the requesting user"),
+        message: format!(
+            "Git connection {connection_id} is someone else's and is not shared with the team"
+        ),
     }
 }
 
-/// Decide whether `user_id` may clone `clone_url` with a stored connection.
+/// `owner/name` of a GitHub-style clone URL (`https://host/owner/name(.git)`),
+/// for minting a token scoped to that one repository. `None` for any other
+/// shape; the caller still checks the URL is that repository at the
+/// connection's provider ([`clone_url_names_repository`]).
+pub(super) fn two_segment_repository(clone_url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(clone_url).ok()?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let mut segments = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    (!owner.is_empty() && !name.is_empty()).then(|| (owner.to_string(), name.to_string()))
+}
+
+/// Decide whether a caller may clone `clone_url` with a stored connection.
 ///
-/// A caller-supplied `git_connection_id` must belong to the caller. A
-/// project-derived seed (`project_repository` is `Some`) may also use the
-/// project's own connection, including an organization-level one with no
-/// owner, but only for that project's repository. A caller who owns the
-/// connection keeps the ownership rule even when the project binding does
-/// not hold.
+/// `caller_grant` is what [`temps_git::GitProviderManager::authorize`]'s rule
+/// says about the caller and the connection: `Some` when they connected it or
+/// it is shared with the team, `None` otherwise. A caller-supplied
+/// `git_connection_id` needs it. A project-derived seed (`project_repository`
+/// is `Some`) may also use the project's own connection, including an
+/// organization-level one or someone else's personal one, but only for that
+/// project's repository. A caller allowed to use the connection keeps that
+/// right even when the project binding does not hold.
 pub(super) fn authorize_seed_connection(
-    user_id: i32,
     connection_id: i32,
-    connection_owner: Option<i32>,
+    caller_grant: Option<temps_git::services::git_provider_manager::ConnectionGrant>,
     clone_url: &str,
     provider: &temps_entities::git_providers::Model,
     project_repository: Option<&ProjectRepositoryGrant>,
 ) -> Result<SeedConnectionAuthority, SandboxError> {
-    let caller_owns = connection_owner == Some(user_id);
+    use temps_git::services::git_provider_manager::ConnectionGrant;
     if let Some(grant) = project_repository {
         match grant.authorize(connection_id, clone_url, provider) {
             Ok(()) => return Ok(SeedConnectionAuthority::ProjectRepository),
-            Err(error) if !caller_owns => return Err(error),
+            Err(error) if caller_grant.is_none() => return Err(error),
             Err(_) => {}
         }
     }
-    if caller_owns {
-        Ok(SeedConnectionAuthority::CallerOwned)
-    } else {
-        Err(connection_not_owned(connection_id))
+    match caller_grant {
+        Some(ConnectionGrant::Owner) => Ok(SeedConnectionAuthority::CallerOwned),
+        Some(ConnectionGrant::Shared) => Ok(SeedConnectionAuthority::SharedWithTeam),
+        None => Err(connection_not_usable(connection_id)),
     }
 }
 
@@ -1211,9 +1238,9 @@ impl SandboxService {
 
     /// Resolve a stored git provider connection to an HTTP-Basic
     /// (username, password) pair. [`authorize_seed_connection`] decides
-    /// whether the caller may use the connection: one user can't clone repos
-    /// using another user's token, except a project's own repository through
-    /// that project's connection.
+    /// whether the caller may use the connection: their own, one shared with
+    /// the team, or a project's own repository through that project's
+    /// connection.
     ///
     /// If the connection's grant is replaced while the read-only token is
     /// minted (a PAT replacing the GitHub App installation, a
@@ -1271,10 +1298,33 @@ impl SandboxService {
                 message: format!("Git connection {} not available: {}", connection_id, e),
             })?;
 
+        // The one rule for using a connection. The HTTP handlers required
+        // `git_repositories:read` before a stored connection reaches here.
+        let caller = temps_git::ConnectionCaller::with_checked_permission(
+            user_id,
+            temps_git::ConnectionAccess::Read,
+        );
+        let caller_grant = temps_git::services::git_provider_manager::decide_connection_access(
+            &connection,
+            &caller,
+            temps_git::ConnectionAccess::Read,
+        )
+        .ok();
         // A caller-supplied connection is refused before anything else about
-        // it is read when the caller does not own it.
-        if project_repository.is_none() && connection.user_id != Some(user_id) {
-            return Err(connection_not_owned(connection_id));
+        // it is read when the caller may not use it. The manager's refusal
+        // names whose it is and who can share it.
+        if project_repository.is_none() && caller_grant.is_none() && connection.is_active {
+            return match self
+                .git_provider_manager
+                .authorize(&caller, connection_id, temps_git::ConnectionAccess::Read)
+                .await
+            {
+                // Shared or reassigned since it was read: read it again.
+                Ok(_) => Ok(ConnectionCreds::GrantReplaced),
+                Err(error) => Err(SandboxError::Validation {
+                    message: error.to_string(),
+                }),
+            };
         }
         // Checked again here, not only when the project's repository was
         // resolved: the connection may have been deactivated since, and its
@@ -1305,13 +1355,70 @@ impl SandboxService {
         validate_connection_clone_origin(clone_url, &provider)?;
 
         let authority = authorize_seed_connection(
-            user_id,
             connection_id,
-            connection.user_id,
+            caller_grant,
             clone_url,
             &provider,
             project_repository,
         )?;
+
+        // A GitHub App shared with the team gives a teammate a token for the
+        // one repository being cloned, never the installation's. A shared
+        // personal token or OAuth grant cannot be narrowed; its owner chose to
+        // share it.
+        if authority == SeedConnectionAuthority::SharedWithTeam
+            && connection.installation_id.is_some()
+        {
+            let Some((owner, name)) = two_segment_repository(clone_url).filter(|(owner, name)| {
+                clone_url_names_repository(clone_url, &provider, owner, name)
+            }) else {
+                return Err(SandboxError::Validation {
+                    message: format!(
+                        "Git connection {connection_id} is a GitHub App shared with the team, which \
+                         clones only an https://<host>/<owner>/<repository> address at its provider"
+                    ),
+                });
+            };
+            let minted = self
+                .git_provider_manager
+                .mint_scoped_repo_token_for_grant(
+                    &connection,
+                    &owner,
+                    &name,
+                    temps_git::ScopedTokenOp::Fetch,
+                )
+                .await;
+            if let Err(
+                temps_git::services::git_provider_manager::GitProviderManagerError::ConnectionGrantReplaced { .. },
+            ) = minted
+            {
+                return Ok(ConnectionCreds::GrantReplaced);
+            }
+            let scoped = minted.map_err(|error| {
+                tracing::warn!(
+                    connection_id,
+                    repository = %format!("{owner}/{name}"),
+                    reason = %error,
+                    "could not mint a read-only token through a shared GitHub App connection"
+                );
+                SandboxError::ExecFailed {
+                    sandbox_id: format!("connection#{}", connection_id),
+                    reason: format!(
+                        "could not mint a read-only token for {owner}/{name} through git \
+                         connection {connection_id}; check that its GitHub App installation \
+                         has access to the repository"
+                    ),
+                }
+            })?;
+            tracing::info!(
+                connection_id,
+                "seeding a sandbox with a repository-scoped read-only token from a shared GitHub App"
+            );
+            return Ok(ConnectionCreds::Resolved((
+                scoped.username,
+                scoped.password,
+            )));
+        }
 
         // A GitHub App installation can mint a token for this one repository
         // with `contents: read`; use it whenever the project's repository is

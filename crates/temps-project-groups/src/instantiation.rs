@@ -2183,7 +2183,7 @@ impl InstantiationEngine {
                         self.git
                             .create_repository_and_push_template(
                                 fork.git_provider_connection_id,
-                                auth.user_id(),
+                                &temps_git::ConnectionCaller::from_auth(auth),
                                 &fork.repository_name,
                                 fork.repository_owner.as_deref(),
                                 Some(&format!("Created from template: {}", plan.template.name)),

@@ -474,6 +474,28 @@ impl GroupRepositoryService {
     }
 
     /// The group's repository, or `None` when it has none.
+    /// Refuse pointing `group` at connection `connection_id` unless `caller`
+    /// may read through it: every follower then deploys with it. Keeping the
+    /// group's current connection is not a change and is not checked.
+    pub async fn authorize_connection_change(
+        &self,
+        caller: &temps_git::ConnectionCaller,
+        group: &project_groups::Model,
+        connection_id: i32,
+    ) -> Result<(), ProjectGroupError> {
+        let current = self
+            .repository_of(group)
+            .await?
+            .and_then(|repository| repository.git_provider_connection_id);
+        if current == Some(connection_id) {
+            return Ok(());
+        }
+        self.git
+            .authorize(caller, connection_id, temps_git::ConnectionAccess::Read)
+            .await?;
+        Ok(())
+    }
+
     pub async fn repository_of(
         &self,
         group: &project_groups::Model,

@@ -1049,6 +1049,9 @@ impl GitProviderManager {
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
             update.installation_id = Set(None);
+            // The App was shared because it was the organisation's. A token is
+            // someone's own, so sharing it again is its owner's choice.
+            update.scope = Set(git_provider_connections::GitConnectionScope::Personal);
         }
 
         // A token entered by the user replaces the grant, so a refresh still in
@@ -1440,6 +1443,8 @@ mod tests {
             credential_generation: 0,
             token_refresh_lease_id: None,
             token_refresh_lease_expires_at: None,
+            scope: temps_entities::git_provider_connections::GitConnectionScope::Personal,
+            team_id: None,
             created_at: now,
             updated_at: now,
         };

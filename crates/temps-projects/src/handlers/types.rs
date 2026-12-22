@@ -1467,6 +1467,7 @@ impl From<ProjectError> for Problem {
                     "The requested project could not be found: {}",
                     reason
                 )),
+            ProjectError::GitConnectionAccess(error) => Problem::from(error),
             ProjectError::GitProviderConnectionNotFound { connection_id } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Git Provider Connection Not Found")

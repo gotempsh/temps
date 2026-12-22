@@ -7,15 +7,15 @@
 use super::*;
 
 impl GitProviderManager {
-    /// Create a repository through a connection owned by `user_id`.
+    /// Create a repository through a connection `caller` may write through.
     ///
-    /// Repository creation is a credentialed mutation. This method verifies
-    /// ownership and active state before resolving the provider and refreshing
-    /// its token. It deliberately does not download or push template content.
+    /// Repository creation is a credentialed mutation. This method checks the
+    /// caller's access and the connection's state before resolving the
+    /// provider and refreshing its token. It deliberately does not download or push template content.
     pub async fn create_repository_for_user(
         &self,
         connection_id: i32,
-        user_id: i32,
+        caller: &super::ConnectionCaller,
         repo_name: &str,
         repo_owner: Option<&str>,
         description: Option<&str>,
@@ -24,9 +24,8 @@ impl GitProviderManager {
         // Validate before any lookup or token refresh: a bad name is the
         // caller's mistake and must not cost a credentialed round trip.
         validate_new_repository(connection_id, repo_name, repo_owner, description)?;
-        let (_, provider_service, access_token) = self
-            .usable_connection_for_user(connection_id, user_id)
-            .await?;
+        let (_, provider_service, access_token) =
+            self.usable_connection(caller, connection_id).await?;
         provider_service
             .create_repository(&access_token, repo_name, repo_owner, description, private)
             .await
@@ -37,16 +36,17 @@ impl GitProviderManager {
             })
     }
 
-    /// Resolve a connection the caller owns into everything a credentialed
-    /// repository operation needs: the connection row, its provider service
-    /// and a fresh access token.
+    /// Resolve a connection the caller may write through
+    /// ([`Self::authorize`] with [`super::ConnectionAccess::Write`]) into
+    /// everything a credentialed repository operation needs: the connection
+    /// row, its provider service and a fresh access token.
     ///
-    /// Another user's connection is reported as not found, and an inactive or
-    /// expired connection or provider is refused before any token refresh.
-    async fn usable_connection_for_user(
+    /// A connection the caller may not use is refused with its reason, and an
+    /// expired connection or an inactive provider before any token refresh.
+    async fn usable_connection(
         &self,
+        caller: &super::ConnectionCaller,
         connection_id: i32,
-        user_id: i32,
     ) -> Result<
         (
             git_provider_connections::Model,
@@ -55,15 +55,13 @@ impl GitProviderManager {
         ),
         GitProviderManagerError,
     > {
-        let connection = self.get_connection_for_user(connection_id, user_id).await?;
-        // MockDatabase does not apply query predicates, and this defense also
-        // protects future alternative data-access implementations.
-        if connection.user_id != Some(user_id) {
-            return Err(foreign_or_missing_connection(connection_id));
-        }
-        if !connection.is_active || connection.is_expired {
+        let connection = self
+            .authorize(caller, connection_id, super::ConnectionAccess::Write)
+            .await?
+            .connection;
+        if connection.is_expired {
             return Err(GitProviderManagerError::InvalidConfiguration(format!(
-                "Git connection {connection_id} for user {user_id} is inactive or expired"
+                "Git connection {connection_id} is expired; reauthorize it or update its token"
             )));
         }
         let provider = self.get_provider(connection.provider_id).await?;
@@ -101,7 +99,8 @@ impl GitProviderManager {
             })
     }
 
-    /// Commit `files` to `owner/repo` through a connection owned by `user_id`.
+    /// Commit `files` to `owner/repo` through a connection `caller` may write
+    /// through.
     ///
     /// The commit is a normal fast-forward on top of `branch` (default: the
     /// repository's default branch), so existing history is never rewritten.
@@ -120,7 +119,7 @@ impl GitProviderManager {
     pub async fn commit_files_for_user(
         &self,
         connection_id: i32,
-        user_id: i32,
+        caller: &super::ConnectionCaller,
         owner: &str,
         repo: &str,
         branch: Option<&str>,
@@ -141,9 +140,8 @@ impl GitProviderManager {
                 )));
             }
         }
-        let (connection, provider_service, access_token) = self
-            .usable_connection_for_user(connection_id, user_id)
-            .await?;
+        let (connection, provider_service, access_token) =
+            self.usable_connection(caller, connection_id).await?;
         let repository =
             Self::existing_repository(&provider_service, &access_token, connection_id, owner, repo)
                 .await?;
@@ -226,7 +224,7 @@ impl GitProviderManager {
                 let push_may_have_completed = cancellation.cancel();
                 warn!(
                     connection_id,
-                    user_id,
+                    user_id = caller.user_id(),
                     repository = %repository.full_name,
                     branch = %branch,
                     push_may_have_completed,
@@ -244,7 +242,7 @@ impl GitProviderManager {
         };
         info!(
             connection_id,
-            user_id,
+            user_id = caller.user_id(),
             repository = %repository.full_name,
             branch = %branch,
             file_count,
@@ -254,13 +252,13 @@ impl GitProviderManager {
         Ok((commit_sha, branch))
     }
 
-    /// Open a pull request on `owner/repo` through a connection owned by
-    /// `user_id`. `base_branch` defaults to the repository's default branch.
+    /// Open a pull request on `owner/repo` through a connection `caller` may
+    /// write through. `base_branch` defaults to the repository's default branch.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_pull_request_for_user(
         &self,
         connection_id: i32,
-        user_id: i32,
+        caller: &super::ConnectionCaller,
         owner: &str,
         repo: &str,
         title: &str,
@@ -284,9 +282,8 @@ impl GitProviderManager {
                 "Pull request for '{repository_ref}' (connection {connection_id}) needs a title of 1-{MAX_PULL_REQUEST_TITLE_LEN} characters with no control characters and a body of at most {MAX_PULL_REQUEST_BODY_LEN} bytes"
             )));
         }
-        let (_, provider_service, access_token) = self
-            .usable_connection_for_user(connection_id, user_id)
-            .await?;
+        let (_, provider_service, access_token) =
+            self.usable_connection(caller, connection_id).await?;
         let repository =
             Self::existing_repository(&provider_service, &access_token, connection_id, owner, repo)
                 .await?;
@@ -334,7 +331,7 @@ impl GitProviderManager {
     pub async fn create_repository_and_push_template(
         &self,
         connection_id: i32,
-        user_id: i32,
+        caller: &super::ConnectionCaller,
         repo_name: &str,
         repo_owner: Option<&str>,
         description: Option<&str>,
@@ -348,13 +345,11 @@ impl GitProviderManager {
             repo_name, template_url, template_ref, template_subfolder
         );
 
-        // Repository creation is a credentialed mutation. Do not let a caller
-        // select another user's stored Git connection as a confused deputy.
-        let connection = self.get_connection_for_user(connection_id, user_id).await?;
-        let provider_service = self.get_provider_service(connection.provider_id).await?;
-        let access_token = self
-            .validate_and_refresh_connection_token(connection_id)
-            .await?;
+        // Repository creation is a credentialed mutation: the caller must be
+        // allowed to write through the connection, never use someone else's
+        // unshared one as a confused deputy.
+        let (connection, provider_service, access_token) =
+            self.usable_connection(caller, connection_id).await?;
 
         // Step 1: Create the new repository
         info!("Step 1: Creating repository {} on git provider", repo_name);
@@ -692,6 +687,12 @@ fn extract_template_files(
 mod tests {
     use super::*;
     use crate::services::git_provider_manager::test_support::*;
+    use crate::services::git_provider_manager::{ConnectionAccess, ConnectionCaller};
+    use temps_entities::git_provider_connections::GitConnectionScope;
+
+    fn writer(user_id: i32) -> ConnectionCaller {
+        ConnectionCaller::with_checked_permission(user_id, ConnectionAccess::Write)
+    }
 
     #[tokio::test]
     async fn commit_files_refuses_provider_local_and_internal_clone_urls() {
@@ -705,7 +706,7 @@ mod tests {
             let error = manager
                 .commit_files_for_user(
                     11,
-                    5,
+                    &writer(5),
                     "owner",
                     "repository",
                     None,
@@ -752,7 +753,17 @@ mod tests {
         );
 
         let commit = manager
-            .commit_files_for_user(9, 5, "acme", "app", None, None, None, one_file("../x"), "m")
+            .commit_files_for_user(
+                9,
+                &writer(5),
+                "acme",
+                "app",
+                None,
+                None,
+                None,
+                one_file("../x"),
+                "m",
+            )
             .await
             .expect_err("path traversal must be refused");
         assert!(matches!(
@@ -761,7 +772,16 @@ mod tests {
         ));
 
         let same_branch = manager
-            .open_pull_request_for_user(9, 5, "acme", "app", "Title", "", "bad branch", None)
+            .open_pull_request_for_user(
+                9,
+                &writer(5),
+                "acme",
+                "app",
+                "Title",
+                "",
+                "bad branch",
+                None,
+            )
             .await
             .expect_err("bad head branch must be refused");
         assert!(matches!(
@@ -770,7 +790,7 @@ mod tests {
         ));
 
         let no_title = manager
-            .open_pull_request_for_user(9, 5, "acme", "app", "  ", "", "feature", None)
+            .open_pull_request_for_user(9, &writer(5), "acme", "app", "  ", "", "feature", None)
             .await
             .expect_err("blank title must be refused");
         assert!(matches!(
@@ -779,16 +799,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn commit_files_for_user_treats_another_users_connection_as_missing() {
-        use sea_orm::{DatabaseBackend, MockDatabase};
-
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([[connection_fixture(11, Some(6))]])
-                .into_connection(),
-        );
-        let manager = GitProviderManager::new(
+    fn manager_over(db: Arc<sea_orm::DatabaseConnection>) -> GitProviderManager {
+        GitProviderManager::new(
             db.clone(),
             Arc::new(
                 temps_core::EncryptionService::new(
@@ -799,12 +811,28 @@ mod tests {
             Arc::new(MockJobQueue) as Arc<dyn JobQueue>,
             create_test_config_service(db),
             Arc::new(temps_core::NoopAuditLogger),
+        )
+    }
+
+    #[tokio::test]
+    async fn commit_files_for_user_refuses_another_users_personal_connection() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let mut owner = super::super::access::tests::test_user();
+        owner.id = 6;
+        owner.name = "Ana".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[connection_fixture(11, Some(6))]])
+                .append_query_results([[owner]])
+                .into_connection(),
         );
+        let manager = manager_over(db);
 
         let error = manager
             .commit_files_for_user(
                 11,
-                5,
+                &writer(5),
                 "acme",
                 "app",
                 None,
@@ -814,67 +842,103 @@ mod tests {
                 "Add file",
             )
             .await
-            .expect_err("a connection owned by someone else must not be usable");
-        assert!(matches!(
-            error,
-            GitProviderManagerError::ConnectionNotFound(ref message)
-                if message.starts_with("Git connection 11 ")
-        ));
+            .expect_err("someone else's personal connection must not be usable");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ConnectionAccess(ConnectionAccessError::NotShared {
+                    connection_id: 11,
+                    ref owner,
+                    ..
+                }) if owner.as_deref() == Some("Ana")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn writing_needs_the_write_permission_before_any_lookup() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        // Nothing queued: a lookup would fail with a database error.
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let manager = manager_over(db);
+        let reader = ConnectionCaller::with_checked_permission(5, ConnectionAccess::Read);
+        let error = manager
+            .create_repository_for_user(11, &reader, "new-repo", None, None, true)
+            .await
+            .expect_err("a reader must not write");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ConnectionAccess(
+                    ConnectionAccessError::MissingPermission { connection_id: 11, ref permission }
+                ) if permission == "git_repositories:write"
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
     async fn create_repository_for_user_rejects_foreign_and_inactive_connections() {
         use sea_orm::{DatabaseBackend, MockDatabase};
 
-        for (connection, expected_inactive) in [
-            (connection_fixture(11, Some(6)), false),
-            (
-                {
-                    let mut connection = connection_fixture(11, Some(5));
-                    connection.is_active = false;
-                    connection
-                },
-                true,
+        let mut owner = super::super::access::tests::test_user();
+        owner.id = 6;
+        let inactive = {
+            let mut connection = connection_fixture(11, Some(5));
+            connection.is_active = false;
+            connection
+        };
+        let foreign = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[connection_fixture(11, Some(6))]])
+            .append_query_results([[owner]])
+            .into_connection();
+        let error = manager_over(Arc::new(foreign))
+            .create_repository_for_user(11, &writer(5), "new-repo", None, None, true)
+            .await
+            .expect_err("someone else's personal connection must be rejected");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ConnectionAccess(ConnectionAccessError::NotShared {
+                    connection_id: 11,
+                    ..
+                })
             ),
-        ] {
-            let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([[connection]])
-                    .into_connection(),
-            );
-            let manager = GitProviderManager::new(
-                db.clone(),
-                Arc::new(
-                    temps_core::EncryptionService::new(
-                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                    )
-                    .expect("test encryption key should be valid"),
-                ),
-                Arc::new(MockJobQueue) as Arc<dyn JobQueue>,
-                create_test_config_service(db),
-                Arc::new(temps_core::NoopAuditLogger),
-            );
+            "{error:?}"
+        );
 
-            let error = manager
-                .create_repository_for_user(11, 5, "new-repo", None, None, true)
-                .await
-                .expect_err("unusable connection must be rejected before provider access");
-            if expected_inactive {
-                assert!(
-                    matches!(error, GitProviderManagerError::InvalidConfiguration(reason)
-                    if reason.contains("connection 11") && reason.contains("user 5") && reason.contains("inactive or expired"))
-                );
-            } else {
-                assert!(matches!(
-                    error,
-                    GitProviderManagerError::ConnectionNotFound(message) if message.contains("connection 11")
-                ));
-            }
-        }
+        let deactivated = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[inactive]])
+            .into_connection();
+        let error = manager_over(Arc::new(deactivated))
+            .create_repository_for_user(11, &writer(5), "new-repo", None, None, true)
+            .await
+            .expect_err("a deactivated connection must be rejected before provider access");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ConnectionAccess(ConnectionAccessError::Inactive {
+                    connection_id: 11,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
     async fn create_repository_for_user_uses_owned_connection_and_refreshed_token_path() {
+        create_repository_through_connection(5, GitConnectionScope::Personal).await;
+    }
+
+    #[tokio::test]
+    async fn a_teammate_writes_through_a_shared_connection() {
+        create_repository_through_connection(8, GitConnectionScope::Team).await;
+    }
+
+    async fn create_repository_through_connection(caller_id: i32, scope: GitConnectionScope) {
         use crate::services::git_provider::{AuthMethod, GitProviderService};
         use crate::services::github_provider::GitHubProvider;
         use sea_orm::{DatabaseBackend, MockDatabase};
@@ -921,6 +985,7 @@ mod tests {
             .expect("test encryption key should be valid"),
         );
         let mut connection = connection_fixture(11, Some(5));
+        connection.scope = scope;
         connection.access_token = Some(
             encryption_service
                 .encrypt_string("owned-create-token")
@@ -957,9 +1022,16 @@ mod tests {
         );
 
         let repository = manager
-            .create_repository_for_user(11, 5, "new-repo", None, Some("created by Temps"), true)
+            .create_repository_for_user(
+                11,
+                &writer(caller_id),
+                "new-repo",
+                None,
+                Some("created by Temps"),
+                true,
+            )
             .await
-            .expect("owned active connection creates repository");
+            .expect("a connection the caller may use creates the repository");
 
         assert_eq!(repository.full_name, "owner/new-repo");
         assert_eq!(repository.default_branch, "main");

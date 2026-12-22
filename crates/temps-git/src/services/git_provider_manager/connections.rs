@@ -153,9 +153,10 @@ impl GitProviderManager {
     }
 
     /// Resolve a connection only when it belongs to the authenticated user.
-    /// Returning not-found for both missing and foreign connections avoids an
-    /// ownership oracle at callers that use stored provider credentials.
-    pub async fn get_connection_for_user(
+    ///
+    /// For managing a connection (reauthorizing it), which stays the owner's.
+    /// Using a connection goes through [`Self::authorize`] instead.
+    pub(super) async fn get_connection_for_user(
         &self,
         connection_id: i32,
         user_id: i32,

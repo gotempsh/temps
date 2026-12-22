@@ -107,6 +107,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["sign_out_of_apps"],
     ),
     (
+        "sharing a git connection lets every teammate act with its owner's credential; the owner decides it in the console, where the warning is shown",
+        &["update_connection"],
+    ),
+    (
         "irreversible data loss or an availability risk; the console shows the user the plan first",
         &[
             "ExternalServiceEnablePgStatStatements",

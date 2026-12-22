@@ -19,9 +19,9 @@ use super::{
         git_credential_options, git_source_network_options, project_clone_url,
         provider_clone_url_names_repository, provider_for_connection,
         sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
-        shell_escape_service, tarball_extract_command, validate_connection_clone_origin,
-        validate_git_credential_values, ProjectCloneUrl, ProjectRepositoryGrant,
-        SeedConnectionAuthority, SourceNetworkPin,
+        shell_escape_service, tarball_extract_command, two_segment_repository,
+        validate_connection_clone_origin, validate_git_credential_values, ProjectCloneUrl,
+        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -2024,7 +2024,7 @@ async fn a_github_app_providers_looked_up_repository_is_authorized_for_the_proje
         other => panic!("expected a git source, got {other:?}"),
     };
     assert_eq!(
-        authorize_seed_connection(1, 3, None, &url, &provider, seed.repository.as_ref())
+        authorize_seed_connection(3, grant_of(None), &url, &provider, seed.repository.as_ref())
             .expect("the project's repository through its GitHub App connection"),
         SeedConnectionAuthority::ProjectRepository
     );
@@ -3178,6 +3178,11 @@ fn git_connection(
         credential_generation: 0,
         token_refresh_lease_id: None,
         token_refresh_lease_expires_at: None,
+        // As stored: an ownerless connection is shared with the team.
+        scope: temps_entities::git_provider_connections::GitConnectionScope::default_for(
+            None, user_id,
+        ),
+        team_id: None,
         created_at: now,
         updated_at: now,
     }
@@ -3815,11 +3820,56 @@ fn a_project_seed_may_use_the_projects_connection_without_owning_it() {
     // owner; a teammate's connection belongs to someone else.
     for connection_owner in [None, Some(99)] {
         assert_eq!(
-            authorize_seed_connection(1, 3, connection_owner, PROJECT_URL, &github, Some(&grant))
-                .expect("the project's own repository through its own connection"),
+            authorize_seed_connection(
+                3,
+                grant_of(connection_owner),
+                PROJECT_URL,
+                &github,
+                Some(&grant)
+            )
+            .expect("the project's own repository through its own connection"),
             SeedConnectionAuthority::ProjectRepository,
             "connection owner {connection_owner:?}"
         );
+    }
+}
+
+/// What the shared rule says for caller 1 about a connection owned by
+/// `owner` with personal scope: only the owner may use it.
+fn grant_of(
+    owner: Option<i32>,
+) -> Option<temps_git::services::git_provider_manager::ConnectionGrant> {
+    (owner == Some(1)).then_some(temps_git::services::git_provider_manager::ConnectionGrant::Owner)
+}
+
+#[test]
+fn an_explicit_connection_shared_with_the_team_is_usable_by_a_teammate() {
+    use temps_git::services::git_provider_manager::ConnectionGrant;
+    let github = git_provider("github", None);
+    assert_eq!(
+        authorize_seed_connection(3, Some(ConnectionGrant::Shared), PROJECT_URL, &github, None)
+            .expect("a connection shared with the team"),
+        SeedConnectionAuthority::SharedWithTeam
+    );
+}
+
+#[test]
+fn a_shared_app_clones_only_a_two_segment_repository_address() {
+    assert_eq!(
+        two_segment_repository("https://github.com/acme/api.git"),
+        Some(("acme".to_string(), "api".to_string()))
+    );
+    assert_eq!(
+        two_segment_repository("https://github.com/acme/api"),
+        Some(("acme".to_string(), "api".to_string()))
+    );
+    for url in [
+        "https://github.com/acme",
+        "https://github.com/acme/platform/api.git",
+        "https://github.com/acme/api.git?ref=x",
+        "not a url",
+    ] {
+        assert_eq!(two_segment_repository(url), None, "{url}");
     }
 }
 
@@ -3828,16 +3878,17 @@ fn an_explicit_connection_must_still_belong_to_the_caller() {
     let github = git_provider("github", None);
 
     for connection_owner in [None, Some(99)] {
-        let err = authorize_seed_connection(1, 3, connection_owner, PROJECT_URL, &github, None)
-            .expect_err("an explicit git_connection_id the caller does not own");
+        let err =
+            authorize_seed_connection(3, grant_of(connection_owner), PROJECT_URL, &github, None)
+                .expect_err("an explicit git_connection_id the caller does not own");
         assert!(
             err.to_string()
-                .contains("Git connection 3 is not owned by the requesting user"),
+                .contains("Git connection 3 is someone else's and is not shared with the team"),
             "{err}"
         );
     }
     assert_eq!(
-        authorize_seed_connection(1, 3, Some(1), PROJECT_URL, &github, None)
+        authorize_seed_connection(3, grant_of(Some(1)), PROJECT_URL, &github, None)
             .expect("the caller's own connection"),
         SeedConnectionAuthority::CallerOwned
     );
@@ -3846,22 +3897,25 @@ fn an_explicit_connection_must_still_belong_to_the_caller() {
 #[tokio::test]
 async fn an_explicit_unowned_connection_is_refused_before_its_token_is_read() {
     let data_root = unique_data_root("explicit-unowned-connection");
-    // Only the connection is queued: refusing it must not reach the provider
-    // or the token.
+    // Someone else's personal token. Only the connection (read again by the
+    // refusal) and its owner's name are queued: refusing it must not reach
+    // the provider or the token.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([vec![git_connection(None, "org-token")]])
+        .append_query_results([vec![git_connection(Some(99), "their-token")]])
+        .append_query_results([vec![git_connection(Some(99), "their-token")]])
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
         .into_connection();
 
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
     let err = service
         .resolve_connection_creds(1, 3, PROJECT_URL, None)
         .await
-        .expect_err("an organization-level connection passed explicitly");
+        .expect_err("someone else's personal connection passed explicitly");
 
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("Git connection 3 is not owned by the requesting user"),
-        "{err}"
+        message.contains("Git connection 3") && message.contains("user 99's and is not shared"),
+        "{message}"
     );
     let _ = std::fs::remove_dir_all(&data_root);
 }
@@ -4044,7 +4098,7 @@ fn a_project_seed_is_refused_for_any_repository_but_the_projects() {
         "https://github.com/evil/api.git",
         "https://github.com/acme/api.git?ref=x",
     ] {
-        let err = authorize_seed_connection(1, 3, None, url, &github, Some(&grant))
+        let err = authorize_seed_connection(3, grant_of(None), url, &github, Some(&grant))
             .expect_err("a URL that is not the project's");
         assert!(
             err.to_string()
@@ -4054,7 +4108,7 @@ fn a_project_seed_is_refused_for_any_repository_but_the_projects() {
     }
 
     // Another connection than the project's.
-    let err = authorize_seed_connection(1, 4, None, PROJECT_URL, &github, Some(&grant))
+    let err = authorize_seed_connection(4, grant_of(None), PROJECT_URL, &github, Some(&grant))
         .expect_err("a connection that is not the project's");
     assert!(
         err.to_string()
@@ -4064,14 +4118,16 @@ fn a_project_seed_is_refused_for_any_repository_but_the_projects() {
 
     // The provider origin is still enforced.
     let enterprise = git_provider("github", Some("https://git.example.test"));
-    assert!(authorize_seed_connection(1, 3, None, PROJECT_URL, &enterprise, Some(&grant)).is_err());
+    assert!(
+        authorize_seed_connection(3, grant_of(None), PROJECT_URL, &enterprise, Some(&grant))
+            .is_err()
+    );
 
     // A caller who owns the connection keeps today's rule.
     assert_eq!(
         authorize_seed_connection(
-            1,
             3,
-            Some(1),
+            grant_of(Some(1)),
             "https://github.com/acme/other.git",
             &github,
             Some(&grant)
@@ -4089,9 +4145,8 @@ fn a_project_seed_is_authorized_by_its_repository_whatever_the_providers_base_ur
     let app = git_provider("github", Some("https://github.com/apps/example-app"));
     assert_eq!(
         authorize_seed_connection(
-            1,
             3,
-            None,
+            grant_of(None),
             PROJECT_URL,
             &app,
             Some(&project_grant(PROJECT_URL))
@@ -4107,7 +4162,7 @@ fn a_project_seed_is_authorized_by_its_repository_whatever_the_providers_base_ur
     let nested_grant = ProjectRepositoryGrant::for_project(&nested_project, nested)
         .expect("a project with a nested group and a connection has a grant");
     assert_eq!(
-        authorize_seed_connection(1, 3, None, nested, &gitlab, Some(&nested_grant))
+        authorize_seed_connection(3, grant_of(None), nested, &gitlab, Some(&nested_grant))
             .expect("the project's repository on a GitLab served under a path"),
         SeedConnectionAuthority::ProjectRepository
     );

@@ -460,7 +460,7 @@ impl ImportOrchestrator {
     /// Create an import plan
     pub async fn create_plan(
         &self,
-        user_id: i32,
+        caller: &temps_git::ConnectionCaller,
         source: ImportSource,
         workload_id: WorkloadId,
         credentials: &ImportCredentials,
@@ -536,6 +536,15 @@ impl ImportOrchestrator {
 
             // Repository always has git_provider_connection_id now (no longer Optional)
             let git_provider_conn_id = repository.git_provider_connection_id;
+            // The imported project deploys through this connection: the
+            // caller must be allowed to read through it.
+            self.git_provider_manager
+                .authorize(
+                    caller,
+                    git_provider_conn_id,
+                    temps_git::ConnectionAccess::Read,
+                )
+                .await?;
 
             let owner = repository.owner.clone();
             let name = repository.name.clone();
@@ -621,7 +630,7 @@ impl ImportOrchestrator {
 
         // Store session in memory (will be replaced with database storage later)
         let session = ImportSession {
-            user_id,
+            user_id: caller.user_id(),
             plan: plan.clone(),
             validation: validation.clone(),
             git_provider_connection_id,

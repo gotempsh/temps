@@ -25,6 +25,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
+mod access;
 mod branch_lookup;
 mod clone_url_guard;
 mod connections;
@@ -50,6 +51,11 @@ mod tokens;
 mod types;
 mod validation;
 
+pub use access::{
+    check_scope_change, decide_connection_access, summarize_connection_access,
+    AuthorizedConnection, ConnectionAccess, ConnectionAccessError, ConnectionAccessSummary,
+    ConnectionCaller, ConnectionGrant, ConnectionRefusal, ScopeChangeError, ScopeChanger,
+};
 pub use branch_lookup::{BranchLookupError, BranchLookupOutcome, BranchLookupStep};
 pub use credentials::{CredentialsUpdated, ProviderCredentialsUpdate};
 pub use error::GitProviderManagerError;
