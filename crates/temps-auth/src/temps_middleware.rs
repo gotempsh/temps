@@ -473,6 +473,9 @@ fn classify_api_key_lookup<T>(
     match lookup {
         Ok(Ok(validated)) => CredentialLookup::Valid(validated),
         Ok(Err(E::DatabaseError(error))) => CredentialLookup::Unavailable(error.to_string()),
+        // Validating a key does not read the policy; if it ever does, a
+        // policy that cannot be read says nothing about the key.
+        Ok(Err(E::Policy(error))) => CredentialLookup::Unavailable(error.to_string()),
         // Unknown, inactive, expired or mis-scoped keys, and a key whose
         // stored permissions cannot be read: the key itself is refused.
         Ok(Err(
@@ -483,6 +486,7 @@ fn classify_api_key_lookup<T>(
             | E::InternalServerError(_)
             | E::InvalidName { .. }
             | E::ExpiryInPast { .. }
+            | E::LifetimeTooLong { .. }
             | E::PermissionsNeedCustomRole { .. }
             | E::PermissionsImmutable { .. }
             | E::ExpiryRequired { .. }
