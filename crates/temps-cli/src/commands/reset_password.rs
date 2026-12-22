@@ -29,6 +29,12 @@ pub struct ResetPasswordCommand {
     #[arg(long, env = "TEMPS_ADMIN_PASSWORD")]
     pub password: Option<String>,
 
+    /// Email of the administrator to reset. Without it, the administrator who
+    /// has held the role longest is reset. Deleted accounts are never picked;
+    /// bring one back first with `temps restore-admin --email <email>`.
+    #[arg(long)]
+    pub email: Option<String>,
+
     /// Also remove the admin's multi-factor authentication (TOTP secret and
     /// recovery codes) and sign out all of their sessions, for an admin who
     /// lost both their authenticator and their recovery codes and has no
@@ -158,30 +164,44 @@ fn generate_secure_password() -> String {
         .collect()
 }
 
+/// The administrator to reset: the one with `email`, or the one who has held
+/// the role longest. A deleted account keeps its role row and cannot sign in,
+/// so resetting it would leave the operator locked out.
+async fn administrator_to_reset(
+    conn: &sea_orm::DatabaseConnection,
+    email: Option<&str>,
+) -> anyhow::Result<users::Model> {
+    use sea_orm::{ColumnTrait, JoinType, QueryOrder, RelationTrait};
+    use temps_entities::{roles, user_roles};
+
+    let mut query = users::Entity::find()
+        .join(JoinType::InnerJoin, users::Relation::UserRoles.def())
+        .join(JoinType::InnerJoin, user_roles::Relation::Role.def())
+        .filter(roles::Column::Name.eq(temps_entities::types::RoleType::Admin.as_str()))
+        .filter(users::Column::DeletedAt.is_null())
+        .order_by_asc(user_roles::Column::Id);
+    if let Some(email) = email {
+        query = query.filter(users::Column::Email.eq(email.trim().to_lowercase()));
+    }
+    query.one(conn).await?.ok_or_else(|| match email {
+        Some(email) => anyhow::anyhow!(
+            "No administrator with the email {email} can sign in. If the account was deleted or \
+             lost the role, run: temps restore-admin --email {email}"
+        ),
+        None => anyhow::anyhow!(
+            "No administrator can sign in: every account with the admin role is deleted. Bring \
+             one back with: temps restore-admin --email <email>"
+        ),
+    })
+}
+
 async fn reset_admin_password(
     conn: &sea_orm::DatabaseConnection,
+    email: Option<&str>,
     provided_password: Option<String>,
     clear_mfa: bool,
 ) -> anyhow::Result<()> {
-    use sea_orm::ColumnTrait;
-
-    // Find the admin user (first user with admin role)
-    let admin_role = temps_entities::roles::Entity::find()
-        .filter(temps_entities::roles::Column::Name.eq("admin"))
-        .one(conn)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Admin role not found"))?;
-
-    let admin_user_role = temps_entities::user_roles::Entity::find()
-        .filter(temps_entities::user_roles::Column::RoleId.eq(admin_role.id))
-        .one(conn)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("No admin user found"))?;
-
-    let user = users::Entity::find_by_id(admin_user_role.user_id)
-        .one(conn)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Admin user not found"))?;
+    let user = administrator_to_reset(conn, email).await?;
 
     // When a password is supplied, run non-interactively. Otherwise generate
     // a random one and walk the operator through saving it.
@@ -338,6 +358,7 @@ impl ResetPasswordCommand {
         // Reset the admin password
         rt.block_on(reset_admin_password(
             db.as_ref(),
+            self.email.as_deref(),
             self.password,
             self.clear_mfa,
         ))?;
@@ -424,6 +445,67 @@ mod tests {
             .unwrap()
             .unwrap()
             .data
+    }
+
+    async fn account(db: &DatabaseConnection, email: &str, deleted: bool, admin: bool) -> i32 {
+        let now = Utc::now();
+        let user = users::ActiveModel {
+            email: Set(email.to_string()),
+            name: Set("Someone".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(deleted.then_some(now)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        if admin {
+            crate::commands::recovery::grant_admin(db, user.id)
+                .await
+                .unwrap();
+        }
+        user.id
+    }
+
+    /// The first admin role row may belong to a deleted account, which cannot
+    /// sign in whatever its password is.
+    #[tokio::test]
+    async fn a_deleted_administrator_is_never_the_one_reset() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let now = Utc::now();
+        temps_entities::roles::ActiveModel {
+            name: Set("admin".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        account(db, "deleted_1_gone@example.com", true, true).await;
+        let error = administrator_to_reset(db, None).await.unwrap_err();
+        assert!(error.to_string().contains("restore-admin"), "{error}");
+
+        account(db, "member@example.com", false, false).await;
+        let first = account(db, "first@example.com", false, true).await;
+        let second = account(db, "second@example.com", false, true).await;
+        assert_eq!(administrator_to_reset(db, None).await.unwrap().id, first);
+        assert_eq!(
+            administrator_to_reset(db, Some(" Second@example.com"))
+                .await
+                .unwrap()
+                .id,
+            second
+        );
+        assert!(administrator_to_reset(db, Some("member@example.com"))
+            .await
+            .is_err());
     }
 
     /// Issue #1590: the offline reset changed only the password, so a sole

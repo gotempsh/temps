@@ -39,6 +39,7 @@ pub mod network;
 pub mod node;
 pub mod process_lock;
 pub mod proxy;
+pub mod recovery;
 pub mod reset_password;
 pub mod sandbox;
 pub mod schema_upgrade;
