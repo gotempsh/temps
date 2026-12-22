@@ -242,9 +242,11 @@ paste into Slack, with the scopes the features below need and no more.
 - A turn takes longer than Slack's three-second deadline, so each delivery is
   acknowledged before the turn starts: over Socket Mode with a message carrying
   its `envelope_id`, over HTTP (events and slash commands) with a 200 response.
-  The delivery's event ID is recorded first, so an acknowledged delivery is never
-  lost and a retried one runs one turn. A reaction then shows people that the
-  question was seen; it acknowledges nothing to Slack.
+  The delivery is stored first, whole and under its event ID, so a retried one
+  runs one turn, and one acknowledged just before a restart is picked up again
+  instead of being lost. The stored copy is removed once its turn has started.
+  A reaction then shows people that the question was seen; it acknowledges
+  nothing to Slack.
 - Messages from bots, including itself, are ignored.
 - The connection's health (connected, last event, last error) shows in the
   console, and Temps reconnects with backoff after restarts and network changes.
