@@ -336,10 +336,10 @@ impl ConsoleAccessStep {
         if !requested.is_empty() {
             return self
                 .connect()
-                .and_then(|connected| connected.save(&requested, Some(&requested)))
                 .map_err(|error| StepError::NotSaved {
                     reason: error.to_string(),
-                });
+                })?
+                .save(&requested, Some(&requested));
         }
         let not_checked = |error: anyhow::Error| StepError::NotChecked {
             reason: error.to_string(),
@@ -366,11 +366,7 @@ impl ConsoleAccessStep {
         };
         match asked {
             // The questions already showed the warnings.
-            Some(rules) => connected
-                .save(&rules, None)
-                .map_err(|error| StepError::NotSaved {
-                    reason: error.to_string(),
-                }),
+            Some(rules) => connected.save(&rules, None),
             None => Ok(vec![format!(
                 "{} The console answers anyone who reaches this server. Limit it with \
                  `temps setup --console-allowed-ip` / `--console-allowed-host`, or under \
@@ -416,12 +412,15 @@ impl Connected {
 
     /// Store `rules`. Given by flag they replace a stored list, and their
     /// warnings (`warn_about`) are still to be shown.
-    fn save(&self, rules: &Rules, warn_about: Option<&Rules>) -> anyhow::Result<Vec<String>> {
+    fn save(&self, rules: &Rules, warn_about: Option<&Rules>) -> Result<Vec<String>, StepError> {
         let audit = audit_logger(self.db.clone());
         let replace = warn_about.is_some();
         if !self
             .runtime
-            .block_on(store(self.db.as_ref(), &audit, rules, replace))?
+            .block_on(store(self.db.as_ref(), &audit, rules, replace))
+            .map_err(|error| StepError::NotSaved {
+                reason: error.to_string(),
+            })?
         {
             return Ok(vec![format!(
                 "{} An allowlist was saved while you answered. {KEPT}",
@@ -706,6 +705,32 @@ mod tests {
             .to_string();
         assert!(error.contains("allowlist was not saved"), "{error}");
         step(args(&[], &[])).run().unwrap();
+    }
+
+    /// By flag or by answering, a list the operator chose and the database
+    /// refused is a failed setup.
+    #[test]
+    fn a_chosen_list_the_database_refuses_is_not_saved() {
+        let rules = Rules {
+            ips: vec!["203.0.113.0/24".to_string()],
+            hosts: Vec::new(),
+        };
+        for warn_about in [Some(&rules), None] {
+            let connected = Connected {
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+                db: Arc::new(
+                    MockDatabase::new(DatabaseBackend::Postgres)
+                        .append_query_errors([sea_orm::DbErr::Custom("disk full".to_string())])
+                        .into_connection(),
+                ),
+                host: None,
+            };
+            let error = connected.save(&rules, warn_about).unwrap_err();
+            assert!(
+                matches!(&error, StepError::NotSaved { reason } if reason.contains("disk full")),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

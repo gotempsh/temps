@@ -58,6 +58,14 @@ fn setup_result(
     }
 }
 
+/// How the text output closes: its title, and one line on the outcome.
+fn closing(failure: Option<&anyhow::Error>) -> (&'static str, String) {
+    match failure {
+        None => ("Setup Complete!", "🎉 Temps is ready to use!".to_string()),
+        Some(error) => ("Setup Not Finished", format!("⚠ {error}")),
+    }
+}
+
 fn finish_setup(
     user: &users::Model,
     password: &str,
@@ -79,18 +87,19 @@ fn finish_setup(
     }
 
     // Text output (default)
-    print_section("Setup Complete!");
+    let (title, headline) = closing(failure);
+    print_section(title);
 
+    let rule = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
+    let rule = if failure.is_some() {
+        rule.bright_yellow()
+    } else {
+        rule.bright_green()
+    };
     println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!("{}", "   🎉 Temps is ready to use!".bright_white().bold());
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
+    println!("{rule}");
+    println!("   {}", headline.bright_white().bold());
+    println!("{rule}");
     println!();
 
     println!(
@@ -170,7 +179,10 @@ fn finish_setup(
     );
     println!();
 
-    debug!("Setup completed successfully");
+    match failure {
+        None => debug!("Setup completed successfully"),
+        Some(error) => debug!("Setup did not finish: {error}"),
+    }
     Ok(())
 }
 
@@ -196,5 +208,17 @@ mod tests {
         let result = setup_result("admin@example.com", "", "*.example.com", None);
         assert!(result.success);
         assert_eq!(result.admin_password, None);
+    }
+    #[test]
+    fn the_text_output_celebrates_only_a_finished_setup() {
+        let (title, headline) = closing(None);
+        assert_eq!(title, "Setup Complete!");
+        assert!(headline.contains("ready to use"), "{headline}");
+
+        let failure = anyhow::anyhow!("the console allowlist was not saved");
+        let (title, headline) = closing(Some(&failure));
+        assert_eq!(title, "Setup Not Finished");
+        assert!(headline.contains("not saved"), "{headline}");
+        assert!(!headline.contains("ready to use"), "{headline}");
     }
 }
