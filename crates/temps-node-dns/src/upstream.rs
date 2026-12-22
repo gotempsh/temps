@@ -8,10 +8,16 @@
 //! is not enough — anything outside `*.temps.local` (the public
 //! Internet, package mirrors, third-party APIs) needs a real recursive
 //! lookup. This module wraps `hickory_resolver::Resolver` to do that
-//! lookup against the upstream pool the operator configured (defaults
-//! to Cloudflare + Google) and re-emits the answers using the same
+//! lookup against the configured upstreams (by default the host's own
+//! servers, then public ones) and re-emits the answers using the same
 //! `MessageResponseBuilder` machinery the authoritative side uses, so
 //! the original transaction ID, flags, and EDNS bits are preserved.
+//!
+//! Upstreams are asked strictly in order, as glibc reads `resolv.conf`: the
+//! next one is asked only when the previous gave no answer. NXDOMAIN is an
+//! answer. Only the host's servers know its private names (split DNS: a VPN,
+//! a company zone), so a public resolver asked alongside them would answer
+//! NXDOMAIN for a name that exists, and learn that private name.
 //!
 //! Failure modes (timeout, NXDOMAIN, REFUSED, network down) all reduce
 //! to a single `ResponseCode` we hand back to the caller — we never
@@ -29,6 +35,7 @@ use std::time::Duration;
 use hickory_proto::op::{Header, HeaderCounts, Metadata, ResponseCode};
 use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::Resolver;
@@ -38,7 +45,8 @@ use tracing::{debug, trace, warn};
 
 type TokioResolver = Resolver<TokioRuntimeProvider>;
 
-/// How long one upstream server gets before the pool tries the next one.
+/// How long one upstream server gets before the next one is asked. The budget
+/// below leaves time for a third server after two that stay silent.
 const UPSTREAM_SERVER_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// The whole forwarded lookup, across every upstream. Docker's embedded DNS,
@@ -54,11 +62,15 @@ pub const UPSTREAM_LOOKUP_BUDGET: Duration = Duration::from_millis(2_000);
 /// `Arc` — the underlying `Resolver` is itself cheap-to-clone and uses
 /// connection pooling internally.
 pub struct UpstreamResolver {
-    resolver: TokioResolver,
+    /// One resolver per upstream, in the order they are asked. Not one pool
+    /// of them all: a pool shares its deadline and its negative cache, so a
+    /// silent first server would leave no time for the next, and a fallback's
+    /// NXDOMAIN would outlive the outage that caused it.
+    resolvers: Vec<(SocketAddr, TokioResolver)>,
 }
 
 impl UpstreamResolver {
-    /// Build a resolver that round-robins across `upstreams`. Returns
+    /// Build a resolver that asks `upstreams` in the given order. Returns
     /// `None` if the upstream list is empty (caller should treat this
     /// as "forwarding disabled" rather than as an error).
     pub fn new(upstreams: &[SocketAddr]) -> Option<Self> {
@@ -66,39 +78,31 @@ impl UpstreamResolver {
             return None;
         }
 
-        let mut config = ResolverConfig::default();
-        for addr in upstreams {
-            // `NameServerConfig::udp_and_tcp` bundles both a UDP and a TCP
-            // connection for one server — TCP is the fallback for responses
-            // too large for UDP (some TXT / DNSSEC answers). The standard
-            // DNS port (53) is used unless the address names another.
-            let mut server = NameServerConfig::udp_and_tcp(addr.ip());
-            for connection in &mut server.connections {
-                connection.port = addr.port();
-            }
-            config.add_name_server(server);
-        }
-
-        let mut opts = ResolverOpts::default();
-        // Short per-server timeout: the overall budget below decides when to
-        // give up, and the pool moves on to the next upstream quickly.
-        opts.timeout = UPSTREAM_SERVER_TIMEOUT;
-        opts.attempts = 1;
-        // Modest cache so we don't hammer upstreams during burst
-        // traffic from a freshly-booted pod. 512 entries ≈ a few KB.
-        opts.cache_size = 512;
-        opts.edns0 = true;
-        opts.try_tcp_on_error = true;
-
-        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
-            .with_options(opts)
-            .build()
-            .ok()?;
-
-        Some(Self { resolver })
+        let resolvers = upstreams
+            .iter()
+            .map(|addr| Some((*addr, single_server_resolver(*addr)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { resolvers })
     }
 
-    /// Resolve `request` against the upstream pool and write the
+    /// The first answer, positive or negative, in upstream order. When no
+    /// upstream answers, the last one's error.
+    async fn lookup(&self, qname: &Name, qtype: RecordType) -> Result<Lookup, NetError> {
+        let mut last_error = NetError::NoConnections;
+        for (addr, resolver) in &self.resolvers {
+            match resolver.lookup(qname.clone(), qtype).await {
+                Ok(lookup) => return Ok(lookup),
+                Err(error) if is_negative_answer(qname, qtype, &error) => return Err(error),
+                Err(error) => {
+                    debug!(upstream = %addr, qname = %qname, qtype = ?qtype, error = %error, "upstream gave no answer; asking the next one");
+                    last_error = error;
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Resolve `request` against the upstreams and write the
     /// answers back through `response_handle`. Returns `Ok(info)` on
     /// successful (or successfully-NXDOMAIN'd) responses, `Err(info)`
     /// with a stub `ResponseInfo` on transport failure so the caller
@@ -119,11 +123,8 @@ impl UpstreamResolver {
         let qname: Name = info.query.name().into();
         let qtype = info.query.query_type();
 
-        let lookup_result = tokio::time::timeout(
-            UPSTREAM_LOOKUP_BUDGET,
-            self.resolver.lookup(qname.clone(), qtype),
-        )
-        .await;
+        let lookup_result =
+            tokio::time::timeout(UPSTREAM_LOOKUP_BUDGET, self.lookup(&qname, qtype)).await;
 
         let (records, response_code) = match lookup_result {
             Err(_elapsed) => {
@@ -215,6 +216,36 @@ impl UpstreamResolver {
     }
 }
 
+fn single_server_resolver(addr: SocketAddr) -> Option<TokioResolver> {
+    // `NameServerConfig::udp_and_tcp` bundles both a UDP and a TCP
+    // connection for one server — TCP is the fallback for responses
+    // too large for UDP (some TXT / DNSSEC answers). The standard
+    // DNS port (53) is used unless the address names another.
+    let mut server = NameServerConfig::udp_and_tcp(addr.ip());
+    for connection in &mut server.connections {
+        connection.port = addr.port();
+    }
+    let mut config = ResolverConfig::default();
+    config.add_name_server(server);
+
+    let mut opts = ResolverOpts::default();
+    // Short per-server timeout, and no second attempt at a server that used
+    // it up: the next upstream needs the rest of the budget. A lost UDP
+    // packet is still resent within the timeout.
+    opts.timeout = UPSTREAM_SERVER_TIMEOUT;
+    opts.attempts = 0;
+    // Modest cache so we don't hammer upstreams during burst
+    // traffic from a freshly-booted pod. 512 entries ≈ a few KB.
+    opts.cache_size = 512;
+    opts.edns0 = true;
+    opts.try_tcp_on_error = true;
+
+    Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(opts)
+        .build()
+        .ok()
+}
+
 fn error_info(request: &Request, code: ResponseCode) -> ResponseInfo {
     // `Request` derefs to `Metadata`; `ResponseInfo` is built from a `Header`.
     let mut metadata = Metadata::response_from_request(&request.metadata);
@@ -244,6 +275,14 @@ fn upstream_error_response_code(error: &NetError) -> ResponseCode {
     }
 }
 
+/// Whether `error` is an upstream's answer that there is no such record, so
+/// no other upstream is asked. Everything else (timeout, SERVFAIL, a REFUSED
+/// from an internal server that only serves its own zones) is no answer.
+fn is_negative_answer(qname: &Name, qtype: RecordType, error: &NetError) -> bool {
+    matches!(error, NetError::Dns(DnsError::NoRecordsFound(_)))
+        || refused_single_label_address(qname, qtype, error)
+}
+
 /// Whether `error` is an upstream REFUSED for an A/AAAA lookup of a
 /// single-label name (`db.`, `my-service.`).
 ///
@@ -255,7 +294,8 @@ fn upstream_error_response_code(error: &NetError) -> ResponseCode {
 /// bare name that no search domain completed is an ordinary miss (an app
 /// probing for a peer, a typo), not an upstream failure worth SERVFAIL, a
 /// client retry and a warning. A REFUSED for any other name still means the
-/// upstream will not serve this resolver, and stays SERVFAIL.
+/// upstream will not serve this resolver: the next one is asked, and it stays
+/// SERVFAIL when none answers.
 fn refused_single_label_address(qname: &Name, qtype: RecordType, error: &NetError) -> bool {
     matches!(qtype, RecordType::A | RecordType::AAAA)
         && qname.num_labels() == 1
@@ -268,6 +308,12 @@ fn refused_single_label_address(qname: &Name, qtype: RecordType, error: &NetErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::{rdata::A, RData};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
 
     #[test]
     fn empty_upstream_returns_none() {
@@ -361,5 +407,145 @@ mod tests {
             RecordType::A,
             &refused
         ));
+    }
+
+    /// What a fake upstream does with every query.
+    #[derive(Clone, Copy, Debug)]
+    enum Upstream {
+        /// Answers with this address.
+        Has(Ipv4Addr),
+        /// Answers with no record and this code.
+        Code(ResponseCode),
+        Silent,
+    }
+
+    const HOST_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+    /// A DNS server on loopback that replies after `delay` and counts the
+    /// queries it received.
+    async fn fake_upstream(behaviour: Upstream, delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = queries.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            while let Ok((received, peer)) = socket.recv_from(&mut buffer).await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let query = Message::from_vec(&buffer[..received]).unwrap();
+                let name = query.queries[0].name().clone();
+                let mut response = query.into_response();
+                match behaviour {
+                    Upstream::Has(ip) => {
+                        response.add_answer(Record::from_rdata(name, 60, RData::A(A(ip))));
+                    }
+                    Upstream::Code(code) => response.metadata.response_code = code,
+                    Upstream::Silent => continue,
+                }
+                tokio::time::sleep(delay).await;
+                let _ = socket.send_to(&response.to_vec().unwrap(), peer).await;
+            }
+        });
+        (address, queries)
+    }
+
+    /// Look `name` up through a slow host server followed by three instant
+    /// public ones. Returns the address or the response code sent to the
+    /// client, and how many queries reached a public server.
+    async fn ask_host_then_public(
+        name: &str,
+        host: Upstream,
+        public: Upstream,
+    ) -> (Result<Ipv4Addr, ResponseCode>, usize) {
+        let (address, _) = fake_upstream(host, Duration::from_millis(30)).await;
+        let mut upstreams = vec![address];
+        let mut public_queries = Vec::new();
+        for _ in 0..3 {
+            let (address, queries) = fake_upstream(public, Duration::ZERO).await;
+            upstreams.push(address);
+            public_queries.push(queries);
+        }
+
+        let resolver = UpstreamResolver::new(&upstreams).unwrap();
+        let name = Name::from_ascii(name).unwrap();
+        let result = tokio::time::timeout(
+            UPSTREAM_LOOKUP_BUDGET,
+            resolver.lookup(&name, RecordType::A),
+        )
+        .await
+        .expect("the lookup stays within its budget");
+        let result = match result {
+            Ok(lookup) => match lookup.answers()[0].data {
+                RData::A(A(ip)) => Ok(ip),
+                ref other => panic!("unexpected record {other:?}"),
+            },
+            Err(error) => Err(upstream_error_response_code(&error)),
+        };
+        let asked = public_queries
+            .iter()
+            .map(|queries| queries.load(Ordering::SeqCst))
+            .sum();
+        (result, asked)
+    }
+
+    #[tokio::test]
+    async fn a_faster_public_nxdomain_never_hides_a_name_the_host_resolves() {
+        let (result, public_queries) = ask_host_then_public(
+            "db.private.example.",
+            Upstream::Has(HOST_IP),
+            Upstream::Code(ResponseCode::NXDomain),
+        )
+        .await;
+        assert_eq!(result, Ok(HOST_IP));
+        assert_eq!(public_queries, 0, "the private name left the host");
+    }
+
+    #[tokio::test]
+    async fn a_negative_answer_from_the_host_is_final() {
+        for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+            let (result, public_queries) = ask_host_then_public(
+                "gone.private.example.",
+                Upstream::Code(code),
+                Upstream::Has(PUBLIC_IP),
+            )
+            .await;
+            assert_eq!(result, Err(code));
+            assert_eq!(public_queries, 0, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_upstream_is_asked_when_the_host_gives_no_answer() {
+        for host in [
+            Upstream::Silent,
+            Upstream::Code(ResponseCode::ServFail),
+            // An internal server that only serves its own zones.
+            Upstream::Code(ResponseCode::Refused),
+        ] {
+            let (result, _) =
+                ask_host_then_public("api.example.com.", host, Upstream::Has(PUBLIC_IP)).await;
+            assert_eq!(result, Ok(PUBLIC_IP), "{host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_single_label_name_is_not_passed_on() {
+        let (_, public_queries) = ask_host_then_public(
+            "db.",
+            Upstream::Code(ResponseCode::Refused),
+            Upstream::Has(PUBLIC_IP),
+        )
+        .await;
+        assert_eq!(public_queries, 0);
+    }
+
+    #[tokio::test]
+    async fn no_answer_from_any_upstream_is_servfail() {
+        let failing = Upstream::Code(ResponseCode::ServFail);
+        let (result, public_queries) =
+            ask_host_then_public("api.example.com.", failing, failing).await;
+        assert_eq!(result, Err(ResponseCode::ServFail));
+        assert!(public_queries >= 3, "every upstream is asked");
     }
 }
