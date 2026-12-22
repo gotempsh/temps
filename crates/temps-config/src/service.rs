@@ -92,6 +92,20 @@ impl SecuritySettingValues {
     }
 }
 
+/// Records a change of the security settings through the transaction that
+/// saves it, given the values before and after. Called only when they differ,
+/// right before the commit: when it fails nothing is saved, so such a change
+/// never exists without its record.
+pub type SecuritySettingsRecorder = Box<
+    dyn for<'t> FnOnce(
+            SecuritySettingValues,
+            SecuritySettingValues,
+            &'t sea_orm::DatabaseTransaction,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = temps_core::AuditResult<()>> + Send + 't>,
+        > + Send,
+>;
+
 /// Values from the locked row and the committed update, for accurate auditing.
 pub struct SettingsUpdateResult {
     pub previous_trusted_proxy_cidrs: Vec<String>,
@@ -249,6 +263,14 @@ pub enum ConfigServiceError {
 
     #[error(transparent)]
     StaleRevision(temps_core::revision::StaleRevision),
+
+    /// The save changes a security setting and its audit record could not be
+    /// written, so nothing was saved.
+    #[error("Settings not saved: the audit record of a security settings change could not be written: {source}")]
+    SecurityChangeNotRecorded {
+        #[source]
+        source: temps_core::AuditError,
+    },
 
     #[error("Failed to read external TLS policy from settings row 1: {source}")]
     ExternalTlsSettingDatabase {
@@ -2136,13 +2158,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_private_networks_intent,
             proxy_intent,
             None,
+            None,
         )
         .await
     }
 
     /// [`Self::update_settings_with_proxy_intent`] with an optional
     /// [`SettingsRevisionCheck`]: a stale `expected` revision is refused with
-    /// [`ConfigServiceError::StaleRevision`] and nothing is written.
+    /// [`ConfigServiceError::StaleRevision`] and nothing is written. A change of
+    /// the security settings is recorded through `record_security_change`
+    /// (see [`SecuritySettingsRecorder`]).
     pub async fn update_settings_checked(
         &self,
         mut settings: AppSettings,
@@ -2150,6 +2175,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         trusted_private_networks_intent: TrustedPrivateNetworksIntent,
         proxy_intent: TrustedProxyRangesIntent,
         revision_check: Option<SettingsRevisionCheck>,
+        record_security_change: Option<SecuritySettingsRecorder>,
     ) -> Result<SettingsUpdateResult, ConfigServiceError> {
         let proxy_ranges = match proxy_intent {
             TrustedProxyRangesIntent::Unchanged => None,
@@ -2513,6 +2539,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         result.revision = revision_check
             .as_ref()
             .map(|check| (check.revision_of)(&settings));
+        if result.security != result.previous_security {
+            if let Some(record) = record_security_change {
+                if let Err(source) = record(result.previous_security, result.security, &txn).await {
+                    if let Err(rollback) = txn.rollback().await {
+                        warn!(%rollback, "Failed to roll back an unrecorded settings update");
+                    }
+                    return Err(ConfigServiceError::SecurityChangeNotRecorded { source });
+                }
+            }
+        }
 
         txn.commit().await?;
 
@@ -5347,6 +5383,7 @@ mod tests {
                 TrustedPrivateNetworksIntent::Unchanged,
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(base)),
+                None,
             )
             .await
         {
@@ -5373,6 +5410,7 @@ mod tests {
                 TrustedPrivateNetworksIntent::Unchanged,
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(stored)),
+                None,
             )
             .await
             .expect("a save on the current row");

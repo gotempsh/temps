@@ -53,6 +53,9 @@ pub struct SettingsState {
     pub config_service: Arc<ConfigService>,
     pub encryption_service: Arc<temps_core::EncryptionService>,
     pub audit_service: Arc<dyn AuditLogger>,
+    /// The audit writer itself, for the record of a security settings change:
+    /// only the writer can write it inside the settings transaction.
+    pub security_audit_service: Arc<temps_audit::AuditService>,
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
     pub route_table_refresher: Option<Arc<dyn temps_core::route_table::RouteTableRefresher>>,
     /// Node enrollment token minting/listing/revocation (ADR-020 WS-1.1).
@@ -449,6 +452,87 @@ impl AuditOperation for SecuritySettingsUpdatedAudit {
     fn serialize(&self) -> temps_core::AuditResult<String> {
         temps_core::serialize_audit_operation(self)
     }
+}
+
+/// Save the settings, writing the `SECURITY_SETTINGS_UPDATED` record of a
+/// changed security setting through the same transaction: the change and its
+/// record are committed together or not at all. The record is offered to the
+/// notifier once both are.
+///
+/// Runs on a task of its own, so a client that disconnects after the commit
+/// does not take the notification with it. The outer error is that task not
+/// finishing.
+async fn save_settings_recording_security_changes(
+    app_state: &SettingsState,
+    settings: AppSettings,
+    geo_license_key_intent: temps_config::GeoLicenseKeyIntent,
+    trusted_private_networks_intent: TrustedPrivateNetworksIntent,
+    proxy_intent: TrustedProxyRangesIntent,
+    revision_check: temps_config::SettingsRevisionCheck,
+    context: AuditContext,
+) -> Result<Result<temps_config::SettingsUpdateResult, temps_config::ConfigServiceError>, Problem> {
+    let config_service = app_state.config_service.clone();
+    let audit_service = app_state.security_audit_service.clone();
+    tokio::spawn(async move {
+        let user_id = context.user_id;
+        // Before the transaction opens: it reads the connection pool.
+        let origin = audit_service
+            .resolve_origin(
+                temps_core::security_events::SECURITY_SETTINGS_OPERATION,
+                context.ip_address.clone(),
+            )
+            .await;
+        let stored = Arc::new(std::sync::Mutex::new(None));
+        let recorder: temps_config::SecuritySettingsRecorder = {
+            let audit_service = audit_service.clone();
+            let stored = stored.clone();
+            Box::new(move |previous, next, txn| {
+                Box::pin(async move {
+                    let audit = SecuritySettingsUpdatedAudit {
+                        context,
+                        changes: security_setting_changes(previous, next),
+                    };
+                    let row = audit_service.insert_audit_log(origin, &audit, txn).await?;
+                    *stored
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row);
+                    Ok(())
+                })
+            })
+        };
+        let saved = config_service
+            .update_settings_checked(
+                settings,
+                geo_license_key_intent,
+                trusted_private_networks_intent,
+                proxy_intent,
+                Some(revision_check),
+                Some(recorder),
+            )
+            .await?;
+        let recorded = stored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(row) = recorded {
+            audit_service.publish(row);
+            info!(
+                user_id,
+                changes = ?security_setting_changes(saved.previous_security, saved.security),
+                "Security settings changed"
+            );
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|join_error| {
+        error!(error = %join_error, "settings save did not complete");
+        ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .type_("https://temps.sh/probs/settings-error")
+            .title("Settings Error")
+            .detail("The settings save did not complete. Reload the settings to see their state.")
+            .build()
+    })
 }
 
 /// The security settings whose value differs between `previous` and `next`.
@@ -1701,6 +1785,10 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
         .merge(temps_auth::never_for_plugins(
             token_routes(),
             "Tokens that let a machine join",
+        ))
+        // A setting that was saved is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
         ))
 }
 
@@ -4322,30 +4410,30 @@ async fn update_settings(
     let expected_revision =
         revision_for_settings_write(expected_revision, &settings, &stored_settings);
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
-    match app_state
-        .config_service
-        .update_settings_checked(
-            settings,
-            geo_license_key_intent,
-            trusted_private_networks_intent,
-            if trusted_proxy_cidrs_sent {
-                TrustedProxyRangesIntent::Replace(body_proxy_cidrs)
-            } else {
-                TrustedProxyRangesIntent::Unchanged
-            },
-            Some(temps_config::SettingsRevisionCheck {
-                expected: expected_revision,
-                revision_of: settings_revision,
-                merge_base: Some(stored_settings.clone()),
-            }),
-        )
-        .await
-    {
+    let save = save_settings_recording_security_changes(
+        &app_state,
+        settings,
+        geo_license_key_intent,
+        trusted_private_networks_intent,
+        if trusted_proxy_cidrs_sent {
+            TrustedProxyRangesIntent::Replace(body_proxy_cidrs)
+        } else {
+            TrustedProxyRangesIntent::Unchanged
+        },
+        temps_config::SettingsRevisionCheck {
+            expected: expected_revision,
+            revision_of: settings_revision,
+            merge_base: Some(stored_settings.clone()),
+        },
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+    )
+    .await?;
+    match save {
         Ok(saved) => {
-            // From the row the save locked, not the copy read before it: a
-            // save committed in between must not hide a change from the trail.
-            let security_changes =
-                security_setting_changes(saved.previous_security, saved.security);
             let saved_revision = saved.revision;
             let previous_trusted_private_networks = saved.previous_trusted_private_networks;
             let next_trusted_private_networks = saved.trusted_private_networks;
@@ -4358,29 +4446,6 @@ async fn update_settings(
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
-            }
-
-            if !security_changes.is_empty() {
-                info!(
-                    user_id = auth.user_id(),
-                    changes = ?security_changes,
-                    "Security settings changed"
-                );
-                let security_audit = SecuritySettingsUpdatedAudit {
-                    context: AuditContext {
-                        user_id: auth.user_id(),
-                        ip_address: Some(metadata.ip_address.clone()),
-                        user_agent: metadata.user_agent.clone(),
-                    },
-                    changes: security_changes,
-                };
-                if let Err(e) = app_state
-                    .audit_service
-                    .create_audit_log(&security_audit)
-                    .await
-                {
-                    error!("Failed to create the security settings audit log: {}", e);
-                }
             }
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
@@ -4631,6 +4696,17 @@ async fn update_settings(
         }
         Err(temps_config::ConfigServiceError::StaleRevision(stale)) => {
             Err(temps_core::revision::stale_revision_problem(&stale))
+        }
+        Err(error @ temps_config::ConfigServiceError::SecurityChangeNotRecorded { .. }) => {
+            error!(user_id = auth.user_id(), error = %error, "security settings change not recorded");
+            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .type_("https://temps.sh/probs/security-settings-change-not-recorded")
+                .title("Settings Not Saved")
+                .detail(
+                    "The audit record of this security settings change could not be written, \
+                     so nothing was saved. Retry.",
+                )
+                .build())
         }
         Err(temps_config::ConfigServiceError::InvalidConfiguration { details }) => {
             Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
@@ -8267,6 +8343,21 @@ mod tests {
         configure_routes().with_state(settings_test_state(db, Arc::new(NoopAuditLogger)))
     }
 
+    /// The audit writer over `db`. Where a request came from is looked up in
+    /// a database of its own, so it takes no result queued for the test.
+    fn security_audit_over(db: Arc<sea_orm::DatabaseConnection>) -> Arc<temps_audit::AuditService> {
+        let geoip = Arc::new(temps_geo::geoip_service::GeoIpService::Mock(
+            temps_geo::geoip_service::MockGeoIpService::new(),
+        ));
+        let lookups = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        Arc::new(temps_audit::AuditService::new(
+            db,
+            Arc::new(temps_geo::IpAddressService::new(lookups, geoip)),
+        ))
+    }
+
     fn settings_test_state(
         db: Arc<sea_orm::DatabaseConnection>,
         audit: Arc<dyn AuditLogger>,
@@ -8289,6 +8380,7 @@ mod tests {
                     .expect("valid test encryption key"),
             ),
             audit_service: audit,
+            security_audit_service: security_audit_over(db.clone()),
             sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
             route_table_refresher: None,
             enrollment_token_service: Arc::new(
@@ -8629,6 +8721,7 @@ mod tests {
                     revision_of: settings_revision,
                     merge_base: Some(snapshot.clone()),
                 }),
+                None,
             )
             .await;
         assert!(
@@ -8829,28 +8922,90 @@ mod tests {
         }));
     }
 
-    /// Saves `payload` over the default settings as an administrator and
-    /// returns the audit events it left.
-    async fn audits_of_a_settings_save(payload: &'static str) -> Vec<(String, String)> {
+    /// Security records published to the notifier.
+    #[derive(Default)]
+    struct PublishedEvents(std::sync::Mutex<Vec<temps_core::AuditedEvent>>);
+
+    impl temps_core::AuditEventSink for PublishedEvents {
+        fn accepts(&self, _operation_type: &str) -> bool {
+            true
+        }
+
+        fn offer(&self, event: temps_core::AuditedEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    struct SettingsSave {
+        status: StatusCode,
+        body: serde_json::Value,
+        /// What went through the ordinary audit logger.
+        audited: Vec<(String, String)>,
+        /// What the notifier was offered.
+        published: Vec<temps_core::AuditedEvent>,
+        /// The statements of the transaction that wrote the settings.
+        transaction: Vec<String>,
+    }
+
+    /// Settings reads a save makes before it writes the record of a changed
+    /// security setting, the updated row included.
+    const SETTINGS_READS_BEFORE_RECORD: usize = 4;
+
+    /// Save `payload` over the default settings as an administrator, on a
+    /// database that stores the security record or refuses it.
+    async fn save_settings(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+    ) -> SettingsSave {
+        use sea_orm::MockExecResult;
         use tower::ServiceExt;
         let now = chrono::Utc::now();
-        let row = temps_entities::settings::Model {
+        let row = || temps_entities::settings::Model {
             id: 1,
             data: AppSettings::default().to_json(),
             created_at: now,
             updated_at: now,
         };
+        let stored = |last_insert_id| MockExecResult {
+            last_insert_id,
+            rows_affected: 1,
+        };
+        let changes_security = payload.contains("require_m");
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+            .append_query_results(vec![vec![row()]; SETTINGS_READS_BEFORE_RECORD])
+            .append_exec_results([stored(1)]);
+        if changes_security {
+            db = match record {
+                Ok(()) => db
+                    .append_exec_results([stored(31)])
+                    .append_query_results([vec![temps_entities::audit_logs::Model {
+                        id: 31,
+                        user_id: Some(71),
+                        user_agent: "test".to_string(),
+                        operation_type: "SECURITY_SETTINGS_UPDATED".to_string(),
+                        ip_address_id: None,
+                        audit_date: now,
+                        created_at: now,
+                        data: "{}".to_string(),
+                    }]]),
+                Err(error) => db.append_exec_errors([error]),
+            };
+        }
         let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
-                .append_query_results(vec![vec![row]; 8])
-                .append_exec_results(vec![sea_orm::MockExecResult {
-                    last_insert_id: 1,
-                    rows_affected: 1,
-                }])
+            db.append_query_results(vec![vec![row()]; 8])
                 .into_connection(),
         );
         let audit = Arc::new(IdentityAudit::default());
-        let state = settings_test_state(db, audit.clone());
+        let published = Arc::new(PublishedEvents::default());
+        let tap = Arc::new(temps_core::AuditEventTap::new());
+        tap.install(published.clone()).unwrap();
+        let mut state = settings_test_state(db.clone(), audit.clone());
+        let writable = Arc::get_mut(&mut state).unwrap();
+        writable.security_audit_service = Arc::new(
+            Arc::try_unwrap(security_audit_over(db.clone()))
+                .unwrap_or_else(|_| panic!("the writer is not shared yet"))
+                .with_event_tap(tap),
+        );
         let request = axum::http::Request::builder()
             .method("PUT")
             .uri("/settings")
@@ -8878,27 +9033,129 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let events = audit.0.lock().unwrap().clone();
-        events
+        let transaction = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("the save has finished"))
+            .into_transaction_log()
+            .into_iter()
+            .map(|transaction| {
+                transaction
+                    .statements()
+                    .iter()
+                    .map(|statement| statement.sql.clone())
+                    .collect::<Vec<_>>()
+            })
+            .find(|sql| sql.iter().any(|sql| sql.starts_with("UPDATE \"settings\"")))
+            .expect("the settings were written");
+        let audited = audit.0.lock().unwrap().clone();
+        let published = published.0.lock().unwrap().clone();
+        SettingsSave {
+            status,
+            body: serde_json::from_slice(&body).unwrap(),
+            audited,
+            published,
+            transaction,
+        }
+    }
+
+    fn position(sql: &[String], start: &str) -> Option<usize> {
+        sql.iter().position(|sql| sql.starts_with(start))
     }
 
     /// `SETTINGS_UPDATED` says only that somebody saved. Turning off a
     /// setting that decides how accounts and nodes authenticate is recorded
-    /// with the setting and both values, as an event the security
-    /// notifications announce.
+    /// on its own, inside the transaction that saves it, and announced once
+    /// that is committed.
     #[tokio::test]
-    async fn changing_a_security_setting_is_audited_with_both_values() {
-        let events = audits_of_a_settings_save(
+    async fn changing_a_security_setting_is_recorded_in_the_same_transaction() {
+        let save = save_settings(
             r#"{"require_mfa_for_admins":true,"multi_node":{"require_mtls":false,"legacy_shared_token_enabled":false}}"#,
+            Ok(()),
         )
         .await;
 
-        let (operation, payload) = events
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        let sql = &save.transaction;
+        let update = position(sql, "UPDATE \"settings\"").unwrap();
+        let record = position(sql, "INSERT INTO \"audit_logs\"")
+            .unwrap_or_else(|| panic!("not recorded in the settings transaction: {sql:?}"));
+        let commit = position(sql, "COMMIT").unwrap();
+        assert!(update < record && record < commit, "{sql:?}");
+        assert_eq!(save.published.len(), 1);
+        assert_eq!(save.published[0].audit_log_id, 31);
+        assert_eq!(
+            save.published[0].operation_type,
+            "SECURITY_SETTINGS_UPDATED"
+        );
+        // Written once: not again through the ordinary logger.
+        assert!(!save
+            .audited
             .iter()
-            .find(|(operation, _)| operation == "SECURITY_SETTINGS_UPDATED")
-            .expect("the change is audited on its own");
-        let stored: serde_json::Value = serde_json::from_str(payload).unwrap();
+            .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"));
+    }
+
+    /// The record is the evidence and the alert. When it cannot be written
+    /// the setting does not change, the client is told so, and nobody is
+    /// told of a change that did not happen.
+    #[tokio::test]
+    async fn a_security_setting_that_cannot_be_recorded_is_not_changed() {
+        let save = save_settings(
+            r#"{"require_mfa_for_admins":true}"#,
+            Err(sea_orm::DbErr::Custom(
+                "audit store unavailable".to_string(),
+            )),
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            save.body["type"],
+            "https://temps.sh/probs/security-settings-change-not-recorded"
+        );
+        assert!(
+            !save.body.to_string().contains("audit store unavailable"),
+            "{}",
+            save.body
+        );
+        assert!(position(&save.transaction, "ROLLBACK").is_some());
+        assert!(position(&save.transaction, "COMMIT").is_none());
+        assert!(save.published.is_empty());
+        assert!(save.audited.is_empty(), "{:?}", save.audited);
+    }
+
+    #[tokio::test]
+    async fn a_save_that_leaves_the_security_settings_alone_records_no_security_event() {
+        let save = save_settings(r#"{"expose_platform_identity":true}"#, Ok(())).await;
+
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        assert!(save
+            .audited
+            .iter()
+            .any(|(event, _)| event == "SETTINGS_UPDATED"));
+        assert!(position(&save.transaction, "INSERT INTO \"audit_logs\"").is_none());
+        assert!(save.published.is_empty(), "{:?}", save.published);
+    }
+
+    /// The stored record names each setting with both values, and is an event
+    /// the security notifications announce.
+    #[test]
+    fn the_security_settings_record_names_both_values_and_is_announced() {
+        let previous = AppSettings::default();
+        let mut next = previous.clone();
+        next.require_mfa_for_admins = true;
+        next.multi_node.require_mtls = false;
+        next.multi_node.legacy_shared_token_enabled = false;
+        let values = temps_config::SecuritySettingValues::of;
+        let audit = SecuritySettingsUpdatedAudit {
+            context: AuditContext {
+                user_id: 71,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            },
+            changes: security_setting_changes(values(&previous), values(&next)),
+        };
+        let operation = audit.operation_type();
+        let payload = AuditOperation::serialize(&audit).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(
             stored["changes"],
             serde_json::json!({
@@ -8908,7 +9165,7 @@ mod tests {
             })
         );
         let event =
-            temps_core::security_events::classify_security_event(operation, Some(71), payload)
+            temps_core::security_events::classify_security_event(&operation, Some(71), &payload)
                 .unwrap()
                 .expect("a security settings change is a security event");
         assert_eq!(event.rule.key, "security_settings_changed");
@@ -8919,19 +9176,6 @@ mod tests {
             "multi_node.legacy_shared_token_enabled: {from: yes, to: no}, \
              multi_node.require_mtls: {from: yes, to: no}, \
              require_mfa_for_admins: {from: no, to: yes}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_save_that_leaves_the_security_settings_alone_records_no_security_event() {
-        let events = audits_of_a_settings_save(r#"{"expose_platform_identity":true}"#).await;
-
-        assert!(events.iter().any(|(event, _)| event == "SETTINGS_UPDATED"));
-        assert!(
-            !events
-                .iter()
-                .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"),
-            "{events:?}"
         );
     }
 

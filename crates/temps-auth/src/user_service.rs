@@ -509,6 +509,14 @@ impl From<temps_entities::roles::Model> for ServiceRole {
     }
 }
 
+/// An account after an update, with what the update replaced.
+#[derive(Debug)]
+pub struct UpdatedUser {
+    pub user: UserWithRoles,
+    /// The address before, when the update changed it.
+    pub previous_email: Option<String>,
+}
+
 pub struct UserService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -678,6 +686,19 @@ impl UserService {
         } else {
             Ok(false)
         }
+    }
+
+    /// Whether the user holds any of the roles that administer the instance
+    /// (`ADMINISTRATOR_ROLES`), which is wider than [`Self::is_admin`].
+    pub async fn holds_administrator_role(&self, user_id: i32) -> Result<bool, UserServiceError> {
+        use temps_core::security_events::ADMINISTRATOR_ROLES;
+        Ok(temps_entities::roles::Entity::find()
+            .inner_join(temps_entities::user_roles::Entity)
+            .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
+            .filter(temps_entities::roles::Column::Name.is_in(ADMINISTRATOR_ROLES.iter().copied()))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
     }
 
     pub async fn is_admin(&self, user_id: i32) -> Result<bool, UserServiceError> {
@@ -1160,6 +1181,19 @@ impl UserService {
         email_p: Option<String>,
         name_p: Option<String>,
     ) -> Result<UserWithRoles, UserServiceError> {
+        self.update_user_details(user_id, email_p, name_p)
+            .await
+            .map(|updated| updated.user)
+    }
+
+    /// [`Self::update_user`], also saying which address the account had when
+    /// the update changed it, read under the same lock.
+    pub async fn update_user_details(
+        &self,
+        user_id: i32,
+        email_p: Option<String>,
+        name_p: Option<String>,
+    ) -> Result<UpdatedUser, UserServiceError> {
         // The same rule `create_user` applies to a new username, checked
         // before touching the database.
         let name = name_p
@@ -1244,6 +1278,11 @@ impl UserService {
             }
         }
 
+        // A deleted account has no address in use to speak of.
+        let previous_email = email
+            .is_some()
+            .then(|| existing_user.email.clone())
+            .filter(|previous| !is_deleted && Some(previous) != email.as_ref());
         let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
         if let Some(stored_email) = &stored_email {
             user_update.email = Set(stored_email.clone());
@@ -1272,7 +1311,10 @@ impl UserService {
         transaction.commit().await?;
 
         info!(user_id, email_changed = email.is_some(), "Updated user");
-        Ok(user_with_roles)
+        Ok(UpdatedUser {
+            user: user_with_roles,
+            previous_email,
+        })
     }
 
     /// Reset another user's password to a freshly generated temporary one and

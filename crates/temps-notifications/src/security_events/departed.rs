@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Telling a destination that a channel change took it away.
+//! Telling a destination that a change took it away.
 //!
-//! A change to a notification provider or route is reported through the
-//! routes as they are after the change. A destination the change removed
-//! (a deleted or disabled provider or route) or redirected (a provider given
-//! a new address) would never hear of it, and with no other route nobody
-//! would. So before such a change the handler snapshots the destinations
-//! that receive this alert
+//! A change to who receives security notifications is reported to the
+//! destinations as they are after it. One the change removed (a deleted or
+//! disabled provider, an approval withdrawn) or redirected (a provider given
+//! a new address) would never hear of it, and with no other destination
+//! nobody would. So before such a change the handler snapshots the
+//! destinations
 //! ([`crate::services::NotificationService::snapshot_destinations`]), and
 //! once the change succeeded it sends each one the change took away the
 //! notice built here, with the configuration it had before
@@ -17,51 +17,47 @@
 
 use chrono::{DateTime, Utc};
 use temps_core::security_events::{
-    security_event_rule, security_operation, SecurityEventSeverity, NOTIFICATION_CHANNELS_RULE_KEY,
+    describe_account, security_operation, SecurityEventSeverity, NOTIFICATION_CHANNELS_RULE_KEY,
+    NOTIFICATION_SETTINGS_RULE_KEY,
 };
 use temps_entities::users;
 
 use super::networks::describe_origin;
 use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
 
-/// The severity the channel-change alert is sent at, which is the severity
-/// whose destinations are snapshotted.
-pub fn channel_change_severity() -> NotificationSeverity {
-    match security_event_rule(NOTIFICATION_CHANNELS_RULE_KEY).map(|rule| rule.severity) {
-        Some(SecurityEventSeverity::Warning) => NotificationSeverity::Warning,
-        Some(SecurityEventSeverity::Critical) | None => NotificationSeverity::Critical,
+/// How a notice names the account that made the change.
+pub fn actor_name(actor: Option<&users::Model>) -> String {
+    match actor {
+        Some(user) => describe_account(user.id, &user.name, &user.email),
+        None => "A caller without a user account".to_string(),
     }
 }
 
-/// The notice for a destination that `operation_type` (one of the channel
-/// rule's operations) took away. `values` names the audit payload fields the
-/// rule shows (`provider_id`, `provider_type`, `route_id`); the rule's own
-/// labels are used, in its order. `None` when the operation is not one of
-/// the channel rule's.
+/// The notice for a destination that `operation_type` (a change to an approved
+/// provider, or to the settings that approve them) took away. `values` names
+/// the audit payload fields the operation's rule shows (`provider_id`,
+/// `destinations_removed`); the rule's own labels are used, in its order.
+/// `None` when the operation is neither.
 ///
-/// The message opens with fixed text, never with the actor's name: an email
+/// `who` is the account as [`actor_name`] gives it. The message opens with
+/// fixed text, never with the actor's name: an email
 /// provider sends a message that starts like an HTML document as raw HTML.
 pub fn departed_destination_notice(
     operation_type: &str,
-    actor: Option<&users::Model>,
+    who: &str,
     values: &[(&str, String)],
     ip_address: Option<&str>,
     when: DateTime<Utc>,
 ) -> Option<Notification> {
     let (rule, operation) = security_operation(operation_type)?;
-    if rule.key != NOTIFICATION_CHANNELS_RULE_KEY {
+    if ![
+        NOTIFICATION_CHANNELS_RULE_KEY,
+        NOTIFICATION_SETTINGS_RULE_KEY,
+    ]
+    .contains(&rule.key)
+    {
         return None;
     }
-    let who = match actor {
-        Some(user) => match (user.name.trim(), user.email.trim()) {
-            ("", "") => format!("User #{}", user.id),
-            (name, "") => name.to_string(),
-            ("", email) => email.to_string(),
-            (name, email) if name == email => name.to_string(),
-            (name, email) => format!("{name} <{email}>"),
-        },
-        None => "A caller without a user account".to_string(),
-    };
     let mut lines = vec![
         "This destination no longer receives security notifications after this change.".to_string(),
         String::new(),
@@ -85,7 +81,10 @@ pub fn departed_destination_notice(
             .to_string(),
     );
 
-    let severity = channel_change_severity();
+    let severity = match rule.severity {
+        SecurityEventSeverity::Warning => NotificationSeverity::Warning,
+        SecurityEventSeverity::Critical => NotificationSeverity::Critical,
+    };
     let mut notification = Notification::new(rule.label, lines.join("\n"))
         .with_severity(severity)
         .with_priority(NotificationPriority::Critical)
@@ -132,20 +131,23 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let notice = departed_destination_notice(
-            "NOTIFICATION_ROUTE_DELETED",
-            Some(&user("Ada", "ada@example.test")),
-            &[("route_id", "6".to_string())],
+            "NOTIFICATION_PROVIDER_DELETED",
+            &actor_name(Some(&user("Ada", "ada@example.test"))),
+            &[("provider_id", "6".to_string())],
             Some("203.0.113.9"),
             when,
         )
         .unwrap();
 
-        assert_eq!(notice.title, "Notification channel changed or removed");
+        assert_eq!(
+            notice.title,
+            "Security notification destination changed or removed"
+        );
         assert_eq!(
             notice.message,
             "This destination no longer receives security notifications after this change.\n\n\
-             Ada <ada@example.test> deleted a notification route.\n\n\
-             Route ID: 6\n\
+             Ada <ada@example.test> deleted a notification provider that received security notifications.\n\n\
+             Provider ID: 6\n\
              From: 203.0.113.9\n\
              When: 2026-12-20T06:00:00Z\n\
              The administrators are told of this change through the destinations that still receive security notifications."
@@ -162,7 +164,7 @@ mod tests {
     fn a_name_that_looks_like_html_cannot_open_the_message() {
         let notice = departed_destination_notice(
             "NOTIFICATION_PROVIDER_UPDATED",
-            Some(&user("<html>", "")),
+            &actor_name(Some(&user("<html>", ""))),
             &[
                 ("provider_id", "2".to_string()),
                 ("provider_type", "email".to_string()),
@@ -174,18 +176,36 @@ mod tests {
 
         assert!(notice.message.starts_with("This destination"));
         assert!(notice.message.contains(
-            "<html> changed a notification provider.\n\nProvider ID: 2\nProvider type: email"
+            "<html> changed a notification provider that receives security notifications.\n\nProvider ID: 2\nProvider type: email"
         ));
     }
 
     #[test]
-    fn only_the_channel_rule_operations_have_a_notice() {
-        for operation in ["SECURITY_NOTIFICATION_SETTINGS_UPDATED", "NOT_AN_OPERATION"] {
+    fn withdrawing_an_approval_has_a_notice_naming_the_destination() {
+        let notice = departed_destination_notice(
+            "SECURITY_NOTIFICATION_SETTINGS_UPDATED",
+            &actor_name(None),
+            &[(
+                "destinations_removed",
+                "On-call (slack, provider:3)".to_string(),
+            )],
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert!(notice
+            .message
+            .contains("Destinations removed: On-call (slack, provider:3)"));
+    }
+
+    #[test]
+    fn only_a_change_to_who_receives_security_notifications_has_a_notice() {
+        for operation in ["NOTIFICATION_ROUTE_DELETED", "ROLE_ASSIGNED"] {
             assert!(
-                departed_destination_notice(operation, None, &[], None, Utc::now()).is_none(),
+                departed_destination_notice(operation, "Ada", &[], None, Utc::now()).is_none(),
                 "{operation}"
             );
         }
-        assert_eq!(channel_change_severity(), NotificationSeverity::Critical);
     }
 }

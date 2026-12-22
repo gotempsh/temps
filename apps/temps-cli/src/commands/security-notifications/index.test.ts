@@ -3,10 +3,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import type {
+  SecurityNotificationDestinationResponse,
   SecurityNotificationEventResponse,
   SecurityNotificationsResponse,
 } from '../../api/types.gen.js'
-import { buildToggleRequest, describeLosses } from './index.js'
+import { buildDestinationsRequest, buildToggleRequest, describeLosses } from './index.js'
 
 function event(key: string, canBeTurnedOff = true): SecurityNotificationEventResponse {
   return {
@@ -25,14 +26,27 @@ const EVENTS = [
   event('security_notification_settings_changed', false),
 ]
 
+const DESTINATIONS: SecurityNotificationDestinationResponse[] = [
+  {
+    key: 'provider:3',
+    provider_id: 3,
+    name: 'Security contacts',
+    destination_type: 'email',
+    enabled: true,
+    approved: false,
+  },
+  { key: 'temps_cloud', name: 'Temps Cloud', destination_type: 'cloud', enabled: true, approved: false },
+]
+
 function settings(overrides: Partial<SecurityNotificationsResponse> = {}): SecurityNotificationsResponse {
   return {
     configured: true,
-    delivery: [],
+    destinations: DESTINATIONS,
     events: EVENTS,
     dropped_events: 0,
     failed_events: 0,
     undelivered_events: 0,
+    partly_delivered_events: 0,
     queue_capacity: 256,
     remembered_networks_per_account: 16,
     ...overrides,
@@ -70,14 +84,39 @@ describe('buildToggleRequest', () => {
   })
 })
 
+describe('buildDestinationsRequest', () => {
+  test('lists each named destination once with the requested state, and no event', () => {
+    expect(buildDestinationsRequest(['provider:3', 'provider:3', 'temps_cloud'], true, DESTINATIONS)).toEqual({
+      destinations: [
+        { key: 'provider:3', approved: true },
+        { key: 'temps_cloud', approved: true },
+      ],
+    })
+    expect(buildDestinationsRequest(['provider:3'], false, DESTINATIONS)).toEqual({
+      destinations: [{ key: 'provider:3', approved: false }],
+    })
+  })
+
+  test('rejects a destination the server did not list, naming the available ones', () => {
+    expect(() => buildDestinationsRequest(['provider:9'], true, DESTINATIONS)).toThrow(
+      'Unknown destination key(s): provider:9. Available: provider:3, temps_cloud',
+    )
+  })
+
+  test('says what is missing when there is no destination, and requires a key', () => {
+    expect(() => buildDestinationsRequest(['provider:3'], true, [])).toThrow(/No notification provider is configured/)
+    expect(() => buildDestinationsRequest([], true, DESTINATIONS)).toThrow(/at least one/)
+  })
+})
+
 describe('describeLosses', () => {
   test('is null when nothing was lost', () => {
     expect(describeLosses(settings())).toBeNull()
   })
 
   test('names drops with the queue bound, failures and undelivered events', () => {
-    expect(describeLosses(settings({ dropped_events: 3, failed_events: 1, undelivered_events: 2 }))).toBe(
-      'Since the server started: 3 dropped before reaching the notifier (queue of 256 full, or notifier stopped), 1 failed, 2 accepted by no destination',
+    expect(describeLosses(settings({ dropped_events: 3, failed_events: 1, undelivered_events: 2, partly_delivered_events: 4 }))).toBe(
+      'Since the server started: 3 dropped before reaching the notifier (queue of 256 full, or notifier stopped), 1 failed, 2 accepted by no destination, 4 not accepted by every approved destination',
     )
   })
 })

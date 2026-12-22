@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { getSecurityNotificationsOptions } from '@/api/client/@tanstack/react-query.gen'
 import type {
+  SecurityNotificationDestinationResponse,
   SecurityNotificationsResponse,
   UserResponse,
 } from '@/api/client/types.gen'
@@ -18,6 +19,24 @@ import {
 } from './security-notifications'
 
 const key = getSecurityNotificationsOptions().queryKey
+
+function destination(
+  overrides: Partial<SecurityNotificationDestinationResponse> = {}
+): SecurityNotificationDestinationResponse {
+  return {
+    key: 'provider:3',
+    provider_id: 3,
+    name: 'Security contacts',
+    destination_type: 'email',
+    enabled: true,
+    approved: true,
+    ...overrides,
+  }
+}
+
+function switches(html: string): string[] {
+  return html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
+}
 
 function response(
   overrides: Partial<SecurityNotificationsResponse> = {}
@@ -48,9 +67,10 @@ function response(
         updated_at: null,
       },
     ],
-    delivery: [],
+    destinations: [destination()],
     dropped_events: 0,
     undelivered_events: 0,
+    partly_delivered_events: 0,
     failed_events: 0,
     queue_capacity: 256,
     remembered_networks_per_account: 16,
@@ -114,13 +134,21 @@ test('without a provider the events stay listed under a callout that links to se
       configured: false,
       reason: 'No notification provider is configured',
       setup_path: '/settings/notifications/new',
+      destinations: [],
     })
   )
+  expect(html).toContain('No notification provider yet')
   expect(html).toContain('Security notifications won&#x27;t reach anyone yet')
   expect(html).toContain('No notification provider is configured')
   expect(html).toContain('href="/settings/notifications/new"')
   expect(html).toContain('Add a notification provider')
   expect(html).toContain('Administrator created or promoted')
+})
+
+test('the page says what is lost in a restart and links to the audit log', () => {
+  const html = render(response())
+  expect(html).toContain('during a restart or a long outage is lost')
+  expect(html).toContain('href="/audit-logs"')
 })
 
 test('with a provider there is no onboarding callout', () => {
@@ -132,67 +160,85 @@ test('with a provider there is no onboarding callout', () => {
 test('the notification that reports setting changes is always on and its switch is disabled', () => {
   const html = render(response())
   expect(html).toContain('Always on')
-  const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
-  expect(switches).toHaveLength(2)
-  expect(switches[0]).not.toContain('disabled=""')
-  expect(switches[1]).toContain('disabled=""')
+  const [, granted, settingsChanged] = switches(html)
+  expect(granted).not.toContain('disabled=""')
+  expect(settingsChanged).toContain('disabled=""')
 })
 
 test('a non-administrator sees the events, cannot toggle them and is told why', () => {
   const html = render(response(), 'reader')
   expect(html).toContain(
-    'Only administrators can turn security notifications on or off'
+    'Only administrators can change security notifications'
   )
-  const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
-  expect(switches.every((element) => element.includes('disabled=""'))).toBe(
-    true
-  )
+  expect(switches(html)).toHaveLength(3)
+  expect(
+    switches(html).every((element) => element.includes('disabled=""'))
+  ).toBe(true)
 })
 
-test('routes without a matching severity link to routes, not to a new provider', () => {
-  expect(
-    securityNotificationsGap(
-      response({
-        configured: false,
-        reason: 'No route delivers critical notifications',
-        setup_path: '/settings/notifications?tab=routes',
-      })
-    )
-  ).toEqual({
+test('with providers but none approved the callout points at the list, not at a new provider', () => {
+  const data = response({
+    configured: false,
+    reason: 'No destination is approved to receive security notifications',
+    setup_path: '/settings/notifications?tab=security',
+    destinations: [destination({ approved: false })],
+  })
+  expect(securityNotificationsGap(data)).toEqual({
     title: "Security notifications won't reach anyone yet",
-    reason: 'No route delivers critical notifications',
-    setupPath: '/settings/notifications?tab=routes',
+    reason: 'No destination is approved to receive security notifications',
+    setupPath: '/settings/notifications?tab=security',
     addsProvider: false,
   })
   expect(securityNotificationsGap(response())).toBeNull()
+
+  const html = render(data)
+  expect(html).toContain('Choose who receives them below.')
+  expect(html).not.toContain('Add a notification provider')
+  const [contacts] = switches(html)
+  expect(contacts).toContain(
+    'aria-label="Send security notifications to Security contacts"'
+  )
+  expect(contacts).toContain('aria-checked="false"')
+  expect(contacts).not.toContain('disabled=""')
 })
 
-test('a severity without a route is reported as partial, not as no delivery at all', () => {
-  const delivery = (severity: string, configured: boolean) => ({
-    severity,
-    configured,
-    provider_count: configured ? 1 : 0,
-    cloud_delivery: false,
-    reason: configured ? null : `No route delivers ${severity} notifications`,
-    setup_path: configured ? null : '/settings/notifications?tab=routes',
-  })
+test('each destination shows whether it receives them and whether it is disabled', () => {
   const html = render(
     response({
-      configured: false,
-      reason: 'No route delivers warning notifications',
-      setup_path: '/settings/notifications?tab=routes',
-      delivery: [delivery('critical', true), delivery('warning', false)],
+      destinations: [
+        destination(),
+        destination({
+          key: 'provider:4',
+          provider_id: 4,
+          name: 'Team channel',
+          destination_type: 'slack',
+          enabled: false,
+          approved: false,
+        }),
+        destination({
+          key: 'temps_cloud',
+          provider_id: null,
+          name: 'Temps Cloud',
+          destination_type: 'cloud',
+          approved: false,
+        }),
+      ],
     })
   )
-  expect(html).toContain('Some security notifications have no destination')
-  expect(html).not.toContain('reach anyone yet')
+  const [contacts, team, cloud] = switches(html)
+  expect(contacts).toContain(
+    'aria-label="Stop sending security notifications to Security contacts"'
+  )
+  expect(contacts).toContain('aria-checked="true"')
+  expect(team).toContain('aria-checked="false"')
+  expect(cloud).toContain('to Temps Cloud"')
+  expect(html.match(/>Disabled</g)).toHaveLength(1)
 })
 
 test('a failed refresh keeps the switches and says the list may be out of date', () => {
   const html = render(response(), 'admin', new Error('network down'))
   expect(html).toContain('Administrator created or promoted')
-  const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
-  expect(switches).toHaveLength(2)
+  expect(switches(html)).toHaveLength(3)
   expect(html).toContain('Showing last-known data')
 })
 
@@ -218,9 +264,13 @@ test('lost notifications are summarised, and nothing is shown when none were los
   expect(securityNotificationLosses(response())).toBeNull()
   expect(
     securityNotificationLosses(
-      response({ dropped_events: 3, failed_events: 1 })
+      response({
+        dropped_events: 3,
+        partly_delivered_events: 2,
+        failed_events: 1,
+      })
     )
   ).toBe(
-    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 1 failed with an error. The audit log still records every event.'
+    'Since the server started: 3 dropped before reaching the notifier (queue full or notifier stopped), 2 did not reach every approved destination, 1 failed with an error. The audit log still records every event.'
   )
 })

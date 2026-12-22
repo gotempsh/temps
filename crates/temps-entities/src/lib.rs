@@ -203,6 +203,7 @@ pub mod schedule_runs;
 pub mod secret_compose_services;
 pub mod secret_environments;
 pub mod secrets;
+pub mod security_notification_destinations;
 pub mod security_notification_settings;
 pub mod service_data_imports;
 pub mod service_endpoints;

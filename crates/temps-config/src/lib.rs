@@ -65,8 +65,9 @@ pub use service::{
     stateless_telemetry_anonymous_id, stored_clickhouse_compression, CloudExternalUrl,
     ClusterCaRotationResult, ClusterNetworkState, ConfigService, ConfigServiceError,
     EffectiveTelemetryPolicies, InstallationMode, RetentionPolicy, SecuritySettingValues,
-    ServerConfig, SettingsRevisionCheck, SettingsUpdateResult, TrustedPrivateNetworksIntent,
-    TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE, PIPELINE_LOGS_DIR_NAME,
+    SecuritySettingsRecorder, ServerConfig, SettingsRevisionCheck, SettingsUpdateResult,
+    TrustedPrivateNetworksIntent, TrustedProxyRangesIntent, AUTH_SECRET_FILE, ENCRYPTION_KEY_FILE,
+    PIPELINE_LOGS_DIR_NAME,
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{preserve_provider_credential_proof, rebase_on_cloud_external_url};

@@ -6,7 +6,7 @@ use temps_core::audit::AuditError;
 use temps_core::notifications::NotificationError as CoreNotificationError;
 use temps_core::security_events::SecurityEventClassifyError;
 
-use crate::routing::NotificationRouteError;
+use super::settings::SecurityNotificationUpdate;
 
 /// Failure to read or change which security notifications are sent.
 #[derive(Debug, thiserror::Error)]
@@ -22,8 +22,14 @@ pub enum SecurityNotificationSettingsError {
     )]
     CannotBeTurnedOff { key: String },
 
-    #[error("The request names no security notification to change")]
-    NoEvents,
+    #[error("The request names no security notification or destination to change")]
+    NoChanges,
+
+    #[error("'{key}' is not a notification destination of this instance")]
+    UnknownDestination { key: String },
+
+    #[error("Destination '{key}' is listed more than once in the request")]
+    DuplicateDestination { key: String },
 
     #[error("Failed to {operation} security notification settings: {source}")]
     Database {
@@ -35,21 +41,18 @@ pub enum SecurityNotificationSettingsError {
     /// The change was not stored: its audit record, which is what tells the
     /// other administrators, could not be written.
     #[error(
-        "Security notification settings not changed (turning on {turned_on:?}, off {turned_off:?}): \
-         its audit record could not be written: {source}"
+        "Security notification settings not changed (turning on {:?}, off {:?}, \
+         approving {:?}, removing {:?}): \
+         its audit record could not be written: {source}",
+        .change.turned_on,
+        .change.turned_off,
+        .change.destinations_approved,
+        .change.destinations_removed
     )]
     NotRecorded {
-        turned_on: Vec<&'static str>,
-        turned_off: Vec<&'static str>,
+        change: Box<SecurityNotificationUpdate>,
         #[source]
         source: AuditError,
-    },
-
-    #[error("Failed to check where {severity} security notifications are delivered: {source}")]
-    Delivery {
-        severity: &'static str,
-        #[source]
-        source: NotificationRouteError,
     },
 }
 
@@ -89,9 +92,10 @@ pub enum SecurityEventDispatchError {
     },
 
     #[error(
-        "could not record the sign-in network of user {user_id} for audit log entry {audit_log_id}: {source}"
+        "could not {operation} the sign-in network of user {user_id} for audit log entry {audit_log_id}: {source}"
     )]
     SignInNetwork {
+        operation: &'static str,
         user_id: i32,
         audit_log_id: i32,
         #[source]

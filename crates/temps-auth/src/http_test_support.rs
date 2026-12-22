@@ -59,6 +59,53 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
     }
 }
 
+/// An email provider that keeps what it was given to send.
+#[derive(Default)]
+pub(crate) struct RecordingEmails {
+    sent: std::sync::Mutex<Vec<temps_core::notifications::EmailMessage>>,
+}
+
+impl RecordingEmails {
+    pub(crate) fn sent(&self) -> Vec<temps_core::notifications::EmailMessage> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_core::notifications::NotificationService for RecordingEmails {
+    async fn send_email(
+        &self,
+        message: temps_core::notifications::EmailMessage,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        self.sent.lock().unwrap().push(message);
+        Ok(())
+    }
+
+    async fn send_transactional_email(
+        &self,
+        message: temps_core::notifications::EmailMessage,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        self.send_email(message).await
+    }
+
+    async fn send_notification(
+        &self,
+        _notification: temps_core::notifications::NotificationData,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        Ok(())
+    }
+
+    async fn is_configured(&self) -> Result<bool, temps_core::notifications::NotificationError> {
+        Ok(true)
+    }
+
+    async fn is_email_provider_configured(
+        &self,
+    ) -> Result<bool, temps_core::notifications::NotificationError> {
+        Ok(true)
+    }
+}
+
 /// Keeps every audited operation with the payload it would store.
 #[derive(Default)]
 pub(crate) struct RecordingAudit {
@@ -97,6 +144,15 @@ pub(crate) fn auth_state_with_audit(
     db: Arc<DatabaseConnection>,
     audit: Arc<dyn temps_core::AuditLogger>,
 ) -> Arc<AuthState> {
+    auth_state_with(db, audit, Arc::new(NoopNotifications))
+}
+
+/// [`auth_state_with_audit`] sending its email through `notifications`.
+pub(crate) fn auth_state_with(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<dyn temps_core::AuditLogger>,
+    notifications: temps_core::notifications::DynNotificationService,
+) -> Arc<AuthState> {
     Arc::new(AuthState::new(
         db,
         audit,
@@ -104,7 +160,7 @@ pub(crate) fn auth_state_with_audit(
             "auth-http-test",
         )),
         Arc::new(temps_core::CookieCrypto::from_bytes(&[9; 32])),
-        Arc::new(NoopNotifications),
+        notifications,
         Arc::new(temps_core::telemetry::NoopTelemetryReporter),
     ))
 }

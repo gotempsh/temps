@@ -135,7 +135,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
 | [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **7**: backup, git, ingress, monitoring, otel, providers, service-access |  |
-| [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **2**: cli, notifications |  |
+| [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **3**: cli, config-handlers, notifications |  |
 | [`temps-backup`](../../crates/temps-backup) | Backups and restores: per-engine backup engines (Postgres, MariaDB, MongoDB, Redis, S3), schedules, S3 storage and HTTP handlers | **1**: cli |  |
 | [`temps-blob`](../../crates/temps-blob) | Project-isolated S3-compatible blob storage service and HTTP API backed by RustFS | **2**: cli, deployments |  |
 | [`temps-ci-tokens`](../../crates/temps-ci-tokens) | Deployment tokens and one-build CI runner dispatch: token issuing and rotation, runner identity checks and their HTTP handlers | **1**: deployments |  |
@@ -270,6 +270,7 @@ cut them rather than adding more.
 
 | Crate | Depends on |
 |---|---|
+| `temps-config-handlers` (foundation) | `temps-audit` (domain) |
 | `temps-entities` (foundation) | `temps-workload-ingress` (runtime) |
 | `temps-node-agent` (runtime) | `temps-agent-core` (ai) |
 | `temps-node-agent` (runtime) | `temps-metrics` (observability) |

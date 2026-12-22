@@ -7,10 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
-use temps_core::notifications::{
-    EmailMessage, NotificationData, NotificationError as CoreNotificationError,
-    NotificationService as CoreNotificationService,
-};
+use temps_core::notifications::{NotificationData, NotificationError as CoreNotificationError};
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
     security_event_rule, security_operation, NOTIFICATION_CHANNELS_RULE_KEY,
@@ -21,6 +18,7 @@ use temps_core::{AuditEventTap, AuditLogger, AuditOperation, AuditedEvent, Audit
 use temps_entities::security_notification_settings;
 
 use super::*;
+use crate::security_events::destinations::SecurityDeliveryAttempt;
 use crate::security_events::queue::security_event_queue;
 
 /// Values planted in audit payloads that no notification may ever carry.
@@ -34,10 +32,20 @@ const PLANTED_SECRETS: &[&str] = &[
 
 #[derive(Clone, Copy)]
 enum Behaviour {
-    /// A destination accepts the notification.
+    /// The one approved destination accepts the notification.
     Accept,
-    /// The send works and no destination accepts it.
+    /// No destination is approved.
     NoDestination,
+    /// The one approved destination refuses it.
+    Refuse,
+    /// Destination 1 accepts it and destination 2 refuses it until the given
+    /// attempt.
+    SecondAcceptsAtAttempt(usize),
+    /// Destination 1 accepts it and destination 2 does not answer in time.
+    SecondTimesOut,
+    /// The one approved destination does not answer in time until the given
+    /// attempt.
+    AnswersAtAttempt(usize),
     /// The send fails.
     Fail,
     /// The send never returns.
@@ -72,45 +80,54 @@ impl RecordingNotifier {
     }
 }
 
+const FIRST: SecurityDestinationId = SecurityDestinationId::Provider(1);
+const SECOND: SecurityDestinationId = SecurityDestinationId::Provider(2);
+
 #[async_trait::async_trait]
-impl CoreNotificationService for RecordingNotifier {
-    async fn send_email(&self, _message: EmailMessage) -> Result<(), CoreNotificationError> {
-        Ok(())
-    }
-
-    async fn send_notification(
+impl SecurityEventDelivery for RecordingNotifier {
+    async fn deliver(
         &self,
-        notification: NotificationData,
-    ) -> Result<(), CoreNotificationError> {
-        self.send_notification_confirmed(notification)
-            .await
-            .map(|_| ())
-    }
-
-    async fn is_configured(&self) -> Result<bool, CoreNotificationError> {
-        Ok(true)
-    }
-
-    async fn send_notification_confirmed(
-        &self,
-        notification: NotificationData,
-    ) -> Result<bool, CoreNotificationError> {
-        self.attempts.fetch_add(1, Ordering::SeqCst);
+        notification: &NotificationData,
+        skip: &HashSet<SecurityDestinationId>,
+    ) -> Result<SecurityDeliveryAttempt, CoreNotificationError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         self.started.notify_one();
+        let mut outcome = SecurityDeliveryAttempt::default();
+        let mut answer = |id: SecurityDestinationId, accepts: bool| {
+            if skip.contains(&id) {
+                return;
+            }
+            if accepts {
+                self.sent.lock().unwrap().push(notification.clone());
+                outcome.accepted.push(id);
+            } else {
+                outcome.refused.push(id);
+            }
+        };
         match self.behaviour {
-            Behaviour::Accept => {
-                self.sent.lock().unwrap().push(notification);
-                Ok(true)
+            Behaviour::Accept => answer(FIRST, true),
+            Behaviour::NoDestination => {}
+            Behaviour::Refuse => answer(FIRST, false),
+            Behaviour::SecondAcceptsAtAttempt(accepts_at) => {
+                answer(FIRST, true);
+                answer(SECOND, attempt >= accepts_at);
             }
-            Behaviour::NoDestination => {
-                self.sent.lock().unwrap().push(notification);
-                Ok(false)
+            Behaviour::SecondTimesOut => {
+                answer(FIRST, true);
+                outcome.timed_out.push(SECOND);
             }
-            Behaviour::Fail => Err(CoreNotificationError::SendError(
-                "provider unavailable".to_string(),
-            )),
+            Behaviour::AnswersAtAttempt(answers_at) if attempt < answers_at => {
+                outcome.timed_out.push(FIRST);
+            }
+            Behaviour::AnswersAtAttempt(_) => answer(FIRST, true),
+            Behaviour::Fail => {
+                return Err(CoreNotificationError::SendError(
+                    "provider unavailable".to_string(),
+                ))
+            }
             Behaviour::Hang => std::future::pending().await,
         }
+        Ok(outcome)
     }
 }
 
@@ -183,11 +200,21 @@ fn actor_missing(db: MockDatabase) -> MockDatabase {
     db.append_query_results([Vec::<BTreeMap<String, Value>>::new()])
 }
 
-fn first_seen(db: MockDatabase, first_seen: bool) -> MockDatabase {
-    db.append_query_results([vec![BTreeMap::from([(
-        "first_seen".to_string(),
-        Value::from(first_seen),
-    )])]])
+/// The answer to whether the sign-in's network is remembered.
+fn network_known(db: MockDatabase, known: bool) -> MockDatabase {
+    db.append_exec_results([rows_affected(u64::from(known))])
+}
+
+/// The lock, the insert and the forgetting of networks beyond the limit.
+fn network_remembered(db: MockDatabase) -> MockDatabase {
+    db.append_exec_results([rows_affected(1), rows_affected(1), rows_affected(0)])
+}
+
+fn rows_affected(rows_affected: u64) -> MockExecResult {
+    MockExecResult {
+        last_insert_id: 0,
+        rows_affected,
+    }
 }
 
 fn lisbon() -> AuditedNetwork {
@@ -466,25 +493,88 @@ fn cases() -> Vec<Case> {
         Case {
             operation: "NOTIFICATION_PROVIDER_DELETED",
             actor: Some(1),
-            fields: serde_json::json!({"provider_id": 2, "provider_type": "email", "action": "NOTIFICATION_PROVIDER_DELETED"}),
+            fields: serde_json::json!({"provider_id": 2, "provider_type": "email", "action": "NOTIFICATION_PROVIDER_DELETED", "receives_security_events": true}),
             rule: NOTIFICATION_CHANNELS_RULE_KEY,
-            sentence: "Ada <ada@example.test> deleted a notification provider.",
+            sentence: "Ada <ada@example.test> deleted a notification provider that received security notifications.",
             object: &["Provider ID: 2", "Provider type: email"],
         },
         Case {
-            operation: "NOTIFICATION_ROUTE_UPDATED",
+            operation: "USER_UPDATED",
             actor: Some(1),
-            fields: serde_json::json!({"route_id": 6, "action": "NOTIFICATION_ROUTE_UPDATED"}),
+            fields: serde_json::json!({
+                "target_user_id": 7, "username": "sam", "previous_email": "sam@example.test",
+                "new_values": {"email": "other@example.test"}, "affects_administrator": true
+            }),
+            rule: "administrator_account_changed",
+            sentence: "Ada <ada@example.test> changed the email address of an administrator.",
+            object: &[
+                "User: sam",
+                "Previous email address: sam@example.test",
+                "New email address: other@example.test",
+            ],
+        },
+        Case {
+            operation: "ROLE_REMOVED",
+            actor: Some(1),
+            fields: serde_json::json!({"target_user_id": 7, "username": "sam", "role": "admin"}),
+            rule: "administrator_account_changed",
+            sentence: "Ada <ada@example.test> took an administrator role away from a user.",
+            object: &["User: sam", "User ID: 7", "Role: admin"],
+        },
+        Case {
+            operation: "USER_DELETED",
+            actor: Some(1),
+            fields: serde_json::json!({"target_user_id": 7, "username": "sam", "affects_administrator": true}),
+            rule: "administrator_account_changed",
+            sentence: "Ada <ada@example.test> deleted an administrator.",
+            object: &["User: sam", "User ID: 7"],
+        },
+        Case {
+            operation: "API_KEY_ROTATED",
+            actor: Some(1),
+            fields: serde_json::json!({
+                "api_key_id": 4, "api_key_name": "ops", "role_type": "custom",
+                "permissions": ["settings:write"]
+            }),
+            rule: "administrator_api_key_created",
+            sentence: "Ada <ada@example.test> rotated an API key with administrator access.",
+            object: &["API key: ops", "Permissions: settings:write"],
+        },
+        Case {
+            operation: "ADMIN_GATE_UPDATED",
+            actor: Some(1),
+            fields: serde_json::json!({
+                "old_allowed_ips": ["203.0.113.0/24"], "new_allowed_ips": ["0.0.0.0/0"]
+            }),
+            rule: "console_access_changed",
+            sentence: "Ada <ada@example.test> changed who may reach the console.",
+            object: &[
+                "Previously allowed addresses: 203.0.113.0/24",
+                "Allowed addresses: 0.0.0.0/0",
+            ],
+        },
+        Case {
+            operation: "CLOUD_FEATURES_UPDATED",
+            actor: Some(1),
+            fields: serde_json::json!({
+                "previous_features": {"notifications_enabled": true},
+                "new_features": {"notifications_enabled": false},
+                "receives_security_events": true
+            }),
             rule: NOTIFICATION_CHANNELS_RULE_KEY,
-            sentence: "Ada <ada@example.test> changed a notification route.",
-            object: &["Route ID: 6"],
+            sentence: "Ada <ada@example.test> switched Temps Cloud notifications, which carry security notifications, on or off.",
+            object: &[
+                "Temps Cloud notifications before: yes",
+                "Temps Cloud notifications: no",
+            ],
         },
         Case {
             operation: NOTIFICATION_SETTINGS_OPERATION,
             actor: Some(1),
             fields: serde_json::json!({"turned_on": [], "turned_off": ["administrator_granted"]}),
             rule: NOTIFICATION_SETTINGS_RULE_KEY,
-            sentence: "Ada <ada@example.test> changed which security notifications are sent.",
+            sentence:
+                "Ada <ada@example.test> changed which security notifications are sent, or to whom.",
             object: &["Turned off: administrator_granted"],
         },
     ]
@@ -581,6 +671,9 @@ async fn every_declared_operation_yields_a_notification_from_declared_fields_onl
                     fields.insert(field.to_string(), serde_json::json!("admin"));
                 }
             }
+            if let SecurityEventCondition::SecurityDestination { field } = rule.condition {
+                fields.insert(field.to_string(), serde_json::json!(true));
+            }
             fields.insert(
                 "undeclared".to_string(),
                 serde_json::json!("plaintext-password-value"),
@@ -645,6 +738,23 @@ async fn an_event_that_does_not_meet_its_rule_sends_nothing_and_reads_nothing() 
             "ADMIN_MFA_RESET",
             Some(7),
             serde_json::json!({"target_user_id": 7, "username": "sam", "sessions_revoked": 1}),
+        ),
+        (
+            // The account is not an administrator's.
+            "USER_DELETED",
+            Some(1),
+            serde_json::json!({"target_user_id": 7, "username": "sam", "affects_administrator": false}),
+        ),
+        (
+            "ROLE_REMOVED",
+            Some(1),
+            serde_json::json!({"target_user_id": 7, "username": "sam", "role": "user"}),
+        ),
+        (
+            // Temps Cloud was never approved to receive them.
+            "CLOUD_LINK_DISCONNECTED",
+            Some(1),
+            serde_json::json!({"receives_security_events": false}),
         ),
         (
             "PROJECT_CREATED",
@@ -745,9 +855,9 @@ async fn turning_a_notification_off_is_always_announced_to_everyone() {
 
     assert_eq!(outcome, DispatchOutcome::Delivered);
     let notification = notifier.only();
-    assert!(notification
-        .message
-        .starts_with("Ada <ada@example.test> changed which security notifications are sent."));
+    assert!(notification.message.starts_with(
+        "Ada <ada@example.test> changed which security notifications are sent, or to whom."
+    ));
     assert!(notification
         .message
         .contains("Turned off: administrator_granted; worker_node_enrolled"));
@@ -787,14 +897,10 @@ fn sign_in(actor_user_id: Option<i32>) -> AuditedEvent {
 #[tokio::test]
 async fn an_administrator_signing_in_from_a_new_network_is_notified() {
     let notifier = RecordingNotifier::new(Behaviour::Accept);
-    let db = setting_absent(
-        first_seen(actor_row(postgres(), "Ada", "ada@example.test", true), true)
-            // Forgetting networks beyond the limit.
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }]),
-    );
+    let db = setting_absent(network_remembered(network_known(
+        actor_row(postgres(), "Ada", "ada@example.test", true),
+        false,
+    )));
     let (dispatcher, _stats) = dispatcher_over(db, notifier.clone());
 
     let outcome = dispatcher.dispatch(&sign_in(Some(1))).await.unwrap();
@@ -822,13 +928,10 @@ async fn an_administrator_signing_in_from_a_new_network_is_notified() {
 #[tokio::test]
 async fn a_sign_in_completed_with_a_second_factor_is_judged_too() {
     let notifier = RecordingNotifier::new(Behaviour::Accept);
-    let db = setting_absent(
-        first_seen(actor_row(postgres(), "Ada", "ada@example.test", true), true)
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }]),
-    );
+    let db = setting_absent(network_remembered(network_known(
+        actor_row(postgres(), "Ada", "ada@example.test", true),
+        false,
+    )));
     let (dispatcher, _stats) = dispatcher_over(db, notifier.clone());
 
     let outcome = dispatcher
@@ -856,10 +959,7 @@ async fn a_sign_in_completed_with_a_second_factor_is_judged_too() {
 async fn a_sign_in_from_a_remembered_network_is_not_notified() {
     let notifier = RecordingNotifier::new(Behaviour::Accept);
     let (dispatcher, _stats) = dispatcher_over(
-        first_seen(
-            actor_row(postgres(), "Ada", "ada@example.test", true),
-            false,
-        ),
+        network_known(actor_row(postgres(), "Ada", "ada@example.test", true), true),
         notifier.clone(),
     );
 
@@ -912,18 +1012,16 @@ async fn a_sign_in_without_a_usable_address_is_not_judged() {
     assert!(notifier.sent().is_empty());
 }
 
-/// While the notification is off the network is still remembered (the write
-/// happens before the setting is read), so turning it back on does not
+/// While the notification is off the network is still remembered, so turning it back on does not
 /// report every network used in the meantime.
 #[tokio::test]
 async fn a_new_network_is_remembered_while_its_notification_is_off() {
     let notifier = RecordingNotifier::new(Behaviour::Accept);
     let db = setting_stored(
-        first_seen(actor_row(postgres(), "Ada", "ada@example.test", true), true)
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }]),
+        network_remembered(network_known(
+            actor_row(postgres(), "Ada", "ada@example.test", true),
+            false,
+        )),
         "administrator_new_network_sign_in",
         false,
     );
@@ -955,7 +1053,7 @@ async fn a_new_network_is_remembered_while_its_notification_is_off() {
 
 #[tokio::test]
 async fn a_notification_no_destination_accepts_is_counted_as_undelivered() {
-    let notifier = RecordingNotifier::new(Behaviour::NoDestination);
+    let notifier = RecordingNotifier::new(Behaviour::Refuse);
     let (dispatcher, stats) = dispatcher_over(
         actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
         notifier.clone(),
@@ -974,6 +1072,231 @@ async fn a_notification_no_destination_accepts_is_counted_as_undelivered() {
     assert_eq!(stats.undelivered(), 1);
     assert_eq!(stats.failed(), 0);
     assert_eq!(stats.delivered.load(Ordering::Relaxed), 0);
+}
+
+/// Nothing approved is not a transient failure: it is counted and not
+/// retried.
+#[tokio::test]
+async fn without_an_approved_destination_the_notification_is_undelivered_at_once() {
+    let notifier = RecordingNotifier::new(Behaviour::NoDestination);
+    let (dispatcher, stats) = dispatcher_over(
+        actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+        notifier.clone(),
+    );
+
+    dispatcher.process(role_assigned()).await;
+
+    assert_eq!(notifier.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.undelivered(), 1);
+}
+
+fn role_assigned() -> AuditedEvent {
+    event(
+        "ROLE_ASSIGNED",
+        Some(1),
+        payload(serde_json::json!({"target_user_id": 7, "username": "sam", "role": "admin"})),
+    )
+}
+
+/// A destination that failed is tried again on its own: the one that accepted
+/// the notification is not sent it twice, and when the other never recovers
+/// the notification is reported as partly delivered, not as delivered.
+#[tokio::test]
+async fn only_the_destination_that_failed_is_tried_again() {
+    for (accepts_at, outcome, sent, partly) in [
+        (2, DispatchOutcome::Delivered, 2, 0),
+        (9, DispatchOutcome::PartlyDelivered, 1, 1),
+    ] {
+        let notifier = RecordingNotifier::new(Behaviour::SecondAcceptsAtAttempt(accepts_at));
+        let db = |db| actor_row(setting_absent(db), "Ada", "ada@example.test", true);
+        let (dispatcher, stats) = dispatcher_over(db(db(postgres())), notifier.clone());
+
+        assert_eq!(
+            dispatcher.dispatch(&role_assigned()).await.unwrap(),
+            outcome
+        );
+        assert_eq!(
+            notifier.sent().len(),
+            sent,
+            "one per destination that accepted"
+        );
+
+        notifier.attempts.store(0, Ordering::SeqCst);
+        dispatcher.process(role_assigned()).await;
+        assert_eq!(stats.delivered.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.partly_delivered(), partly);
+        assert_eq!(stats.undelivered(), 0);
+    }
+}
+
+/// Waiting again for a destination that does not answer would hold up every
+/// event behind this one, so once somebody has the notification it is left
+/// out. While nobody has it, it is tried again.
+#[tokio::test]
+async fn a_destination_that_does_not_answer_is_tried_again_only_while_nobody_was_told() {
+    for (behaviour, attempts, outcome) in [
+        (
+            Behaviour::SecondTimesOut,
+            1,
+            DispatchOutcome::PartlyDelivered,
+        ),
+        (
+            Behaviour::AnswersAtAttempt(2),
+            2,
+            DispatchOutcome::Delivered,
+        ),
+        (
+            Behaviour::AnswersAtAttempt(9),
+            3,
+            DispatchOutcome::Undelivered,
+        ),
+    ] {
+        let notifier = RecordingNotifier::new(behaviour);
+        let (dispatcher, _stats) = dispatcher_over(
+            actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+            notifier.clone(),
+        );
+        assert_eq!(
+            dispatcher.dispatch(&role_assigned()).await.unwrap(),
+            outcome
+        );
+        assert_eq!(notifier.attempts.load(Ordering::SeqCst), attempts);
+    }
+}
+
+#[tokio::test]
+async fn a_change_repeated_while_it_waited_says_how_often() {
+    for (repeats, line) in [
+        (0, None),
+        (
+            1,
+            Some("Repeated: 1 more time since; the audit log has each"),
+        ),
+        (
+            7,
+            Some("Repeated: 7 more times since; the audit log has each"),
+        ),
+    ] {
+        let notifier = RecordingNotifier::new(Behaviour::Accept);
+        let (dispatcher, _stats) = dispatcher_over(
+            actor_row(setting_absent(postgres()), "Ada", "ada@example.test", true),
+            notifier.clone(),
+        );
+        dispatcher
+            .process(QueuedSecurityEvent {
+                event: role_assigned(),
+                repeats,
+            })
+            .await;
+        let message = notifier.only().message;
+        assert_eq!(
+            message.lines().find(|line| line.starts_with("Repeated")),
+            line
+        );
+    }
+}
+
+/// A network nobody was told about stays new, so the next sign-in from it is
+/// notified. The database has no result for remembering it: doing so would
+/// fail the dispatch.
+#[tokio::test]
+async fn a_network_whose_notification_reached_nobody_is_not_remembered() {
+    for (behaviour, outcome) in [
+        (Behaviour::Refuse, Some(DispatchOutcome::Undelivered)),
+        (
+            Behaviour::NoDestination,
+            Some(DispatchOutcome::NoDestination),
+        ),
+        (Behaviour::Fail, None),
+    ] {
+        let notifier = RecordingNotifier::new(behaviour);
+        let db = setting_absent(network_known(
+            actor_row(postgres(), "Ada", "ada@example.test", true),
+            false,
+        ));
+        let connection = Arc::new(db.into_connection());
+        let mut dispatcher = SecurityEventDispatcher::new(
+            connection.clone(),
+            Arc::new(SecurityNotificationSettingsService::new(connection.clone())),
+            notifier,
+            Arc::new(SecurityEventStats::default()),
+        );
+        dispatcher.send_retry = RetryConfig::new(3).with_base_delay(Duration::ZERO);
+
+        assert_eq!(dispatcher.dispatch(&sign_in(Some(1))).await.ok(), outcome);
+
+        drop(dispatcher);
+        let remembered = Arc::try_unwrap(connection)
+            .unwrap()
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.contains("INSERT INTO user_sign_in_networks"));
+        assert!(!remembered);
+    }
+}
+
+/// A sign-in that stopped at a second factor or a required password change
+/// reads and remembers nothing, so it cannot hide the completed one.
+#[tokio::test]
+async fn a_pending_sign_in_is_not_judged() {
+    let notifier = RecordingNotifier::new(Behaviour::Accept);
+    let (dispatcher, _stats) = dispatcher_over(postgres(), notifier.clone());
+
+    let outcome = dispatcher
+        .dispatch(&event(
+            SIGN_IN_OPERATION,
+            Some(1),
+            payload(serde_json::json!({
+                "success": true, "login_method": "oidc-mfa-pending", "pending_step": "second_factor"
+            })),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, DispatchOutcome::NotASecurityEvent);
+    assert!(notifier.sent().is_empty());
+}
+
+/// Who was an administrator is decided by the sign-in's own record, not by
+/// the roles held when the notifier gets to it.
+#[tokio::test]
+async fn an_administrator_demoted_or_deleted_after_signing_in_is_still_notified() {
+    let recorded = |administrator: bool| {
+        event(
+            SIGN_IN_OPERATION,
+            Some(1),
+            payload(serde_json::json!({
+                "success": true, "login_method": "password", "administrator": administrator
+            })),
+        )
+    };
+    for (account, who) in [
+        (
+            actor_row(postgres(), "Ada", "ada@example.test", false),
+            "Ada <ada@example.test> signed in",
+        ),
+        (actor_missing(postgres()), "User #1 signed in"),
+    ] {
+        let notifier = RecordingNotifier::new(Behaviour::Accept);
+        let (dispatcher, _stats) = dispatcher_over(
+            setting_absent(network_remembered(network_known(account, false))),
+            notifier.clone(),
+        );
+        assert_eq!(
+            dispatcher.dispatch(&recorded(true)).await.unwrap(),
+            DispatchOutcome::Delivered
+        );
+        assert!(notifier.only().message.starts_with(who));
+    }
+
+    // Promoted since: it was not an administrator's sign-in.
+    let notifier = RecordingNotifier::new(Behaviour::Accept);
+    let (dispatcher, _stats) = dispatcher_over(postgres(), notifier.clone());
+    assert_eq!(
+        dispatcher.dispatch(&recorded(false)).await.unwrap(),
+        DispatchOutcome::NotASecurityEvent
+    );
 }
 
 /// An email provider sends a message that starts like an HTML document as
@@ -1068,6 +1391,16 @@ struct RoleAssigned {
     role: &'static str,
 }
 
+impl RoleAssigned {
+    fn to(target_user_id: i32) -> Self {
+        Self {
+            target_user_id,
+            username: "sam",
+            role: "admin",
+        }
+    }
+}
+
 impl AuditOperation for RoleAssigned {
     fn operation_type(&self) -> String {
         "ROLE_ASSIGNED".to_string()
@@ -1086,12 +1419,6 @@ impl AuditOperation for RoleAssigned {
     }
 }
 
-const ROLE_ASSIGNED: RoleAssigned = RoleAssigned {
-    target_user_id: 7,
-    username: "sam",
-    role: "admin",
-};
-
 fn stored_row(id: i32) -> temps_entities::audit_logs::Model {
     let now = chrono::Utc::now();
     temps_entities::audit_logs::Model {
@@ -1102,7 +1429,8 @@ fn stored_row(id: i32) -> temps_entities::audit_logs::Model {
         ip_address_id: None,
         audit_date: now,
         created_at: now,
-        data: r#"{"target_user_id":7,"username":"sam","role":"admin"}"#.to_string(),
+        data: serde_json::json!({"target_user_id": id, "username": "sam", "role": "admin"})
+            .to_string(),
     }
 }
 
@@ -1162,7 +1490,7 @@ async fn an_audited_write_reaches_the_notifier() {
     let notifier = RecordingNotifier::new(Behaviour::Accept);
     let (audit, _worker, stats) = audited_pipeline(1, 8, notifier.clone());
 
-    audit.create_audit_log(&ROLE_ASSIGNED).await.unwrap();
+    audit.create_audit_log(&RoleAssigned::to(1)).await.unwrap();
 
     eventually("the notification is delivered", || {
         stats.delivered.load(Ordering::Relaxed) == 1
@@ -1184,7 +1512,7 @@ async fn a_failing_notifier_does_not_fail_the_audited_write() {
     let (audit, _worker, stats) = audited_pipeline(1, 8, notifier.clone());
 
     audit
-        .create_audit_log(&ROLE_ASSIGNED)
+        .create_audit_log(&RoleAssigned::to(1))
         .await
         .expect("the audited write succeeds whatever the notifier does");
 
@@ -1200,16 +1528,17 @@ async fn a_saturated_notifier_does_not_fail_or_delay_audited_writes_and_drops_ar
     let notifier = RecordingNotifier::new(Behaviour::Hang);
     let (audit, _worker, stats) = audited_pipeline(4, 1, notifier.clone());
 
-    audit.create_audit_log(&ROLE_ASSIGNED).await.unwrap();
+    audit.create_audit_log(&RoleAssigned::to(1)).await.unwrap();
     // The notifier has taken the first event off the queue and is stuck.
     tokio::time::timeout(Duration::from_secs(5), notifier.started.notified())
         .await
         .expect("the notifier starts on the first event");
 
-    for _ in 0..3 {
+    // Three other accounts: the same one again would only be counted.
+    for user_id in 2..=4 {
         tokio::time::timeout(
             Duration::from_secs(1),
-            audit.create_audit_log(&ROLE_ASSIGNED),
+            audit.create_audit_log(&RoleAssigned::to(user_id)),
         )
         .await
         .expect("an audited write never waits for the notifier")

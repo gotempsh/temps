@@ -24,7 +24,8 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::audit::{
     LoginAudit, OidcProviderCreatedAudit, OidcProviderDeletedAudit, OidcProviderUpdatedAudit,
-    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit, RoleAssignedAudit, UserCreatedAudit,
+    OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit, PendingLoginStep, RoleAssignedAudit,
+    UserCreatedAudit,
 };
 use crate::oidc_errors::OidcError;
 use crate::oidc_service::{OidcLoginStart, OidcResolvedUser, OidcService, LOGIN_STATE_TTL_MINUTES};
@@ -222,6 +223,10 @@ pub fn configure_oidc_routes() -> Router<Arc<AuthState>> {
             "/admin/oidc/role-mappings/{mapping_id}",
             axum::routing::delete(delete_oidc_role_mapping),
         )
+        // A change to who may sign in is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
 }
 
 #[utoipa::path(
@@ -724,6 +729,8 @@ async fn complete_oidc_login(
                 },
                 success: true,
                 login_method: "oidc-password-change-required".to_string(),
+                pending_step: Some(PendingLoginStep::PasswordChange),
+                administrator: None,
             })
             .await
         {
@@ -801,6 +808,8 @@ async fn complete_oidc_login(
                 },
                 success: true,
                 login_method: "oidc-mfa-pending".to_string(),
+                pending_step: Some(PendingLoginStep::SecondFactor),
+                administrator: None,
             })
             .await
         {
@@ -868,6 +877,8 @@ async fn complete_oidc_login(
             // previously this was the constant `"oidc"` regardless of which
             // provider template authenticated the user.
             login_method: format!("oidc:{}", provider.template),
+            pending_step: None,
+            administrator: state.is_administrator_for_audit(user.id).await,
         })
         .await
     {

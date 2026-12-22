@@ -4,12 +4,30 @@
 use serde::Serialize;
 use temps_core::{AuditContext, AuditOperation};
 
+/// The step a sign-in stopped at, still to be completed before the account
+/// is signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingLoginStep {
+    SecondFactor,
+    PasswordChange,
+}
+
 // Login audit
 #[derive(Debug, Clone, Serialize)]
 pub struct LoginAudit {
     pub context: AuditContext,
     pub success: bool,
     pub login_method: String,
+    /// Set while the sign-in is not complete, so a reader (the new-network
+    /// check of security notifications) does not take it for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_step: Option<PendingLoginStep>,
+    /// Whether the account held an administrator role when it signed in:
+    /// the role may be gone by the time the row is read. Absent for a pending
+    /// sign-in and when it could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<bool>,
 }
 
 /// Recorded when a user completes a successful login while at least one
@@ -48,6 +66,14 @@ pub struct UserUpdatedAudit {
     pub target_user_id: i32,
     pub username: String,
     pub new_values: UpdatedFields,
+    /// The address before, when the update changed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_email: Option<String>,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role and its address changed. Absent
+    /// when the roles could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +89,11 @@ pub struct UserDeletedAudit {
     pub username: String,
     pub email: String,
     pub name: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +103,11 @@ pub struct UserRestoredAudit {
     pub username: String,
     pub email: String,
     pub name: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 // Role management audits
@@ -123,6 +159,9 @@ pub struct MfaSetupStartedAudit {
 pub struct MfaVerifiedAudit {
     pub context: AuditContext,
     pub username: String,
+    /// See [`LoginAudit::administrator`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub administrator: Option<bool>,
 }
 
 /// Records attempts to elevate an authenticated browser session before a
@@ -155,6 +194,11 @@ pub struct AdminPasswordResetAudit {
     pub context: AuditContext,
     pub target_user_id: i32,
     pub username: String,
+    /// Whether this affects how an administrator reaches the instance: the
+    /// account holds an administrator role. Absent when that could not be
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affects_administrator: Option<bool>,
 }
 
 // An administrator removed another user's second factor (the user lost both
@@ -211,6 +255,8 @@ pub struct ApiKeyRotatedAudit {
     pub context: AuditContext,
     pub api_key_id: i32,
     pub api_key_name: String,
+    pub role_type: String,
+    pub permissions: Option<Vec<String>>,
 }
 
 // API key update audit. A rename, deactivation or new expiry changes how
@@ -1078,8 +1124,15 @@ mod failure_audit_tests {
             },
             success: true,
             login_method: "password".to_string(),
+            pending_step: None,
+            administrator: Some(true),
         };
         assert_eq!(audit.user_id(), Some(42));
+        // A completed sign-in says who signed in and names no missing step.
+        let stored: serde_json::Value =
+            serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap();
+        assert_eq!(stored["administrator"], true);
+        assert!(stored.get("pending_step").is_none(), "{stored}");
     }
 
     #[test]

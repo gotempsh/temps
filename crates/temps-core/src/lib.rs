@@ -22,6 +22,7 @@ pub mod client_ip;
 /// The seam the purchase-triggered Cloud telemetry activation crosses
 /// (ADR-042 P3).
 pub mod cloud_telemetry_activation;
+pub mod completed_writes;
 pub mod config;
 pub mod console_startup;
 pub mod crypto;

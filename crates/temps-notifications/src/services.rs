@@ -39,6 +39,8 @@ use utoipa::ToSchema;
 
 mod departures;
 pub use departures::{Departures, DestinationSnapshot};
+mod security_delivery;
+pub use security_delivery::SecurityDestination;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NotificationProviderRevealError {
@@ -2444,14 +2446,8 @@ impl NotificationService {
                 }
             }
         }
-        if let Some(cloud) = self
-            .cloud
-            .as_ref()
-            .filter(|cloud| cloud.notifications_enabled())
-        {
-            providers.push(Box::new(TempsCloudProvider {
-                cloud: cloud.clone(),
-            }));
+        if let Some(cloud) = self.temps_cloud_provider() {
+            providers.push(Box::new(cloud));
         }
         Ok(providers)
     }

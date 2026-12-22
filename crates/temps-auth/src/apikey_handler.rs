@@ -683,6 +683,8 @@ pub async fn rotate_api_key(
         },
         api_key_id: rotated.id,
         api_key_name: rotated.name.clone(),
+        role_type: rotated.role_type.clone(),
+        permissions: rotated.permissions.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(

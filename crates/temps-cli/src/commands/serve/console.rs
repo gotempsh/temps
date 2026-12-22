@@ -1305,6 +1305,9 @@ fn bootstrap_cloud_enrollment_from_env(
                         temps_cloud::record_link_connected_audit(
                             audit_logger.as_ref(),
                             CloudEnrollmentActor::UnattendedBootstrap,
+                            // First boot: no administrator has approved a
+                            // destination yet.
+                            false,
                         )
                         .await;
                     }

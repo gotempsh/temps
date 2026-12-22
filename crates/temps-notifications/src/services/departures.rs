@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Telling the destinations a notification provider or route change took
-//! away: a snapshot of who receives security alerts before the change, the
+//! Telling the destinations a change took away: a notification provider
+//! changed or deleted, or a destination no longer approved for security
+//! notifications. A snapshot of who receives them before the change, the
 //! comparison after it (by the fields that decide where messages go, and by
 //! mailbox for recipient lists), and the notices sent with each provider's
 //! previous configuration, administrators included when the change left no
@@ -152,20 +153,19 @@ fn departed_destination(
     Some(narrowed)
 }
 
-/// The destinations a notification of one severity reached at one moment,
-/// with the configuration each had; see
+/// The destinations security notifications reached at one moment, with the configuration each had; see
 /// [`NotificationService::snapshot_destinations`]. Short-lived: it holds
 /// each provider's decrypted configuration only to compare it with the one
 /// stored after the change, and its `Debug` shows provider IDs alone.
 pub struct DestinationSnapshot {
-    severity: NotificationSeverity,
     providers: Vec<(notification_providers::Model, Option<serde_json::Value>)>,
+    temps_cloud: bool,
 }
 
 impl std::fmt::Debug for DestinationSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DestinationSnapshot")
-            .field("severity", &self.severity)
+            .field("temps_cloud", &self.temps_cloud)
             .field(
                 "provider_ids",
                 &self
@@ -196,6 +196,8 @@ pub struct Departures {
     destinations: Vec<DepartedDestination>,
     /// No email provider reaches the administrators any more.
     tell_administrators: bool,
+    /// Temps Cloud no longer receives security notifications.
+    temps_cloud: bool,
 }
 
 struct DepartedDestination {
@@ -207,6 +209,11 @@ struct DepartedDestination {
 }
 
 impl Departures {
+    /// Whether the change took no destination away.
+    pub fn is_empty(&self) -> bool {
+        self.destinations.is_empty() && !self.temps_cloud
+    }
+
     /// The providers it would tell.
     pub fn provider_ids(&self) -> Vec<i32> {
         self.destinations
@@ -221,23 +228,22 @@ impl std::fmt::Debug for Departures {
         f.debug_struct("Departures")
             .field("provider_ids", &self.provider_ids())
             .field("tell_administrators", &self.tell_administrators)
+            .field("temps_cloud", &self.temps_cloud)
             .finish()
     }
 }
 
 impl NotificationService {
-    /// The providers a notification at `severity` reaches now, each with
-    /// the configuration it is stored with: taken before a notification
-    /// provider or route changes, so [`Self::departed_since`] can tell the
+    /// The destinations security notifications reach now, each provider with
+    /// the configuration it is stored with: taken before a provider or the
+    /// approved destinations change, so [`Self::departed_since`] can tell the
     /// destinations the change takes away.
     pub async fn snapshot_destinations(
         &self,
-        severity: NotificationSeverity,
-    ) -> std::result::Result<DestinationSnapshot, NotificationRouteError> {
-        let providers = self
-            .routing_service
-            .resolve_provider_models(severity)
-            .await?
+    ) -> std::result::Result<DestinationSnapshot, sea_orm::DbErr> {
+        let approved = self.approved_destinations().await?;
+        let providers = approved
+            .providers
             .into_iter()
             .map(|provider| {
                 let config = self.stored_config(&provider);
@@ -245,12 +251,13 @@ impl NotificationService {
             })
             .collect();
         Ok(DestinationSnapshot {
-            severity,
             providers,
+            temps_cloud: approved.temps_cloud,
         })
     }
 
-    /// Serialize notification provider and route changes: hold the guard
+    /// Serialize the changes that decide who receives security notifications
+    /// (a provider changed or deleted, a destination approved or removed): hold the guard
     /// from [`Self::snapshot_destinations`] until [`Self::departed_since`],
     /// so a concurrent change cannot slip between them and be reported as
     /// this one. Temps runs one control plane per instance, so a lock in
@@ -262,8 +269,8 @@ impl NotificationService {
     }
 
     /// The destinations of `before` that a change since took away: a
-    /// provider no longer reached at the snapshot's severity (deleted,
-    /// disabled, or no longer on a route covering it), or reached somewhere
+    /// provider no longer reached (deleted, disabled, or no longer approved
+    /// for security notifications), or reached somewhere
     /// else (see [`departed_destination`]: a new URL, chat or mail server,
     /// or recipients removed from its list). Each keeps the configuration it
     /// had when the snapshot was taken, narrowed to the removed recipients
@@ -277,11 +284,9 @@ impl NotificationService {
     pub async fn departed_since(
         &self,
         before: DestinationSnapshot,
-    ) -> std::result::Result<Departures, NotificationRouteError> {
-        let reached = self
-            .routing_service
-            .resolve_provider_models(before.severity)
-            .await?;
+    ) -> std::result::Result<Departures, sea_orm::DbErr> {
+        let approved = self.approved_destinations().await?;
+        let reached = approved.providers;
         // Every email provider also writes to the administrators, so they
         // lose nothing while one is still reached.
         let email_still_reached = reached
@@ -314,6 +319,7 @@ impl NotificationService {
         Ok(Departures {
             destinations,
             tell_administrators: !email_still_reached,
+            temps_cloud: before.temps_cloud && !approved.temps_cloud,
         })
     }
 
@@ -354,6 +360,7 @@ impl NotificationService {
         let Departures {
             destinations,
             tell_administrators,
+            temps_cloud,
         } = departures;
         let carriers: Vec<&DepartedDestination> = if tell_administrators {
             destinations
@@ -387,7 +394,7 @@ impl NotificationService {
             administrators
         };
         let sending = tokio::sync::Semaphore::new(DEPARTED_SEND_CONCURRENCY);
-        let (told, carried) = futures::future::join(
+        let (told, carried, cloud_told) = futures::future::join3(
             futures::future::join_all(destinations.iter().map(|destination| async {
                 let Ok(_permit) = sending.acquire().await else {
                     return false;
@@ -408,6 +415,12 @@ impl NotificationService {
                 }
             })),
             self.tell_administrators_departed(&carriers, to_tell, notification, per_carrier),
+            async {
+                temps_cloud
+                    && self
+                        .tell_temps_cloud_departed(notification, per_destination)
+                        .await
+            },
         )
         .await;
         let mut accepted: std::collections::HashSet<i32> = destinations
@@ -417,7 +430,33 @@ impl NotificationService {
             .map(|(destination, _)| destination.provider.id)
             .collect();
         accepted.extend(carried);
-        accepted.len()
+        accepted.len() + usize::from(cloud_told)
+    }
+
+    /// Tell Temps Cloud, which still delivers other notifications, that it no
+    /// longer receives the security ones. `false` when it was not told.
+    pub(super) async fn tell_temps_cloud_departed(
+        &self,
+        notification: &Notification,
+        within: std::time::Duration,
+    ) -> bool {
+        let Some(cloud) = self.temps_cloud_provider() else {
+            return false;
+        };
+        match tokio::time::timeout(within, cloud.send(notification)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                warn!(error = %error, "could not tell Temps Cloud that a change took it away");
+                false
+            }
+            Err(_) => {
+                warn!(
+                    timeout_secs = within.as_secs(),
+                    "telling Temps Cloud that a change took it away timed out"
+                );
+                false
+            }
+        }
     }
 
     /// Tell one departed destination; an email provider leaves out the
@@ -847,6 +886,7 @@ mod tests {
                 &["Lead <LEAD@example.test>", "ops@example.test"],
             )],
             tell_administrators: true,
+            temps_cloud: false,
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
@@ -870,6 +910,7 @@ mod tests {
                 departed_email(2, port, &[]),
             ],
             tell_administrators: true,
+            temps_cloud: false,
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
@@ -928,6 +969,7 @@ mod tests {
         let departures = Departures {
             destinations: vec![narrowed],
             tell_administrators: false,
+            temps_cloud: false,
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
@@ -1011,6 +1053,7 @@ mod tests {
         let departures = Departures {
             destinations,
             tell_administrators: false,
+            temps_cloud: false,
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
         let started = std::time::Instant::now();
@@ -1183,9 +1226,9 @@ mod tests {
         .unwrap();
     }
 
-    /// A channel change is reported through the routes as they are after it.
-    /// The destinations it took away (here a provider given a new address,
-    /// then a deleted route) are told with the configuration they had; a
+    /// A change is reported to the destinations approved after it. The ones
+    /// it took away (here a provider given a new address, then approvals
+    /// withdrawn) are told with the configuration they had; a
     /// destination still reached as before is not told twice.
     #[tokio::test]
     async fn a_channel_change_tells_the_destinations_it_takes_away() {
@@ -1205,7 +1248,6 @@ mod tests {
             "departed-destination-test",
         ));
         let service = NotificationService::new(db.clone(), encryption);
-        let routing = NotificationRoutingService::new(db.clone());
         let (port, delivered) = start_recording_smtp_server().await;
         store_admin(&db, "admin@example.test").await;
         // An administrator who is also a listed recipient of a removed
@@ -1213,24 +1255,24 @@ mod tests {
         store_admin(&db, "Kept@example.test").await;
         let moved = store_email_provider(&service, &db, "Moved", port, "old@example.test").await;
         let kept = store_email_provider(&service, &db, "Kept", port, "kept@example.test").await;
-        let route = routing
-            .create(crate::routing::CreateNotificationRoute {
-                name: "Critical".to_string(),
-                enabled: true,
-                min_severity: "critical".to_string(),
-                max_severity: "emergency".to_string(),
-                provider_ids: vec![moved.id, kept.id],
-            })
+        // Never approved: it is not told of anything.
+        store_email_provider(&service, &db, "Ordinary", port, "ordinary@example.test").await;
+        for provider_id in [moved.id, kept.id] {
+            temps_entities::security_notification_destinations::ActiveModel {
+                provider_id: Set(Some(provider_id)),
+                approved_by: Set(None),
+                approved_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
             .await
             .unwrap();
+        }
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
         // A provider edited without moving it (here a new sender name, as a
         // password rotation would be) is not told.
-        let before = service
-            .snapshot_destinations(NotificationSeverity::Critical)
-            .await
-            .unwrap();
+        let before = service.snapshot_destinations().await.unwrap();
         let mut rewritten: notification_providers::ActiveModel = kept.clone().into();
         rewritten.config = Set(stored_email_config_from(
             &service,
@@ -1245,10 +1287,7 @@ mod tests {
         assert!(delivered.lock().unwrap().is_empty());
 
         // A provider is given a new address.
-        let before = service
-            .snapshot_destinations(NotificationSeverity::Critical)
-            .await
-            .unwrap();
+        let before = service.snapshot_destinations().await.unwrap();
         let mut redirected: notification_providers::ActiveModel = moved.clone().into();
         redirected.config = Set(stored_email_config(&service, port, "new@example.test"));
         redirected.update(db.as_ref()).await.unwrap();
@@ -1258,14 +1297,14 @@ mod tests {
         assert_eq!(told, 1);
         assert_eq!(*delivered.lock().unwrap(), vec!["old@example.test"]);
 
-        // The route reaching both is deleted.
+        // Neither is approved any more.
         delivered.lock().unwrap().clear();
-        let before = service
-            .snapshot_destinations(NotificationSeverity::Critical)
+        let before = service.snapshot_destinations().await.unwrap();
+        assert_eq!(before.provider_ids().len(), 2);
+        temps_entities::security_notification_destinations::Entity::delete_many()
+            .exec(db.as_ref())
             .await
             .unwrap();
-        assert_eq!(before.provider_ids().len(), 2);
-        routing.delete(route.id).await.unwrap();
         let departures = service.departed_since(before).await.unwrap();
         let told = service.tell_departed(departures, &notice).await;
 

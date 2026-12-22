@@ -269,6 +269,10 @@ pub fn configure_routes(state: Arc<AdminGateAppState>) -> Router {
             "/admin/gate-settings",
             get(get_admin_gate).patch(patch_admin_gate),
         )
+        // A changed gate is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
         .with_state(state)
 }
 

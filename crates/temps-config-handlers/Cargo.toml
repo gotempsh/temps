@@ -15,6 +15,7 @@ homepage.workspace = true
 temps-config = { path = "../temps-config" }
 temps-auth = { path = "../temps-auth" }
 temps-core = { path = "../temps-core" }
+temps-audit = { path = "../temps-audit" }
 temps-clickhouse = { path = "../temps-clickhouse" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,6 +33,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 temps-entities = { path = "../temps-entities" }
 temps-test-utils = { path = "../temps-test-utils" }
+temps-geo = { path = "../temps-geo" }
 tower = { workspace = true }
 async-trait = { workspace = true }
 

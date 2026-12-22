@@ -6,6 +6,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { getSecurityNotifications, updateSecurityNotifications } from '../../api/sdk.gen.js'
 import type {
+  SecurityNotificationDestinationResponse,
   SecurityNotificationEventResponse,
   SecurityNotificationsResponse,
   UpdateSecurityNotificationsRequest,
@@ -26,7 +27,7 @@ export function registerSecurityNotificationsCommands(program: Command): void {
   security
     .command('show')
     .alias('get')
-    .description('List security notifications, whether each is sent and whether they can be delivered')
+    .description('List security notifications, whether each is sent and which destinations receive them')
     .option('--json', 'Output in JSON format')
     .action(showAction)
 
@@ -41,6 +42,18 @@ export function registerSecurityNotificationsCommands(program: Command): void {
     .description('Stop sending the given security notifications (keys from `show`)')
     .argument('<keys...>', 'Notification keys')
     .action((keys: string[]) => toggleAction(keys, false))
+
+  security
+    .command('approve')
+    .description('Send security notifications to the given destinations (keys from `show`)')
+    .argument('<destinations...>', 'Destination keys, such as provider:3 or temps_cloud')
+    .action((keys: string[]) => destinationsAction(keys, true))
+
+  security
+    .command('remove')
+    .description('Stop sending security notifications to the given destinations (keys from `show`)')
+    .argument('<destinations...>', 'Destination keys, such as provider:3 or temps_cloud')
+    .action((keys: string[]) => destinationsAction(keys, false))
 }
 
 /**
@@ -52,7 +65,7 @@ export function buildToggleRequest(
   keys: string[],
   enabled: boolean,
   events: SecurityNotificationEventResponse[],
-): UpdateSecurityNotificationsRequest {
+): Required<Pick<UpdateSecurityNotificationsRequest, 'events'>> {
   if (keys.length === 0) {
     throw new Error('Name at least one notification key')
   }
@@ -74,6 +87,29 @@ export function buildToggleRequest(
   return { events: [...new Set(keys)].map((key) => ({ key, enabled })) }
 }
 
+/**
+ * The request that approves or removes the destinations named by `keys`.
+ * Every key must be one the server listed.
+ */
+export function buildDestinationsRequest(
+  keys: string[],
+  approved: boolean,
+  destinations: SecurityNotificationDestinationResponse[],
+): Required<Pick<UpdateSecurityNotificationsRequest, 'destinations'>> {
+  if (keys.length === 0) {
+    throw new Error('Name at least one destination key')
+  }
+  if (destinations.length === 0) {
+    throw new Error('No notification provider is configured, so there is no destination to choose')
+  }
+  const known = new Set(destinations.map((destination) => destination.key))
+  const unknown = keys.filter((key) => !known.has(key))
+  if (unknown.length > 0) {
+    throw new Error(`Unknown destination key(s): ${unknown.join(', ')}. Available: ${[...known].join(', ')}`)
+  }
+  return { destinations: [...new Set(keys)].map((key) => ({ key, approved })) }
+}
+
 /** What has been lost since the server started, or `null` when nothing was. */
 export function describeLosses(settings: SecurityNotificationsResponse): string | null {
   const parts: string[] = []
@@ -87,6 +123,9 @@ export function describeLosses(settings: SecurityNotificationsResponse): string 
   }
   if (settings.undelivered_events > 0) {
     parts.push(`${settings.undelivered_events} accepted by no destination`)
+  }
+  if (settings.partly_delivered_events > 0) {
+    parts.push(`${settings.partly_delivered_events} not accepted by every approved destination`)
   }
   return parts.length > 0 ? `Since the server started: ${parts.join(', ')}` : null
 }
@@ -114,7 +153,11 @@ async function showAction(options: ShowOptions): Promise<void> {
     newline()
     warning(settings.reason ?? 'Security notifications have nowhere to go')
     if (settings.setup_path) {
-      info(`Set up a destination in the console: ${settings.setup_path}`)
+      info(
+        settings.destinations.length === 0
+          ? `Add a notification provider in the console: ${settings.setup_path}`
+          : 'Choose who receives them with `temps security-notifications approve <destination>`',
+      )
     }
   }
   const losses = describeLosses(settings)
@@ -129,12 +172,14 @@ async function showAction(options: ShowOptions): Promise<void> {
     keyValue(event.key, `${state}${always}  ${event.label} [${event.severity}]`)
   }
 
-  header('Delivery')
-  for (const delivery of settings.delivery) {
-    const state = delivery.configured
-      ? colors.success(`${delivery.provider_count} provider(s)`)
-      : colors.warning(delivery.reason ?? 'not delivered')
-    keyValue(delivery.severity, state)
+  header('Who receives them')
+  if (settings.destinations.length === 0) {
+    info('No notification provider is configured')
+  }
+  for (const destination of settings.destinations) {
+    const state = destination.approved ? colors.success('approved') : colors.muted('not approved')
+    const disabled = destination.enabled ? '' : colors.warning(' (disabled)')
+    keyValue(destination.key, `${state}${disabled}  ${destination.name} [${destination.destination_type}]`)
   }
   newline()
 }
@@ -146,12 +191,30 @@ async function toggleAction(keys: string[], enabled: boolean): Promise<void> {
   const current = await withSpinner('Fetching security notifications...', fetchSettings)
   const body = buildToggleRequest(keys, enabled, current.events)
 
+  await save(body)
+
+  success(`${enabled ? 'Enabled' : 'Disabled'}: ${body.events.map((event) => event.key).join(', ')}`)
+}
+
+async function destinationsAction(keys: string[], approved: boolean): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const current = await withSpinner('Fetching security notifications...', fetchSettings)
+  const body = buildDestinationsRequest(keys, approved, current.destinations)
+
+  await save(body)
+
+  success(
+    `${approved ? 'Now receiving' : 'No longer receiving'} security notifications: ${body.destinations.map((destination) => destination.key).join(', ')}`,
+  )
+}
+
+async function save(body: UpdateSecurityNotificationsRequest): Promise<void> {
   await withSpinner('Updating security notifications...', async () => {
     const { error } = await updateSecurityNotifications({ client, body })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
   })
-
-  success(`${enabled ? 'Enabled' : 'Disabled'}: ${body.events.map((event) => event.key).join(', ')}`)
 }

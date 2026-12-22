@@ -21,19 +21,22 @@ use serde_json::Value;
 pub const ADMINISTRATOR_ROLES: &[&str] = &["admin", "platform_admin"];
 
 /// Permissions that make a holder an administrator in effect: they
-/// administer the instance or let it give anyone an administrator role. A key
+/// administer the instance, let it give anyone an administrator role, or
+/// (`settings:write`) decide how administrators and nodes must authenticate
+/// and who is told of security events. A key
 /// given one through a custom permission list is reported like a key given
 /// the role. Other permissions only administrators hold are not listed: they
 /// widen what a key reaches without making it an administrator. `temps-authz`
 /// checks that only [`ADMINISTRATOR_ROLES`] hold these.
-pub const ADMINISTRATOR_PERMISSIONS: &[&str] = &["system:admin", "users:manage"];
+pub const ADMINISTRATOR_PERMISSIONS: &[&str] = &["system:admin", "users:manage", "settings:write"];
 
 /// Longest rendered value of one detail, in characters. A longer value is cut
 /// and ends with an ellipsis.
 pub const MAX_DETAIL_CHARS: usize = 240;
 
-/// Notification severity a rule is sent at. Routes select providers by
-/// severity, so this decides which routes carry the event.
+/// Notification severity a rule is sent at: shown with the notification, and
+/// what a receiving system can filter on. It does not select destinations;
+/// security notifications go to the ones an administrator approved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SecurityEventSeverity {
     /// Worth knowing about soon.
@@ -77,10 +80,24 @@ pub enum SecurityEventCondition {
         role_fields: &'static [&'static str],
         permission_fields: &'static [&'static str],
     },
+    /// Rows about an administrator's account: `role_field`, when present,
+    /// names a role in [`ADMINISTRATOR_ROLES`]; otherwise `field` is not
+    /// `false`. A row that could not say whether the account is an
+    /// administrator's is reported.
+    AdministratorAccount {
+        field: &'static str,
+        role_field: &'static str,
+    },
     /// Rows where the user in `target_field` is not the actor.
     AnotherUser { target_field: &'static str },
-    /// Sign-ins by an administrator from a network not remembered for that
-    /// account. The payload cannot tell; the notifier decides.
+    /// Rows where `field` is `true`: the audited change affects a destination
+    /// approved to receive security notifications.
+    SecurityDestination { field: &'static str },
+    /// Completed sign-ins by an administrator from a network not remembered
+    /// for that account. A row that names a [`SIGN_IN_PENDING_FIELD`], or
+    /// says the account was not an administrator
+    /// ([`SIGN_IN_ADMINISTRATOR_FIELD`]), does not count; whether the network
+    /// is new is not in the payload, so the notifier decides that.
     NewSignInNetwork,
 }
 
@@ -124,9 +141,9 @@ const fn detail(label: &'static str, field: &'static str) -> SecurityEventDetail
 /// settings themselves.
 pub const NOTIFICATION_SETTINGS_RULE_KEY: &str = "security_notification_settings_changed";
 
-/// Key of the rule that reports a notification provider or route being
-/// changed or removed: the other way to stop security notifications from
-/// reaching someone, so it cannot be turned off either.
+/// Key of the rule that reports a destination of security notifications being
+/// changed or removed: the other way to stop them from reaching someone, so
+/// it cannot be turned off either.
 pub const NOTIFICATION_CHANNELS_RULE_KEY: &str = "notification_channels_changed";
 
 /// Audit operation recorded when the security notification settings change.
@@ -140,9 +157,41 @@ pub const SECURITY_SETTINGS_OPERATION: &str = "SECURITY_SETTINGS_UPDATED";
 /// plane.
 pub const NODE_REGISTERED_OPERATION: &str = "NODE_REGISTERED";
 
-/// Audit operation of a sign-in that needed no second factor (or reached a
-/// pending step such as a required password change).
+/// Audit operation of a sign-in that needed no second factor, or that reached
+/// a step still to be completed, which it then names in
+/// [`SIGN_IN_PENDING_FIELD`].
 pub const SIGN_IN_OPERATION: &str = "LOGIN_SUCCESS";
+
+/// Payload field of a sign-in row: the step still to be completed before the
+/// account is signed in (a second factor, a required password change).
+/// Absent once it is.
+pub const SIGN_IN_PENDING_FIELD: &str = "pending_step";
+
+/// Payload field of a sign-in row: whether the account held a role in
+/// [`ADMINISTRATOR_ROLES`] when it signed in. Absent when that could not be
+/// read.
+pub const SIGN_IN_ADMINISTRATOR_FIELD: &str = "administrator";
+
+/// Payload field of a change to an account: whether it affects how an
+/// administrator reaches the instance. For an update of the account, its
+/// email address changed as well. Absent when the account's roles could not
+/// be read.
+pub const AFFECTS_ADMINISTRATOR_FIELD: &str = "affects_administrator";
+
+/// Audit operation recorded when Temps Cloud features are switched on or off.
+pub const CLOUD_FEATURES_OPERATION: &str = "CLOUD_FEATURES_UPDATED";
+
+/// Audit operation recorded when the instance is linked to a Temps Cloud
+/// account, which may be another one than before.
+pub const CLOUD_CONNECTED_OPERATION: &str = "CLOUD_LINK_CONNECTED";
+
+/// Audit operation recorded when the Temps Cloud link is removed.
+pub const CLOUD_DISCONNECTED_OPERATION: &str = "CLOUD_LINK_DISCONNECTED";
+
+/// Payload field of a change to a notification provider or to the Temps Cloud
+/// link: whether it affects a destination approved to receive security
+/// notifications.
+pub const SECURITY_DESTINATION_FIELD: &str = "receives_security_events";
 
 /// Audit operation of a sign-in completed with a second factor. A sign-in
 /// that asks for one is recorded under this operation and not under
@@ -174,16 +223,47 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
         can_be_turned_off: true,
     },
     SecurityEventRule {
-        key: "administrator_api_key_created",
-        label: "Administrator API key created",
-        description: "An API key is created with an administrator role, or with \
-                      the system:admin or users:manage permission, which let it \
-                      administer the instance or give anyone an administrator role.",
+        key: "administrator_account_changed",
+        label: "Administrator account changed or removed",
+        description: "An administrator loses a role, is deleted or restored, has their password reset by someone else, or gets a new email address.",
         severity: SecurityEventSeverity::Critical,
-        operations: &[op(
-            "API_KEY_CREATED",
-            "created an API key with administrator access",
-        )],
+        operations: &[
+            op("USER_UPDATED", "changed the email address of an administrator"),
+            op("ROLE_REMOVED", "took an administrator role away from a user"),
+            op("USER_DELETED", "deleted an administrator"),
+            op("USER_RESTORED", "restored a deleted administrator"),
+            op("ADMIN_PASSWORD_RESET", "reset the password of an administrator"),
+        ],
+        condition: SecurityEventCondition::AdministratorAccount {
+            field: AFFECTS_ADMINISTRATOR_FIELD,
+            role_field: "role",
+        },
+        details: &[
+            detail("User", "username"),
+            detail("User ID", "target_user_id"),
+            detail("Role", "role"),
+            detail("Previous email address", "previous_email"),
+            detail("New email address", "new_values.email"),
+        ],
+        can_be_turned_off: true,
+    },
+    SecurityEventRule {
+        key: "administrator_api_key_created",
+        label: "Administrator API key created or rotated",
+        description: "An API key with an administrator role, or with the \
+                      system:admin, users:manage or settings:write permission, \
+                      is created or gets a new secret.",
+        severity: SecurityEventSeverity::Critical,
+        operations: &[
+            op(
+                "API_KEY_CREATED",
+                "created an API key with administrator access",
+            ),
+            op(
+                "API_KEY_ROTATED",
+                "rotated an API key with administrator access",
+            ),
+        ],
         condition: SecurityEventCondition::AdministratorAccess {
             role_fields: &["role_type"],
             permission_fields: &["permissions"],
@@ -293,9 +373,52 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
         can_be_turned_off: true,
     },
     SecurityEventRule {
+        key: "console_access_changed",
+        label: "Console access or trusted proxies changed",
+        description: "The addresses and hosts allowed to reach the console change, or whose forwarded client address Temps believes.",
+        severity: SecurityEventSeverity::Critical,
+        operations: &[
+            op(
+                "ADMIN_GATE_UPDATED",
+                "changed who may reach the console",
+            ),
+            op(
+                "FORWARDED_IP_TRUST_UPDATED",
+                "changed which proxies may set the client address",
+            ),
+        ],
+        condition: SecurityEventCondition::Always,
+        details: &[
+            detail("Previously allowed addresses", "old_allowed_ips"),
+            detail("Allowed addresses", "new_allowed_ips"),
+            detail("Previously allowed hosts", "old_allowed_hosts"),
+            detail("Allowed hosts", "new_allowed_hosts"),
+            detail("Trusted forwarded addresses before", "old_trust_forwarded_for"),
+            detail("Trusts forwarded addresses", "new_trust_forwarded_for"),
+            detail("Trusted a local proxy before", "previous_enabled"),
+            detail("Trusts a local proxy", "new_enabled"),
+            detail("Previously trusted proxies", "previous_cidrs"),
+            detail("Trusted proxies", "new_cidrs"),
+        ],
+        can_be_turned_off: true,
+    },
+    SecurityEventRule {
+        key: "plugin_grants_changed",
+        label: "Plugin permissions changed",
+        description: "What an external plugin may read or do on this instance is changed.",
+        severity: SecurityEventSeverity::Critical,
+        operations: &[op(
+            "EXTERNAL_PLUGIN_GRANTS_CHANGED",
+            "changed what an external plugin may do",
+        )],
+        condition: SecurityEventCondition::Always,
+        details: &[detail("Plugin", "plugin_name")],
+        can_be_turned_off: true,
+    },
+    SecurityEventRule {
         key: "administrator_new_network_sign_in",
         label: "Administrator sign-in from a new network",
-        description: "An administrator signs in from a network not seen for that account before.",
+        description: "An administrator signs in from a network not seen for that account before. Another connection of the same internet provider in the same country counts as the same network.",
         severity: SecurityEventSeverity::Warning,
         operations: &[
             op(
@@ -314,35 +437,62 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
     SecurityEventRule {
         key: NOTIFICATION_SETTINGS_RULE_KEY,
         label: "Security notifications changed",
-        description: "A security notification is turned on or off. Always sent.",
+        description: "A security notification is turned on or off, or a destination is approved or removed. Always sent.",
         severity: SecurityEventSeverity::Critical,
         operations: &[op(
             NOTIFICATION_SETTINGS_OPERATION,
-            "changed which security notifications are sent",
+            "changed which security notifications are sent, or to whom",
         )],
         condition: SecurityEventCondition::Always,
         details: &[
             detail("Turned off", "turned_off"),
             detail("Turned on", "turned_on"),
+            detail("Destinations approved", "destinations_approved"),
+            detail("Destinations removed", "destinations_removed"),
         ],
         can_be_turned_off: false,
     },
     SecurityEventRule {
         key: NOTIFICATION_CHANNELS_RULE_KEY,
-        label: "Notification channel changed or removed",
-        description: "A notification provider or route is changed or deleted. Always sent.",
+        label: "Security notification destination changed or removed",
+        description: "A notification provider approved to receive security notifications is changed or deleted, or Temps Cloud is while it receives them. Always sent.",
         severity: SecurityEventSeverity::Critical,
         operations: &[
-            op("NOTIFICATION_PROVIDER_UPDATED", "changed a notification provider"),
-            op("NOTIFICATION_PROVIDER_DELETED", "deleted a notification provider"),
-            op("NOTIFICATION_ROUTE_UPDATED", "changed a notification route"),
-            op("NOTIFICATION_ROUTE_DELETED", "deleted a notification route"),
+            op(
+                "NOTIFICATION_PROVIDER_UPDATED",
+                "changed a notification provider that receives security notifications",
+            ),
+            op(
+                "NOTIFICATION_PROVIDER_DELETED",
+                "deleted a notification provider that received security notifications",
+            ),
+            op(
+                CLOUD_FEATURES_OPERATION,
+                "switched Temps Cloud notifications, which carry security notifications, on or off",
+            ),
+            op(
+                CLOUD_CONNECTED_OPERATION,
+                "linked this instance to a Temps Cloud account that now receives security notifications",
+            ),
+            op(
+                CLOUD_DISCONNECTED_OPERATION,
+                "disconnected Temps Cloud, which received security notifications",
+            ),
         ],
-        condition: SecurityEventCondition::Always,
+        condition: SecurityEventCondition::SecurityDestination {
+            field: SECURITY_DESTINATION_FIELD,
+        },
         details: &[
             detail("Provider ID", "provider_id"),
             detail("Provider type", "provider_type"),
-            detail("Route ID", "route_id"),
+            detail(
+                "Temps Cloud notifications before",
+                "previous_features.notifications_enabled",
+            ),
+            detail(
+                "Temps Cloud notifications",
+                "new_features.notifications_enabled",
+            ),
         ],
         can_be_turned_off: false,
     },
@@ -380,6 +530,9 @@ pub struct SecurityEventMatch {
     pub operation: &'static SecurityOperation,
     /// The rule's details present in the payload, in the rule's order.
     pub details: Vec<(&'static str, String)>,
+    /// For a sign-in, whether the account was an administrator when it signed
+    /// in; `None` when the row does not say.
+    pub signed_in_as_administrator: Option<bool>,
 }
 
 /// Why an audit row could not be classified.
@@ -397,7 +550,7 @@ pub enum SecurityEventClassifyError {
 ///
 /// `None` when no rule lists the operation, or the rule's condition rejects
 /// this row (a user created without an administrator role, say). A
-/// [`SecurityEventCondition::NewSignInNetwork`] rule always matches here:
+/// [`SecurityEventCondition::NewSignInNetwork`] match still has to be judged:
 /// whether the network is new is not in the payload.
 pub fn classify_security_event(
     operation_type: &str,
@@ -414,7 +567,14 @@ pub fn classify_security_event(
         }
     })?;
     let accepted = match rule.condition {
-        SecurityEventCondition::Always | SecurityEventCondition::NewSignInNetwork => true,
+        SecurityEventCondition::Always => true,
+        SecurityEventCondition::NewSignInNetwork => {
+            lookup(&payload, SIGN_IN_PENDING_FIELD).is_none_or(Value::is_null)
+                && signed_in_as_administrator(&payload) != Some(false)
+        }
+        SecurityEventCondition::SecurityDestination { field } => {
+            lookup(&payload, field).and_then(Value::as_bool) == Some(true)
+        }
         SecurityEventCondition::AdministratorRole { fields } => fields
             .iter()
             .filter_map(|field| lookup(&payload, field))
@@ -431,6 +591,12 @@ pub fn classify_security_event(
                     .iter()
                     .filter_map(|field| lookup(&payload, field))
                     .any(lists_administrator_permission)
+        }
+        SecurityEventCondition::AdministratorAccount { field, role_field } => {
+            match lookup(&payload, role_field).filter(|role| !role.is_null()) {
+                Some(role) => names_administrator_role(role),
+                None => lookup(&payload, field).and_then(Value::as_bool) != Some(false),
+            }
         }
         SecurityEventCondition::AnotherUser { target_field } => {
             match lookup(&payload, target_field).and_then(Value::as_i64) {
@@ -457,7 +623,12 @@ pub fn classify_security_event(
         rule,
         operation,
         details,
+        signed_in_as_administrator: signed_in_as_administrator(&payload),
     }))
+}
+
+fn signed_in_as_administrator(payload: &Value) -> Option<bool> {
+    lookup(payload, SIGN_IN_ADMINISTRATOR_FIELD).and_then(Value::as_bool)
 }
 
 fn lookup<'a>(payload: &'a Value, path: &str) -> Option<&'a Value> {
@@ -488,7 +659,7 @@ fn render_value(value: &Value) -> Option<String> {
         Value::Null => return None,
         // One line: a line break inside a value (an OIDC provider name, say)
         // would otherwise read as a separate detail.
-        Value::String(text) => one_line(text),
+        Value::String(text) => without_url_credentials(&one_line(text)),
         Value::Bool(flag) => if *flag { "yes" } else { "no" }.to_string(),
         Value::Number(number) => number.to_string(),
         Value::Array(items) => items
@@ -525,6 +696,29 @@ fn render_value(value: &Value) -> Option<String> {
     Some(truncate(rendered))
 }
 
+/// `text` without the user name and password a URL in it carries
+/// (`https://user:password@host`): an issuer is shown, never how to sign in
+/// to it.
+fn without_url_credentials(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://").map(|start| start + 3) {
+        let (scheme, tail) = rest.split_at(scheme_end);
+        shown.push_str(scheme);
+        let authority_end = tail
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '/' | '?' | '#' | '\\')
+            })
+            .unwrap_or(tail.len());
+        rest = match tail[..authority_end].rfind('@') {
+            Some(at) => &tail[at + 1..],
+            None => tail,
+        };
+    }
+    shown.push_str(rest);
+    shown
+}
+
 /// `text` with every run of whitespace, line breaks included, as one space.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -537,6 +731,41 @@ fn truncate(text: String) -> String {
     let mut cut: String = text.chars().take(MAX_DETAIL_CHARS - 1).collect();
     cut.push('…');
     cut
+}
+
+/// How a notification names an account: `Ada <ada@example.test>`, with what
+/// is known of it.
+pub fn describe_account(user_id: i32, name: &str, email: &str) -> String {
+    match (name.trim(), email.trim()) {
+        ("", "") => format!("User #{user_id}"),
+        (name, "") => name.to_string(),
+        ("", email) => email.to_string(),
+        (name, email) if name == email => name.to_string(),
+        (name, email) => format!("{name} <{email}>"),
+    }
+}
+
+/// The Temps Cloud destination of security notifications, for the code that
+/// links the instance to Temps Cloud and switches its features. Turning
+/// Cloud notifications off, or linking another account, decides who receives
+/// security notifications just as editing a provider does.
+#[async_trait::async_trait]
+pub trait CloudSecurityDestination: Send + Sync {
+    /// Whether Temps Cloud is approved to receive security notifications.
+    /// `true` when that cannot be read, so the change is reported.
+    async fn is_approved(&self) -> bool;
+
+    /// Tell Temps Cloud, through the link as it is now, that `actor` (see
+    /// [`describe_account`]) is about to do `operation`, which takes security
+    /// notifications away from it. Called before the
+    /// change: afterwards nothing can be sent there. Does nothing when it
+    /// does not receive them, and gives up after a short time.
+    async fn tell_before_leaving(
+        &self,
+        operation: &'static str,
+        actor: &str,
+        ip_address: Option<&str>,
+    );
 }
 
 #[cfg(test)]
@@ -813,5 +1042,223 @@ mod tests {
             SecurityEventCondition::NewSignInNetwork
         );
         assert_eq!(details(&matched), vec![("Sign-in method", "password")]);
+    }
+
+    /// A sign-in stopped at a second factor or a required password change is
+    /// not one: judged as completed, it would have its network remembered and
+    /// hide the real sign-in that follows.
+    #[test]
+    fn a_sign_in_with_a_step_still_to_complete_does_not_match() {
+        for pending in ["second_factor", "password_change"] {
+            let payload = format!(r#"{{"login_method":"oidc","pending_step":"{pending}"}}"#);
+            assert_eq!(
+                classify_security_event(SIGN_IN_OPERATION, Some(1), &payload).unwrap(),
+                None,
+                "{pending}"
+            );
+        }
+        assert!(classify_security_event(
+            SIGN_IN_OPERATION,
+            Some(1),
+            r#"{"login_method":"oidc","pending_step":null}"#
+        )
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn a_sign_in_is_judged_by_the_administrator_status_it_recorded() {
+        let classify = |operation: &str, payload: &str| {
+            classify_security_event(operation, Some(1), payload)
+                .unwrap()
+                .map(|matched| matched.signed_in_as_administrator)
+        };
+        for operation in [SIGN_IN_OPERATION, SECOND_FACTOR_SIGN_IN_OPERATION] {
+            assert_eq!(
+                classify(operation, r#"{"administrator":true}"#),
+                Some(Some(true))
+            );
+            assert_eq!(classify(operation, r#"{"administrator":false}"#), None);
+            // Not recorded: the notifier looks it up.
+            assert_eq!(classify(operation, r#"{}"#), Some(None));
+        }
+    }
+
+    #[test]
+    fn a_provider_change_matches_only_for_an_approved_destination() {
+        for operation in [
+            "NOTIFICATION_PROVIDER_UPDATED",
+            "NOTIFICATION_PROVIDER_DELETED",
+        ] {
+            let approved = r#"{"provider_id":2,"receives_security_events":true}"#;
+            assert_eq!(
+                classify_security_event(operation, Some(1), approved)
+                    .unwrap()
+                    .unwrap()
+                    .rule
+                    .key,
+                NOTIFICATION_CHANNELS_RULE_KEY
+            );
+            for ordinary in [
+                r#"{"provider_id":2,"receives_security_events":false}"#,
+                r#"{"provider_id":2}"#,
+            ] {
+                assert_eq!(
+                    classify_security_event(operation, Some(1), ordinary).unwrap(),
+                    None
+                );
+            }
+        }
+        // Routes do not decide who receives security notifications.
+        assert!(!is_security_operation("NOTIFICATION_ROUTE_DELETED"));
+    }
+
+    /// Every way to cut an administrator off or take over their account is
+    /// reported, and the same change to an ordinary account is not.
+    #[test]
+    fn a_change_to_an_administrators_account_is_reported() {
+        for operation in [
+            "USER_UPDATED",
+            "USER_DELETED",
+            "USER_RESTORED",
+            "ADMIN_PASSWORD_RESET",
+        ] {
+            let classify = |affects: Value| {
+                let payload = serde_json::json!({
+                    "username": "sam", "target_user_id": 7, "affects_administrator": affects,
+                    "previous_email": "old@example.test",
+                    "new_values": {"email": "new@example.test", "name": null},
+                });
+                classify_security_event(operation, Some(1), &payload.to_string()).unwrap()
+            };
+            let matched = classify(Value::Bool(true)).expect(operation);
+            assert_eq!(matched.rule.key, "administrator_account_changed");
+            assert_eq!(
+                details(&matched),
+                vec![
+                    ("User", "sam"),
+                    ("User ID", "7"),
+                    ("Previous email address", "old@example.test"),
+                    ("New email address", "new@example.test"),
+                ]
+            );
+            assert!(classify(Value::Bool(false)).is_none(), "{operation}");
+            // Roles that could not be read must not hide the change.
+            assert!(classify(Value::Null).is_some(), "{operation}");
+        }
+        let removed = |role: &str| {
+            let payload = serde_json::json!({"username": "sam", "target_user_id": 7, "role": role});
+            classify_security_event("ROLE_REMOVED", Some(1), &payload.to_string()).unwrap()
+        };
+        assert!(removed("admin").is_some());
+        assert!(removed("platform_admin").is_some());
+        assert!(removed("user").is_none());
+    }
+
+    #[test]
+    fn a_key_with_administrator_access_is_reported_when_created_or_rotated() {
+        for operation in ["API_KEY_CREATED", "API_KEY_ROTATED"] {
+            let classify = |payload: Value| {
+                classify_security_event(operation, Some(1), &payload.to_string()).unwrap()
+            };
+            assert!(classify(serde_json::json!({"role_type": "admin"})).is_some());
+            assert!(classify(
+                serde_json::json!({"role_type": "custom", "permissions": ["settings:write"]})
+            )
+            .is_some());
+            assert!(classify(
+                serde_json::json!({"role_type": "custom", "permissions": ["settings:read"]})
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn console_access_proxy_trust_and_plugin_grants_are_reported() {
+        for (operation, payload, key, expected) in [
+            (
+                "ADMIN_GATE_UPDATED",
+                serde_json::json!({"old_allowed_ips": ["203.0.113.0/24"], "new_allowed_ips": []}),
+                "console_access_changed",
+                vec![("Previously allowed addresses", "203.0.113.0/24")],
+            ),
+            (
+                "FORWARDED_IP_TRUST_UPDATED",
+                serde_json::json!({"previous_enabled": false, "new_enabled": true, "new_cidrs": ["10.0.0.0/8"]}),
+                "console_access_changed",
+                vec![
+                    ("Trusted a local proxy before", "no"),
+                    ("Trusts a local proxy", "yes"),
+                    ("Trusted proxies", "10.0.0.0/8"),
+                ],
+            ),
+            (
+                "EXTERNAL_PLUGIN_GRANTS_CHANGED",
+                serde_json::json!({"plugin_name": "reports", "sha256": null}),
+                "plugin_grants_changed",
+                vec![("Plugin", "reports")],
+            ),
+        ] {
+            let matched = classify_security_event(operation, Some(1), &payload.to_string())
+                .unwrap()
+                .expect(operation);
+            assert_eq!(matched.rule.key, key);
+            assert_eq!(details(&matched), expected);
+        }
+    }
+
+    /// Temps Cloud is a destination like a provider: a change to it is
+    /// reported while it is approved, and not otherwise.
+    #[test]
+    fn a_change_to_temps_cloud_is_a_channel_change_while_it_receives_them() {
+        for operation in [
+            CLOUD_FEATURES_OPERATION,
+            CLOUD_CONNECTED_OPERATION,
+            CLOUD_DISCONNECTED_OPERATION,
+        ] {
+            let classify =
+                |payload: &str| classify_security_event(operation, Some(1), payload).unwrap();
+            let matched = classify(r#"{"receives_security_events": true}"#).expect(operation);
+            assert_eq!(matched.rule.key, NOTIFICATION_CHANNELS_RULE_KEY);
+            assert!(classify(r#"{"receives_security_events": false}"#).is_none());
+            assert!(classify("{}").is_none());
+        }
+    }
+
+    /// Creating a provider or a route sends nobody security notifications:
+    /// only an approval does, and that is reported on its own.
+    #[test]
+    fn creating_a_provider_or_a_route_is_not_a_security_event() {
+        assert!(!is_security_operation("NOTIFICATION_PROVIDER_CREATED"));
+        assert!(!is_security_operation("NOTIFICATION_ROUTE_CREATED"));
+    }
+
+    #[test]
+    fn credentials_in_an_issuer_url_are_not_shown() {
+        for (issuer, shown) in [
+            (
+                "https://client:s3cret@idp.example.test/realm",
+                "https://idp.example.test/realm",
+            ),
+            (
+                "https://client:p@ss@idp.example.test",
+                "https://idp.example.test",
+            ),
+            (
+                "https://idp.example.test/realm?contact=ops@example.test",
+                "https://idp.example.test/realm?contact=ops@example.test",
+            ),
+            ("ops@example.test", "ops@example.test"),
+        ] {
+            let payload = serde_json::json!({"issuer_url": issuer, "provider_id": 3});
+            let matched =
+                classify_security_event("OIDC_PROVIDER_CREATED", Some(1), &payload.to_string())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                details(&matched),
+                vec![("Provider ID", "3"), ("Issuer", shown)]
+            );
+        }
     }
 }

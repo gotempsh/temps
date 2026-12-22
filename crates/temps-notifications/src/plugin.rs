@@ -69,6 +69,12 @@ impl TempsPlugin for NotificationsPlugin {
                 cloud_service,
             ));
             context.register_service(notification_service.clone());
+            // Linking Temps Cloud and switching its notifications decides who
+            // receives security notifications, like editing a provider.
+            let cloud_security_destination: Arc<
+                dyn temps_core::security_events::CloudSecurityDestination,
+            > = notification_service.clone();
+            context.register_service(cloud_security_destination);
 
             let notification_routing_service =
                 Arc::new(NotificationRoutingService::new(db.clone()));
@@ -111,7 +117,7 @@ impl TempsPlugin for NotificationsPlugin {
                 SecurityEventDispatcher::new(
                     db.clone(),
                     security_notification_settings.clone(),
-                    dyn_notification_service.clone(),
+                    notification_service.clone(),
                     security_event_stats.clone(),
                 ),
                 security_event_receiver,
@@ -121,7 +127,6 @@ impl TempsPlugin for NotificationsPlugin {
             context.register_service(Arc::new(security_event_worker));
             context.register_service(Arc::new(SecurityNotificationState::new(
                 security_notification_settings,
-                notification_routing_service.clone(),
                 notification_service.clone(),
                 security_event_stats,
                 // The writer itself: a settings change writes its record

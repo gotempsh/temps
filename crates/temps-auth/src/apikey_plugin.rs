@@ -114,6 +114,10 @@ impl TempsPlugin for ApiKeyPlugin {
                 "/api-keys/ai-harness/status",
                 get(apikey_handler::get_ai_harness_status),
             )
+            // A key that was created or rotated is always audited.
+            .layer(axum::middleware::from_fn(
+                temps_core::completed_writes::run_writes_to_completion,
+            ))
             .with_state(apikey_state);
 
         Some(PluginRoutes::new(temps_authz::never_for_plugins(

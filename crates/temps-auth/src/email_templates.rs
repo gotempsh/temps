@@ -108,6 +108,37 @@ impl AuthEmailService {
             .send_transactional_email(message)
             .await
     }
+
+    /// Tell the previous address of an account that it was replaced: the
+    /// holder may not have asked for it, and from now on hears nothing at
+    /// that address. The new address is left out.
+    pub async fn send_email_changed_notice(
+        &self,
+        previous_email: &str,
+        base_url: &str,
+        by_the_account: bool,
+    ) -> Result<(), NotificationError> {
+        let who = if by_the_account {
+            "It was changed from the account itself."
+        } else {
+            "An administrator changed it."
+        };
+        let message = EmailMessage {
+            to: vec![previous_email.to_string()],
+            subject: "Your account's email address was changed".to_string(),
+            body: format!(
+                "The email address of your account at {base_url} was changed, and it is no longer \
+                 this one. {who}\n\nIf you did not expect this, contact an administrator of the \
+                 instance now: whoever holds the new address can reset the account's password."
+            ),
+            html_body: None,
+            from: None,
+            reply_to: None,
+        };
+        self.notification_service
+            .send_transactional_email(message)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +247,26 @@ mod tests {
         assert!(html.contains("https://app.example.com/auth/reset-password?token=reset-token-456"));
         assert!(html.contains("reset-token-456"));
         assert!(html.contains("This link will expire in 1 hour"));
+    }
+
+    /// The notice goes to the address that was replaced, says who replaced it
+    /// and does not name the new one.
+    #[tokio::test]
+    async fn the_previous_address_is_told_who_replaced_it() {
+        for (by_the_account, who) in [
+            (true, "It was changed from the account itself."),
+            (false, "An administrator changed it."),
+        ] {
+            let mock_service = Arc::new(MockNotificationService::new());
+            AuthEmailService::new(mock_service.clone())
+                .send_email_changed_notice("old@example.com", "https://example.com", by_the_account)
+                .await
+                .unwrap();
+            let sent = mock_service.get_sent_emails().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].to, ["old@example.com"]);
+            assert!(sent[0].body.contains(who), "{}", sent[0].body);
+        }
     }
 
     #[tokio::test]

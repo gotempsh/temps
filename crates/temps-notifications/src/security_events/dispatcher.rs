@@ -5,20 +5,20 @@
 //!
 //! One task drains the queue and handles one event at a time: classify it
 //! against the declared rules, apply the settings, look up who acted, and
-//! send through the notification service. Nothing here can reach back into
+//! send to the destinations an administrator approved. Nothing here can reach back into
 //! the audited operation: by the time an event is read, that request has
 //! finished.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement};
 use temps_core::notifications::{
     NotificationData, NotificationError as CoreNotificationError, NotificationPriority,
-    NotificationService as CoreNotificationService, NotificationType,
+    NotificationType,
 };
 use temps_core::retry::RetryConfig;
 use temps_core::security_events::{
@@ -26,13 +26,13 @@ use temps_core::security_events::{
     ADMINISTRATOR_ROLES,
 };
 use temps_core::AuditedEvent;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use super::destinations::{SecurityDeliveryAttempt, SecurityDestinationId, SecurityEventDelivery};
 use super::error::SecurityEventDispatchError;
 use super::networks::{describe_origin, network_key, SignInNetworkService};
-use super::queue::SecurityEventStats;
+use super::queue::{QueuedSecurityEvent, SecurityEventReceiver, SecurityEventStats};
 use super::settings::SecurityNotificationSettingsService;
 
 /// Longest one event may take, provider calls included. Providers have their
@@ -53,27 +53,77 @@ pub enum DispatchOutcome {
     UnknownNetwork,
     /// A sign-in from a network already remembered for the account.
     KnownNetwork,
-    /// Sent, and at least one destination accepted it.
+    /// Every approved destination accepted it.
     Delivered,
+    /// Some approved destinations accepted it and others still had not after
+    /// the retries.
+    PartlyDelivered,
+    /// No administrator has approved a destination that can be sent to.
+    NoDestination,
     /// Sent, and no destination accepted it.
     Undelivered,
 }
 
-/// Why one send attempt reached nobody.
+impl DispatchOutcome {
+    /// Whether somebody received the notification.
+    fn reached_someone(self) -> bool {
+        matches!(self, Self::Delivered | Self::PartlyDelivered)
+    }
+}
+
+/// Why a send is worth trying again.
 #[derive(Debug)]
 enum SendAttemptError {
-    /// The send worked and no destination accepted the notification.
-    NotAccepted,
-    /// The send failed.
+    /// These destinations did not accept the notification.
+    Refused(Vec<SecurityDestinationId>),
+    /// The attempt itself failed.
     Failed(CoreNotificationError),
 }
 
 impl fmt::Display for SendAttemptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAccepted => f.write_str("no destination accepted the security notification"),
+            Self::Refused(destinations) => {
+                f.write_str("not accepted by")?;
+                for destination in destinations {
+                    write!(f, " {destination}")?;
+                }
+                Ok(())
+            }
             Self::Failed(source) => write!(f, "sending the security notification failed: {source}"),
         }
+    }
+}
+
+/// What the attempts to send one notification did so far.
+#[derive(Default)]
+struct SendProgress {
+    accepted: HashSet<SecurityDestinationId>,
+    timed_out: HashSet<SecurityDestinationId>,
+}
+
+impl SendProgress {
+    /// The destinations the next attempt leaves out.
+    fn skip(&self) -> HashSet<SecurityDestinationId> {
+        let mut skip = self.accepted.clone();
+        if !self.accepted.is_empty() {
+            skip.extend(&self.timed_out);
+        }
+        skip
+    }
+
+    /// Add an attempt; returns the destinations worth trying again.
+    fn record(&mut self, attempt: SecurityDeliveryAttempt) -> Vec<SecurityDestinationId> {
+        for id in &attempt.accepted {
+            self.timed_out.remove(id);
+        }
+        self.accepted.extend(attempt.accepted);
+        self.timed_out.extend(&attempt.timed_out);
+        let mut failed = attempt.refused;
+        if self.accepted.is_empty() {
+            failed.extend(attempt.timed_out);
+        }
+        failed
     }
 }
 
@@ -97,11 +147,25 @@ impl Actor {
     }
 }
 
+/// A completed administrator sign-in from a network not remembered for the
+/// account.
+struct NewNetworkSignIn {
+    user_id: i32,
+    network: String,
+    /// `None` when the account was deleted since.
+    actor: Option<Actor>,
+}
+
+enum SignIn {
+    New(NewNetworkSignIn),
+    NotNotified(DispatchOutcome),
+}
+
 pub struct SecurityEventDispatcher {
     db: Arc<DatabaseConnection>,
     settings: Arc<SecurityNotificationSettingsService>,
     networks: SignInNetworkService,
-    notifier: Arc<dyn CoreNotificationService>,
+    delivery: Arc<dyn SecurityEventDelivery>,
     stats: Arc<SecurityEventStats>,
     send_retry: RetryConfig,
     timeout: Duration,
@@ -111,14 +175,14 @@ impl SecurityEventDispatcher {
     pub fn new(
         db: Arc<DatabaseConnection>,
         settings: Arc<SecurityNotificationSettingsService>,
-        notifier: Arc<dyn CoreNotificationService>,
+        delivery: Arc<dyn SecurityEventDelivery>,
         stats: Arc<SecurityEventStats>,
     ) -> Self {
         Self {
             networks: SignInNetworkService::new(db.clone()),
             db,
             settings,
-            notifier,
+            delivery,
             stats,
             send_retry: RetryConfig::new(3),
             timeout: DISPATCH_TIMEOUT,
@@ -128,10 +192,12 @@ impl SecurityEventDispatcher {
     /// Handle one event to the end: dispatch it under the timeout, count the
     /// result and log it. Never returns an error; there is nobody to give
     /// one to.
-    pub async fn process(&self, event: AuditedEvent) {
+    pub async fn process(&self, queued: impl Into<QueuedSecurityEvent>) {
+        let queued = queued.into();
+        let event = &queued.event;
         let audit_log_id = event.audit_log_id;
         let operation_type = event.operation_type.clone();
-        let result = match tokio::time::timeout(self.timeout, self.dispatch(&event)).await {
+        let result = match tokio::time::timeout(self.timeout, self.dispatch_queued(&queued)).await {
             Ok(result) => result,
             Err(_) => Err(SecurityEventDispatchError::TimedOut {
                 audit_log_id,
@@ -144,12 +210,29 @@ impl SecurityEventDispatcher {
                 self.stats.delivered.fetch_add(1, Ordering::Relaxed);
                 info!(audit_log_id, %operation_type, "security notification delivered");
             }
+            Ok(DispatchOutcome::PartlyDelivered) => {
+                self.stats.delivered.fetch_add(1, Ordering::Relaxed);
+                self.stats.partly_delivered.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    audit_log_id,
+                    %operation_type,
+                    "security notification delivered, but not to every approved destination"
+                );
+            }
+            Ok(DispatchOutcome::NoDestination) => {
+                self.stats.undelivered.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    audit_log_id,
+                    %operation_type,
+                    "security notification not sent: no administrator has approved an enabled destination for security notifications"
+                );
+            }
             Ok(DispatchOutcome::Undelivered) => {
                 self.stats.undelivered.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     audit_log_id,
                     %operation_type,
-                    "security notification reached no destination; check the notification providers and routes"
+                    "security notification accepted by no destination; check the approved notification providers"
                 );
             }
             Ok(outcome) => {
@@ -167,6 +250,14 @@ impl SecurityEventDispatcher {
         &self,
         event: &AuditedEvent,
     ) -> Result<DispatchOutcome, SecurityEventDispatchError> {
+        self.dispatch_queued(&event.clone().into()).await
+    }
+
+    async fn dispatch_queued(
+        &self,
+        queued: &QueuedSecurityEvent,
+    ) -> Result<DispatchOutcome, SecurityEventDispatchError> {
+        let event = &queued.event;
         let audit_log_id = event.audit_log_id;
         let Some(matched) =
             classify_security_event(&event.operation_type, event.actor_user_id, &event.data)
@@ -178,40 +269,14 @@ impl SecurityEventDispatcher {
             return Ok(DispatchOutcome::NotASecurityEvent);
         };
 
-        let is_sign_in = matched.rule.condition == SecurityEventCondition::NewSignInNetwork;
-        // A sign-in is resolved before the setting is read: the network is
+        // A sign-in is judged before the setting is read: its network is
         // remembered even while the notification is off, so turning it back
         // on does not report every network used in the meantime.
-        let actor = if is_sign_in {
-            let Some(user_id) = event.actor_user_id else {
-                return Ok(DispatchOutcome::NotAnAdministrator);
-            };
-            let Some(actor) = self.load_actor(user_id, audit_log_id).await? else {
-                return Ok(DispatchOutcome::NotAnAdministrator);
-            };
-            if !actor.is_administrator {
-                return Ok(DispatchOutcome::NotAnAdministrator);
+        let new_network = if matched.rule.condition == SecurityEventCondition::NewSignInNetwork {
+            match self.judge_sign_in(event, &matched).await? {
+                SignIn::New(sign_in) => Some(sign_in),
+                SignIn::NotNotified(outcome) => return Ok(outcome),
             }
-            let Some(network) = event
-                .ip_address
-                .as_deref()
-                .and_then(|ip| network_key(ip, event.network.as_ref()))
-            else {
-                return Ok(DispatchOutcome::UnknownNetwork);
-            };
-            let first_seen = self
-                .networks
-                .observe(user_id, &network)
-                .await
-                .map_err(|source| SecurityEventDispatchError::SignInNetwork {
-                    user_id,
-                    audit_log_id,
-                    source,
-                })?;
-            if !first_seen {
-                return Ok(DispatchOutcome::KnownNetwork);
-            }
-            Some(actor)
         } else {
             None
         };
@@ -226,35 +291,130 @@ impl SecurityEventDispatcher {
                 source,
             })?;
         if !enabled {
+            if let Some(sign_in) = &new_network {
+                self.remember(sign_in, audit_log_id).await?;
+            }
             return Ok(DispatchOutcome::TurnedOff);
         }
 
-        let actor = match (actor, event.actor_user_id) {
-            (Some(actor), _) => Some(actor),
+        let actor = match (&new_network, event.actor_user_id) {
+            (Some(sign_in), _) => sign_in.actor.clone(),
             (None, Some(user_id)) => self.load_actor(user_id, audit_log_id).await?,
             (None, None) => None,
         };
-        let notification = build_notification(&matched, event, actor.as_ref());
-        let notifier = &self.notifier;
-        // A send no destination accepted is retried like a failed one: the
-        // providers absorb their own errors, so a transient outage of every
-        // destination looks like this.
+        let notification = build_notification(&matched, queued, actor.as_ref());
+        let outcome = self.send(&matched, audit_log_id, &notification).await?;
+        // Only now: a network remembered before anybody was told of it would
+        // hide the next sign-in from it as well.
+        if let Some(sign_in) = new_network.filter(|_| outcome.reached_someone()) {
+            self.remember(&sign_in, audit_log_id).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Whether a completed sign-in is by an administrator from a network not
+    /// remembered for the account.
+    async fn judge_sign_in(
+        &self,
+        event: &AuditedEvent,
+        matched: &SecurityEventMatch,
+    ) -> Result<SignIn, SecurityEventDispatchError> {
+        let audit_log_id = event.audit_log_id;
+        let Some(user_id) = event.actor_user_id else {
+            return Ok(SignIn::NotNotified(DispatchOutcome::NotAnAdministrator));
+        };
+        let actor = self.load_actor(user_id, audit_log_id).await?;
+        // What the row recorded when the account signed in decides, so a role
+        // removed since does not hide the sign-in. Only a row that could not
+        // record it is judged by the role held now.
+        let administrator = matched
+            .signed_in_as_administrator
+            .unwrap_or_else(|| actor.as_ref().is_some_and(|actor| actor.is_administrator));
+        if !administrator {
+            return Ok(SignIn::NotNotified(DispatchOutcome::NotAnAdministrator));
+        }
+        let Some(network) = event
+            .ip_address
+            .as_deref()
+            .and_then(|ip| network_key(ip, event.network.as_ref()))
+        else {
+            return Ok(SignIn::NotNotified(DispatchOutcome::UnknownNetwork));
+        };
+        let known = self
+            .networks
+            .is_known(user_id, &network)
+            .await
+            .map_err(|source| SecurityEventDispatchError::SignInNetwork {
+                operation: "look up",
+                user_id,
+                audit_log_id,
+                source,
+            })?;
+        if known {
+            return Ok(SignIn::NotNotified(DispatchOutcome::KnownNetwork));
+        }
+        Ok(SignIn::New(NewNetworkSignIn {
+            user_id,
+            network,
+            actor,
+        }))
+    }
+
+    async fn remember(
+        &self,
+        sign_in: &NewNetworkSignIn,
+        audit_log_id: i32,
+    ) -> Result<(), SecurityEventDispatchError> {
+        self.networks
+            .remember(sign_in.user_id, &sign_in.network)
+            .await
+            .map_err(|source| SecurityEventDispatchError::SignInNetwork {
+                operation: "remember",
+                user_id: sign_in.user_id,
+                audit_log_id,
+                source,
+            })
+    }
+
+    /// Send `notification` to every approved destination, trying again the
+    /// ones that did not accept it. A destination that accepted it is never
+    /// sent it twice. One that did not answer in time is tried again only
+    /// while nobody has accepted it: it may have the notification, and
+    /// waiting for it again would hold up the events behind this one.
+    async fn send(
+        &self,
+        matched: &SecurityEventMatch,
+        audit_log_id: i32,
+        notification: &NotificationData,
+    ) -> Result<DispatchOutcome, SecurityEventDispatchError> {
+        let progress = Mutex::new(SendProgress::default());
+        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
         let attempt = self
             .send_retry
-            .retry(|| {
-                let notification = notification.clone();
-                async move {
-                    match notifier.send_notification_confirmed(notification).await {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err(SendAttemptError::NotAccepted),
-                        Err(source) => Err(SendAttemptError::Failed(source)),
-                    }
+            .retry(|| async {
+                let skip = progress().skip();
+                let attempt = self
+                    .delivery
+                    .deliver(notification, &skip)
+                    .await
+                    .map_err(SendAttemptError::Failed)?;
+                let failed = progress().record(attempt);
+                if failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(SendAttemptError::Refused(failed))
                 }
             })
             .await;
+        let progress = progress();
+        let reached_someone = !progress.accepted.is_empty();
         match attempt {
-            Ok(()) => Ok(DispatchOutcome::Delivered),
-            Err(SendAttemptError::NotAccepted) => Ok(DispatchOutcome::Undelivered),
+            Ok(()) if reached_someone && progress.timed_out.is_empty() => {
+                Ok(DispatchOutcome::Delivered)
+            }
+            _ if reached_someone => Ok(DispatchOutcome::PartlyDelivered),
+            Ok(()) => Ok(DispatchOutcome::NoDestination),
+            Err(SendAttemptError::Refused(_)) => Ok(DispatchOutcome::Undelivered),
             Err(SendAttemptError::Failed(source)) => Err(SecurityEventDispatchError::Send {
                 event_key: matched.rule.key,
                 audit_log_id,
@@ -304,9 +464,10 @@ impl SecurityEventDispatcher {
 /// left out.
 fn build_notification(
     matched: &SecurityEventMatch,
-    event: &AuditedEvent,
+    queued: &QueuedSecurityEvent,
     actor: Option<&Actor>,
 ) -> NotificationData {
+    let event = &queued.event;
     let who = match (actor, event.actor_user_id) {
         (Some(actor), _) => actor.display(),
         // The account was deleted after the event was audited.
@@ -343,6 +504,13 @@ fn build_notification(
             .recorded_at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     ));
+    if queued.repeats > 0 {
+        lines.push(format!(
+            "Repeated: {} more {} since; the audit log has each",
+            queued.repeats,
+            if queued.repeats == 1 { "time" } else { "times" }
+        ));
+    }
     lines.push(format!(
         "Audit log entry: {} ({})",
         event.audit_log_id, event.operation_type
@@ -383,13 +551,10 @@ pub struct SecurityEventWorker {
 
 impl SecurityEventWorker {
     /// Start draining `receiver` with `dispatcher`, one event at a time.
-    pub fn spawn(
-        dispatcher: SecurityEventDispatcher,
-        mut receiver: mpsc::Receiver<AuditedEvent>,
-    ) -> Self {
+    pub fn spawn(dispatcher: SecurityEventDispatcher, mut receiver: SecurityEventReceiver) -> Self {
         let handle = tokio::spawn(async move {
-            while let Some(event) = receiver.recv().await {
-                dispatcher.process(event).await;
+            while let Some(queued) = receiver.recv().await {
+                dispatcher.process(queued).await;
             }
             debug!("security event queue closed; notifier stopped");
         });

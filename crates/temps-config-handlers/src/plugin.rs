@@ -158,6 +158,9 @@ impl TempsPlugin for ConfigPlugin {
             config_service,
             encryption_service,
             audit_service,
+            // The writer itself: a security settings change writes its record
+            // inside the settings transaction.
+            security_audit_service: context.require_service::<temps_audit::AuditService>(),
             sensitive_action_authorizer,
             route_table_refresher,
             enrollment_token_service,

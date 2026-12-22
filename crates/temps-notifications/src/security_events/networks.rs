@@ -19,8 +19,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
 use temps_core::AuditedNetwork;
 
@@ -92,11 +91,6 @@ pub fn describe_origin(ip_address: &str, network: Option<&AuditedNetwork>) -> St
     }
 }
 
-#[derive(FromQueryResult)]
-struct Observation {
-    first_seen: bool,
-}
-
 /// Remembers the networks each account signed in from.
 pub struct SignInNetworkService {
     db: Arc<DatabaseConnection>,
@@ -107,55 +101,70 @@ impl SignInNetworkService {
         Self { db }
     }
 
-    /// Record a sign-in by `user_id` from `network_key` and say whether the
-    /// network was not remembered for the account.
-    ///
-    /// One statement decides and records, so two sign-ins from the same new
-    /// network cannot both be told it is new. When the network is new and
-    /// the account is over [`MAX_REMEMBERED_NETWORKS_PER_ACCOUNT`], the least
-    /// recently seen ones are forgotten in the same transaction.
-    pub async fn observe(&self, user_id: i32, network_key: &str) -> Result<bool, DbErr> {
-        let txn = self.db.begin().await?;
-        let first_seen = Observation::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            r#"INSERT INTO user_sign_in_networks (user_id, network_key, first_seen_at, last_seen_at)
-               VALUES ($1, $2, now(), now())
-               ON CONFLICT (user_id, network_key) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
-               RETURNING (xmax = 0) AS first_seen"#,
-            [user_id.into(), network_key.into()],
-        ))
-        .one(&txn)
-        .await?
-        .is_some_and(|observation| observation.first_seen);
-
-        if first_seen {
-            // Selected by the account the sign-in belongs to, which the
-            // audit row names; another account's networks are never touched.
-            txn.execute(Statement::from_sql_and_values(
+    /// Whether `network_key` is remembered for the account. A remembered
+    /// network is marked as seen now; a new one is not stored, which is
+    /// [`Self::remember`]'s to do once its notification was delivered.
+    pub async fn is_known(&self, user_id: i32, network_key: &str) -> Result<bool, DbErr> {
+        let refreshed = self
+            .db
+            .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                r#"DELETE FROM user_sign_in_networks
-                   WHERE user_id = $1 AND network_key IN (
-                       SELECT network_key FROM user_sign_in_networks
-                       WHERE user_id = $1
-                       ORDER BY last_seen_at DESC, network_key ASC
-                       OFFSET $2
-                   )"#,
-                [
-                    user_id.into(),
-                    (MAX_REMEMBERED_NETWORKS_PER_ACCOUNT as i64).into(),
-                ],
+                "UPDATE user_sign_in_networks SET last_seen_at = now()
+                 WHERE user_id = $1 AND network_key = $2",
+                [user_id.into(), network_key.into()],
             ))
             .await?;
-        }
-        txn.commit().await?;
-        Ok(first_seen)
+        Ok(refreshed.rows_affected() > 0)
+    }
+
+    /// Remember `network_key` for the account and forget the least recently
+    /// seen networks beyond [`MAX_REMEMBERED_NETWORKS_PER_ACCOUNT`].
+    ///
+    /// Calls for one account are serialized by a database lock, so the limit
+    /// holds however many processes remember networks at once. An account
+    /// deleted in the meantime has nothing to remember, and that is not an
+    /// error.
+    pub async fn remember(&self, user_id: i32, network_key: &str) -> Result<(), DbErr> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended('user-sign-in-networks', $1::bigint))",
+            [i64::from(user_id).into()],
+        ))
+        .await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO user_sign_in_networks (user_id, network_key, first_seen_at, last_seen_at)
+             SELECT id, $2, now(), now() FROM users WHERE id = $1
+             ON CONFLICT (user_id, network_key) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at",
+            [user_id.into(), network_key.into()],
+        ))
+        .await?;
+        // Selected by the account the sign-in belongs to, which the audit row
+        // names; another account's networks are never touched.
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"DELETE FROM user_sign_in_networks
+               WHERE user_id = $1 AND network_key IN (
+                   SELECT network_key FROM user_sign_in_networks
+                   WHERE user_id = $1
+                   ORDER BY last_seen_at DESC, network_key ASC
+                   OFFSET $2
+               )"#,
+            [
+                user_id.into(),
+                (MAX_REMEMBERED_NETWORKS_PER_ACCOUNT as i64).into(),
+            ],
+        ))
+        .await?;
+        txn.commit().await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{ColumnTrait, QueryOrder};
+    use sea_orm::{ColumnTrait, FromQueryResult, QueryOrder};
     use sea_orm::{EntityTrait, PaginatorTrait, QueryFilter};
     use temps_entities::user_sign_in_networks;
     use temps_test_utils::TestDatabase;
@@ -276,6 +285,68 @@ mod tests {
             .collect()
     }
 
+    /// A sign-in whose notification is delivered: whether the network was
+    /// new, remembering it when it was.
+    async fn is_new(service: &SignInNetworkService, user_id: i32, network_key: &str) -> bool {
+        if service.is_known(user_id, network_key).await.unwrap() {
+            return false;
+        }
+        service.remember(user_id, network_key).await.unwrap();
+        true
+    }
+
+    /// Asking whether a network is known never makes it known: until its
+    /// notification is delivered, every sign-in from it is still new.
+    #[tokio::test]
+    async fn a_network_stays_new_until_it_is_remembered() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        let user = insert_user(db.as_ref(), "waiting@example.test").await;
+        let service = SignInNetworkService::new(db.clone());
+
+        assert!(!service.is_known(user, "as64500:PT").await.unwrap());
+        assert!(!service.is_known(user, "as64500:PT").await.unwrap());
+        service.remember(user, "as64500:PT").await.unwrap();
+        assert!(service.is_known(user, "as64500:PT").await.unwrap());
+
+        // An account deleted before its network was remembered.
+        service.remember(user + 1000, "as64500:PT").await.unwrap();
+        assert!(remembered(db.as_ref(), user + 1000).await.is_empty());
+        drop(service);
+        test.cleanup().await;
+    }
+
+    /// Several processes remembering networks for one account at once still
+    /// leave no more than the limit.
+    #[tokio::test]
+    async fn concurrent_sign_ins_keep_the_limit() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        let user = insert_user(db.as_ref(), "busy@example.test").await;
+        let networks = MAX_REMEMBERED_NETWORKS_PER_ACCOUNT * 3;
+        futures::future::join_all((0..networks).map(|index| {
+            // Its own service, as another process would have.
+            let service = SignInNetworkService::new(db.clone());
+            async move {
+                service
+                    .remember(user, &format!("as{}:PT", 64500 + index))
+                    .await
+                    .unwrap();
+            }
+        }))
+        .await;
+
+        assert_eq!(
+            remembered(db.as_ref(), user).await.len() as u64,
+            MAX_REMEMBERED_NETWORKS_PER_ACCOUNT
+        );
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn a_network_is_new_once_per_account() {
         let Some(mut test) = test_db().await else {
@@ -286,11 +357,11 @@ mod tests {
         let second = insert_user(db.as_ref(), "second@example.test").await;
         let service = SignInNetworkService::new(db.clone());
 
-        assert!(service.observe(first, "as64500:PT").await.unwrap());
-        assert!(!service.observe(first, "as64500:PT").await.unwrap());
+        assert!(is_new(&service, first, "as64500:PT").await);
+        assert!(!is_new(&service, first, "as64500:PT").await);
         // The same network is still new for another account.
-        assert!(service.observe(second, "as64500:PT").await.unwrap());
-        assert!(service.observe(first, "as64501:PT").await.unwrap());
+        assert!(is_new(&service, second, "as64500:PT").await);
+        assert!(is_new(&service, first, "as64501:PT").await);
 
         assert_eq!(
             remembered(db.as_ref(), first).await,
@@ -312,14 +383,11 @@ mod tests {
         let user = insert_user(db.as_ref(), "traveller@example.test").await;
         let neighbour = insert_user(db.as_ref(), "neighbour@example.test").await;
         let service = SignInNetworkService::new(db.clone());
-        assert!(service.observe(neighbour, "198.51.100.0/24").await.unwrap());
+        assert!(is_new(&service, neighbour, "198.51.100.0/24").await);
 
         let limit = MAX_REMEMBERED_NETWORKS_PER_ACCOUNT as usize;
         for index in 0..limit {
-            assert!(service
-                .observe(user, &format!("as{}:PT", 64500 + index))
-                .await
-                .unwrap());
+            assert!(is_new(&service, user, &format!("as{}:PT", 64500 + index)).await);
             // Distinct, ordered `last_seen_at` values without sleeping.
             db.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -338,8 +406,8 @@ mod tests {
 
         // A sign-in from the oldest network refreshes it, so the second
         // oldest becomes the one to forget.
-        assert!(!service.observe(user, "as64500:PT").await.unwrap());
-        assert!(service.observe(user, "as64999:PT").await.unwrap());
+        assert!(!is_new(&service, user, "as64500:PT").await);
+        assert!(is_new(&service, user, "as64999:PT").await);
 
         let kept = remembered(db.as_ref(), user).await;
         assert_eq!(kept.len(), limit);
@@ -348,7 +416,7 @@ mod tests {
         assert!(!kept.contains(&"as64501:PT".to_string()));
 
         // Forgotten, so it is new again; still never more than the limit.
-        assert!(service.observe(user, "as64501:PT").await.unwrap());
+        assert!(is_new(&service, user, "as64501:PT").await);
         assert_eq!(
             user_sign_in_networks::Entity::find()
                 .filter(user_sign_in_networks::Column::UserId.eq(user))

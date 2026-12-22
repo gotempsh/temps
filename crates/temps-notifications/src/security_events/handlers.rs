@@ -13,29 +13,26 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use temps_audit::AuditService;
 use temps_authz::{permission_guard, RequireAuth};
+use temps_core::ai_tool_call::AiToolCall;
 use temps_core::problemdetails::{self, Problem};
-use temps_core::security_events::{
-    SecurityEventSeverity, NOTIFICATION_SETTINGS_OPERATION, SECURITY_EVENT_RULES,
-};
+use temps_core::security_events::NOTIFICATION_SETTINGS_OPERATION;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
+use super::departed::{actor_name, departed_destination_notice};
+use super::destinations::SecurityDestinationId;
 use super::error::SecurityNotificationSettingsError;
 use super::networks::MAX_REMEMBERED_NETWORKS_PER_ACCOUNT;
 use super::queue::{SecurityEventStats, SECURITY_EVENT_QUEUE_CAPACITY};
 use super::settings::{
-    SecurityNotificationChange, SecurityNotificationSetting, SecurityNotificationSettingsService,
-    SecurityNotificationUpdate,
+    SecurityDestinationChange, SecurityNotificationChange, SecurityNotificationSetting,
+    SecurityNotificationSettingsService, SecurityNotificationUpdate,
 };
-use crate::handlers::delivery_coverage_response;
-use crate::routing::NotificationRoutingService;
-use crate::services::NotificationService;
-use crate::types::NotificationSeverity;
+use crate::services::{DestinationSnapshot, NotificationService, SecurityDestination};
 
 pub struct SecurityNotificationState {
     settings: Arc<SecurityNotificationSettingsService>,
-    routing: Arc<NotificationRoutingService>,
     notifications: Arc<NotificationService>,
     stats: Arc<SecurityEventStats>,
     /// The audit writer itself, not the `AuditLogger` indirection: a settings
@@ -47,14 +44,12 @@ pub struct SecurityNotificationState {
 impl SecurityNotificationState {
     pub fn new(
         settings: Arc<SecurityNotificationSettingsService>,
-        routing: Arc<NotificationRoutingService>,
         notifications: Arc<NotificationService>,
         stats: Arc<SecurityEventStats>,
         audit_service: Arc<AuditService>,
     ) -> Self {
         Self {
             settings,
-            routing,
             notifications,
             stats,
             audit_service,
@@ -68,12 +63,13 @@ impl SecurityNotificationState {
     components(schemas(
         SecurityNotificationsResponse,
         SecurityNotificationEventResponse,
-        SecurityNotificationDeliveryResponse,
+        SecurityNotificationDestinationResponse,
         UpdateSecurityNotificationsRequest,
         UpdateSecurityNotificationEvent,
+        UpdateSecurityNotificationDestination,
     )),
     tags(
-        (name = "Security Notifications", description = "Which security events notify the instance's administrators")
+        (name = "Security Notifications", description = "Which security events notify, and which destinations an administrator approved to receive them")
     )
 )]
 pub struct SecurityNotificationsApiDoc;
@@ -85,11 +81,11 @@ pub struct SecurityNotificationEventResponse {
     pub key: String,
     pub label: String,
     pub description: String,
-    /// Severity it is sent at: notification routes select providers by it.
+    /// Severity it is sent at.
     pub severity: String,
     pub enabled: bool,
     /// `false` for the notifications that report changes to these settings
-    /// and to the notification providers and routes.
+    /// and to the providers that receive security notifications.
     pub can_be_turned_off: bool,
     /// When an administrator last changed it; absent when never changed.
     pub updated_at: Option<DateTime<Utc>>,
@@ -109,41 +105,62 @@ impl From<SecurityNotificationSetting> for SecurityNotificationEventResponse {
     }
 }
 
-/// Whether security notifications of one severity would reach anyone.
+/// A place security notifications can be sent to: a notification provider, or
+/// Temps Cloud.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct SecurityNotificationDeliveryResponse {
-    pub severity: String,
-    /// Whether at least one destination would receive them.
-    pub configured: bool,
-    /// Enabled providers the matching routes deliver to.
-    pub provider_count: usize,
-    /// Whether Temps Cloud also delivers notifications from this instance.
-    pub cloud_delivery: bool,
-    /// Why nothing would be delivered, when `configured` is false.
-    pub reason: Option<String>,
-    /// Console path that fixes the gap, when `configured` is false.
-    pub setup_path: Option<String>,
+pub struct SecurityNotificationDestinationResponse {
+    /// Stable identifier: `provider:<id>`, or `temps_cloud`.
+    #[schema(example = "provider:3")]
+    pub key: String,
+    /// The notification provider; absent for Temps Cloud.
+    pub provider_id: Option<i32>,
+    pub name: String,
+    /// The provider type; `cloud` for Temps Cloud.
+    pub destination_type: String,
+    /// Whether it delivers notifications at all.
+    pub enabled: bool,
+    /// Whether an administrator approved it to receive security
+    /// notifications. They say who did what, with the email address and the
+    /// IP address of the account.
+    pub approved: bool,
 }
 
-/// The security notifications, whether they can be delivered, and what the
+impl From<SecurityDestination> for SecurityNotificationDestinationResponse {
+    fn from(destination: SecurityDestination) -> Self {
+        Self {
+            key: destination.id.to_string(),
+            provider_id: destination.id.provider_id(),
+            name: destination.name,
+            destination_type: destination.destination_type,
+            enabled: destination.enabled,
+            approved: destination.approved,
+        }
+    }
+}
+
+/// The security notifications, who receives them, and what the
 /// notifier has had to give up on since the server started.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SecurityNotificationsResponse {
-    /// Whether every severity in use reaches at least one destination.
+    /// Whether an approved destination would receive them.
     pub configured: bool,
     /// What is missing, when `configured` is false.
     pub reason: Option<String>,
     /// Console path that fixes it, when `configured` is false.
     pub setup_path: Option<String>,
     pub events: Vec<SecurityNotificationEventResponse>,
-    /// Delivery per severity the events use.
-    pub delivery: Vec<SecurityNotificationDeliveryResponse>,
+    /// Every destination that can be approved. Security notifications go to
+    /// the approved ones only; notification routes do not apply to them.
+    pub destinations: Vec<SecurityNotificationDestinationResponse>,
     /// Events not notified since the server started because the queue between
     /// the audit log and the notifier was full or the notifier had stopped.
     pub dropped_events: u64,
-    /// Notifications sent since the server started that no destination
-    /// accepted.
+    /// Notifications since the server started that no destination accepted,
+    /// or for which none was approved.
     pub undelivered_events: u64,
+    /// Notifications since the server started that some approved destinations
+    /// accepted and others did not.
+    pub partly_delivered_events: u64,
     /// Events since the server started whose notification failed with an
     /// error.
     pub failed_events: u64,
@@ -161,11 +178,25 @@ pub struct UpdateSecurityNotificationEvent {
     pub enabled: bool,
 }
 
-/// The notifications to change. Ones not listed keep their setting.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSecurityNotificationDestination {
+    /// Key of the destination, as listed by the GET endpoint.
+    #[schema(example = "provider:3")]
+    pub key: String,
+    /// Whether it receives security notifications.
+    pub approved: bool,
+}
+
+/// The notifications and destinations to change. Ones not listed keep their
+/// setting.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSecurityNotificationsRequest {
+    #[serde(default)]
     pub events: Vec<UpdateSecurityNotificationEvent>,
+    #[serde(default)]
+    pub destinations: Vec<UpdateSecurityNotificationDestination>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +204,8 @@ struct SecurityNotificationSettingsUpdatedAudit {
     context: AuditContext,
     turned_on: Vec<&'static str>,
     turned_off: Vec<&'static str>,
+    destinations_approved: Vec<String>,
+    destinations_removed: Vec<String>,
 }
 
 impl AuditOperation for SecurityNotificationSettingsUpdatedAudit {
@@ -218,100 +251,118 @@ impl From<SecurityNotificationSettingsError> for Problem {
                     .with_detail(detail)
                     .with_value("key", key)
             }
-            SecurityNotificationSettingsError::NoEvents => {
+            SecurityNotificationSettingsError::UnknownDestination { key } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_type("https://temps.sh/probs/unknown-security-notification-destination")
+                    .with_title("Unknown notification destination")
+                    .with_detail(detail)
+                    .with_value("key", key)
+            }
+            SecurityNotificationSettingsError::DuplicateDestination { key } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_type("https://temps.sh/probs/duplicate-security-notification-destination")
+                    .with_title("Notification destination listed twice")
+                    .with_detail(detail)
+                    .with_value("key", key)
+            }
+            SecurityNotificationSettingsError::NoChanges => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_type("https://temps.sh/probs/no-security-notification-changes")
                     .with_title("No security notification to change")
                     .with_detail(detail)
             }
             SecurityNotificationSettingsError::Database { .. } => {
-                error!(error = %detail, "security notification settings database error");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Security notification settings unavailable")
                     .with_detail("The security notification settings could not be read or stored")
             }
-            SecurityNotificationSettingsError::NotRecorded { .. } => {
-                error!(error = %detail, "security notification settings change not recorded");
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Security notification settings not changed")
-                    .with_detail(
-                        "The audit record for this change could not be written, so nothing was changed",
-                    )
-            }
-            SecurityNotificationSettingsError::Delivery { .. } => {
-                error!(error = %detail, "security notification delivery check failed");
-                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Security notification delivery unavailable")
-                    .with_detail("Could not check where security notifications are delivered")
-            }
+            SecurityNotificationSettingsError::NotRecorded { .. } => problemdetails::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+            .with_title("Security notification settings not changed")
+            .with_detail(
+                "The audit record for this change could not be written, so nothing was changed",
+            ),
         }
     }
 }
 
-fn route_severity(severity: SecurityEventSeverity) -> NotificationSeverity {
-    match severity {
-        SecurityEventSeverity::Warning => NotificationSeverity::Warning,
-        SecurityEventSeverity::Critical => NotificationSeverity::Critical,
+/// Log a failure of the server's own (not a refused request). Called where
+/// the failure happens, inside the task that outlives the request, so a
+/// client that disconnected does not take the log line with it.
+fn log_operational(error: &SecurityNotificationSettingsError, user_id: Option<i32>) {
+    if matches!(
+        error,
+        SecurityNotificationSettingsError::Database { .. }
+            | SecurityNotificationSettingsError::NotRecorded { .. }
+    ) {
+        error!(user_id, error = %error, "security notification settings operation failed");
     }
 }
 
-/// The severities the declared events use, lowest first, each once.
-fn severities_in_use() -> Vec<SecurityEventSeverity> {
-    let mut severities: Vec<_> = SECURITY_EVENT_RULES
+/// Why no approved destination would receive a security notification, and the
+/// console path that fixes it. `None` when one would.
+fn delivery_gap(destinations: &[SecurityDestination]) -> Option<(&'static str, &'static str)> {
+    const SECURITY_TAB: &str = "/settings/notifications?tab=security";
+    if destinations
         .iter()
-        .map(|rule| rule.severity)
-        .collect();
-    severities.sort();
-    severities.dedup();
-    severities
+        .any(|destination| destination.approved && destination.enabled)
+    {
+        return None;
+    }
+    Some(if destinations.is_empty() {
+        (
+            "No notification provider is configured",
+            "/settings/notifications/new",
+        )
+    } else if destinations.iter().any(|destination| destination.approved) {
+        (
+            "Every destination approved for security notifications is disabled",
+            SECURITY_TAB,
+        )
+    } else {
+        (
+            "No destination is approved to receive security notifications",
+            SECURITY_TAB,
+        )
+    })
 }
 
 async fn load_response(
     state: &SecurityNotificationState,
 ) -> Result<SecurityNotificationsResponse, SecurityNotificationSettingsError> {
-    let events = state.settings.list().await?;
-    let cloud_delivery = state.notifications.cloud_notifications_enabled();
-    let mut delivery = Vec::new();
-    for severity in severities_in_use() {
-        let coverage = state
-            .routing
-            .coverage(route_severity(severity))
-            .await
-            .map_err(|source| SecurityNotificationSettingsError::Delivery {
-                severity: severity.as_str(),
-                source,
-            })?;
-        let coverage = delivery_coverage_response(coverage, cloud_delivery);
-        delivery.push(SecurityNotificationDeliveryResponse {
-            severity: coverage.severity,
-            configured: coverage.configured,
-            provider_count: coverage.provider_ids.len(),
-            cloud_delivery: coverage.cloud_delivery,
-            reason: coverage.reason,
-            setup_path: coverage.setup_path,
-        });
-    }
-    let gap = delivery.iter().find(|entry| !entry.configured);
+    let load = async {
+        let events = state.settings.list().await?;
+        let destinations = state.notifications.security_destinations().await.map_err(
+            SecurityNotificationSettingsError::database("load the destinations of"),
+        )?;
+        Ok((events, destinations))
+    };
+    let (events, destinations) = load
+        .await
+        .inspect_err(|error| log_operational(error, None))?;
+    let gap = delivery_gap(&destinations);
     Ok(SecurityNotificationsResponse {
         configured: gap.is_none(),
-        reason: gap.and_then(|entry| entry.reason.clone()),
-        setup_path: gap.and_then(|entry| entry.setup_path.clone()),
+        reason: gap.map(|(reason, _)| reason.to_string()),
+        setup_path: gap.map(|(_, setup_path)| setup_path.to_string()),
         events: events.into_iter().map(Into::into).collect(),
-        delivery,
+        destinations: destinations.into_iter().map(Into::into).collect(),
         dropped_events: state.stats.dropped(),
         undelivered_events: state.stats.undelivered(),
+        partly_delivered_events: state.stats.partly_delivered(),
         failed_events: state.stats.failed(),
         queue_capacity: SECURITY_EVENT_QUEUE_CAPACITY as u64,
         remembered_networks_per_account: MAX_REMEMBERED_NETWORKS_PER_ACCOUNT,
     })
 }
 
-/// List the security notifications and whether they can be delivered
+/// List the security notifications and the destinations that receive them
 #[utoipa::path(
     get,
     path = "/security-notifications",
     responses(
-        (status = 200, description = "Security notifications, their settings and delivery", body = SecurityNotificationsResponse),
+        (status = 200, description = "Security notifications, their settings and destinations", body = SecurityNotificationsResponse),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error", body = temps_core::problemdetails::ProblemDetails)
@@ -339,54 +390,163 @@ async fn get_security_notifications(
 /// reads the pool.
 async fn apply_update(
     state: Arc<SecurityNotificationState>,
-    changes: Vec<SecurityNotificationChange>,
+    request: UpdateSecurityNotificationsRequest,
+    actor: Option<temps_entities::users::Model>,
     context: AuditContext,
-) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError> {
-    let actor = Some(context.user_id).filter(|id| *id != 0);
+) -> Result<(), SecurityNotificationSettingsError> {
     let user_id = context.user_id;
+    let result = store_update(&state, request, actor, context).await;
+    if let Err(error) = &result {
+        log_operational(error, Some(user_id));
+    }
+    result
+}
+
+async fn store_update(
+    state: &SecurityNotificationState,
+    request: UpdateSecurityNotificationsRequest,
+    actor: Option<temps_entities::users::Model>,
+    context: AuditContext,
+) -> Result<(), SecurityNotificationSettingsError> {
+    let changes: Vec<_> = request
+        .events
+        .into_iter()
+        .map(|event| SecurityNotificationChange {
+            key: event.key,
+            enabled: event.enabled,
+        })
+        .collect();
+    let destination_changes: Vec<_> = request
+        .destinations
+        .into_iter()
+        .map(|destination| SecurityDestinationChange {
+            key: destination.key,
+            approved: destination.approved,
+        })
+        .collect();
     // A request that will be refused costs nothing, not even the lookup.
-    SecurityNotificationSettingsService::validate(&changes)?;
+    SecurityNotificationSettingsService::validate(&changes, &destination_changes)?;
+    // Approving Temps Cloud while it delivers nothing would decide now where
+    // notifications go once somebody turns it on.
+    let cloud_key = SecurityDestinationId::TempsCloud.to_string();
+    if !state.notifications.cloud_notifications_enabled()
+        && destination_changes
+            .iter()
+            .any(|change| change.approved && change.key == cloud_key)
+    {
+        return Err(SecurityNotificationSettingsError::UnknownDestination { key: cloud_key });
+    }
+
+    let user_id = context.user_id;
+    let ip_address = context.ip_address.clone();
     let audit_service = state.audit_service.clone();
     let origin = audit_service
-        .resolve_origin(NOTIFICATION_SETTINGS_OPERATION, context.ip_address.clone())
+        .resolve_origin(NOTIFICATION_SETTINGS_OPERATION, ip_address.clone())
         .await;
+    // Taken by provider changes too, so an approval and an edit of the same
+    // provider never overlap, and what this change takes away is its own.
+    let channel_change = if destination_changes.is_empty() {
+        None
+    } else {
+        let lock = state.notifications.lock_channel_changes().await;
+        let before = state.notifications.snapshot_destinations().await.map_err(
+            SecurityNotificationSettingsError::database("load the destinations of"),
+        )?;
+        Some((lock, before))
+    };
     let writer = audit_service.clone();
     let (update, stored) = state
         .settings
-        .update(&changes, actor, move |update, txn| {
-            Box::pin(async move {
-                let audit = SecurityNotificationSettingsUpdatedAudit {
-                    context,
-                    turned_on: update.turned_on,
-                    turned_off: update.turned_off,
-                };
-                writer.insert_audit_log(origin, &audit, txn).await
-            })
-        })
+        .update(
+            &changes,
+            &destination_changes,
+            Some(user_id).filter(|id| *id != 0),
+            move |update, txn| {
+                Box::pin(async move {
+                    let audit = SecurityNotificationSettingsUpdatedAudit {
+                        context,
+                        turned_on: update.turned_on,
+                        turned_off: update.turned_off,
+                        destinations_approved: update.destinations_approved,
+                        destinations_removed: update.destinations_removed,
+                    };
+                    writer.insert_audit_log(origin, &audit, txn).await
+                })
+            },
+        )
         .await?;
-    if let Some(stored) = stored {
-        audit_service.publish(stored);
-        info!(
-            user_id,
-            turned_on = ?update.turned_on,
-            turned_off = ?update.turned_off,
-            "security notification settings changed"
-        );
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    audit_service.publish(stored);
+    info!(
+        user_id,
+        turned_on = ?update.turned_on,
+        turned_off = ?update.turned_off,
+        destinations_approved = ?update.destinations_approved,
+        destinations_removed = ?update.destinations_removed,
+        "security notification settings changed"
+    );
+    if let Some((lock, before)) = channel_change {
+        if !update.destinations_removed.is_empty() {
+            tell_removed_destinations(state, lock, before, actor, &update, ip_address);
+        }
     }
-    Ok(update)
+    Ok(())
 }
 
-/// Turn security notifications on or off
+/// Tell the destinations a change removed, on a task of its own: they no
+/// longer receive the notification of the change itself.
+fn tell_removed_destinations(
+    state: &SecurityNotificationState,
+    channel_change: tokio::sync::OwnedMutexGuard<()>,
+    before: DestinationSnapshot,
+    actor: Option<temps_entities::users::Model>,
+    update: &SecurityNotificationUpdate,
+    ip_address: Option<String>,
+) {
+    let Some(notice) = departed_destination_notice(
+        NOTIFICATION_SETTINGS_OPERATION,
+        &actor_name(actor.as_ref()),
+        &[(
+            "destinations_removed",
+            update.destinations_removed.join("; "),
+        )],
+        ip_address.as_deref(),
+        Utc::now(),
+    ) else {
+        return;
+    };
+    let notifications = state.notifications.clone();
+    tokio::spawn(async move {
+        let departures = notifications.departed_since(before).await;
+        drop(channel_change);
+        match departures {
+            Ok(departures) if departures.is_empty() => {}
+            // Each destination has its own time limit, so this ends.
+            Ok(departures) => {
+                notifications.tell_departed(departures, &notice).await;
+            }
+            Err(error) => warn!(
+                error = %error,
+                "could not work out which destinations no longer receive security notifications; they were not told"
+            ),
+        }
+    });
+}
+
+/// Turn security notifications on or off, and approve who receives them
 ///
-/// The change is itself a security event: the other administrators are
-/// notified of it, and that notification cannot be turned off.
+/// The change is itself a security event: the approved destinations are
+/// notified of it, one it removes included, and that notification cannot be
+/// turned off.
 #[utoipa::path(
     put,
     path = "/security-notifications",
     request_body = UpdateSecurityNotificationsRequest,
     responses(
         (status = 200, description = "The settings after the change", body = SecurityNotificationsResponse),
-        (status = 400, description = "Unknown or repeated notification, one that cannot be turned off, or nothing to change", body = temps_core::problemdetails::ProblemDetails),
+        (status = 400, description = "Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change", body = temps_core::problemdetails::ProblemDetails),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error", body = temps_core::problemdetails::ProblemDetails)
@@ -398,17 +558,19 @@ async fn update_security_notifications(
     State(state): State<Arc<SecurityNotificationState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<AiToolCall>>,
     Json(request): Json<UpdateSecurityNotificationsRequest>,
 ) -> Result<Json<SecurityNotificationsResponse>, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let changes = request
-        .events
-        .into_iter()
-        .map(|event| SecurityNotificationChange {
-            key: event.key,
-            enabled: event.enabled,
-        })
-        .collect();
+    if ai_call.is_some() {
+        return Err(problemdetails::new(StatusCode::FORBIDDEN)
+            .with_type(crate::handlers::SECURITY_DESTINATION_PROTECTED_PROBLEM_TYPE)
+            .with_title("Security notification settings")
+            .with_detail(
+                "The assistant cannot change which security notifications are sent or who \
+                 receives them. An administrator can, in the notification settings.",
+            ));
+    }
     let context = AuditContext {
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.clone()),
@@ -416,14 +578,19 @@ async fn update_security_notifications(
     };
     // Run to completion in its own task: a client that disconnects after the
     // audit record is written must not roll back the change it announces.
-    tokio::spawn(apply_update(state.clone(), changes, context))
-        .await
-        .map_err(|join_error| {
-            error!(error = %join_error, "security notification settings update task failed");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Security notification settings update failed")
-                .with_detail("The update did not finish; reload the settings to see their state")
-        })??;
+    tokio::spawn(apply_update(
+        state.clone(),
+        request,
+        auth.user.clone(),
+        context,
+    ))
+    .await
+    .map_err(|join_error| {
+        error!(error = %join_error, "security notification settings update task failed");
+        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Security notification settings update failed")
+            .with_detail("The update did not finish; reload the settings to see their state")
+    })??;
     Ok(Json(load_response(&state).await?))
 }
 

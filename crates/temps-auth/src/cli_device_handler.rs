@@ -634,6 +634,8 @@ pub async fn cli_device_approve(
         },
         success: true,
         login_method: CLI_DEVICE_LOGIN_METHOD.to_string(),
+        pending_step: None,
+        administrator: state.is_administrator_for_audit(user.id).await,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create CLI device approve audit log: {}", e);

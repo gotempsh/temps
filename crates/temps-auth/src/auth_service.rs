@@ -1647,6 +1647,22 @@ impl AuthService {
         self.email_service.is_email_provider_configured().await
     }
 
+    /// Tell an account's previous address that it was replaced; does nothing
+    /// without an email provider.
+    pub async fn tell_previous_address(
+        &self,
+        previous_email: &str,
+        base_url: &str,
+        by_the_account: bool,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        if !self.email_service.is_email_provider_configured().await {
+            return Ok(());
+        }
+        self.email_service
+            .send_email_changed_notice(previous_email, base_url, by_the_account)
+            .await
+    }
+
     // Helper to generate secure random tokens
     fn generate_token(&self) -> String {
         Uuid::new_v4().to_string()

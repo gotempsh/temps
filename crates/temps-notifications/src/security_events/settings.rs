@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Which security notifications are sent.
+//! Which security notifications are sent, and to whom.
 //!
 //! Every notification in `temps_core::security_events::SECURITY_EVENT_RULES`
 //! is on unless a `security_notification_settings` row says otherwise, so a
-//! notification added later is on from the start.
+//! notification added later is on from the start. The other way round for the
+//! destinations ([`super::destinations`]): none receives them until an
+//! administrator approves it here.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,10 +22,13 @@ use std::future::Future;
 use std::pin::Pin;
 use temps_core::audit::AuditError;
 use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
-use temps_entities::security_notification_settings;
+use temps_entities::{
+    notification_providers, security_notification_destinations, security_notification_settings,
+};
 
 use tracing::{debug, warn};
 
+use super::destinations::{self, SecurityDestinationId};
 use super::error::SecurityNotificationSettingsError;
 
 /// The lock every settings change holds for its whole transaction, and the
@@ -77,18 +82,44 @@ pub struct SecurityNotificationChange {
     pub enabled: bool,
 }
 
+/// A requested change to who receives security notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityDestinationChange {
+    /// The destination's key; see [`SecurityDestinationId`].
+    pub key: String,
+    pub approved: bool,
+}
+
 /// What an update changed. A request that restates the stored value changes
-/// nothing and appears in neither list.
+/// nothing and appears in no list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SecurityNotificationUpdate {
     pub turned_on: Vec<&'static str>,
     pub turned_off: Vec<&'static str>,
+    /// Destinations that now receive security notifications, described for a
+    /// person: `On-call (slack, provider:3)`.
+    pub destinations_approved: Vec<String>,
+    /// Destinations that no longer do, described the same way.
+    pub destinations_removed: Vec<String>,
 }
 
 impl SecurityNotificationUpdate {
     pub fn is_empty(&self) -> bool {
-        self.turned_on.is_empty() && self.turned_off.is_empty()
+        !self.changes_notifications()
+            && self.destinations_approved.is_empty()
+            && self.destinations_removed.is_empty()
     }
+
+    fn changes_notifications(&self) -> bool {
+        !(self.turned_on.is_empty() && self.turned_off.is_empty())
+    }
+}
+
+/// A request that passed [`SecurityNotificationSettingsService::validate`].
+#[derive(Debug)]
+pub struct RequestedChanges {
+    notifications: Vec<(&'static SecurityEventRule, bool)>,
+    destinations: Vec<(SecurityDestinationId, bool)>,
 }
 
 pub struct SecurityNotificationSettingsService {
@@ -189,13 +220,15 @@ impl SecurityNotificationSettingsService {
 
     /// Check a request without reading anything: refuses an empty one, an
     /// unknown key, a key listed twice and turning off a notification that
-    /// cannot be. [`Self::update`] checks the same; a caller may check first
-    /// to avoid any work for a request that will be refused.
+    /// cannot be. [`Self::update`] checks the same, and that each destination
+    /// exists; a caller may check first to avoid any work for a request that
+    /// will be refused.
     pub fn validate(
         changes: &[SecurityNotificationChange],
-    ) -> Result<Vec<(&'static SecurityEventRule, bool)>, SecurityNotificationSettingsError> {
-        if changes.is_empty() {
-            return Err(SecurityNotificationSettingsError::NoEvents);
+        destination_changes: &[SecurityDestinationChange],
+    ) -> Result<RequestedChanges, SecurityNotificationSettingsError> {
+        if changes.is_empty() && destination_changes.is_empty() {
+            return Err(SecurityNotificationSettingsError::NoChanges);
         }
         let mut seen = HashSet::new();
         let mut requested = Vec::with_capacity(changes.len());
@@ -217,11 +250,30 @@ impl SecurityNotificationSettingsService {
             }
             requested.push((rule, change.enabled));
         }
-        Ok(requested)
+        let mut seen = HashSet::new();
+        let mut requested_destinations = Vec::with_capacity(destination_changes.len());
+        for change in destination_changes {
+            let id: SecurityDestinationId = change.key.parse().map_err(|_| {
+                SecurityNotificationSettingsError::UnknownDestination {
+                    key: change.key.clone(),
+                }
+            })?;
+            if !seen.insert(id) {
+                return Err(SecurityNotificationSettingsError::DuplicateDestination {
+                    key: change.key.clone(),
+                });
+            }
+            requested_destinations.push((id, change.approved));
+        }
+        Ok(RequestedChanges {
+            notifications: requested,
+            destinations: requested_destinations,
+        })
     }
 
-    /// Turn the named notifications on or off, all or none, and record the
-    /// change with `record` before anyone can see it.
+    /// Turn the named notifications on or off and approve or remove the named
+    /// destinations, all or none, and record the change with `record` before
+    /// anyone can see it.
     ///
     /// Refuses an unknown key, a key listed twice and turning off a
     /// notification that cannot be. What actually changed is read and written
@@ -235,6 +287,7 @@ impl SecurityNotificationSettingsService {
     pub async fn update<R, T>(
         &self,
         changes: &[SecurityNotificationChange],
+        destination_changes: &[SecurityDestinationChange],
         updated_by: Option<i32>,
         record: R,
     ) -> Result<(SecurityNotificationUpdate, Option<T>), SecurityNotificationSettingsError>
@@ -244,7 +297,7 @@ impl SecurityNotificationSettingsService {
             &'t DatabaseTransaction,
         ) -> RecordFuture<'t, T>,
     {
-        let requested = Self::validate(changes)?;
+        let requested = Self::validate(changes, destination_changes)?;
 
         let txn = self
             .db
@@ -270,7 +323,7 @@ impl SecurityNotificationSettingsService {
         let now = Utc::now();
         let pending = pending_change_at();
         let mut update = SecurityNotificationUpdate::default();
-        for (rule, enabled) in requested {
+        for (rule, enabled) in requested.notifications {
             if effective(rule, stored.get(rule.key).copied()) == enabled {
                 continue;
             }
@@ -301,6 +354,10 @@ impl SecurityNotificationSettingsService {
                 update.turned_off.push(rule.key);
             }
         }
+        if !requested.destinations.is_empty() {
+            Self::change_destinations(&txn, &requested.destinations, updated_by, &mut update)
+                .await?;
+        }
         let recorded = if update.is_empty() {
             None
         } else {
@@ -309,8 +366,7 @@ impl SecurityNotificationSettingsService {
                 // Dropping the transaction rolls the change back.
                 Err(source) => {
                     return Err(SecurityNotificationSettingsError::NotRecorded {
-                        turned_on: update.turned_on,
-                        turned_off: update.turned_off,
+                        change: Box::new(update),
                         source,
                     })
                 }
@@ -319,7 +375,7 @@ impl SecurityNotificationSettingsService {
         txn.commit()
             .await
             .map_err(SecurityNotificationSettingsError::database("commit"))?;
-        if !update.is_empty() {
+        if update.changes_notifications() {
             if let Err(error) = self.stamp_pending(LockWait::Wait).await {
                 warn!(
                     event_keys = ?update.turned_on.iter().chain(&update.turned_off).collect::<Vec<_>>(),
@@ -329,6 +385,83 @@ impl SecurityNotificationSettingsService {
             }
         }
         Ok((update, recorded))
+    }
+
+    /// Approve or remove the `requested` destinations and add what changed to
+    /// `update`. A provider that does not exist is refused.
+    async fn change_destinations(
+        txn: &DatabaseTransaction,
+        requested: &[(SecurityDestinationId, bool)],
+        approved_by: Option<i32>,
+        update: &mut SecurityNotificationUpdate,
+    ) -> Result<(), SecurityNotificationSettingsError> {
+        let provider_ids: Vec<i32> = requested
+            .iter()
+            .filter_map(|(id, _)| id.provider_id())
+            .collect();
+        let providers: HashMap<i32, notification_providers::Model> = if provider_ids.is_empty() {
+            HashMap::new()
+        } else {
+            notification_providers::Entity::find()
+                .filter(notification_providers::Column::Id.is_in(provider_ids))
+                .all(txn)
+                .await
+                .map_err(SecurityNotificationSettingsError::database(
+                    "load the destinations of",
+                ))?
+                .into_iter()
+                .map(|provider| (provider.id, provider))
+                .collect()
+        };
+        let approvals = destinations::approvals(txn).await.map_err(
+            SecurityNotificationSettingsError::database("load the approved destinations of"),
+        )?;
+        for (id, approved) in requested {
+            let description = match id {
+                SecurityDestinationId::TempsCloud => "Temps Cloud".to_string(),
+                SecurityDestinationId::Provider(provider_id) => {
+                    let provider = providers.get(provider_id).ok_or_else(|| {
+                        SecurityNotificationSettingsError::UnknownDestination {
+                            key: id.to_string(),
+                        }
+                    })?;
+                    format!("{} ({}, {id})", provider.name, provider.provider_type)
+                }
+            };
+            if approvals.contains(id) == *approved {
+                continue;
+            }
+            if *approved {
+                security_notification_destinations::Entity::insert(
+                    security_notification_destinations::ActiveModel {
+                        provider_id: Set(id.provider_id()),
+                        approved_by: Set(approved_by),
+                        approved_at: Set(Utc::now()),
+                        ..Default::default()
+                    },
+                )
+                .exec(txn)
+                .await
+                .map_err(SecurityNotificationSettingsError::database(
+                    "approve a destination of",
+                ))?;
+                update.destinations_approved.push(description);
+            } else {
+                let column = security_notification_destinations::Column::ProviderId;
+                security_notification_destinations::Entity::delete_many()
+                    .filter(match id.provider_id() {
+                        Some(provider_id) => column.eq(provider_id),
+                        None => column.is_null(),
+                    })
+                    .exec(txn)
+                    .await
+                    .map_err(SecurityNotificationSettingsError::database(
+                        "remove a destination of",
+                    ))?;
+                update.destinations_removed.push(description);
+            }
+        }
+        Ok(())
     }
 
     /// Date every committed change still marked [`pending_change_at`] with
@@ -444,11 +577,17 @@ mod tests {
         // No query results are prepared: reaching the database would fail.
         let service = mock_service(MockDatabase::new(DatabaseBackend::Postgres));
 
-        let error = service.update(&[], Some(1), recorded).await.unwrap_err();
-        assert!(matches!(error, SecurityNotificationSettingsError::NoEvents));
+        let error = service
+            .update(&[], &[], Some(1), recorded)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SecurityNotificationSettingsError::NoChanges
+        ));
 
         let error = service
-            .update(&[change("not_an_event", false)], Some(1), recorded)
+            .update(&[change("not_an_event", false)], &[], Some(1), recorded)
             .await
             .unwrap_err();
         assert_eq!(
@@ -462,6 +601,7 @@ mod tests {
                     change("administrator_granted", false),
                     change("administrator_granted", true),
                 ],
+                &[],
                 Some(1),
                 recorded,
             )
@@ -475,6 +615,7 @@ mod tests {
         let error = service
             .update(
                 &[change(NOTIFICATION_SETTINGS_RULE_KEY, false)],
+                &[],
                 Some(1),
                 recorded,
             )
@@ -585,6 +726,7 @@ mod tests {
         let error = service
             .update(
                 &[change("administrator_granted", false)],
+                &[],
                 Some(1),
                 |_, _| {
                     Box::pin(std::future::ready(Err::<(), _>(AuditError::write(
@@ -599,8 +741,8 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                SecurityNotificationSettingsError::NotRecorded { turned_off, .. }
-                    if turned_off == &vec!["administrator_granted"]
+                SecurityNotificationSettingsError::NotRecorded { change, .. }
+                    if change.turned_off == vec!["administrator_granted"]
             ),
             "{error}"
         );
@@ -622,6 +764,7 @@ mod tests {
         let (update, recorded) = service
             .update(
                 &[change("administrator_granted", false)],
+                &[],
                 Some(1),
                 |update, _| {
                     *seen.lock().unwrap() = Some(update);
@@ -700,7 +843,7 @@ mod tests {
         );
         let service = SecurityNotificationSettingsService::new(db.clone());
         let (update, _) = service
-            .update(&[change(rule.key, false)], Some(1), recorded)
+            .update(&[change(rule.key, false)], &[], Some(1), recorded)
             .await
             .expect("a failed stamp does not fail the committed change");
         assert_eq!(update.turned_off, vec![rule.key]);
@@ -819,6 +962,7 @@ mod tests {
         service
             .update(
                 &[change("administrator_granted", false)],
+                &[],
                 Some(1),
                 |_, txn| {
                     Box::pin(async move {
@@ -873,7 +1017,12 @@ mod tests {
 
         // Turning on what is already on changes nothing.
         let (unchanged, nothing_recorded) = service
-            .update(&[change("administrator_granted", true)], None, recorded)
+            .update(
+                &[change("administrator_granted", true)],
+                &[],
+                None,
+                recorded,
+            )
             .await
             .unwrap();
         assert!(nothing_recorded.is_none());
@@ -886,6 +1035,7 @@ mod tests {
                     change("worker_node_enrolled", false),
                     change("single_sign_on_changed", true),
                 ],
+                &[],
                 None,
                 recorded,
             )
@@ -924,11 +1074,140 @@ mod tests {
             .is_some());
 
         let (back_on, _) = service
-            .update(&[change("administrator_granted", true)], None, recorded)
+            .update(
+                &[change("administrator_granted", true)],
+                &[],
+                None,
+                recorded,
+            )
             .await
             .unwrap();
         assert_eq!(back_on.turned_on, vec!["administrator_granted"]);
         assert!(service.is_enabled(granted).await.unwrap());
+        drop(service);
+        test.cleanup().await;
+    }
+
+    fn destination(key: &str, approved: bool) -> SecurityDestinationChange {
+        SecurityDestinationChange {
+            key: key.to_string(),
+            approved,
+        }
+    }
+
+    #[test]
+    fn a_destination_that_is_no_key_or_is_listed_twice_is_refused() {
+        let validate = |changes: &[SecurityDestinationChange]| {
+            SecurityNotificationSettingsService::validate(&[], changes).map(|_| ())
+        };
+        assert!(validate(&[
+            destination("provider:3", true),
+            destination("temps_cloud", false)
+        ])
+        .is_ok());
+        assert!(matches!(
+            validate(&[destination("3", true)]),
+            Err(SecurityNotificationSettingsError::UnknownDestination { key }) if key == "3"
+        ));
+        assert!(matches!(
+            validate(&[destination("provider:3", true), destination("provider:3", false)]),
+            Err(SecurityNotificationSettingsError::DuplicateDestination { key }) if key == "provider:3"
+        ));
+    }
+
+    /// Approving is what makes a provider receive security notifications: a
+    /// neighbour is left alone, saying it again changes nothing, and one
+    /// that does not exist refuses the whole request.
+    #[tokio::test]
+    async fn only_the_named_destinations_are_approved_and_removed() {
+        use sea_orm::ActiveModelTrait;
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        let mut ids = Vec::new();
+        for name in ["On-call", "Neighbour"] {
+            let now = Utc::now();
+            ids.push(
+                notification_providers::ActiveModel {
+                    name: Set(name.to_string()),
+                    provider_type: Set("slack".to_string()),
+                    config: Set("test-config".to_string()),
+                    enabled: Set(true),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        let service = SecurityNotificationSettingsService::new(db.clone());
+        let [first, second] = [ids[0], ids[1]].map(|id| format!("provider:{id}"));
+
+        let both = [
+            destination(&first, true),
+            destination(&second, true),
+            destination("temps_cloud", true),
+        ];
+        let (update, _) = service.update(&[], &both, None, recorded).await.unwrap();
+        assert_eq!(
+            update.destinations_approved,
+            vec![
+                format!("On-call (slack, {first})"),
+                format!("Neighbour (slack, {second})"),
+                "Temps Cloud".to_string(),
+            ]
+        );
+        let (again, nothing_recorded) = service.update(&[], &both, None, recorded).await.unwrap();
+        assert!(again.is_empty() && nothing_recorded.is_none());
+
+        let (update, _) = service
+            .update(&[], &[destination(&first, false)], None, recorded)
+            .await
+            .unwrap();
+        assert_eq!(
+            update.destinations_removed,
+            vec![format!("On-call (slack, {first})")]
+        );
+        let approved = destinations::approved(db.as_ref()).await.unwrap();
+        assert_eq!(
+            approved.providers.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![ids[1]]
+        );
+        assert!(approved.temps_cloud);
+
+        let error = service
+            .update(
+                &[],
+                &[
+                    destination(&first, true),
+                    destination("provider:999999", true),
+                ],
+                None,
+                recorded,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SecurityNotificationSettingsError::UnknownDestination { key } if key == "provider:999999"
+        ));
+        assert!(!destinations::is_approved(db.as_ref(), ids[0])
+            .await
+            .unwrap());
+
+        // Deleting a provider takes its approval, and only its own, with it.
+        notification_providers::Entity::delete_by_id(ids[1])
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            destinations::approvals(db.as_ref()).await.unwrap(),
+            HashSet::from([SecurityDestinationId::TempsCloud])
+        );
         drop(service);
         test.cleanup().await;
     }
@@ -1010,6 +1289,7 @@ mod tests {
                     change("administrator_granted", false),
                     change(NOTIFICATION_SETTINGS_RULE_KEY, false),
                 ],
+                &[],
                 None,
                 recorded
             )

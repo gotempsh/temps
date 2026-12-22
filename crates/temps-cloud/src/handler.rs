@@ -12,9 +12,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_auth::{deny_deployment_token, permission_guard, RequireAuth};
 use temps_core::{
-    error_builder::ErrorBuilder, problemdetails::Problem, AuditContext, AuditLogger,
-    AuditOperation, CloudTelemetryActivationTrigger, RequestMetadata, TelemetryActivationOutcome,
-    TelemetryActivationSkipped,
+    error_builder::ErrorBuilder,
+    problemdetails::Problem,
+    security_events::{
+        describe_account, CloudSecurityDestination, CLOUD_CONNECTED_OPERATION,
+        CLOUD_DISCONNECTED_OPERATION, CLOUD_FEATURES_OPERATION,
+    },
+    AuditContext, AuditLogger, AuditOperation, CloudTelemetryActivationTrigger, RequestMetadata,
+    TelemetryActivationOutcome, TelemetryActivationSkipped,
 };
 use utoipa::{OpenApi, ToSchema};
 
@@ -29,6 +34,9 @@ use temps_cloud_client::CloudFeatureSwitches;
 pub struct CloudState {
     service: Arc<CloudService>,
     audit: Arc<dyn AuditLogger>,
+    /// Temps Cloud as a destination of security notifications: told before a
+    /// change takes them away from it.
+    security_destination: Arc<dyn CloudSecurityDestination>,
     /// ADR-042 P3: starts the Cloud telemetry activation a successful
     /// enrollment just paid for.
     ///
@@ -110,6 +118,10 @@ struct CloudLinkAudit {
     previous_features: Option<CloudFeatureAuditValues>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_features: Option<CloudFeatureAuditValues>,
+    /// Whether this changes where approved security notifications go; read by
+    /// `temps_core::security_events`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    receives_security_events: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -310,6 +322,9 @@ async fn update_cloud_features(
         permission_guard!(auth, NotificationProvidersCreate);
     }
     let previous = state.service.feature_switches();
+    if previous.notifications && request.notifications_enabled == Some(false) {
+        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_FEATURES_OPERATION).await;
+    }
     let result = state
         .service
         .patch_feature_switches(
@@ -326,9 +341,11 @@ async fn update_cloud_features(
         &state,
         &auth,
         &metadata,
-        "CLOUD_FEATURES_UPDATED",
+        CLOUD_FEATURES_OPERATION,
         Some(previous),
         Some(switches),
+        previous.notifications != switches.notifications
+            && state.security_destination.is_approved().await,
     )
     .await;
     Ok(Json(result))
@@ -347,15 +364,22 @@ async fn enroll_cloud(
             .detail("Enrollment code cannot be empty")
             .build());
     }
+    // The code may link another account in place of the one linked now.
+    if state.service.feature_switches().notifications {
+        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_CONNECTED_OPERATION).await;
+    }
     let (result, backup_outcome, enrollment) = state
         .service
         .enroll(&request.enrollment_code, enrollment_backup_authority(&auth))
         .await
         .map_err(problem)?;
+    let receives_security_events = state.service.feature_switches().notifications
+        && state.security_destination.is_approved().await;
     record_enrollment_audit(
         state.audit.as_ref(),
         CloudEnrollmentActor::Operator(audit_context(&auth, &metadata)),
         &backup_outcome,
+        receives_security_events,
     )
     .await;
 
@@ -608,6 +632,7 @@ async fn reconcile_cloud_backup_source(
         "CLOUD_BACKUP_SOURCE_RECONCILED",
         None,
         None,
+        false,
     )
     .await;
     Ok(Json(result))
@@ -676,6 +701,7 @@ async fn ensure_cloud_backup_schedule(
         "CLOUD_BACKUP_SCHEDULE_ENSURED",
         None,
         None,
+        false,
     )
     .await;
     Ok(Json(result))
@@ -692,6 +718,10 @@ async fn disconnect_cloud(
     permission_guard!(auth, BackupsWrite);
     permission_guard!(auth, BackupsDelete);
     require_managed_schedule_admin(&auth)?;
+    let notified = state.service.feature_switches().notifications;
+    if notified {
+        tell_cloud_before_leaving(&state, &auth, &metadata, CLOUD_DISCONNECTED_OPERATION).await;
+    }
     let (result, backup_credential_revoked, console_oidc_revoked) = state
         .service
         .disconnect(temps_core::BackupScheduleAuthority::from_instance_admin(
@@ -703,9 +733,10 @@ async fn disconnect_cloud(
         &state,
         &auth,
         &metadata,
-        "CLOUD_LINK_DISCONNECTED",
+        CLOUD_DISCONNECTED_OPERATION,
         None,
         None,
+        notified && state.security_destination.is_approved().await,
     )
     .await;
     if backup_credential_revoked {
@@ -716,6 +747,7 @@ async fn disconnect_cloud(
             "cloud.backup_credential.revoked",
             None,
             None,
+            false,
         )
         .await;
     }
@@ -727,6 +759,7 @@ async fn disconnect_cloud(
             "cloud.console_oidc_provider.revoked",
             None,
             None,
+            false,
         )
         .await;
     }
@@ -748,6 +781,7 @@ async fn audit(
     action: &'static str,
     previous_features: Option<CloudFeatureSwitches>,
     new_features: Option<CloudFeatureSwitches>,
+    receives_security_events: bool,
 ) {
     write_cloud_link_audit(
         state.audit.as_ref(),
@@ -755,8 +789,27 @@ async fn audit(
         action,
         previous_features,
         new_features,
+        receives_security_events,
     )
     .await;
+}
+
+/// Tell Temps Cloud, through the link as it is now, that `operation` takes
+/// security notifications away from it: afterwards nothing can be sent there.
+async fn tell_cloud_before_leaving(
+    state: &CloudState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    operation: &'static str,
+) {
+    let actor = match auth.user.as_ref() {
+        Some(user) => describe_account(user.id, &user.name, &user.email),
+        None => format!("User #{}", auth.user_id()),
+    };
+    state
+        .security_destination
+        .tell_before_leaving(operation, &actor, Some(&metadata.ip_address))
+        .await;
 }
 
 async fn write_cloud_link_audit(
@@ -765,12 +818,14 @@ async fn write_cloud_link_audit(
     action: &'static str,
     previous_features: Option<CloudFeatureSwitches>,
     new_features: Option<CloudFeatureSwitches>,
+    receives_security_events: bool,
 ) {
     let event = CloudLinkAudit {
         context: actor.into(),
         action,
         previous_features: previous_features.map(Into::into),
         new_features: new_features.map(Into::into),
+        receives_security_events,
     };
     if let Err(error) = audit.create_audit_log(&event).await {
         tracing::error!(%error, action, "failed to record managed control-plane audit event");
@@ -792,17 +847,31 @@ pub async fn record_enrollment_audit(
     audit: &dyn AuditLogger,
     actor: CloudEnrollmentActor,
     backup_outcome: &ManagedBackupOutcome,
+    receives_security_events: bool,
 ) {
-    record_link_connected_audit(audit, actor.clone()).await;
+    record_link_connected_audit(audit, actor.clone(), receives_security_events).await;
     record_backup_outcome_audit(audit, actor, backup_outcome).await;
 }
 
 /// The `CLOUD_LINK_CONNECTED` half of [`record_enrollment_audit`]: write it
 /// the moment [`CloudService::enroll_link`] returns, before any further
 /// network round-trip, so a persisted credential is never left without its
-/// audit row.
-pub async fn record_link_connected_audit(audit: &dyn AuditLogger, actor: CloudEnrollmentActor) {
-    write_cloud_link_audit(audit, actor, "CLOUD_LINK_CONNECTED", None, None).await;
+/// audit row. `receives_security_events` says whether the account linked now
+/// receives security notifications.
+pub async fn record_link_connected_audit(
+    audit: &dyn AuditLogger,
+    actor: CloudEnrollmentActor,
+    receives_security_events: bool,
+) {
+    write_cloud_link_audit(
+        audit,
+        actor,
+        CLOUD_CONNECTED_OPERATION,
+        None,
+        None,
+        receives_security_events,
+    )
+    .await;
 }
 
 /// `CLOUD_BACKEND_URL_BOOTSTRAPPED` — written when the `TEMPS_CLOUD_BACKEND_URL`
@@ -867,8 +936,15 @@ pub async fn record_backup_outcome_audit(
 ) {
     match backup_outcome {
         ManagedBackupOutcome::Provisioned => {
-            write_cloud_link_audit(audit, actor, "cloud.backup_credential.issued", None, None)
-                .await;
+            write_cloud_link_audit(
+                audit,
+                actor,
+                "cloud.backup_credential.issued",
+                None,
+                None,
+                false,
+            )
+            .await;
         }
         // A distinct, loud action name: this should never happen under a
         // correct backend tenant->bucket contract (see the doc comment on
@@ -883,6 +959,7 @@ pub async fn record_backup_outcome_audit(
                 "cloud.backup_credential.bucket_changed",
                 None,
                 None,
+                false,
             )
             .await;
         }
@@ -1052,6 +1129,7 @@ pub async fn record_console_oidc_bootstrap_outcome_audit(
             CLOUD_CONSOLE_ACCESS_ENABLED_BY_BOOTSTRAP,
             Some(*previous),
             Some(*new),
+            false,
         )
         .await;
     }
@@ -1074,6 +1152,7 @@ pub async fn record_telemetry_bootstrap_audit(
             CLOUD_TELEMETRY_ENABLED_BY_BOOTSTRAP,
             Some(*previous),
             Some(*new),
+            false,
         )
         .await;
     }
@@ -1145,6 +1224,7 @@ pub async fn record_external_url_bootstrap_audit(
 pub fn cloud_routes(
     service: Arc<CloudService>,
     audit: Arc<dyn AuditLogger>,
+    security_destination: Arc<dyn CloudSecurityDestination>,
     activation: Option<Arc<dyn CloudTelemetryActivationTrigger>>,
 ) -> Router {
     Router::new()
@@ -1162,9 +1242,14 @@ pub fn cloud_routes(
         )
         .route("/cloud/enroll", post(enroll_cloud))
         .route("/cloud", delete(disconnect_cloud))
+        // A link or a feature that changed is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
         .with_state(CloudState {
             service,
             audit,
+            security_destination,
             activation,
         })
 }
@@ -1667,6 +1752,7 @@ mod tests {
                 }
                 .into(),
             ),
+            receives_security_events: false,
         };
         let serialized = AuditOperation::serialize(&audit).unwrap();
         assert!(serialized.contains("\"previous_features\""));
@@ -1787,6 +1873,7 @@ mod tests {
             &audit,
             CloudEnrollmentActor::UnattendedBootstrap,
             &ManagedBackupOutcome::NotConfigured { reason: None },
+            false,
         )
         .await;
 
@@ -1975,6 +2062,7 @@ mod tests {
                 }
                 .into(),
             ),
+            receives_security_events: false,
         };
         let serialized = AuditOperation::serialize(&audit).unwrap();
         assert!(serialized.contains("\"user_id\":null"), "{serialized}");
@@ -1993,6 +2081,7 @@ mod tests {
             &audit,
             CloudEnrollmentActor::UnattendedBootstrap,
             &ManagedBackupOutcome::Provisioned,
+            false,
         )
         .await;
 
@@ -2019,6 +2108,7 @@ mod tests {
                 previous_bucket_name: "old".to_string(),
                 new_bucket_name: "new".to_string(),
             },
+            false,
         )
         .await;
 
@@ -2044,10 +2134,14 @@ mod tests {
         use tower::ServiceExt;
 
         fn cloud_service() -> (tempfile::TempDir, Arc<CloudService>) {
+            cloud_service_on(sea_orm::MockDatabase::new(
+                sea_orm::DatabaseBackend::Postgres,
+            ))
+        }
+
+        fn cloud_service_on(db: sea_orm::MockDatabase) -> (tempfile::TempDir, Arc<CloudService>) {
             let temp = tempfile::tempdir().expect("cloud-link state dir");
-            let db = Arc::new(
-                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
-            );
+            let db = Arc::new(db.into_connection());
             let link = Arc::new(
                 temps_cloud_client::CloudLink::load_for_loopback_development(
                     temp.path().to_path_buf(),
@@ -2091,7 +2185,81 @@ mod tests {
         ) -> (StatusCode, Option<String>, serde_json::Value, Vec<String>) {
             let (_temp, service) = cloud_service();
             let audit = RecordingAudit::new(false);
-            let app = cloud_routes(service, audit.clone(), None);
+            let destination = SecurityDestination::new(&service, false);
+            let app = cloud_routes(service, audit.clone(), destination, None);
+            let (status, content_type, body) = call(app, method, uri, body, auth).await;
+            (status, content_type, body, audit.recorded())
+        }
+
+        /// Records what it was told and whether Cloud notifications were
+        /// still on at that moment.
+        struct SecurityDestination {
+            service: Arc<CloudService>,
+            approved: bool,
+            told: Mutex<Vec<(&'static str, String, bool)>>,
+        }
+
+        impl SecurityDestination {
+            fn new(service: &Arc<CloudService>, approved: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    service: service.clone(),
+                    approved,
+                    told: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn told(&self) -> Vec<(&'static str, String, bool)> {
+                self.told.lock().expect("not poisoned").clone()
+            }
+        }
+
+        #[temps_core::async_trait::async_trait]
+        impl CloudSecurityDestination for SecurityDestination {
+            async fn is_approved(&self) -> bool {
+                self.approved
+            }
+
+            async fn tell_before_leaving(
+                &self,
+                operation: &'static str,
+                actor: &str,
+                _ip_address: Option<&str>,
+            ) {
+                let on = self.service.feature_switches().notifications;
+                self.told
+                    .lock()
+                    .expect("not poisoned")
+                    .push((operation, actor.to_string(), on));
+            }
+        }
+
+        /// Keeps each audit payload.
+        #[derive(Default)]
+        struct PayloadAudit(Mutex<Vec<(String, serde_json::Value)>>);
+
+        #[temps_core::async_trait::async_trait]
+        impl AuditLogger for PayloadAudit {
+            async fn create_audit_log(
+                &self,
+                operation: &dyn AuditOperation,
+            ) -> temps_core::AuditResult<()> {
+                let payload = serde_json::from_str(&operation.serialize()?)
+                    .expect("an audit payload is JSON");
+                self.0
+                    .lock()
+                    .expect("not poisoned")
+                    .push((operation.operation_type(), payload));
+                Ok(())
+            }
+        }
+
+        async fn call(
+            app: Router,
+            method: Method,
+            uri: &str,
+            body: Option<serde_json::Value>,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
             let mut request = Request::builder()
                 .method(method)
                 .uri(uri)
@@ -2130,7 +2298,108 @@ mod tests {
             } else {
                 serde_json::from_slice(&bytes).expect("JSON body")
             };
-            (status, content_type, body, audit.recorded())
+            (status, content_type, body)
+        }
+
+        fn settings_row() -> temps_entities::settings::Model {
+            let now = chrono::Utc::now();
+            temps_entities::settings::Model {
+                id: 1,
+                data: serde_json::json!({ "cloud": { "notifications_enabled": true } }),
+                created_at: now,
+                updated_at: now,
+            }
+        }
+
+        /// Turn Cloud notifications off, or change another feature, while
+        /// they are on; answers what Cloud was told and the audit payload.
+        async fn patch_with_notifications_on(
+            approved: bool,
+            body: serde_json::Value,
+        ) -> (Vec<(&'static str, String, bool)>, serde_json::Value) {
+            // Read the settings row, update it, then the status lookups.
+            let (_temp, service) = cloud_service_on(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![settings_row()], vec![settings_row()]])
+                    .append_query_results(vec![Vec::<temps_entities::settings::Model>::new(); 6]),
+            );
+            service
+                .set_feature_switches(CloudFeatureSwitches {
+                    notifications: true,
+                    ..CloudFeatureSwitches::default()
+                })
+                .expect("switches are stored");
+            let audit = Arc::new(PayloadAudit::default());
+            let destination = SecurityDestination::new(&service, approved);
+            let app = cloud_routes(service, audit.clone(), destination.clone(), None);
+            let (status, _, answer) = call(
+                app,
+                Method::PATCH,
+                "/cloud/features",
+                Some(body),
+                Some(principal(Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let recorded = audit.0.lock().expect("not poisoned").clone();
+            assert_eq!(recorded.len(), 1, "{recorded:?}");
+            assert_eq!(recorded[0].0, "CLOUD_FEATURES_UPDATED");
+            (destination.told(), recorded[0].1.clone())
+        }
+
+        #[tokio::test]
+        async fn cloud_is_told_before_its_notifications_are_switched_off() {
+            let off = serde_json::json!({ "notifications_enabled": false });
+            let (told, payload) = patch_with_notifications_on(true, off.clone()).await;
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0].0, "CLOUD_FEATURES_UPDATED");
+            assert!(told[0].2, "Cloud was told after it was switched off");
+            assert_eq!(payload["receives_security_events"], true, "{payload}");
+
+            // Cloud was never approved: no alert about it.
+            let (_, payload) = patch_with_notifications_on(false, off).await;
+            assert_ne!(payload["receives_security_events"], true, "{payload}");
+        }
+
+        #[tokio::test]
+        async fn another_cloud_feature_is_not_a_change_to_who_is_told() {
+            let (told, payload) = patch_with_notifications_on(
+                true,
+                serde_json::json!({ "telemetry_enabled": false }),
+            )
+            .await;
+            assert!(told.is_empty(), "{told:?}");
+            assert_ne!(payload["receives_security_events"], true, "{payload}");
+        }
+
+        #[tokio::test]
+        async fn cloud_is_told_before_the_instance_is_disconnected() {
+            let (_temp, service) = cloud_service();
+            service
+                .set_feature_switches(CloudFeatureSwitches {
+                    notifications: true,
+                    ..CloudFeatureSwitches::default()
+                })
+                .expect("switches are stored");
+            let destination = SecurityDestination::new(&service, true);
+            let app = cloud_routes(
+                service,
+                RecordingAudit::new(false),
+                destination.clone(),
+                None,
+            );
+            call(
+                app,
+                Method::DELETE,
+                "/cloud",
+                None,
+                Some(principal(Role::Admin)),
+            )
+            .await;
+            let told = destination.told();
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0].0, "CLOUD_LINK_DISCONNECTED");
+            assert!(told[0].2, "Cloud was told after it was disconnected");
         }
 
         async fn assert_refused(

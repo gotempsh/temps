@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, MockDatabase, Set};
-use temps_core::security_events::NOTIFICATION_SETTINGS_RULE_KEY;
+use temps_core::security_events::{NOTIFICATION_SETTINGS_RULE_KEY, SECURITY_EVENT_RULES};
 use temps_core::{AuditEventSink, AuditEventTap, AuditedEvent};
 use temps_entities::{audit_logs, notification_providers};
 use temps_geo::geoip_service::{GeoIpService, MockGeoIpService};
@@ -16,7 +16,6 @@ use temps_test_utils::TestDatabase;
 use tower::ServiceExt;
 
 use super::*;
-use crate::routing::CreateNotificationRoute;
 
 /// Records what the audit writer offers to the notifier.
 #[derive(Default)]
@@ -69,7 +68,6 @@ fn state_over(
     ));
     Arc::new(SecurityNotificationState::new(
         Arc::new(SecurityNotificationSettingsService::new(db.clone())),
-        Arc::new(NotificationRoutingService::new(db.clone())),
         Arc::new(NotificationService::new(db.clone(), encryption)),
         Arc::new(SecurityEventStats::default()),
         audit_over(db, audit),
@@ -123,6 +121,17 @@ async fn send(
     body: Option<serde_json::Value>,
     auth: Option<temps_authz::AuthContext>,
 ) -> (StatusCode, serde_json::Value) {
+    send_from(state, method, body, auth, false).await
+}
+
+/// [`send`], as the assistant when `assistant`.
+async fn send_from(
+    state: Arc<SecurityNotificationState>,
+    method: &str,
+    body: Option<serde_json::Value>,
+    auth: Option<temps_authz::AuthContext>,
+    assistant: bool,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
         .method(method)
         .uri("/security-notifications");
@@ -138,6 +147,9 @@ async fn send(
     request.extensions_mut().insert(metadata());
     if let Some(auth) = auth {
         request.extensions_mut().insert(auth);
+    }
+    if assistant {
+        request.extensions_mut().insert(AiToolCall);
     }
     let response = configure_routes()
         .with_state(state)
@@ -156,6 +168,10 @@ async fn send(
         })
     };
     (status, json)
+}
+
+fn approve(key: &str, approved: bool) -> serde_json::Value {
+    serde_json::json!({"destinations": [{"key": key, "approved": approved}]})
 }
 
 fn turn(key: &str, enabled: bool) -> serde_json::Value {
@@ -209,6 +225,31 @@ async fn a_user_without_the_settings_permissions_is_refused() {
     }
 }
 
+/// The assistant acts with an administrator's permissions, and text it reads
+/// must not be able to redirect or silence security notifications.
+#[tokio::test]
+async fn the_assistant_cannot_change_the_settings_or_who_receives_them() {
+    for body in [
+        turn("administrator_granted", false),
+        approve("provider:1", true),
+        approve("provider:1", false),
+    ] {
+        let (status, problem) = send_from(
+            unreachable_state(),
+            "PUT",
+            Some(body),
+            Some(auth(temps_authz::Role::Admin)),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/security-notification-destination-protected"
+        );
+    }
+}
+
 #[tokio::test]
 async fn invalid_changes_answer_400_as_problem_details() {
     for (body, problem_type, title, key) in [
@@ -232,6 +273,34 @@ async fn invalid_changes_answer_400_as_problem_details() {
             "https://temps.sh/probs/duplicate-security-notification",
             "Security notification listed twice",
             Some("administrator_granted"),
+        ),
+        (
+            approve("slack", true),
+            "https://temps.sh/probs/unknown-security-notification-destination",
+            "Unknown notification destination",
+            Some("slack"),
+        ),
+        // Temps Cloud delivers nothing here, so there is nothing to approve.
+        (
+            approve("temps_cloud", true),
+            "https://temps.sh/probs/unknown-security-notification-destination",
+            "Unknown notification destination",
+            Some("temps_cloud"),
+        ),
+        (
+            serde_json::json!({"destinations": [
+                {"key": "provider:4", "approved": true},
+                {"key": "provider:4", "approved": false}
+            ]}),
+            "https://temps.sh/probs/duplicate-security-notification-destination",
+            "Notification destination listed twice",
+            Some("provider:4"),
+        ),
+        (
+            serde_json::json!({}),
+            "https://temps.sh/probs/no-security-notification-changes",
+            "No security notification to change",
+            None,
         ),
         (
             serde_json::json!({"events": []}),
@@ -334,13 +403,8 @@ async fn without_a_provider_the_settings_are_listed_with_what_is_missing() {
         event(&body, NOTIFICATION_SETTINGS_RULE_KEY)["can_be_turned_off"],
         false
     );
-    let severities: Vec<_> = body["delivery"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["severity"].as_str().unwrap())
-        .collect();
-    assert_eq!(severities, vec!["warning", "critical"]);
+    assert_eq!(body["destinations"], serde_json::json!([]));
+    assert_eq!(body["partly_delivered_events"], 0);
     assert_eq!(body["dropped_events"], 0);
     assert_eq!(body["queue_capacity"], SECURITY_EVENT_QUEUE_CAPACITY as u64);
     assert_eq!(
@@ -350,10 +414,11 @@ async fn without_a_provider_the_settings_are_listed_with_what_is_missing() {
     test.cleanup().await;
 }
 
-/// A provider reached only by a critical route: critical notifications are
-/// deliverable, warning ones are not, and the response points at the routes.
+/// An enabled provider and the routes that reach it are not enough: it
+/// receives security notifications once an administrator approves it, and
+/// approving and removing it are audited with its name.
 #[tokio::test]
-async fn delivery_is_reported_per_severity() {
+async fn a_provider_receives_them_once_an_administrator_approves_it() {
     let Some(mut test) = test_db().await else {
         return;
     };
@@ -371,33 +436,57 @@ async fn delivery_is_reported_per_severity() {
     .insert(db.as_ref())
     .await
     .unwrap();
-    NotificationRoutingService::new(db.clone())
-        .create(CreateNotificationRoute {
-            name: "Critical only".to_string(),
-            enabled: true,
-            min_severity: "critical".to_string(),
-            max_severity: "emergency".to_string(),
-            provider_ids: vec![provider.id],
-        })
-        .await
-        .unwrap();
-    let state = state_over(db, Arc::new(RecordingSink::default()));
+    let audit = Arc::new(RecordingSink::default());
+    let state = state_over(db.clone(), audit.clone());
+    let admin = || Some(auth(temps_authz::Role::Admin));
+    let key = format!("provider:{}", provider.id);
+    let listed = |approved: bool, enabled: bool| {
+        serde_json::json!([{
+            "key": key,
+            "provider_id": provider.id,
+            "name": "On-call channel",
+            "destination_type": "slack",
+            "enabled": enabled,
+            "approved": approved,
+        }])
+    };
 
-    let (status, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
-
+    let (status, body) = send(state.clone(), "GET", None, admin()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let delivery = body["delivery"].as_array().unwrap();
-    assert_eq!(delivery[0]["severity"], "warning");
-    assert_eq!(delivery[0]["configured"], false);
-    assert_eq!(delivery[1]["severity"], "critical");
-    assert_eq!(delivery[1]["configured"], true);
-    assert_eq!(delivery[1]["provider_count"], 1);
+    assert_eq!(body["destinations"], listed(false, true));
     assert_eq!(body["configured"], false);
     assert_eq!(
         body["reason"],
-        "No enabled notification route sends warning notifications to an enabled provider"
+        "No destination is approved to receive security notifications"
     );
-    assert_eq!(body["setup_path"], "/settings/notifications?tab=routes");
+    assert_eq!(body["setup_path"], "/settings/notifications?tab=security");
+
+    let (status, body) = send(state.clone(), "PUT", Some(approve(&key, true)), admin()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["destinations"], listed(true, true));
+    assert_eq!(body["configured"], true);
+    assert!(body["reason"].is_null(), "{body}");
+
+    let mut disabled: notification_providers::ActiveModel = provider.clone().into();
+    disabled.enabled = Set(false);
+    disabled.update(db.as_ref()).await.unwrap();
+    let (_, body) = send(state.clone(), "GET", None, admin()).await;
+    assert_eq!(body["destinations"], listed(true, false));
+    assert_eq!(
+        body["reason"],
+        "Every destination approved for security notifications is disabled"
+    );
+
+    let (status, body) = send(state.clone(), "PUT", Some(approve(&key, false)), admin()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["destinations"], listed(false, false));
+
+    let described = serde_json::json!([format!("On-call channel (slack, {key})")]);
+    let events = audit.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].1["destinations_approved"], described);
+    assert_eq!(events[0].1["destinations_removed"], serde_json::json!([]));
+    assert_eq!(events[1].1["destinations_removed"], described);
     test.cleanup().await;
 }
 

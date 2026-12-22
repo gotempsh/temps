@@ -4,7 +4,7 @@
 //! Security event notifications.
 //!
 //! When a security-relevant write is audited, the instance's administrators
-//! are told through the notification routes they already configured.
+//! are told through the destinations one of them approved for it.
 //!
 //! - **What counts** is declared in `temps_core::security_events`: a list of
 //!   audit operation types, each with the payload fields a notification may
@@ -14,16 +14,21 @@
 //!   bounded queue with `try_send`. When the queue is full the event is
 //!   dropped, counted and logged; the audit row stays the record.
 //! - **Delivery** ([`dispatcher`]) is one background task that drains the
-//!   queue, applies the settings and sends through the notification service,
-//!   bypassing the throttle that batches repeated alerts, so one event cannot
+//!   queue, applies the settings and sends to the approved destinations,
+//!   without the throttle that batches repeated alerts, so one event cannot
 //!   hide the next.
+//! - **Destinations** ([`destinations`]) are approved by an administrator,
+//!   and the notification routes play no part: routes and providers can be
+//!   changed by accounts that may not see who did what on the instance. An
+//!   approved provider can only be changed or deleted by an administrator,
+//!   and never by the assistant.
 //! - **Settings** ([`settings`], [`handlers`]) turn individual notifications
-//!   off. Changing them, or changing or removing a notification provider or
-//!   route, is itself a security event that cannot be turned off,
+//!   off and approve destinations. Changing them, or changing or deleting an
+//!   approved provider, is itself a security event that cannot be turned off,
 //!   so an administrator can stop a notification but not without the others
 //!   hearing about it. A destination such a change takes away is told
-//!   directly ([`departed`]), since the routes after the change no longer
-//!   reach it.
+//!   directly ([`departed`]), since the change's own notification no longer
+//!   reaches it.
 //! - **Sign-ins from a new network** ([`networks`]) remember a bounded number
 //!   of networks per administrator.
 //!
@@ -33,6 +38,7 @@
 //! and counted; queued events are lost on shutdown.
 
 pub mod departed;
+pub mod destinations;
 pub mod dispatcher;
 pub mod error;
 pub mod handlers;
@@ -40,6 +46,7 @@ pub mod networks;
 pub mod queue;
 pub mod settings;
 
+pub use destinations::{SecurityDestinationId, SecurityEventDelivery};
 pub use dispatcher::{SecurityEventDispatcher, SecurityEventWorker};
 pub use error::{SecurityEventDispatchError, SecurityNotificationSettingsError};
 pub use handlers::{SecurityNotificationState, SecurityNotificationsApiDoc};

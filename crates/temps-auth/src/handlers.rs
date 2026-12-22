@@ -6,8 +6,9 @@ use crate::audit::{
     AdminMfaResetAudit, AdminPasswordResetAudit, ConcurrentSessionDetectedAudit,
     EmailVerifiedAudit, LoginAudit, LoginFailedAudit, LogoutAudit, MfaDisabledAudit,
     MfaEnabledAudit, MfaSetupStartedAudit, MfaVerificationFailedAudit, MfaVerifiedAudit,
-    PasswordResetAudit, RoleAssignedAudit, RoleRemovedAudit, StepUpVerificationAudit,
-    UpdatedFields, UserCreatedAudit, UserDeletedAudit, UserRestoredAudit, UserUpdatedAudit,
+    PasswordResetAudit, PendingLoginStep, RoleAssignedAudit, RoleRemovedAudit,
+    StepUpVerificationAudit, UpdatedFields, UserCreatedAudit, UserDeletedAudit, UserRestoredAudit,
+    UserUpdatedAudit,
 };
 use crate::avatar::generate_avatar_data_url;
 use crate::context::AuthContext;
@@ -134,6 +135,7 @@ async fn record_pending_login(
     metadata: &RequestMetadata,
     user_id: i32,
     login_method: &'static str,
+    pending_step: PendingLoginStep,
 ) {
     if let Err(error) = state
         .audit_service
@@ -145,6 +147,8 @@ async fn record_pending_login(
             },
             success: true,
             login_method: login_method.to_string(),
+            pending_step: Some(pending_step),
+            administrator: None,
         })
         .await
     {
@@ -388,15 +392,6 @@ pub async fn verify_mfa_challenge(
                 user_agent: metadata.user_agent.as_str().to_string(),
             };
 
-            let audit = MfaVerifiedAudit {
-                context: audit_context.clone(),
-                username: user.email.clone(),
-            };
-
-            if let Err(e) = auth_state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create audit log: {}", e);
-            }
-
             // Count this user's already-active sessions *before* creating a
             // new one (the temporary MFA-challenge session was already
             // deleted by `verify_mfa_challenge` above, so this only reflects
@@ -421,6 +416,15 @@ pub async fn verify_mfa_challenge(
             {
                 Ok(session_token) => session_token,
                 Err(crate::auth_service::AuthError::Unauthorized(detail)) => {
+                    record_login_failure(
+                        auth_state.as_ref(),
+                        &metadata,
+                        Some(user.id),
+                        &user.email,
+                        "oidc-mfa",
+                        "oidc_provider_revoked",
+                    )
+                    .await;
                     return Err(problem_new(StatusCode::UNAUTHORIZED)
                         .with_title("OIDC Provider Revoked")
                         .with_detail(detail));
@@ -446,7 +450,7 @@ pub async fn verify_mfa_challenge(
                 if let Err(e) = auth_state
                     .audit_service
                     .create_audit_log(&ConcurrentSessionDetectedAudit {
-                        context: audit_context,
+                        context: audit_context.clone(),
                         login_method: "password-mfa".to_string(),
                         existing_active_session_count: existing_active_sessions,
                     })
@@ -509,6 +513,18 @@ pub async fn verify_mfa_challenge(
                 }
             };
             response_headers.append(SET_COOKIE, clear_cookie_header);
+
+            // Last, as the password flow does: this row says the account
+            // signed in, so it is not written for a sign-in that failed after
+            // the code was accepted (those are recorded as failures above).
+            let audit = MfaVerifiedAudit {
+                context: audit_context,
+                username: user.email.clone(),
+                administrator: auth_state.is_administrator_for_audit(user.id).await,
+            };
+            if let Err(e) = auth_state.audit_service.create_audit_log(&audit).await {
+                error!("Failed to create audit log: {}", e);
+            }
 
             Ok((StatusCode::NO_CONTENT, response_headers))
         }
@@ -866,6 +882,13 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
             crate::cli_device_handler::DevicePollRateLimiter::new(),
         ));
 
+    // A sign-in, an account or a role that changed is always audited, whether
+    // or not the client waits for the answer. The single sign-on callback
+    // creates accounts and grants roles behind a GET.
+    let oidc_login_routes = oidc_login_routes.layer(axum::middleware::from_fn(
+        temps_core::completed_writes::run_to_completion,
+    ));
+
     // Non-rate-limited routes (require authentication already)
     let authenticated_routes = Router::new()
         .route("/user/me", get(get_current_user))
@@ -908,6 +931,9 @@ pub fn configure_routes() -> Router<Arc<AuthState>> {
         .merge(oidc_login_routes)
         .merge(device_poll_routes)
         .merge(authenticated_routes)
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
 }
 
 // Service error conversions will be added as needed
@@ -1196,6 +1222,7 @@ pub async fn login(
                     &metadata,
                     user.id,
                     "password-change-required",
+                    PendingLoginStep::PasswordChange,
                 )
                 .await;
 
@@ -1365,6 +1392,8 @@ pub async fn login(
                                 context: audit_context.clone(),
                                 success: true,
                                 login_method: "password".to_string(),
+                                pending_step: None,
+                                administrator: state.is_administrator_for_audit(user.id).await,
                             })
                             .await
                         {
@@ -2241,6 +2270,7 @@ async fn delete_user(
         username: deleted_user.name.clone(),
         email: deleted_user.email,
         name: deleted_user.name,
+        affects_administrator: app_state.is_administrator_for_audit(user_id).await,
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
@@ -2331,6 +2361,50 @@ async fn remove_role(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Longest the previous address of an account is tried.
+const PREVIOUS_ADDRESS_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether an account update took an address away from an administrator.
+async fn affects_administrator(
+    app_state: &AuthState,
+    user_id: i32,
+    previous_email: &Option<String>,
+) -> Option<bool> {
+    if previous_email.is_none() {
+        return Some(false);
+    }
+    app_state.is_administrator_for_audit(user_id).await
+}
+
+/// Tell an account's previous address that it was replaced, on a task of its
+/// own: the update has been saved and must not wait for a mail server.
+fn tell_previous_address(
+    app_state: &AuthState,
+    metadata: &RequestMetadata,
+    user_id: i32,
+    previous_email: String,
+    by_the_account: bool,
+) {
+    let auth_service = app_state.auth_service.clone();
+    let base_url = metadata.base_url.clone();
+    tokio::spawn(async move {
+        let notice = auth_service.tell_previous_address(&previous_email, &base_url, by_the_account);
+        match tokio::time::timeout(PREVIOUS_ADDRESS_NOTICE_TIMEOUT, notice).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
+                user_id,
+                error = %error,
+                "could not tell an account's previous address that it was replaced"
+            ),
+            Err(_) => warn!(
+                user_id,
+                timeout_secs = PREVIOUS_ADDRESS_NOTICE_TIMEOUT.as_secs(),
+                "telling an account's previous address that it was replaced timed out"
+            ),
+        }
+    });
+}
+
 /// Update current user's information
 #[utoipa::path(
     tag = "Users",
@@ -2379,14 +2453,16 @@ async fn update_self(
         .await?;
     }
 
-    let updated_user = app_state
+    let updated = app_state
         .user_service
-        .update_user(
+        .update_user_details(
             auth.user_id(),
             update_req.email.clone(),
             update_req.name.clone(),
         )
         .await?;
+    let previous_email = updated.previous_email;
+    let updated_user = updated.user;
 
     // Create audit log
     let audit_context = AuditContext {
@@ -2404,10 +2480,16 @@ async fn update_self(
             email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: update_req.name,
         },
+        affects_administrator: affects_administrator(&app_state, auth.user_id(), &previous_email)
+            .await,
+        previous_email: previous_email.clone(),
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
         error!("Failed to create audit log: {}", e);
+    }
+    if let Some(previous_email) = previous_email {
+        tell_previous_address(&app_state, &metadata, auth.user_id(), previous_email, true);
     }
 
     info!("Successfully updated user {}", auth.user_id());
@@ -2473,10 +2555,12 @@ async fn update_user(
             .build());
     }
 
-    let updated_user = app_state
+    let updated = app_state
         .user_service
-        .update_user(user_id, update_req.email.clone(), username.clone())
+        .update_user_details(user_id, update_req.email.clone(), username.clone())
         .await?;
+    let previous_email = updated.previous_email;
+    let updated_user = updated.user;
     info!("Successfully updated user {}", user_id);
 
     let audit_context = AuditContext {
@@ -2494,10 +2578,15 @@ async fn update_user(
             email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: username,
         },
+        affects_administrator: affects_administrator(&app_state, user_id, &previous_email).await,
+        previous_email: previous_email.clone(),
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
         error!("Failed to create audit log: {}", e);
+    }
+    if let Some(previous_email) = previous_email {
+        tell_previous_address(&app_state, &metadata, user_id, previous_email, false);
     }
 
     Ok(Json(RouteUserWithRoles::from(updated_user)).into_response())
@@ -2559,6 +2648,7 @@ async fn restore_user(
         username: restored_user.user.name.clone(),
         email: restored_user.user.email.clone(),
         name: restored_user.user.name.clone(),
+        affects_administrator: app_state.is_administrator_for_audit(user_id).await,
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
@@ -2642,6 +2732,7 @@ async fn reset_user_password(
         },
         target_user_id: user_id,
         username: user.name.clone(),
+        affects_administrator: app_state.is_administrator_for_audit(user_id).await,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
@@ -3087,6 +3178,7 @@ mod tests {
         AdminTargetDenied, AssignRoleRequest, CreateUserRequest, LoginRequest, RoleChangeDenied,
         UpdateUserRequest,
     };
+    use crate::audit::PendingLoginStep;
     use crate::auth_service::UserAuthError;
     use crate::context::AuthContext;
     use crate::permissions::{Permission, Role};
@@ -3423,12 +3515,20 @@ mod tests {
         );
         let metadata = request_metadata();
 
-        record_pending_login(state.as_ref(), &metadata, 41, "password-change-required").await;
+        record_pending_login(
+            state.as_ref(),
+            &metadata,
+            41,
+            "password-change-required",
+            PendingLoginStep::PasswordChange,
+        )
+        .await;
         record_pending_login(
             state.as_ref(),
             &metadata,
             42,
             "password-mfa-enrollment-pending",
+            PendingLoginStep::SecondFactor,
         )
         .await;
 
@@ -3437,6 +3537,20 @@ mod tests {
         assert_eq!(events[0].operation_type, "LOGIN_SUCCESS");
         assert_eq!(events[0].user_id, Some(41));
         assert_eq!(events[0].data["login_method"], "password-change-required");
+        // Neither is a completed sign-in, so neither may be judged as one.
+        assert_eq!(events[0].data["pending_step"], "password_change");
+        assert_eq!(events[1].data["pending_step"], "second_factor");
+        for event in &events {
+            assert_eq!(
+                temps_core::security_events::classify_security_event(
+                    &event.operation_type,
+                    event.user_id,
+                    &event.data.to_string(),
+                )
+                .unwrap(),
+                None
+            );
+        }
         assert_eq!(events[1].operation_type, "LOGIN_SUCCESS");
         assert_eq!(events[1].user_id, Some(42));
         assert_eq!(
@@ -3457,6 +3571,7 @@ mod tests {
             &request_metadata(),
             41,
             "password-change-required",
+            PendingLoginStep::PasswordChange,
         )
         .await;
     }
@@ -4818,6 +4933,95 @@ mod tests {
             )
             .await;
             assert!(status.is_client_error(), "unknown field: {status}");
+        }
+
+        /// What an administrator does to another account's way in is audited
+        /// so that the security notifications can tell an administrator's
+        /// account from any other, and the address an account loses is told.
+        #[tokio::test]
+        async fn changes_to_an_administrator_account_are_audited_as_such() {
+            use crate::http_test_support::{auth_state_with, RecordingAudit, RecordingEmails};
+            use temps_core::security_events::classify_security_event;
+            let Some(test_db) = test_db().await else {
+                return;
+            };
+            let db = test_db.db.clone();
+            let audit = std::sync::Arc::new(RecordingAudit::default());
+            let emails = std::sync::Arc::new(RecordingEmails::default());
+            let state = auth_state_with(db.clone(), audit.clone(), emails.clone());
+            let app = router(state.clone(), db.clone());
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            make_admin(&state, &db, admin.id).await;
+            let admin_cookie = session_cookie(&state, admin.id).await;
+
+            for administrator in [true, false] {
+                let target =
+                    insert_user(&db, &format!("target-{}@example.com", uuid::Uuid::new_v4())).await;
+                if administrator {
+                    make_admin(&state, &db, target.id).await;
+                }
+                let account = format!("/users/{}", target.id);
+                let new_email = format!("new-{}@example.com", uuid::Uuid::new_v4());
+                let rename = serde_json::json!({"username": format!("renamed-{}", target.id)});
+                let readdress = serde_json::json!({ "email": new_email });
+                let restore = format!("{account}/restore");
+                let sent_before = emails.sent().len();
+                let recorded_before = audit.events().len();
+                for (method, path, body) in [
+                    ("PATCH", account.as_str(), Some(rename)),
+                    ("PATCH", account.as_str(), Some(readdress)),
+                    ("DELETE", account.as_str(), None),
+                    ("POST", restore.as_str(), None),
+                ] {
+                    let (status, answer) =
+                        send(&app, method, path, Some(("cookie", &admin_cookie)), body).await;
+                    assert!(status.is_success(), "{method} {path}: {status} {answer}");
+                }
+
+                let recorded = audit.events().split_off(recorded_before);
+                let operations: Vec<&str> =
+                    recorded.iter().map(|(kind, _)| kind.as_str()).collect();
+                assert_eq!(
+                    operations,
+                    [
+                        "USER_UPDATED",
+                        "USER_UPDATED",
+                        "USER_DELETED",
+                        "USER_RESTORED"
+                    ]
+                );
+                assert_eq!(recorded[1].1["previous_email"], target.email.as_str());
+                let notified: Vec<bool> = recorded
+                    .iter()
+                    .map(|(kind, payload)| {
+                        classify_security_event(kind, Some(admin.id), &payload.to_string())
+                            .unwrap()
+                            .is_some()
+                    })
+                    .collect();
+                // A new name alone is nothing to tell anyone.
+                assert_eq!(
+                    notified,
+                    [false, administrator, administrator, administrator],
+                    "{recorded:?}"
+                );
+
+                // The mail goes out on a task of its own.
+                for _ in 0..200 {
+                    if emails.sent().len() > sent_before {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let sent = emails.sent().split_off(sent_before);
+                assert_eq!(sent.len(), 1, "{sent:?}");
+                assert_eq!(sent[0].to, std::slice::from_ref(&target.email));
+                assert!(
+                    !sent[0].body.contains(&new_email),
+                    "the previous address must not learn the new one"
+                );
+            }
         }
 
         /// #2448 through the real routes: an email another account holds, in

@@ -6,10 +6,19 @@ import {
   getSecurityNotificationsQueryKey,
   updateSecurityNotificationsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { SecurityNotificationEventResponse } from '@/api/client/types.gen'
+import type {
+  SecurityNotificationDestinationResponse,
+  SecurityNotificationEventResponse,
+} from '@/api/client/types.gen'
 import { AdminOnlyNote } from '@/components/ui/admin-only-note'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent } from '@/components/ui/card'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -29,10 +38,10 @@ import {
 const linkClass = 'font-medium underline underline-offset-4'
 
 /**
- * The security events that notify the instance's administrators, each with
- * its switch. Rendered whether or not a provider exists: without one, the
- * list stays visible under a callout that says what is missing and links to
- * the provider setup.
+ * Who receives security notifications, and which events send one, each with
+ * its switch. Rendered whether or not a provider exists: without one, both
+ * stay visible under a callout that says what is missing and links to the
+ * provider setup.
  */
 export function SecurityNotificationsManagement({
   returnTo = null,
@@ -47,7 +56,7 @@ export function SecurityNotificationsManagement({
 
   const update = useMutation({
     ...updateSecurityNotificationsMutation(),
-    meta: { errorTitle: 'Failed to change the security notification' },
+    meta: { errorTitle: 'Failed to change the security notifications' },
     onSuccess: (data) => {
       queryClient.setQueryData(getSecurityNotificationsQueryKey(), data)
       return queryClient.invalidateQueries({
@@ -62,6 +71,22 @@ export function SecurityNotificationsManagement({
       {
         onSuccess: () =>
           toast.success(`${event.label}: ${enabled ? 'on' : 'off'}`),
+      }
+    )
+
+  const approve = (
+    destination: SecurityNotificationDestinationResponse,
+    approved: boolean
+  ) =>
+    update.mutate(
+      { body: { destinations: [{ key: destination.key, approved }] } },
+      {
+        onSuccess: () =>
+          toast.success(
+            approved
+              ? `${destination.name} receives security notifications`
+              : `${destination.name} no longer receives security notifications`
+          ),
       }
     )
 
@@ -107,17 +132,24 @@ export function SecurityNotificationsManagement({
       )}
       {gap && (
         <Callout tone="warning" title={gap.title}>
-          {gap.reason}. They are sent through the same providers and routes as
-          alerts.{' '}
-          <Link
-            to={
-              returnTo ? withReturnTo(gap.setupPath, returnTo) : gap.setupPath
-            }
-            className={linkClass}
-          >
-            {gap.addsProvider ? 'Add a notification provider' : 'Review routes'}
-          </Link>
-          .
+          {gap.reason}.{' '}
+          {gap.addsProvider ? (
+            <>
+              <Link
+                to={
+                  returnTo
+                    ? withReturnTo(gap.setupPath, returnTo)
+                    : gap.setupPath
+                }
+                className={linkClass}
+              >
+                Add a notification provider
+              </Link>
+              , then choose it below.
+            </>
+          ) : (
+            'Choose who receives them below.'
+          )}
         </Callout>
       )}
       {losses && (
@@ -127,11 +159,64 @@ export function SecurityNotificationsManagement({
       )}
       {!canManage && (
         <AdminOnlyNote
-          action="turn security notifications on or off"
+          action="change security notifications"
           role={currentRole}
         />
       )}
       <Card>
+        <CardHeader>
+          <CardTitle>Who receives them</CardTitle>
+          <CardDescription>
+            They include names, email and IP addresses. Notification routes do
+            not apply.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="divide-y p-0">
+          {data.destinations.length === 0 && (
+            <p className="p-4 text-sm text-muted-foreground">
+              No notification provider yet. For example, an email provider for
+              your security contacts.
+            </p>
+          )}
+          {data.destinations.map((destination) => (
+            <div
+              key={destination.key}
+              className="flex items-start justify-between gap-4 p-4"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="font-medium [overflow-wrap:anywhere]">
+                  {destination.name}
+                </span>
+                {destination.destination_type !== 'cloud' && (
+                  <Badge variant="outline">
+                    {destination.destination_type}
+                  </Badge>
+                )}
+                {!destination.enabled && (
+                  <Badge variant="warning-subtle">Disabled</Badge>
+                )}
+              </div>
+              <Switch
+                checked={destination.approved}
+                onCheckedChange={(checked) => approve(destination, checked)}
+                disabled={!canManage || update.isPending}
+                aria-label={`${destination.approved ? 'Stop sending' : 'Send'} security notifications to ${destination.name}`}
+              />
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>What is sent</CardTitle>
+          <CardDescription>
+            One that waits during a restart or a long outage is lost. The{' '}
+            <Link to="/audit-logs" className={linkClass}>
+              audit log
+            </Link>{' '}
+            keeps every event.
+          </CardDescription>
+        </CardHeader>
         <CardContent className="divide-y p-0">
           {data.events.map((event) => (
             <div

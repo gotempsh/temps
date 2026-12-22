@@ -83686,45 +83686,44 @@
         },
         "type": "object"
       },
-      "SecurityNotificationDeliveryResponse": {
-        "description": "Whether security notifications of one severity would reach anyone.",
+      "SecurityNotificationDestinationResponse": {
+        "description": "A place security notifications can be sent to: a notification provider, or\nTemps Cloud.",
         "properties": {
-          "cloud_delivery": {
-            "description": "Whether Temps Cloud also delivers notifications from this instance.",
+          "approved": {
+            "description": "Whether an administrator approved it to receive security\nnotifications. They say who did what, with the email address and the\nIP address of the account.",
             "type": "boolean"
           },
-          "configured": {
-            "description": "Whether at least one destination would receive them.",
-            "type": "boolean"
-          },
-          "provider_count": {
-            "description": "Enabled providers the matching routes deliver to.",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "reason": {
-            "description": "Why nothing would be delivered, when `configured` is false.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "setup_path": {
-            "description": "Console path that fixes the gap, when `configured` is false.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "severity": {
+          "destination_type": {
+            "description": "The provider type; `cloud` for Temps Cloud.",
             "type": "string"
+          },
+          "enabled": {
+            "description": "Whether it delivers notifications at all.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Stable identifier: `provider:<id>`, or `temps_cloud`.",
+            "example": "provider:3",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "The notification provider; absent for Temps Cloud.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
-          "severity",
-          "configured",
-          "provider_count",
-          "cloud_delivery"
+          "key",
+          "name",
+          "destination_type",
+          "enabled",
+          "approved"
         ],
         "type": "object"
       },
@@ -83732,7 +83731,7 @@
         "description": "One security notification and whether it is sent.",
         "properties": {
           "can_be_turned_off": {
-            "description": "`false` for the notifications that report changes to these settings\nand to the notification providers and routes.",
+            "description": "`false` for the notifications that report changes to these settings\nand to the providers that receive security notifications.",
             "type": "boolean"
           },
           "description": {
@@ -83749,7 +83748,7 @@
             "type": "string"
           },
           "severity": {
-            "description": "Severity it is sent at: notification routes select providers by it.",
+            "description": "Severity it is sent at.",
             "type": "string"
           },
           "updated_at": {
@@ -83772,16 +83771,16 @@
         "type": "object"
       },
       "SecurityNotificationsResponse": {
-        "description": "The security notifications, whether they can be delivered, and what the\nnotifier has had to give up on since the server started.",
+        "description": "The security notifications, who receives them, and what the\nnotifier has had to give up on since the server started.",
         "properties": {
           "configured": {
-            "description": "Whether every severity in use reaches at least one destination.",
+            "description": "Whether an approved destination would receive them.",
             "type": "boolean"
           },
-          "delivery": {
-            "description": "Delivery per severity the events use.",
+          "destinations": {
+            "description": "Every destination that can be approved. Security notifications go to\nthe approved ones only; notification routes do not apply to them.",
             "items": {
-              "$ref": "#/components/schemas/SecurityNotificationDeliveryResponse"
+              "$ref": "#/components/schemas/SecurityNotificationDestinationResponse"
             },
             "type": "array"
           },
@@ -83799,6 +83798,12 @@
           },
           "failed_events": {
             "description": "Events since the server started whose notification failed with an\nerror.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partly_delivered_events": {
+            "description": "Notifications since the server started that some approved destinations\naccepted and others did not.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -83830,7 +83835,7 @@
             ]
           },
           "undelivered_events": {
-            "description": "Notifications sent since the server started that no destination\naccepted.",
+            "description": "Notifications since the server started that no destination accepted,\nor for which none was approved.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -83839,9 +83844,10 @@
         "required": [
           "configured",
           "events",
-          "delivery",
+          "destinations",
           "dropped_events",
           "undelivered_events",
+          "partly_delivered_events",
           "failed_events",
           "queue_capacity",
           "remembered_networks_per_account"
@@ -101604,6 +101610,25 @@
         ],
         "type": "object"
       },
+      "UpdateSecurityNotificationDestination": {
+        "additionalProperties": false,
+        "properties": {
+          "approved": {
+            "description": "Whether it receives security notifications.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Key of the destination, as listed by the GET endpoint.",
+            "example": "provider:3",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "approved"
+        ],
+        "type": "object"
+      },
       "UpdateSecurityNotificationEvent": {
         "additionalProperties": false,
         "properties": {
@@ -101623,8 +101648,14 @@
       },
       "UpdateSecurityNotificationsRequest": {
         "additionalProperties": false,
-        "description": "The notifications to change. Ones not listed keep their setting.",
+        "description": "The notifications and destinations to change. Ones not listed keep their\nsetting.",
         "properties": {
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/UpdateSecurityNotificationDestination"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/UpdateSecurityNotificationEvent"
@@ -101632,9 +101663,6 @@
             "type": "array"
           }
         },
-        "required": [
-          "events"
-        ],
         "type": "object"
       },
       "UpdateSelfRequest": {
@@ -157876,6 +157904,16 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -157980,6 +158018,16 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -158083,6 +158131,16 @@
           },
           "400": {
             "description": "Invalid minimum severity or provider configuration"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -158198,7 +158256,14 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -158305,6 +158370,16 @@
           "400": {
             "description": "Invalid minimum severity or provider configuration"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
+          },
           "404": {
             "description": "Provider not found"
           },
@@ -158345,6 +158420,16 @@
         "responses": {
           "204": {
             "description": "Successfully deleted provider"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -158447,6 +158532,16 @@
           },
           "400": {
             "description": "Invalid minimum severity or masked provider configuration"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the provider receives security notifications and the caller may not decide who does"
           },
           "404": {
             "description": "Provider not found"
@@ -213671,7 +213766,7 @@
                 }
               }
             },
-            "description": "Security notifications, their settings and delivery"
+            "description": "Security notifications, their settings and destinations"
           },
           "401": {
             "content": {
@@ -213709,13 +213804,13 @@
             "bearer_auth": []
           }
         ],
-        "summary": "List the security notifications and whether they can be delivered",
+        "summary": "List the security notifications and the destinations that receive them",
         "tags": [
           "Security Notifications"
         ]
       },
       "put": {
-        "description": "The change is itself a security event: the other administrators are\nnotified of it, and that notification cannot be turned off.",
+        "description": "The change is itself a security event: the approved destinations are\nnotified of it, one it removes included, and that notification cannot be\nturned off.",
         "operationId": "update_security_notifications",
         "requestBody": {
           "content": {
@@ -213746,7 +213841,7 @@
                 }
               }
             },
-            "description": "Unknown or repeated notification, one that cannot be turned off, or nothing to change"
+            "description": "Unknown or repeated notification or destination, a notification that cannot be turned off, or nothing to change"
           },
           "401": {
             "content": {
@@ -213784,7 +213879,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Turn security notifications on or off",
+        "summary": "Turn security notifications on or off, and approve who receives them",
         "tags": [
           "Security Notifications"
         ]
@@ -228697,7 +228792,7 @@
       "name": "Internal Access"
     },
     {
-      "description": "Which security events notify the instance's administrators",
+      "description": "Which security events notify, and which destinations an administrator approved to receive them",
       "name": "Security Notifications"
     }
   ]
