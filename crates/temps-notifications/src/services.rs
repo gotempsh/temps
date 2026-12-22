@@ -2383,17 +2383,27 @@ impl NotificationService {
     /// severity it is routed at: notifications of different severities reach
     /// different routes, so one must never hold back the other (a warning
     /// all-clear would silence a critical one sent to a critical-only route).
+    /// One about a cron monitor also includes which: monitors of different
+    /// projects can share a title, and the first failure of one must not be
+    /// taken for a repeat of the other's.
     /// Rows stored under the older `type:priority:title` key no longer match,
     /// so after an upgrade each notification is sent once before throttling
     /// resumes.
     fn get_batch_key(notification: &Notification) -> String {
-        format!(
+        let key = format!(
             "{}:{}:{}:{}",
             notification.notification_type,
             notification.priority,
             notification.effective_severity(),
             notification.title
-        )
+        );
+        match notification
+            .metadata
+            .get(temps_core::notifications::CRON_MONITOR_ID_KEY)
+        {
+            Some(monitor) => format!("{key}:cron_monitor:{monitor}"),
+            None => key,
+        }
     }
 
     async fn get_enabled_providers(
@@ -4557,6 +4567,53 @@ mod tests {
             at(Some(NotificationSeverity::Warning)),
             "a normal priority is routed as a warning"
         );
+    }
+
+    /// Two monitors with the same slug fail and recover under the same
+    /// titles. Neither's first failure nor its all-clear counts as a repeat
+    /// of the other's, while its own repeats are still batched.
+    #[tokio::test]
+    async fn monitors_sharing_a_title_do_not_throttle_each_other() {
+        let test_db = test_database_or_skip!();
+        let service = service_with_managed_sender(
+            test_db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "monitor-throttle-test",
+            )),
+            Arc::new(MockManagedNotificationSender::new(true, true)),
+        );
+        let service: &dyn CoreNotificationService = &service;
+        for (title, priority) in [
+            (
+                "Cron monitor nightly is failing",
+                temps_core::notifications::NotificationPriority::Low,
+            ),
+            (
+                "Resolved: Cron monitor nightly is failing",
+                temps_core::notifications::NotificationPriority::Normal,
+            ),
+        ] {
+            for (monitor, delivered) in [("1", true), ("2", true), ("1", false), ("2", false)] {
+                let sent = service
+                    .send_notification_confirmed(NotificationData {
+                        title: title.into(),
+                        message: "m".into(),
+                        notification_type: temps_core::notifications::NotificationType::Info,
+                        priority: priority.clone(),
+                        severity: Some("info".into()),
+                        metadata: [(
+                            temps_core::notifications::CRON_MONITOR_ID_KEY.to_string(),
+                            monitor.to_string(),
+                        )]
+                        .into(),
+                        bypass_throttling: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("send");
+                assert_eq!(sent, delivered, "{title}, monitor {monitor}");
+            }
+        }
     }
 
     /// A warning all-clear does not hold back a critical one with the same

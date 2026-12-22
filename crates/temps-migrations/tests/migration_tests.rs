@@ -14998,9 +14998,10 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .try_get::<i64>("", "n")?)
 }
 
-/// `cron_monitors.pending_alarm_severity` is added nullable, so existing
-/// monitors keep NULL (the sweep then uses their configured severity), and
-/// `down` drops it and nothing else.
+/// A cron monitor's configured severity and the one a failure waits at are
+/// columns, added nullable, so existing monitors keep NULL (a warning), and
+/// `down` drops them and nothing else: a monitor given a severity keeps a
+/// configuration the previous release can read.
 #[tokio::test]
 async fn test_cron_monitor_pending_alarm_severity_is_added_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261222_000010_cron_monitor_pending_alarm_severity";
@@ -15045,7 +15046,7 @@ async fn test_cron_monitor_pending_alarm_severity_is_added_and_reverses() -> any
         .unwrap_or_else(|| panic!("migration {MIGRATION} not found in Migrator"));
     Migrator::up(&db, Some(before as u32)).await?;
     assert_eq!(
-        pending_severity_columns(&db).await?,
+        severity_columns(&db).await?,
         0,
         "absent before the migration"
     );
@@ -15062,49 +15063,55 @@ async fn test_cron_monitor_pending_alarm_severity_is_added_and_reverses() -> any
     .await?;
 
     Migrator::up(&db, Some(1)).await?;
-    assert_eq!(pending_severity_columns(&db).await?, 1);
-    assert!(column_is_nullable(&db, "cron_monitors", "pending_alarm_severity").await?);
+    assert_eq!(severity_columns(&db).await?, 2);
+    for column in ["alarm_severity", "pending_alarm_severity"] {
+        assert!(column_is_nullable(&db, "cron_monitors", column).await?);
+    }
     let kept = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT count(*) AS n FROM cron_monitors WHERE slug = 'nightly' \
-             AND pending_alarm_severity IS NULL"
+             AND alarm_severity IS NULL AND pending_alarm_severity IS NULL"
                 .to_string(),
         ))
         .await?
         .expect("a count");
     assert_eq!(kept.try_get::<i64>("", "n")?, 1, "no backfill");
 
+    const CONFIG: &str = r#"{"schedule": {"type": "interval", "value": 5, "unit": "minute"}}"#;
+    db.execute_unprepared(&format!(
+        "UPDATE cron_monitors SET config = '{CONFIG}'::jsonb, managed_config = true, \
+         alarm_severity = 'critical', pending_alarm_severity = 'critical'"
+    ))
+    .await?;
+
     roll_back_through(&db, MIGRATION).await?;
-    assert_eq!(
-        pending_severity_columns(&db).await?,
-        0,
-        "down drops the column"
-    );
+    assert_eq!(severity_columns(&db).await?, 0, "down drops the columns");
     let monitors = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
-            "SELECT count(*) AS n FROM cron_monitors".to_string(),
+            format!("SELECT count(*) AS n FROM cron_monitors WHERE config = '{CONFIG}'::jsonb"),
         ))
         .await?
         .expect("a count");
     assert_eq!(
         monitors.try_get::<i64>("", "n")?,
         1,
-        "and keeps the monitor"
+        "and keeps the monitor and its configuration"
     );
     Migrator::up(&db, None).await?;
-    assert_eq!(pending_severity_columns(&db).await?, 1);
+    assert_eq!(severity_columns(&db).await?, 2);
     Ok(())
 }
 
-/// How many `cron_monitors.pending_alarm_severity` columns exist.
-async fn pending_severity_columns(db: &DatabaseConnection) -> anyhow::Result<i64> {
+/// How many severity columns `cron_monitors` has.
+async fn severity_columns(db: &DatabaseConnection) -> anyhow::Result<i64> {
     Ok(db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' \
-             AND table_name = 'cron_monitors' AND column_name = 'pending_alarm_severity'"
+             AND table_name = 'cron_monitors' \
+             AND column_name IN ('alarm_severity', 'pending_alarm_severity')"
                 .to_string(),
         ))
         .await?

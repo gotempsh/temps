@@ -19,6 +19,7 @@ use std::sync::Arc;
 use temps_core::jobs::{AlarmFiredJob, AlarmResolvedJob};
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
+    CRON_MONITOR_ID_KEY,
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{Job, JobQueue};
@@ -2316,6 +2317,15 @@ impl AlarmService {
             .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
             .await;
         metadata.insert("status".to_string(), "resolved".to_string());
+        // Tells apart, for throttling, the recoveries of monitors that share
+        // a title.
+        if let Some(monitor) = alarm
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(CRON_MONITOR_ID_KEY))
+        {
+            metadata.insert(CRON_MONITOR_ID_KEY.to_string(), monitor.to_string());
+        }
 
         let reason = detail
             .map(|detail| format!("{detail}\n"))
@@ -3129,6 +3139,35 @@ mod tests {
             let recovery = recovery.as_ref().expect("a recovery was sent");
             assert!(recovery.title.starts_with("Resolved: "));
             assert_eq!(recovery.severity.as_deref(), sent, "stored as {stored}");
+        }
+    }
+
+    /// The recovery of a cron monitor's alarm names the monitor like its
+    /// failure did, so it is not taken for a repeat of the recovery of
+    /// another monitor with the same title; other alarms name none.
+    #[tokio::test]
+    async fn a_cron_recovery_names_its_monitor() {
+        for (metadata, named) in [
+            (Some(serde_json::json!({"cron_monitor_id": 42})), Some("42")),
+            (Some(serde_json::json!({})), None),
+            (None, None),
+        ] {
+            let mut alarm = sample_alarm(1, "cron_job_failed", "info", "firing");
+            alarm.metadata = metadata;
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[alarm.clone()], [alarm]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            service.resolve_alarm(1, Some(1)).await.expect("resolves");
+            let recovery = notifications.last_notification.lock().expect("lock");
+            let recovery = recovery.as_ref().expect("a recovery was sent");
+            let monitor = recovery.metadata.get(CRON_MONITOR_ID_KEY);
+            assert_eq!(monitor.map(String::as_str), named);
         }
     }
 

@@ -879,6 +879,7 @@ mod tests {
             ("environment_id", None::<i32>.into()),
             ("slug", "synthetic-job".into()),
             ("config", serde_json::Value::Null.into()),
+            ("alarm_severity", None::<String>.into()),
             ("status", "failing".into()),
             ("consecutive_failures", 1.into()),
             ("consecutive_successes", 0.into()),

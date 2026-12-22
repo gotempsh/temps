@@ -65,8 +65,9 @@ fn pending(status: &str, enabled: bool, linked: Option<i32>, open: bool) -> Vec<
         ("slug", "synthetic-sweep".into()),
         (
             "config",
-            serde_json::json!({"severity": "critical", "recovery_threshold": 1}).into(),
+            serde_json::json!({"recovery_threshold": 1}).into(),
         ),
+        ("alarm_severity", "critical".into()),
         ("status", status.into()),
         ("consecutive_failures", 1.into()),
         ("consecutive_successes", 0.into()),
@@ -230,8 +231,8 @@ async fn a_failure_is_raised_at_the_severity_it_was_recorded_at() {
     }
 }
 /// A recorded failure keeps the severity it failed at for the sweep: set
-/// when the run leaves the monitor failing, kept when one is already waiting
-/// unless its alarm was resolved since, and cleared by a recovery. (End to
+/// when the run leaves the monitor failing, kept when one is already waiting,
+/// and cleared by a recovery. (End to
 /// end: `a_failure_is_raised_at_the_severity_it_failed_at` and
 /// `a_resolution_settles_the_severity_waiting_with_it`.)
 #[tokio::test]
@@ -248,9 +249,11 @@ async fn a_failure_records_the_severity_it_failed_at() {
     }))
     .unwrap();
     let tx = db.begin().await.unwrap();
-    CronMonitorService::record_result(&tx, 4, false, &config, 1)
+    let mut failures = RecordedFailures::new();
+    CronMonitorService::record_result(&tx, 4, false, &config, 1, &mut failures)
         .await
         .unwrap();
+    assert_eq!(failures, [(4, MonitorSeverity::Critical)].into());
     tx.commit().await.unwrap();
     let log = db.into_transaction_log();
     let update = log
@@ -259,12 +262,7 @@ async fn a_failure_records_the_severity_it_failed_at() {
         .find(|statement| statement.sql.starts_with("UPDATE cron_monitors"))
         .expect("the result was recorded");
     assert!(
-        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN CASE WHEN EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN $6 ELSE COALESCE(pending_alarm_severity,$6) END WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
-        "{}",
-        update.sql
-    );
-    assert!(
-        update.sql.contains("alarm_id=CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved') THEN NULL ELSE alarm_id END"),
+        update.sql.contains("pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END"),
         "{}",
         update.sql
     );
@@ -815,4 +813,240 @@ async fn an_edit_does_not_reopen_an_alarm_resolved_by_hand() {
     real.check_in(slug, 'd', "in_progress", Some("info")).await;
     real.sync().await;
     assert_eq!(real.alarms().await.len(), 3, "the SDK's edit raises none");
+}
+
+/// A monitor configured in Temps, with `severity` and an open alarm.
+async fn with_open_alarm(real: &Real, slug: &str, severity: &str, id: char) -> (i32, Alarm) {
+    real.check_in(slug, id, "error", Some(severity)).await;
+    real.sync().await;
+    // Edited, so check-ins no longer configure the monitor.
+    real.edit(slug, serde_json::json!({"config": {"severity": severity}}))
+        .await;
+    (real.monitor(slug).await.id, real.alarm_of(slug).await)
+}
+/// Wait until a session waits for a lock that `session` holds.
+async fn wait_for_a_session_behind(real: &Real, session: i32) {
+    for _ in 0..400 {
+        let waiting = real
+            .db
+            .query_one(sql(
+                "SELECT 1 AS waiting FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) LIMIT 1",
+                vec![session.into()],
+            ))
+            .await
+            .unwrap();
+        if waiting.is_some() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("nothing waited for session {session}");
+}
+async fn session_of(tx: &DatabaseTransaction) -> i32 {
+    tx.query_one(sql("SELECT pg_backend_pid() AS pid", vec![]))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap()
+}
+/// An alarm resolved while a batch of check-ins has recorded its monitor's
+/// next failure, but not committed it, does not settle that failure: nobody
+/// could see it. It raises a new alarm, at its own severity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resolution_never_settles_a_failure_still_being_ingested() {
+    let Some(real) = Real::new("Synthetic unseen failure").await else {
+        return;
+    };
+    let (first, second) = ("synthetic-unseen", "synthetic-unseen-second");
+    let (_, paged) = with_open_alarm(&real, first, "warning", 'a').await;
+    let (blocked_on, untouched) = with_open_alarm(&real, second, "warning", 'b').await;
+    // This one waits for the sweep at `warning`; the resolution settles it.
+    real.check_in(first, 'c', "error", None).await;
+    real.edit(
+        first,
+        serde_json::json!({"config": {"severity": "critical"}}),
+    )
+    .await;
+
+    // The batch records the first monitor's failure, then waits here.
+    let holder = real.db.begin().await.unwrap();
+    holder
+        .execute(sql(
+            "SELECT 1 FROM cron_monitors WHERE id=$1 FOR UPDATE",
+            vec![blocked_on.into()],
+        ))
+        .await
+        .unwrap();
+    let failed = |slug: &str, id: char| MonitorCheckIn {
+        id: id.to_string().repeat(32),
+        slug: slug.into(),
+        status: "error".into(),
+        duration: None,
+        config: None,
+        release: None,
+        environment: None,
+        trace_id: None,
+        span_id: None,
+    };
+    let batch = real.service.ingest_at(
+        real.project,
+        Some(real.environment),
+        None,
+        vec![failed(first, 'd'), failed(second, 'e')],
+        epoch(),
+    );
+    let resolution = async {
+        wait_for_a_session_behind(&real, session_of(&holder).await).await;
+        real.alarms
+            .resolve_alarm(paged.id, Some(real.project))
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+    };
+    let (ingested, ()) = tokio::join!(batch, resolution);
+    assert_eq!(ingested.unwrap(), 2);
+    real.sync().await;
+
+    let raised = real.alarm_of(first).await;
+    assert_ne!(raised.id, paged.id, "the unseen failure raises its own");
+    assert_eq!(
+        (raised.status.as_str(), raised.severity.as_str()),
+        ("firing", "critical")
+    );
+    assert_eq!(
+        real.monitor(second).await.alarm_id,
+        Some(untouched.id),
+        "an alarm nobody resolved keeps its monitor"
+    );
+    assert_eq!(real.alarms().await.len(), 3);
+}
+/// Once a failure is about to be committed, a resolution waits for it: the
+/// operator's alarm then covers a failure anyone can see, and settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resolution_waits_for_the_failure_it_settles() {
+    let Some(real) = Real::new("Synthetic seen failure").await else {
+        return;
+    };
+    let slug = "synthetic-seen";
+    let (id, paged) = with_open_alarm(&real, slug, "warning", 'a').await;
+    let config = real.monitor(slug).await.stored_config().unwrap().unwrap();
+
+    let tx = real.db.begin().await.unwrap();
+    let mut failures = RecordedFailures::new();
+    CronMonitorService::record_result(&tx, id, false, &config, 1, &mut failures)
+        .await
+        .unwrap();
+    CronMonitorService::unlink_resolved_alarms(&tx, &failures)
+        .await
+        .unwrap();
+    let resolution = real.alarms.resolve_alarm(paged.id, Some(real.project));
+    let commit = async {
+        wait_for_a_session_behind(&real, session_of(&tx).await).await;
+        assert_eq!(real.alarm_of(slug).await.status, "firing");
+        tx.commit().await.unwrap();
+    };
+    let (resolved, ()) = tokio::join!(resolution, commit);
+    resolved.unwrap();
+    assert_eq!(real.monitor(slug).await.consecutive_failures, 2);
+    real.sync().await;
+    assert_eq!(real.alarms().await.len(), 1, "that failure was resolved");
+    assert_eq!(real.sent.counts(), (1, 1));
+}
+/// A failure that arrives before the check-in configuring its monitor is
+/// raised at the severity that check-in configures, not at a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_before_the_configuration_keeps_the_severity_it_brings() {
+    let Some(real) = Real::new("Synthetic late start").await else {
+        return;
+    };
+    let slug = "synthetic-late-start";
+    let completion = MonitorCheckIn {
+        id: "a".repeat(32),
+        slug: slug.into(),
+        status: "error".into(),
+        duration: None,
+        config: None,
+        release: None,
+        environment: None,
+        trace_id: None,
+        span_id: None,
+    };
+    real.service
+        .ingest_at(
+            real.project,
+            Some(real.environment),
+            None,
+            vec![completion],
+            epoch(),
+        )
+        .await
+        .unwrap();
+    real.check_in(slug, 'a', "in_progress", Some("critical"))
+        .await;
+    assert_eq!(real.monitor(slug).await.status, "failing");
+    real.edit(slug, serde_json::json!({"config": {"severity": "info"}}))
+        .await;
+    real.sync().await;
+    assert_eq!(real.alarm_of(slug).await.severity, "critical");
+}
+/// The previous release reads a monitor's configuration refusing fields it
+/// does not know, and one it cannot read rejects the monitor's check-ins and
+/// breaks its project's list. Whatever set the severity, it is not in there,
+/// and the monitor still raises at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_previous_release_reads_every_configuration() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code, reason = "only what it accepts matters")]
+    struct PreviousConfig {
+        schedule: MonitorSchedule,
+        timezone: String,
+        checkin_margin: u32,
+        max_runtime: u32,
+        failure_issue_threshold: u32,
+        recovery_threshold: u32,
+    }
+    let Some(real) = Real::new("Synthetic rollback").await else {
+        return;
+    };
+    let schedule = serde_json::json!({"type": "interval", "value": 5, "unit": "minute"});
+    let created = |slug: &str| {
+        serde_json::from_value(serde_json::json!({
+            "slug": slug,
+            "environment_id": real.environment,
+            "config": {"schedule": schedule, "severity": "critical"},
+        }))
+        .unwrap()
+    };
+    for slug in ["synthetic-created", "synthetic-edited"] {
+        let view = real
+            .service
+            .create_monitor(real.project, created(slug))
+            .await
+            .unwrap();
+        assert_eq!(view.config.unwrap().severity, MonitorSeverity::Critical);
+    }
+    real.edit(
+        "synthetic-edited",
+        serde_json::json!({"config": {"severity": "info"}}),
+    )
+    .await;
+    real.check_in("synthetic-sdk", 'a', "in_progress", Some("critical"))
+        .await;
+    real.check_in("synthetic-sdk-changed", 'b', "in_progress", None)
+        .await;
+    real.check_in("synthetic-sdk-changed", 'c', "ok", Some("info"))
+        .await;
+    let monitors = real.service.list(real.project, 100, 0).await.unwrap();
+    assert_eq!(monitors.len(), 4);
+    for monitor in monitors {
+        serde_json::from_value::<PreviousConfig>(monitor.config.clone())
+            .unwrap_or_else(|error| panic!("{}: {error}", monitor.slug));
+        let expected = match monitor.slug.as_str() {
+            "synthetic-edited" | "synthetic-sdk-changed" => MonitorSeverity::Info,
+            _ => MonitorSeverity::Critical,
+        };
+        assert_eq!(monitor.configured_severity(), expected, "{}", monitor.slug);
+    }
 }

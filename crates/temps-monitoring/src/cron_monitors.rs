@@ -195,19 +195,11 @@ pub enum MonitorSeverity {
     Critical,
 }
 impl MonitorSeverity {
-    // Stored configs omit the default, so servers that predate the field can still read them.
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
-    /// The severity a stored config asks for; `warning` when it names none
-    /// or one this server cannot read, so an alarm is never blocked by it.
-    fn configured(config: &serde_json::Value) -> Self {
-        config
-            .get("severity")
-            .and_then(|value| Self::deserialize(value).ok())
-            .unwrap_or_default()
-    }
-    /// How `cron_monitors.pending_alarm_severity` stores it.
+    /// How `cron_monitors.alarm_severity` and `pending_alarm_severity` store
+    /// it.
     fn as_str(self) -> &'static str {
         match self {
             Self::Info => "info",
@@ -215,12 +207,26 @@ impl MonitorSeverity {
             Self::Critical => "critical",
         }
     }
-    /// The severity a failure was recorded at, `None` for one this server
-    /// cannot read.
+    /// The severity a column stores, `None` for one this server cannot read.
     fn recorded(stored: &str) -> Option<Self> {
         [Self::Info, Self::Warning, Self::Critical]
             .into_iter()
             .find(|severity| severity.as_str() == stored)
+    }
+}
+impl MonitorConfig {
+    /// What `cron_monitors.config` stores: everything but the severity, which
+    /// has its own column (`alarm_severity`). A release that predates the
+    /// severity refuses a configuration naming it, and with it the monitor's
+    /// check-ins and the project's list, so it must never be in there.
+    fn stored_json(&self) -> Result<serde_json::Value, CronMonitorError> {
+        serde_json::to_value(Self {
+            severity: MonitorSeverity::default(),
+            ..self.clone()
+        })
+        .map_err(|error| CronMonitorError::Invalid {
+            reason: format!("configuration could not be encoded: {error}"),
+        })
     }
 }
 impl From<MonitorSeverity> for crate::AlarmSeverity {
@@ -522,6 +528,35 @@ pub struct CronMonitor {
     pub enabled: bool,
     pub managed_config: bool,
     pub alarm_id: Option<i32>,
+    /// The configured severity; see [`CronMonitor::configured_severity`].
+    pub alarm_severity: Option<String>,
+}
+impl CronMonitor {
+    /// The severity the monitor's alarms are raised at; `warning` when none
+    /// is stored, or one this server cannot read, so an alarm is never
+    /// blocked by it.
+    fn configured_severity(&self) -> MonitorSeverity {
+        self.alarm_severity
+            .as_deref()
+            .and_then(MonitorSeverity::recorded)
+            .unwrap_or_default()
+    }
+    /// The stored configuration, `None` while there is none.
+    fn stored_config(&self) -> Result<Option<MonitorConfig>, CronMonitorError> {
+        if self.config.is_null() {
+            return Ok(None);
+        }
+        let config =
+            serde_json::from_value::<MonitorConfig>(self.config.clone()).map_err(|_| {
+                CronMonitorError::StoredConfiguration {
+                    monitor_id: self.id,
+                }
+            })?;
+        Ok(Some(MonitorConfig {
+            severity: self.configured_severity(),
+            ..config
+        }))
+    }
 }
 #[derive(Debug, Serialize, FromQueryResult, utoipa::ToSchema)]
 pub struct CronMonitorRun {
@@ -555,9 +590,9 @@ fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
 fn live_scope(project: &str, environment: &str) -> String {
     format!("EXISTS(SELECT 1 FROM projects WHERE id={project} AND NOT is_deleted AND deleted_at IS NULL) AND ({environment} IS NULL OR EXISTS(SELECT 1 FROM environments WHERE id={environment} AND project_id={project} AND deleted_at IS NULL))")
 }
-/// SQL condition that the alarm a monitor links to is resolved.
-const LINKED_ALARM_RESOLVED: &str =
-    "EXISTS(SELECT 1 FROM alarms a WHERE a.id=cron_monitors.alarm_id AND a.status='resolved')";
+/// The monitors a transaction recorded a failure of, each with the severity
+/// of the first one it recorded.
+type RecordedFailures = std::collections::BTreeMap<i32, MonitorSeverity>;
 
 #[derive(Debug, Default)]
 pub struct CheckInIngestResult {
@@ -651,6 +686,7 @@ impl CronMonitorService {
             return Err(CronMonitorError::Invalid { reason: "invalid project/environment/deployment ownership".into() });
         }
         let mut pending = std::collections::BTreeMap::<i32, u64>::new();
+        let mut failures = RecordedFailures::new();
         for item in &items {
             let mut monitor=CronMonitor::find_by_statement(sql("SELECT * FROM cron_monitors WHERE project_id=$1 AND environment_id IS NOT DISTINCT FROM $2 AND slug=$3 FOR UPDATE", vec![project.into(),environment.into(),item.slug.clone().into()])).one(&tx).await?;
             if monitor.is_none() {
@@ -680,26 +716,18 @@ impl CronMonitorService {
                     }
                     None => (parked, parked),
                 };
-                monitor=CronMonitor::find_by_statement(sql("INSERT INTO cron_monitors(project_id,environment_id,slug,config,next_expected_at,next_check_at,last_check_in_at,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *",vec![project.into(),environment.into(),item.slug.clone().into(),serde_json::to_value(item.config.as_ref()).map_err(|_|CronMonitorError::Invalid { reason: "configuration".into() })?.into(),next.into(),due.into(),now.into(),(if item.config.is_some(){"unknown"}else{"unconfigured"}).into()])).one(&tx).await?;
+                monitor=CronMonitor::find_by_statement(sql("INSERT INTO cron_monitors(project_id,environment_id,slug,config,next_expected_at,next_check_at,last_check_in_at,status,alarm_severity) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *",vec![project.into(),environment.into(),item.slug.clone().into(),item.config.as_ref().map_or(Ok(serde_json::Value::Null), MonitorConfig::stored_json)?.into(),next.into(),due.into(),now.into(),(if item.config.is_some(){"unknown"}else{"unconfigured"}).into(),item.config.as_ref().map(|config| config.severity.as_str()).into()])).one(&tx).await?;
             }
             let mut monitor =
                 monitor.ok_or_else(|| DbErr::Custom("monitor missing after insert".into()))?;
-            let mut config: Option<MonitorConfig> = if monitor.config.is_null() {
-                None
-            } else {
-                match serde_json::from_value(monitor.config.clone()) {
-                    Ok(config) => Some(config),
-                    // The SDK configures this monitor: a check-in carrying a
-                    // valid configuration replaces one that does not decode,
-                    // through the configure branch below. Without one, or for
-                    // a monitor configured in Temps, the stored one is an error.
-                    Err(_) if !monitor.managed_config && item.config.is_some() => None,
-                    Err(_) => {
-                        return Err(CronMonitorError::StoredConfiguration {
-                            monitor_id: monitor.id,
-                        });
-                    }
-                }
+            let mut config = match monitor.stored_config() {
+                Ok(config) => config,
+                // The SDK configures this monitor: a check-in carrying a
+                // valid configuration replaces one that does not decode,
+                // through the configure branch below. Without one, or for
+                // a monitor configured in Temps, the stored one is an error.
+                Err(_) if !monitor.managed_config && item.config.is_some() => None,
+                Err(error) => return Err(error),
             };
             let was_unconfigured = config.is_none();
             // Configure before checking terminal immutability: a late start must
@@ -717,7 +745,8 @@ impl CronMonitorService {
                     // the missed-start check, so the check-in is still stored
                     // and a new schedule it carries replaces the old one below.
                     let next = config.next_after(now).ok();
-                    Self::evaluate_deadlines(&tx, &monitor, config, next, now).await?;
+                    Self::evaluate_deadlines(&tx, &monitor, config, next, now, &mut failures)
+                        .await?;
                 }
                 Self::reschedule(&tx, monitor.id, config).await?;
                 pending.remove(&monitor.id);
@@ -750,7 +779,8 @@ impl CronMonitorService {
                             .ok_or(CronMonitorError::StoredConfiguration {
                                 monitor_id: monitor.id,
                             })?;
-                    Self::record_result(&tx, monitor.id, false, configured, 1).await?;
+                    Self::record_result(&tx, monitor.id, false, configured, 1, &mut failures)
+                        .await?;
                     Self::reschedule(&tx, monitor.id, configured).await?;
                     continue;
                 }
@@ -774,7 +804,15 @@ impl CronMonitorService {
             }
             if item.status != "in_progress" {
                 if let Some(config) = &config {
-                    Self::record_result(&tx, monitor.id, item.status == "ok", config, 1).await?;
+                    Self::record_result(
+                        &tx,
+                        monitor.id,
+                        item.status == "ok",
+                        config,
+                        1,
+                        &mut failures,
+                    )
+                    .await?;
                 } else {
                     tx.execute(sql("UPDATE cron_monitors SET consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+1,1000000) END,consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status='unconfigured' WHERE id=$1 AND enabled",vec![monitor.id.into(),(item.status=="ok").into()])).await?;
                 }
@@ -795,6 +833,7 @@ impl CronMonitorService {
                 .await?;
             }
         }
+        Self::unlink_resolved_alarms(&tx, &failures).await?;
         tx.commit().await?;
         Ok(CheckInIngestResult {
             accepted: items.len() as u64,
@@ -809,11 +848,12 @@ impl CronMonitorService {
         config: &MonitorConfig,
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
-        monitor.config = serde_json::to_value(config).map_err(|_| CronMonitorError::Invalid {
-            reason: "configuration".into(),
-        })?;
+        monitor.config = config.stored_json()?;
+        monitor.alarm_severity = Some(config.severity.as_str().into());
         monitor.next_expected_at = config.next_after(now)?;
-        tx.execute(sql("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured',status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into()])).await?;
+        // Failures that arrived before the configuration fail the monitor now,
+        // at the severity it is configured with here.
+        tx.execute(sql("UPDATE cron_monitors SET config=$2,alarm_severity=$6,pending_alarm_severity=CASE WHEN status='unconfigured' AND consecutive_failures >= $4 THEN $6 ELSE pending_alarm_severity END,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured',status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),config.severity.as_str().into()])).await?;
         Ok(())
     }
     async fn initialize_deadlines(
@@ -844,25 +884,70 @@ impl CronMonitorService {
         }
         Ok(())
     }
+    /// Record the outcome of `count` runs, and in `failures` that a run of
+    /// `id` failed: the transaction must then end with
+    /// [`Self::unlink_resolved_alarms`].
     async fn record_result(
         tx: &DatabaseTransaction,
         id: i32,
         ok: bool,
         config: &MonitorConfig,
         count: i32,
+        failures: &mut RecordedFailures,
     ) -> Result<(), DbErr> {
+        if !ok {
+            failures.entry(id).or_insert(config.severity);
+        }
         // A failure that leaves the monitor failing records the severity it
         // failed at, so a severity changed before the sweep raises its alarm
         // applies from the next failure. One already waiting is kept, and a
         // recovery clears it.
-        //
-        // A failure also drops the link to an alarm that is resolved by now,
-        // so a resolved alarm still linked was resolved after the last
-        // failure was recorded. The run's own times cannot tell: they are
-        // from when the check-in arrived, before it waited for its locks.
-        // That resolution also settled any failure still waiting, so this one
-        // records its own severity instead of keeping that failure's.
-        tx.execute(sql(&format!("UPDATE cron_monitors SET alarm_pending=true, alarm_id=CASE WHEN NOT $2 AND {LINKED_ALARM_RESOLVED} THEN NULL ELSE alarm_id END, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN CASE WHEN {LINKED_ALARM_RESOLVED} THEN $6 ELSE COALESCE(pending_alarm_severity,$6) END WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled"),vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET alarm_pending=true, pending_alarm_severity=CASE WHEN NOT $2 AND (status='failing' OR consecutive_failures+$5 >= $3) THEN COALESCE(pending_alarm_severity,$6) WHEN $2 AND consecutive_successes+1 >= $4 THEN NULL ELSE pending_alarm_severity END, consecutive_failures=CASE WHEN $2 THEN 0 ELSE LEAST(consecutive_failures+$5,1000000) END, consecutive_successes=CASE WHEN $2 THEN LEAST(consecutive_successes+1,1000000) ELSE 0 END,status=CASE WHEN $2 AND consecutive_successes+1 >= $4 THEN 'ok' WHEN NOT $2 AND consecutive_failures+$5 >= $3 THEN 'failing' ELSE status END WHERE id=$1 AND enabled",vec![id.into(),ok.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),count.into(),config.severity.as_str().into()])).await?;
+        Ok(())
+    }
+    /// Drop the link of every monitor in `failures` to an alarm that is
+    /// resolved by now. The last step before the commit that makes those
+    /// failures visible.
+    ///
+    /// The sweep takes a resolved alarm that is still linked as resolved by
+    /// someone who could see every failure recorded, and raises nothing for
+    /// them. So the links are checked here rather than as each run is
+    /// recorded, when the rest of the batch still kept the failure invisible,
+    /// and the alarms stay locked until the commit: a resolution either
+    /// committed before this and is unlinked, or waits and then covers a
+    /// failure anyone can see. The run's own times cannot tell: they are from
+    /// when the check-in arrived, before it waited for its locks.
+    ///
+    /// A resolution also settled any failure still waiting, so the monitor is
+    /// raised at the severity of the first failure recorded here.
+    async fn unlink_resolved_alarms(
+        tx: &DatabaseTransaction,
+        failures: &RecordedFailures,
+    ) -> Result<(), DbErr> {
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let ids = failures
+            .keys()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        // One statement, in ID order, so nothing else is waited for while
+        // these locks are held.
+        let linked = tx
+            .query_all(sql(
+                &format!("SELECT m.id AS monitor_id,a.status FROM cron_monitors m JOIN alarms a ON a.id=m.alarm_id WHERE m.id IN ({ids}) ORDER BY a.id FOR SHARE OF a"),
+                vec![],
+            ))
+            .await?;
+        for row in linked {
+            if row.try_get::<String>("", "status")? != "resolved" {
+                continue;
+            }
+            let id: i32 = row.try_get("", "monitor_id")?;
+            let severity = failures.get(&id).copied().unwrap_or_default();
+            tx.execute(sql("UPDATE cron_monitors SET alarm_id=NULL,pending_alarm_severity=CASE WHEN status='failing' THEN $2 ELSE pending_alarm_severity END WHERE id=$1 AND enabled",vec![id.into(),severity.as_str().into()])).await?;
+        }
         Ok(())
     }
     async fn reschedule(
@@ -927,11 +1012,12 @@ impl CronMonitorService {
         config: &MonitorConfig,
         next: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
+        failures: &mut RecordedFailures,
     ) -> Result<(), CronMonitorError> {
         let timed_out=tx.execute(sql("UPDATE cron_monitor_runs SET status='timeout',finished_at=$2,deadline_at=NULL WHERE id IN (SELECT id FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress' AND deadline_at <= $2 ORDER BY deadline_at LIMIT 100)",vec![monitor.id.into(),now.into()])).await?.rows_affected();
         if timed_out > 0 {
-            Self::record_result(tx, monitor.id, false, config, timed_out.min(1000000) as i32)
-                .await?;
+            let count = timed_out.min(1000000) as i32;
+            Self::record_result(tx, monitor.id, false, config, count, failures).await?;
         }
         let Some(next) = next else {
             return Ok(());
@@ -940,7 +1026,7 @@ impl CronMonitorService {
             Self::reserve_run_slot(tx, monitor.id).await?;
             let missed_id = format!("missed:{}", monitor.next_expected_at.timestamp());
             tx.execute(sql("INSERT INTO cron_monitor_runs(monitor_id,check_in_id,status,started_at,finished_at) VALUES($1,$2,'missed',$3,$4) ON CONFLICT DO NOTHING",vec![monitor.id.into(),missed_id.into(),monitor.next_expected_at.into(),now.into()])).await?;
-            Self::record_result(tx, monitor.id, false, config, 1).await?;
+            Self::record_result(tx, monitor.id, false, config, 1, failures).await?;
             tx.execute(sql(
                 "UPDATE cron_monitors SET next_expected_at=$2 WHERE id=$1",
                 vec![monitor.id.into(), next.into()],
@@ -958,6 +1044,7 @@ impl CronMonitorService {
         async {
         let tx = self.db.begin().await?;
         let due=CronMonitor::find_by_statement(sql("SELECT * FROM cron_monitors WHERE enabled AND next_check_at <= $1 ORDER BY next_check_at LIMIT 100 FOR UPDATE SKIP LOCKED",vec![now.into()])).all(&tx).await?;
+        let mut failures = RecordedFailures::new();
         for monitor in &due {
             if !Self::scope_is_live(&tx, monitor.project_id, monitor.environment_id).await? {
                 // Park deleted scopes out of the due index. A future valid
@@ -970,9 +1057,9 @@ impl CronMonitorService {
             // for every other monitor in the batch. It is left as stored and
             // looked at again an hour later, even with overdue started runs,
             // so it does not hold a batch slot every tick.
-            let config = match serde_json::from_value::<MonitorConfig>(monitor.config.clone()) {
-                Ok(config) => config,
-                Err(_) => {
+            let config = match monitor.stored_config() {
+                Ok(Some(config)) => config,
+                Ok(None) | Err(_) => {
                     let error = CronMonitorError::StoredConfiguration {
                         monitor_id: monitor.id,
                     };
@@ -986,12 +1073,13 @@ impl CronMonitorService {
             // out, since that needs no schedule; only recording a missed start
             // is skipped, until the schedule is updated.
             let next = config.next_after(now);
-            Self::evaluate_deadlines(&tx, monitor, &config, next.as_ref().ok().copied(), now).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
+            Self::evaluate_deadlines(&tx, monitor, &config, next.as_ref().ok().copied(), now, &mut failures).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
             match next {
                 Ok(_) => Self::reschedule(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?,
                 Err(error) => Self::defer_unevaluable(&tx, monitor, &error, true, now).await?,
             }
         }
+        Self::unlink_resolved_alarms(&tx, &failures).await?;
         tx.commit().await?;
         // Retention holds no monitor locks, so pruning another monitor's rows
         // cannot deadlock a multi-monitor check-in batch. At most 1000 per tick.
@@ -1058,9 +1146,9 @@ impl CronMonitorService {
             let severity = match recorded.as_deref() {
                 Some(stored) => MonitorSeverity::recorded(stored).unwrap_or_else(|| {
                     tracing::warn!(project_id = monitor.project_id, monitor_id = monitor.id, severity = stored, "Unknown recorded cron failure severity; raising at the configured one");
-                    MonitorSeverity::configured(&monitor.config)
+                    monitor.configured_severity()
                 }),
-                None => MonitorSeverity::configured(&monitor.config),
+                None => monitor.configured_severity(),
             };
             if monitor.enabled && monitor.status == "failing" {
                 if alarm_id.is_none() {
@@ -1071,8 +1159,9 @@ impl CronMonitorService {
                 // An open alarm keeps the severity it was paged at: a changed
                 // one applies from the next failure.
                 if alarm_id.is_none() {
-                    // `record_result` unlinks a resolved alarm when a run fails:
-                    // one still linked was resolved knowing of this failure.
+                    // Recording a failure unlinks an alarm that was already
+                    // resolved (`unlink_resolved_alarms`): one still linked
+                    // was resolved knowing of this failure.
                     settled = !row.try_get::<bool>("", "scope_live")?
                         || row.try_get::<bool>("", "alarm_resolved")?;
                     if settled {
