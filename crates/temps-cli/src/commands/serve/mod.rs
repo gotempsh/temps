@@ -944,22 +944,43 @@ impl ServeCommand {
         // upgrade. This runs for BOTH ServeRole::All and ServeRole::Console —
         // the role branches happen later, so this single write covers both.
         // Best-effort: skew detection is advisory and must never fail startup.
+        //
+        // The same write records the serve profile, which that proxy reads
+        // before it wakes or sleeps a local container (ADR-134). Under
+        // `control-plane` a stale `full` left in the row would let it start
+        // workloads here, so there a failed write stops the start.
         {
             let db_for_version = db.clone();
             let serve_config_for_version = serve_config.clone();
             let console_version = crate::commands::upgrade::current_version_tag();
+            let profile = self.profile;
             rt.block_on(async move {
                 let config_service =
                     temps_config::ConfigService::new(serve_config_for_version, db_for_version);
                 if let Err(e) = config_service
                     .update_setting_field(|settings| {
                         settings.console_version = Some(console_version);
+                        settings.serve_profile = Some(profile.as_str().to_string());
                     })
                     .await
                 {
-                    tracing::warn!("Failed to record console version for skew detection: {}", e);
+                    if !profile.local_workloads_enabled() {
+                        return Err(anyhow::anyhow!(
+                            "Failed to record the serve profile '{}': {}. A separate `temps proxy` \
+                             could still start application containers on this machine. Check the \
+                             database and start again.",
+                            profile.as_str(),
+                            e
+                        ));
+                    }
+                    tracing::warn!(
+                        "Failed to record the console version and serve profile: {}. A separate \
+                         `temps proxy` keeps following the last recorded profile",
+                        e
+                    );
                 }
-            });
+                Ok(())
+            })?;
         }
 
         info!(

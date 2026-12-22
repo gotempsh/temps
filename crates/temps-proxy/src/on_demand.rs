@@ -36,6 +36,13 @@ use tracing::{debug, error, info, warn};
 /// Injected via the plugin system to avoid a direct dependency from proxy -> deployer.
 #[async_trait]
 pub trait ContainerLifecycle: Send + Sync {
+    /// Whether this host may start and stop application containers now. Asked
+    /// before a wake or a sleep changes anything, never per request. A host
+    /// that always runs workloads keeps the default.
+    async fn ensure_local_workloads(&self) -> Result<(), OnDemandError> {
+        Ok(())
+    }
+
     /// Start a stopped container by its Docker container ID.
     async fn start_container(&self, container_id: &str) -> Result<(), OnDemandError>;
 
@@ -56,6 +63,9 @@ pub enum OnDemandError {
         container_id: String,
         reason: String,
     },
+
+    #[error("Containers are not started or stopped on this host: {reason}")]
+    LocalWorkloadsRefused { reason: String },
 
     #[error("Wake timeout after {timeout_secs}s for environment {environment_id}")]
     WakeTimeout {
@@ -482,6 +492,14 @@ impl OnDemandManager {
                                 "Environment already sleeping or no deployment"
                             );
                         }
+                        // Expected for as long as the profile says so.
+                        Err(e @ OnDemandError::LocalWorkloadsRefused { .. }) => {
+                            debug!(
+                                environment_id = env_id,
+                                reason = %e,
+                                "Idle environment left running"
+                            );
+                        }
                         Err(e) => {
                             error!(
                                 environment_id = env_id,
@@ -547,6 +565,10 @@ impl OnDemandManager {
     /// Stop the environment's local containers and mark it sleeping (the
     /// container path, shared by the legacy sweep and the activator).
     async fn sleep_containers(&self, environment_id: i32) -> Result<bool, OnDemandError> {
+        // Before the row changes: a container stopped where it may not be
+        // started again would stay down.
+        self.container_lifecycle.ensure_local_workloads().await?;
+
         // Atomic CAS via UPDATE WHERE — only one proxy wins
         let result = self
             .db
@@ -818,6 +840,9 @@ impl OnDemandManager {
         environment_id: i32,
         wake_timeout_seconds: i32,
     ) -> Result<(), OnDemandError> {
+        // Before the row changes, so a refused wake leaves it sleeping.
+        self.container_lifecycle.ensure_local_workloads().await?;
+
         // Atomic CAS — only one proxy instance wins
         let result = self
             .db
@@ -1316,6 +1341,8 @@ mod tests {
         health_check_counts: std::collections::HashMap<String, u32>,
         /// If true, health checks always return false (never healthy)
         never_healthy: bool,
+        /// If true, this host may not run workloads
+        refuse_local: bool,
     }
 
     struct MockLifecycle {
@@ -1403,6 +1430,15 @@ mod tests {
 
     #[async_trait]
     impl ContainerLifecycle for MockLifecycle {
+        async fn ensure_local_workloads(&self) -> Result<(), OnDemandError> {
+            if self.state.lock().unwrap().refuse_local {
+                return Err(OnDemandError::LocalWorkloadsRefused {
+                    reason: "mock profile".to_string(),
+                });
+            }
+            Ok(())
+        }
+
         async fn start_container(&self, container_id: &str) -> Result<(), OnDemandError> {
             let mut state = self.state.lock().unwrap();
             if state.fail_start {
@@ -1465,6 +1501,33 @@ mod tests {
     }
 
     // ── Tests ──
+
+    /// A host that may not run workloads neither wakes nor sleeps an
+    /// environment, and refuses before touching its row: the mock database
+    /// has nothing queued, so any statement would fail with another error.
+    #[tokio::test]
+    async fn a_host_that_refuses_workloads_neither_wakes_nor_sleeps() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let lifecycle = Arc::new(MockLifecycle::new());
+        lifecycle.state.lock().unwrap().refuse_local = true;
+        let manager = OnDemandManager::new_test(db.clone(), lifecycle.clone());
+
+        assert!(matches!(
+            manager.wake_environment(1, 1).await,
+            Err(OnDemandError::LocalWorkloadsRefused { .. })
+        ));
+        assert!(matches!(
+            manager.sleep_environment(1).await,
+            Err(OnDemandError::LocalWorkloadsRefused { .. })
+        ));
+        assert!(lifecycle.started_containers().is_empty());
+        assert!(lifecycle.stopped_containers().is_empty());
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("manager dropped, leaving one DB reference")
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:?}");
+    }
 
     #[test]
     fn test_record_activity_updates_timestamp() {

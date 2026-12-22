@@ -416,6 +416,18 @@ pub struct AppSettings {
     /// accidentally overwrite the self-recorded value.
     #[serde(default)]
     pub console_version: Option<String>,
+
+    /// Serve profile (`full` or `control-plane`) of the console process that
+    /// last started. Written on console startup; a standalone `temps proxy`
+    /// reads it before it starts or stops a local container, so a control
+    /// plane that takes no workloads does not get them back through a wake.
+    /// `None` until a console carrying this field has started; the proxy then
+    /// behaves as it did before the field existed.
+    ///
+    /// Self-recorded like `console_version`: absent from
+    /// `AppSettingsResponse` and never writable through the API.
+    #[serde(default)]
+    pub serve_profile: Option<String>,
 }
 
 /// Non-secret managed control-plane settings stored with application settings.
@@ -2721,6 +2733,7 @@ impl Default for AppSettings {
             anonymous_telemetry_enabled: None,
             self_update: None,
             console_version: None,
+            serve_profile: None,
         }
     }
 }

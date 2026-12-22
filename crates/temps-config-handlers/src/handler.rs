@@ -2659,13 +2659,15 @@ async fn get_disk_status(
 /// be writable through the public `PUT /settings` API, copying them from the
 /// current DB state onto the incoming payload.
 ///
-/// Currently just `console_version` (ADR-017 Phase 3): a starting console
-/// process records its binary version so a sibling `temps proxy` can warn on
-/// version skew. The GET response never carries it, so without this an operator
-/// round-trip would either spoof it or silently wipe it (`#[serde(default)]` →
+/// `console_version` (ADR-017 Phase 3) and `serve_profile` (ADR-134): a
+/// starting console process records its binary version, so a sibling `temps
+/// proxy` can warn on version skew, and its profile, so that proxy knows
+/// whether it may wake local containers. The GET response never carries them, so without this an operator
+/// round-trip would either spoof them or silently wipe them (`#[serde(default)]` →
 /// `None`). Kept as a small pure helper so the invariant is unit-testable.
 fn preserve_self_recorded_fields(incoming: &mut AppSettings, current: &AppSettings) {
     incoming.console_version = current.console_version.clone();
+    incoming.serve_profile = current.serve_profile.clone();
 }
 
 /// Keep security-relevant settings the client did not mention.
@@ -5734,6 +5736,7 @@ mod tests {
         let mut s = AppSettings {
             external_url: Some("https://temps.example.test".into()),
             console_version: Some("v9.9.9".into()),
+            serve_profile: Some("control-plane".into()),
             plugin_installation_reporting_enabled: true,
             anonymous_telemetry_enabled: Some(false),
             trust_loopback_forwarded_ip: Some(true),
@@ -8042,6 +8045,28 @@ mod tests {
         );
     }
 
+    /// A saved settings page must neither wipe the profile the console
+    /// recorded nor set it: the standalone proxy decides from it whether it
+    /// may start containers on the control plane (ADR-134).
+    #[test]
+    fn a_settings_save_can_neither_wipe_nor_change_the_recorded_serve_profile() {
+        let current = AppSettings {
+            serve_profile: Some("control-plane".into()),
+            ..Default::default()
+        };
+        for sent in [None, Some("full".to_string())] {
+            let mut incoming = AppSettings {
+                serve_profile: sent,
+                ..Default::default()
+            };
+            preserve_self_recorded_fields(&mut incoming, &current);
+            assert_eq!(incoming.serve_profile.as_deref(), Some("control-plane"));
+        }
+        let json =
+            serde_json::to_string(&AppSettingsResponse::from(current)).expect("serialize response");
+        assert!(!json.contains("serve_profile"));
+    }
+
     // ADR-024: cluster_dns must be visible in the GET /settings response so
     // operators can read and toggle the feature flag. No masking — it's a
     // plain bool with no sensitive content.
@@ -8325,12 +8350,13 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 7] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 8] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
+            "serve_profile",
             "shield",
             // Written only by PATCH /vault-agent/proxy.
             "vault_agent_proxy",
