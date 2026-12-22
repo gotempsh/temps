@@ -24,10 +24,13 @@
 //! - `security_policy`: the deny-list applied to compose documents and overrides
 //! - `fs_confinement`: keeping every host path inside the project directory
 //! - `overrides`: generated env, network, security and label overrides
+//! - `database_server`: recognising services that run a database or a cache
+//! - `restart_default`: the restart policy of services that set none
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
 mod bind_sources;
+mod database_server;
 mod diagnostics;
 mod exec;
 mod files;
@@ -40,6 +43,7 @@ mod overrides;
 mod previous_stack;
 mod readiness;
 mod resolve;
+mod restart_default;
 mod secrets;
 mod security_policy;
 mod support;
@@ -53,7 +57,9 @@ pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
 pub use previous_stack::PreviousStack;
+pub use readiness::ReadinessExpectations;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
+pub(crate) use restart_default::DEFAULT_RESTART_POLICY;
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
 };
@@ -528,6 +534,10 @@ pub struct PreparedComposeDeploy {
     /// candidate has started successfully.
     pub secret_generation: String,
     pub has_materialized_secrets: bool,
+    /// Which services must keep running, and the restart policies written for
+    /// this candidate. Taken from the resolved files: the request may still hold
+    /// an unmerged override, `extends` or variables.
+    pub expectations: ReadinessExpectations,
 }
 
 /// The words that mark a rejection already explained by
