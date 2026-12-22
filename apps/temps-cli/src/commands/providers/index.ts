@@ -878,6 +878,7 @@ async function listConnectionsAction(options: ConnectionsListOptions): Promise<v
     { header: 'Type', key: 'account_type' },
     { header: 'Provider', key: 'provider_id' },
     { header: 'Status', accessor: (c) => c.is_active ? 'active' : 'inactive', color: (v) => statusBadge(v) },
+    { header: 'Shared', accessor: (c) => c.scope === 'team' ? 'yes' : 'no' },
     { header: 'Expired', accessor: (c) => c.is_expired ? 'yes' : 'no', color: (v) => v === 'yes' ? colors.error(v) : colors.success(v) },
     { header: 'Syncing', accessor: (c) => c.syncing ? 'yes' : 'no' },
   ]
@@ -917,6 +918,8 @@ async function getConnectionAction(options: IdJsonOptions): Promise<void> {
   keyValue('Provider ID', conn.provider_id)
   keyValue('Account Type', conn.account_type)
   keyValue('Status', statusBadge(conn.is_active ? 'active' : 'inactive'))
+  keyValue('Owner', conn.owner_name ?? 'nobody')
+  keyValue('Who can use it', conn.scope === 'team' ? 'everyone' : 'only its owner')
   keyValue('Expired', conn.is_expired ? colors.error('yes') : colors.success('no'))
   keyValue(
     'Health',
