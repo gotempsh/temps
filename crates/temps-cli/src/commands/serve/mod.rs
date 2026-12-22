@@ -945,7 +945,7 @@ impl ServeCommand {
         // the role branches happen later, so this single write covers both.
         // Best-effort: skew detection is advisory and must never fail startup.
         //
-        // The same write records the serve profile, which that proxy reads
+        // The serve profile is recorded first, on its own: that proxy reads it
         // before it wakes or sleeps a local container (ADR-134). Under
         // `control-plane` a stale `full` left in the row would let it start
         // workloads here, so there a failed write stops the start.
@@ -957,13 +957,7 @@ impl ServeCommand {
             rt.block_on(async move {
                 let config_service =
                     temps_config::ConfigService::new(serve_config_for_version, db_for_version);
-                if let Err(e) = config_service
-                    .update_setting_field(|settings| {
-                        settings.console_version = Some(console_version);
-                        settings.serve_profile = Some(profile.as_str().to_string());
-                    })
-                    .await
-                {
+                if let Err(e) = config_service.record_serve_profile(profile.as_str()).await {
                     if !profile.local_workloads_enabled() {
                         return Err(anyhow::anyhow!(
                             "Failed to record the serve profile '{}': {}. A separate `temps proxy` \
@@ -974,8 +968,20 @@ impl ServeCommand {
                         ));
                     }
                     tracing::warn!(
-                        "Failed to record the console version and serve profile: {}. A separate \
-                         `temps proxy` keeps following the last recorded profile",
+                        "Failed to record the serve profile: {}. A separate `temps proxy` keeps \
+                         following the last recorded profile",
+                        e
+                    );
+                }
+                if let Err(e) = config_service
+                    .update_setting_field(|settings| {
+                        settings.console_version = Some(console_version);
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to record the console version: {}. A separate `temps proxy` \
+                         cannot warn about a version difference",
                         e
                     );
                 }
