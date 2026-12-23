@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod admin_gate;
 pub mod agent;
 pub mod agent_dns_standby;
 pub mod agent_edge;
@@ -66,6 +67,7 @@ pub(crate) fn parse_bool_setting(raw: &str) -> Result<bool, String> {
     }
 }
 
+pub use admin_gate::AdminGateCommand;
 pub use agent::AgentCommand;
 pub use api_key::ApiKeyCommand;
 pub use backfill::BackfillCommand;

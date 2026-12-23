@@ -15259,6 +15259,380 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .try_get::<i64>("", "n")?)
 }
 
+/// A cron monitor's configured severity and the one a failure waits at are
+/// columns, added nullable, so existing monitors keep NULL (a warning), and
+/// `down` drops them and nothing else: a monitor given a severity keeps a
+/// configuration the previous release can read.
+#[tokio::test]
+async fn test_cron_monitor_pending_alarm_severity_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261223_000004_cron_monitor_pending_alarm_severity";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping cron monitor pending severity migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == MIGRATION)
+        .unwrap_or_else(|| panic!("migration {MIGRATION} not found in Migrator"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    assert_eq!(
+        severity_columns(&db).await?,
+        0,
+        "absent before the migration"
+    );
+    db.execute_unprepared(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+         created_at, updated_at, slug) \
+         VALUES ('cron-severity', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), \
+                 'cron-severity'); \
+         INSERT INTO cron_monitors (project_id, slug, config, status, next_expected_at, \
+                 next_check_at, last_check_in_at) \
+         SELECT id, 'nightly', 'null'::jsonb, 'unconfigured', now(), now(), now() \
+         FROM projects WHERE slug = 'cron-severity'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(severity_columns(&db).await?, 2);
+    for column in ["alarm_severity", "pending_alarm_severity"] {
+        assert!(column_is_nullable(&db, "cron_monitors", column).await?);
+    }
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM cron_monitors WHERE slug = 'nightly' \
+             AND alarm_severity IS NULL AND pending_alarm_severity IS NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(kept.try_get::<i64>("", "n")?, 1, "no backfill");
+
+    const CONFIG: &str = r#"{"schedule": {"type": "interval", "value": 5, "unit": "minute"}}"#;
+    db.execute_unprepared(&format!(
+        "UPDATE cron_monitors SET config = '{CONFIG}'::jsonb, managed_config = true, \
+         alarm_severity = 'critical', pending_alarm_severity = 'critical'"
+    ))
+    .await?;
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(severity_columns(&db).await?, 0, "down drops the columns");
+    let monitors = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!("SELECT count(*) AS n FROM cron_monitors WHERE config = '{CONFIG}'::jsonb"),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        monitors.try_get::<i64>("", "n")?,
+        1,
+        "and keeps the monitor and its configuration"
+    );
+    Migrator::up(&db, None).await?;
+    assert_eq!(severity_columns(&db).await?, 2);
+    Ok(())
+}
+
+/// How many severity columns `cron_monitors` has.
+async fn severity_columns(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns WHERE table_schema = 'public' \
+             AND table_name = 'cron_monitors' \
+             AND column_name IN ('alarm_severity', 'pending_alarm_severity')"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
+}
+
+/// `m20261224_000001_network_policy_settings`: an upgrade leaves every
+/// environment as open as it was, the default applies only to environments
+/// created after it is changed, and rolling back never widens a profile.
+#[tokio::test]
+async fn test_network_policy_settings_migration_keeps_existing_environments_open(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping network policy settings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping network policy settings migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261224_000001_network_policy_settings";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let id_of = |sql: String| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    sql,
+                ))
+                .await?
+                .expect("a returned id");
+            anyhow::Ok(row.try_get::<i32>("", "id")?)
+        }
+    };
+    let project = id_of(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug, is_deleted, is_public_repo, attack_mode, \
+             enable_preview_environments, source_type) \
+         VALUES ('shop', 'r', 'o', '.', 'main', 'nextjs', NOW(), NOW(), 'shop', FALSE, TRUE, \
+             FALSE, FALSE, 'git') RETURNING id"
+            .to_string(),
+    )
+    .await?;
+    let environment = |slug: &str| {
+        format!(
+            "INSERT INTO environments (name, slug, subdomain, host, upstreams, project_id, \
+                 is_preview, created_at, updated_at) \
+             VALUES ('{slug}', '{slug}', 'shop-{slug}', 'shop-{slug}', '[]'::json, {project}, \
+                 FALSE, NOW(), NOW()) RETURNING id"
+        )
+    };
+    let egress_of = |environment: i32| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT egress FROM network_policy_profiles \
+                         WHERE subject_kind = 'deployment' AND subject_id = {environment}"
+                    ),
+                ))
+                .await?;
+            anyhow::Ok(match row {
+                Some(row) => Some(row.try_get::<Option<String>>("", "egress")?),
+                None => None,
+            })
+        }
+    };
+
+    // An environment that predates the setting.
+    let before = id_of(environment("before")).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 0);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
+    let stored = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT default_environment_egress FROM network_policy_settings WHERE id = 0"
+                .to_string(),
+        ))
+        .await?
+        .expect("the settings row is created by the migration");
+    assert_eq!(
+        stored.try_get::<String>("", "default_environment_egress")?,
+        "open",
+        "an upgraded instance keeps today's default"
+    );
+    assert_eq!(
+        egress_of(before).await?,
+        None,
+        "the migration writes no profile for an existing environment"
+    );
+
+    // Under the default nothing is written for a new environment either.
+    let open = id_of(environment("open")).await?;
+    assert_eq!(egress_of(open).await?, None);
+
+    // Only `open` and `restricted` are instance defaults.
+    assert!(db
+        .execute_unprepared(
+            "UPDATE network_policy_settings SET default_environment_egress = 'none' WHERE id = 0"
+        )
+        .await
+        .is_err());
+    // A second row cannot exist.
+    assert!(db
+        .execute_unprepared("INSERT INTO network_policy_settings (id) VALUES (1)")
+        .await
+        .is_err());
+
+    db.execute_unprepared(
+        "UPDATE network_policy_settings SET default_environment_egress = 'restricted' WHERE id = 0",
+    )
+    .await?;
+    let restricted = id_of(environment("restricted")).await?;
+    assert_eq!(
+        egress_of(restricted).await?,
+        Some(Some("restricted".to_string())),
+        "a new environment starts with the instance default"
+    );
+    assert_eq!(
+        egress_of(before).await?,
+        None,
+        "changing the default never changes an existing environment"
+    );
+    assert_eq!(egress_of(open).await?, None);
+
+    // The revision a kind's rules and profiles last changed at follows them,
+    // is one the shared revision has reached, and moves with nothing else.
+    let kind_revision = |kind: &'static str| {
+        let db = &db;
+        async move {
+            anyhow::Ok(
+                match db
+                    .query_one(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DatabaseBackend::Postgres,
+                        "SELECT revision FROM network_policy_kind_revisions \
+                         WHERE subject_kind = $1",
+                        [kind.into()],
+                    ))
+                    .await?
+                {
+                    Some(row) => row.try_get::<i64>("", "revision")?,
+                    None => 0,
+                },
+            )
+        }
+    };
+    let after_profile = kind_revision("deployment").await?;
+    assert!(after_profile > 0, "the restricted profile written above");
+    assert!(after_profile <= network_policy_revision(&db).await?);
+    assert_eq!(kind_revision("sandbox").await?, 0);
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address) \
+         VALUES ('worker-1', 'x', 'https://10.201.0.9:3100', '10.201.0.9')",
+    )
+    .await?;
+    db.execute_unprepared("UPDATE network_policy_rules SET action = 'deny' WHERE subject_id = -1")
+        .await?;
+    assert_eq!(
+        kind_revision("deployment").await?,
+        after_profile,
+        "neither a node nor a statement that touches no rule is a policy change"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO network_policy_rules \
+             (subject_kind, subject_id, direction, peer_kind, peer_ref, action, origin) \
+         VALUES ('deployment', {restricted}, 'egress', 'cidr', '192.0.2.0/24', 'allow', \
+             'operator')"
+    ))
+    .await?;
+    let after_rule = kind_revision("deployment").await?;
+    assert!(after_rule > after_profile, "a new rule");
+    db.execute_unprepared("DELETE FROM network_policy_rules")
+        .await?;
+    let after_delete = kind_revision("deployment").await?;
+    assert!(after_delete > after_rule, "a deleted rule");
+    assert!(after_delete <= network_policy_revision(&db).await?);
+
+    // A link also decides what may reach the service, so linking and
+    // unlinking change the policy of both kinds.
+    assert_eq!(
+        kind_revision("service").await?,
+        0,
+        "an operator's rule belongs to its subject alone"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO external_services (id, name, service_type, status, created_at, updated_at) \
+             VALUES (8301, 'shop-db', 'postgres', 'running', now(), now()); \
+         INSERT INTO project_services (project_id, service_id, created_at, updated_at) \
+             VALUES ({project}, 8301, now(), now())"
+    ))
+    .await?;
+    let linked = kind_revision("service").await?;
+    assert!(linked > after_delete, "a link changes the service's policy");
+    assert_eq!(kind_revision("deployment").await?, linked);
+    db.execute_unprepared("DELETE FROM project_services WHERE service_id = 8301")
+        .await?;
+    let unlinked = kind_revision("service").await?;
+    assert!(unlinked > linked, "so does removing it");
+    assert_eq!(kind_revision("deployment").await?, unlinked);
+    assert_eq!(kind_revision("sandbox").await?, 0);
+
+    Migrator::down(&db, Some(1)).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 0);
+    assert_eq!(tables_named(&db, "network_policy_kind_revisions").await?, 0);
+    // Rules can still be written once the triggers are gone.
+    db.execute_unprepared(&format!(
+        "INSERT INTO network_policy_rules \
+             (subject_kind, subject_id, direction, peer_kind, peer_ref, action, origin) \
+         VALUES ('deployment', {restricted}, 'egress', 'cidr', '192.0.2.0/24', 'allow', \
+             'operator')"
+    ))
+    .await?;
+    assert_eq!(
+        egress_of(restricted).await?,
+        Some(Some("restricted".to_string())),
+        "rolling back keeps the profile: it never widens what an environment reaches"
+    );
+    // Environments can still be created once the trigger is gone.
+    let after_down = id_of(environment("after-down")).await?;
+    assert_eq!(egress_of(after_down).await?, None);
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
+    Ok(())
+}
+
 /// A scan stored before the migration, or by the previous binary, has neither
 /// fact about its database; both can be stored afterwards; `down` drops them
 /// and keeps the scan and its counts.

@@ -791,12 +791,12 @@ impl RedisService {
             image: Some(config.docker_image.clone()),
             exposed_ports: Some(Vec::from([REDIS_CONTAINER_PORT.to_string()])),
             env: Some(env_vars),
-            labels: Some(
+            labels: Some(crate::utils::pinned_labels(
                 container_labels
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-            ),
+            )),
             cmd: Some(redis_cmd),
             host_config: Some(bollard::models::HostConfig {
                 restart_policy: Some(bollard::models::RestartPolicy {
