@@ -155,7 +155,7 @@ mod tests {
     use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
     use temps_test_utils::TestDatabase;
     use temps_workload::{WorkloadKind, WorkloadRef};
-    use temps_workload_netpol::{NodeMode, Peer, PolicySource};
+    use temps_workload_netpol::{NodeMode, PassOutcome, Peer, PolicySource};
 
     use crate::service::{RuleFilter, CONTROL_PLANE_NODE_ID};
     use crate::source::DbPolicySource;
@@ -403,6 +403,131 @@ mod tests {
         assert_eq!(policy.egress, Profile::Restricted);
         // The node mode decides whether any of this is applied.
         assert_eq!(source.mode().await.unwrap(), NodeMode::Off);
+    }
+
+    /// What a workload runs in decides it, not only its node: with the node
+    /// enforcing, a microVM replica and a sandbox outside Docker still read
+    /// as not enforced, and their neighbours as enforced.
+    #[tokio::test]
+    async fn a_workload_outside_containers_is_not_enforced_by_its_node() {
+        let Some((db, service)) = test_service().await else {
+            return;
+        };
+        let conn = db.connection_arc();
+        let c = conn.as_ref();
+        let run = |sql: String| async move {
+            c.execute_unprepared(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        };
+        service
+            .set_node_mode(CONTROL_PLANE_NODE_ID, NodeMode::Enforce)
+            .await
+            .unwrap();
+        let source = DbPolicySource::new(service.clone(), CONTROL_PLANE_NODE_ID);
+        source.mode().await.unwrap();
+        source
+            .applied(&PassOutcome::Unchanged {
+                mode: NodeMode::Enforce,
+                digest: 1,
+            })
+            .await;
+        let enforced = |subject: WorkloadRef| {
+            let service = service.clone();
+            async move { service.enforcement(subject).await.unwrap().configured }
+        };
+
+        let shop = project(c, "shop").await;
+        let production = environment(c, shop, "production").await;
+        let neighbour = environment(c, shop, "staging").await;
+        assert!(
+            enforced(production).await,
+            "nothing runs yet, in containers"
+        );
+
+        // Set to run in a microVM: true of its next deployment, in the one
+        // workload mode that follows the setting.
+        run(format!(
+            "UPDATE environments SET workload_isolation = 'micro_vm' WHERE id = {}",
+            production.id
+        ))
+        .await;
+        assert!(enforced(production).await, "legacy mode ignores it");
+        run(format!(
+            "UPDATE environments SET workload_mode = 'enforce' WHERE id = {}",
+            production.id
+        ))
+        .await;
+        assert!(!enforced(production).await);
+
+        // Its containers still run: they are what counts until it deploys.
+        let deployment = exec(
+            c,
+            &format!(
+                "INSERT INTO deployments (project_id, environment_id, slug, state, metadata, \
+                     created_at, updated_at) \
+                 VALUES ({shop}, {}, 'shop-1', 'completed', '{{}}'::json, NOW(), NOW()) \
+                 RETURNING id",
+                production.id
+            ),
+        )
+        .await;
+        run(format!(
+            "INSERT INTO deployment_containers (deployment_id, container_id, container_name, \
+                 container_port, created_at, deployed_at) \
+             VALUES ({deployment}, 'replica-1', 'shop-production-1', 3000, NOW(), NOW())"
+        ))
+        .await;
+        assert!(enforced(production).await);
+        run(format!(
+            "UPDATE deployments SET state = 'deploying' WHERE id = {deployment}"
+        ))
+        .await;
+        assert!(!enforced(production).await, "the new one starts in a VM");
+
+        // It deployed into a microVM, and the setting was changed back since.
+        run(format!(
+            "UPDATE deployments SET state = 'completed' WHERE id = {deployment}; \
+             UPDATE environments SET workload_isolation = 'process' WHERE id = {}; \
+             INSERT INTO workloads (owner_kind, owner_id, name, phase, spec) \
+             VALUES ('deployment', {deployment}, 'replica-1', 'running', \
+                 '{{\"isolation\": \"micro_vm\"}}'::jsonb)",
+            production.id
+        ))
+        .await;
+        let answer = service.enforcement(production).await.unwrap();
+        assert!(!answer.configured);
+        assert!(answer.placed);
+        assert!(answer.reason.is_some_and(|r| r.contains("microVM")));
+        assert!(enforced(neighbour).await);
+        // Another kind's workload with the same owner id is not this one.
+        run("UPDATE workloads SET owner_kind = 'job'".to_string()).await;
+        assert!(enforced(production).await);
+        run("UPDATE workloads SET owner_kind = 'deployment', phase = 'failed'".to_string()).await;
+        assert!(enforced(production).await, "a VM that is gone");
+
+        for (n, (backend, expected)) in [
+            ("NULL", true),
+            ("'docker'", true),
+            ("'firecracker'", false),
+            ("'microsandbox'", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sandbox = exec(
+                c,
+                &format!(
+                    "INSERT INTO sandboxes (public_id, name, status, work_dir, timeout_secs, \
+                         backend, created_at, last_activity_at, expires_at) \
+                     VALUES ('sbx_vm{n}', 'app', 'running', '/workspace', 3600, {backend}, \
+                         NOW(), NOW(), NOW() + INTERVAL '1 hour') RETURNING id"
+                ),
+            )
+            .await;
+            let sandbox = WorkloadRef::new(WorkloadKind::Sandbox, sandbox);
+            assert_eq!(enforced(sandbox).await, expected, "backend {backend}");
+        }
     }
 
     #[tokio::test]

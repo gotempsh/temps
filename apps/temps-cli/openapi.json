@@ -34920,7 +34920,7 @@
             "type": "boolean"
           },
           "configured": {
-            "description": "Every node in `nodes` enforces the latest rules and profiles. False\nmeans at least one does not, not that none does: `nodes` says which,\nand a `restricted` or `none` profile and every deny rule still apply\non the ones listed as enforcing. Also false, with every node\nenforcing, when the workload runs a container on the host's network\n(`network_mode: host`), which no node can filter.",
+            "description": "Every node in `nodes` enforces the latest rules and profiles. False\nmeans at least one does not, not that none does: `nodes` says which,\nand a `restricted` or `none` profile and every deny rule still apply\non the ones listed as enforcing. Also false, with every node\nenforcing, when the workload runs a container on the host's network\n(`network_mode: host`), which no node can filter completely, or runs\nin a microVM, which nodes do not filter.",
             "type": "boolean"
           },
           "nodes": {

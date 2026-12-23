@@ -218,6 +218,8 @@ Network access is part of the workload spec, so it is chosen when the workload i
 
 A container on the host's network (`network_mode: host`) has no address of its own, so nftables never filters it. eBPF filters it by its cgroup, except for loopback, which is the host's with every port published there. On both, the node reports it and its workload reads as not enforced.
 
+The enforcer sees containers only. An environment with a replica in a microVM and a sandbox on another backend than Docker read as not enforced, whatever their node's mode is, until §4.12 covers them.
+
 **Three gaps this design closes:**
 
 1. **The window before a pass.** Waiting up to 15 s for the next pass is too long for a container that just started.

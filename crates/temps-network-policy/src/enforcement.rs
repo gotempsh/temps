@@ -21,6 +21,11 @@
 //! completely: nftables has no address to match it by, and the eBPF programs
 //! let the host's loopback through. A node that finds one says so with its
 //! confirmation, and the workload then never reads as enforced.
+//!
+//! An enforcer sees containers only. A deployment replica in a microVM and a
+//! sandbox on another backend than Docker have a network device of their own
+//! that no node filters, so they never read as enforced either, whatever
+//! their node confirmed. The database says which those are.
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use temps_workload::{WorkloadKind, WorkloadRef};
@@ -158,6 +163,38 @@ impl Enforcement {
             nodes,
             public_reason: Some(public_reason),
             nodes_withheld: false,
+        }
+    }
+
+    /// `here`, for a workload of which a part runs, or is about to, where no
+    /// node's enforcer sees it. Said before anything about the nodes: no
+    /// node mode fixes it, so there is no link to where that is done.
+    fn outside_containers(subject: WorkloadRef, here: Self) -> Self {
+        let noun = subject_noun(subject.kind);
+        let (runs, fix) = match subject.kind {
+            WorkloadKind::Sandbox => (
+                "does not run in a Docker container",
+                "Create it on the Docker backend to have them applied.",
+            ),
+            WorkloadKind::Deployment
+            | WorkloadKind::Service
+            | WorkloadKind::Function
+            | WorkloadKind::Job => (
+                "runs, or is set to run on its next deployment, in a microVM",
+                "Set its isolation back to process and deploy again to have them applied.",
+            ),
+        };
+        let reason = format!(
+            "This {noun} {runs}, and nodes apply network policy to containers only: its profile \
+             and rules are stored but not applied to it. {fix}"
+        );
+        Self {
+            configured: false,
+            reason: Some(reason.clone()),
+            setup_path: None,
+            applying: false,
+            public_reason: Some(reason),
+            ..here
         }
     }
 
@@ -486,6 +523,38 @@ pub(crate) struct PlacementInputs {
     pub pinned: Option<Vec<i32>>,
     /// A deployment of this environment is in progress.
     pub deploying: bool,
+    /// Part of it runs, or is about to, where no enforcer sees it.
+    pub outside_containers: bool,
+}
+
+/// Whether an environment has a replica in a microVM: `running` from the
+/// workloads its deployments started (recorded before the container rows are,
+/// and by what each asked for when it started, whatever the environment says
+/// now), `next` from the setting its next deployment follows. That one only
+/// counts in the `enforce` workload mode, as in temps-deployments.
+const ENVIRONMENT_MICRO_VM_SQL: &str = "\
+    SELECT \
+      EXISTS (SELECT 1 FROM workloads w \
+              JOIN deployments d ON w.owner_kind = 'deployment' AND w.owner_id = d.id \
+              WHERE d.environment_id = $1 AND w.deleted_at IS NULL \
+                AND w.phase NOT IN ('succeeded', 'failed') \
+                AND w.spec->>'isolation' = 'micro_vm') AS running, \
+      EXISTS (SELECT 1 FROM environments e \
+              WHERE e.id = $1 AND e.workload_mode = 'enforce' \
+                AND e.workload_isolation = 'micro_vm') AS next";
+
+/// Whether a sandbox runs on another backend than Docker. An unset backend
+/// predates the column, when Docker was the only one.
+const SANDBOX_OUTSIDE_DOCKER_SQL: &str = "\
+    SELECT EXISTS (SELECT 1 FROM sandboxes \
+                   WHERE id = $1 AND status <> 'destroyed' \
+                     AND backend IS NOT NULL AND backend <> 'docker') AS running, \
+           FALSE AS next";
+
+#[derive(Debug, FromQueryResult)]
+struct OutsideContainersRow {
+    running: bool,
+    next: bool,
 }
 
 const SANDBOX_PLACEMENT_SQL: &str = "\
@@ -559,11 +628,44 @@ impl NetworkPolicyService {
         } else {
             self.pinned_nodes(subject, &placed_on).await?
         };
+        let starting = deploying || placed_on.is_empty();
+        let outside_containers = self.outside_containers(subject, starting).await?;
         Ok(PlacementInputs {
             placed_on,
             pinned,
             deploying,
+            outside_containers,
         })
+    }
+
+    /// Whether part of `subject` runs where no node's enforcer sees it, or,
+    /// when it is `starting`, is set to.
+    async fn outside_containers(
+        &self,
+        subject: WorkloadRef,
+        starting: bool,
+    ) -> Result<bool, NetworkPolicyError> {
+        let sql = match subject.kind {
+            WorkloadKind::Deployment => ENVIRONMENT_MICRO_VM_SQL,
+            WorkloadKind::Sandbox => SANDBOX_OUTSIDE_DOCKER_SQL,
+            // Services and jobs run in containers. A function runs in one,
+            // or in the node's WebAssembly runtime, which has no sockets.
+            WorkloadKind::Service | WorkloadKind::Function | WorkloadKind::Job => return Ok(false),
+        };
+        let Ok(id) = i32::try_from(subject.id) else {
+            return Ok(false);
+        };
+        let row = OutsideContainersRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [id.into()],
+        ))
+        .one(self.db.as_ref())
+        .await
+        .map_err(NetworkPolicyError::db(
+            "check whether a workload runs outside containers",
+        ))?;
+        Ok(row.is_some_and(|row| row.running || (starting && row.next)))
     }
 
     /// Whether `subject` is an environment with a deployment in progress.
@@ -641,6 +743,21 @@ impl NetworkPolicyService {
     /// against where it runs, and while a deployment is in progress also
     /// where that deployment can land (see [`assess_deploying`]).
     pub(crate) fn assess_placement(
+        &self,
+        subject: WorkloadRef,
+        inputs: &PlacementInputs,
+        nodes: &[NodeModeEntry],
+    ) -> Enforcement {
+        let here = self.assess_containers(subject, inputs, nodes);
+        if inputs.outside_containers {
+            Enforcement::outside_containers(subject, here)
+        } else {
+            here
+        }
+    }
+
+    /// [`Self::assess_placement`] as if all of the workload were containers.
+    fn assess_containers(
         &self,
         subject: WorkloadRef,
         inputs: &PlacementInputs,
@@ -1012,6 +1129,37 @@ mod tests {
         assert_eq!(placed.nodes[0].node_id, 0);
     }
 
+    /// No node filters what is not a container, so its node's mode never
+    /// makes it read as enforced, and changing one is not offered as the fix.
+    #[test]
+    fn a_workload_outside_containers_never_reads_as_enforced() {
+        let service = NetworkPolicyService::new(std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        ));
+        for (subject, says) in [
+            (environment(1), "microVM"),
+            (WorkloadRef::new(WorkloadKind::Sandbox, 1), "Docker"),
+        ] {
+            for mode in [NodeMode::Enforce, NodeMode::Off] {
+                let nodes = [node(0, "control-plane", mode, true)];
+                let inputs = PlacementInputs {
+                    placed_on: vec![0],
+                    outside_containers: true,
+                    ..Default::default()
+                };
+                let answer = service.assess_placement(subject, &inputs, &nodes);
+                assert!(!answer.configured);
+                assert!(!answer.applying);
+                assert!(answer.placed);
+                assert_eq!(answer.nodes.len(), 1);
+                assert_eq!(answer.setup_path, None);
+                let reason = answer.reason.clone().unwrap();
+                assert!(reason.contains(says), "{reason}");
+                assert_eq!(answer.without_nodes().reason, Some(reason));
+            }
+        }
+    }
+
     /// A deployment in progress starts containers before they are recorded,
     /// on any node it can land on: one there that does not enforce is a gap
     /// for as long as it runs, even though where it runs now enforces.
@@ -1061,6 +1209,7 @@ mod tests {
             placed_on: vec![4],
             deploying: true,
             pinned: Some(vec![5]),
+            ..Default::default()
         };
         let result = service.assess_placement(environment(1), &on_off, &nodes);
         assert!(!result.configured);

@@ -16888,7 +16888,8 @@ export type EnforcementResponse = {
      * and a `restricted` or `none` profile and every deny rule still apply
      * on the ones listed as enforcing. Also false, with every node
      * enforcing, when the workload runs a container on the host's network
-     * (`network_mode: host`), which no node can filter.
+     * (`network_mode: host`), which no node can filter completely, or runs
+     * in a microVM, which nodes do not filter.
      */
     configured: boolean;
     nodes: Array<EnforcementNodeResponse>;
