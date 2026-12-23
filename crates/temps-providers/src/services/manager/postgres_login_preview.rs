@@ -130,6 +130,22 @@ fn outcome_from_owner(
     }
 }
 
+/// Why the deployment stops at the running server. The service's settings
+/// already said it takes project logins, so there is no falling back to the
+/// administrator login here.
+fn server_refusal(server: &ServerPreview) -> Option<String> {
+    if !server.supports_project_logins() {
+        return Some(
+            "The running server is older than PostgreSQL 16, although the service is set to a \
+             newer version. Upgrade it, or leave the setting off"
+                .into(),
+        );
+    }
+    (!server.managed_hba).then(|| {
+        "Project logins require pg_hba.conf in the managed PostgreSQL data directory".into()
+    })
+}
+
 fn outcome_from_objects(
     objects: &DatabasePreview,
     already_owned: bool,
@@ -298,17 +314,7 @@ impl ExternalServiceManager {
                 return Ok(all(LoginPreviewOutcome::Unknown, error.to_string()));
             }
         };
-        if !server.supports_project_logins() {
-            return Ok(all(LoginPreviewOutcome::Unsupported, TOO_OLD.into()));
-        }
-        if !server.managed_hba {
-            return Ok(all(
-                LoginPreviewOutcome::Blocked,
-                "Project logins require pg_hba.conf in the managed PostgreSQL data directory"
-                    .into(),
-            ));
-        }
-        if let Some(reason) = blocker {
+        if let Some(reason) = server_refusal(&server).or(blocker) {
             return Ok(all(LoginPreviewOutcome::Blocked, reason));
         }
         let (target, server) = (&target, &server);
@@ -565,6 +571,20 @@ mod tests {
         assert!(reasons[0].contains("Turn the setting off and on again"));
         // Turning the setting on records every database linked at that point.
         assert_eq!(outcome(None, "orders"), None);
+    }
+
+    #[test]
+    fn a_running_server_the_deployment_refuses_is_a_reason_to_stop() {
+        let refusal = |version, managed_hba| {
+            server_refusal(&ServerPreview {
+                version,
+                managed_hba,
+                owners: Default::default(),
+            })
+        };
+        assert_eq!(refusal(160_000, true), None);
+        assert!(refusal(150_010, true).unwrap().contains("PostgreSQL 16"));
+        assert!(refusal(160_000, false).unwrap().contains("pg_hba.conf"));
     }
 
     #[test]

@@ -230,6 +230,8 @@ The check changes nothing. For each database it reports one of these:
 
 The switch applies at the next deployment, one transaction per database: either everything in a database changes owner or nothing in it does. If one database fails, the deployment fails, and the databases already switched stay switched. Containers that are already running keep the administrator login until they are replaced.
 
+A database can have changed owner in a deployment that then fails for another reason. Nothing is lost: the administrator login the running containers use still reaches it. Fix the reason and deploy again, or turn the setting off.
+
 To go back, turn the setting off and redeploy. The app connects as the administrator again, which can reach everything the project's login owns. Temps leaves the ownership as it is, drops nothing, and picks up from there if you turn the setting on again.
 
 ---
