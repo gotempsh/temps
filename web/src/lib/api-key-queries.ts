@@ -4,6 +4,7 @@
 import type { QueryClient } from '@tanstack/react-query'
 import {
   getAiHarnessStatusQueryKey,
+  getCredentialPolicyReportQueryKey,
   listApiKeysQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 
@@ -23,14 +24,19 @@ export function keyChangeWasSaved(error: unknown): boolean {
 
 /**
  * Refresh every cached view derived from the caller's API keys after one is
- * created, activated, deactivated, edited or deleted: the key list and the AI
- * harness status. The harness status stops polling once it is `missing` or
- * `connected`, so without this a key change (reactivating the harness key,
- * deleting it) left the setup checklist and its banner showing a stale state.
+ * created, activated, deactivated, edited or deleted: the key list, the AI
+ * harness status and the report of keys outside the server's limits. The
+ * harness status stops polling once it is `missing` or `connected`, so
+ * without this a key change (reactivating the harness key, deleting it) left
+ * the setup checklist and its banner showing a stale state. The report is on
+ * the same page as the list, so it would keep a deleted key and its counts.
  */
 export function invalidateApiKeyQueries(queryClient: QueryClient) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: listApiKeysQueryKey() }),
     queryClient.invalidateQueries({ queryKey: getAiHarnessStatusQueryKey() }),
+    queryClient.invalidateQueries({
+      queryKey: getCredentialPolicyReportQueryKey(),
+    }),
   ])
 }

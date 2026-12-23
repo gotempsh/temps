@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { CredentialPolicy } from '@/api/client'
+import { extractProblemDetails } from '@/utils/errorHandling'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -40,4 +41,32 @@ export function expiryRequired(policy: CredentialPolicy | undefined): boolean {
 
 export function dayCount(days: number): string {
   return `${days} ${days === 1 ? 'day' : 'days'}`
+}
+
+/** The limits a server has before an administrator sets any. */
+export const DEFAULT_CREDENTIAL_POLICY: CredentialPolicy = {
+  max_lifetime_days: null,
+  require_expiry: false,
+  unused_warning_days: 90,
+}
+
+const UNREADABLE_POLICY = 'https://temps.sh/probs/credential-policy-unreadable'
+
+/**
+ * Whether a read failed because the stored limits do not parse. Only then is
+ * there nothing to lose by saving new ones without having read the old: any
+ * other failure may hide limits that are in force.
+ */
+export function policyUnreadable(error: unknown): boolean {
+  return extractProblemDetails(error)?.type === UNREADABLE_POLICY
+}
+
+const CHANGED_POLICY = 'https://temps.sh/probs/credential-policy-changed'
+
+/**
+ * Whether a save was refused because someone stored other limits after the
+ * ones it was made from were read. Nothing was written.
+ */
+export function policyChanged(error: unknown): boolean {
+  return extractProblemDetails(error)?.type === CHANGED_POLICY
 }

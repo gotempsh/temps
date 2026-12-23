@@ -53,14 +53,18 @@ import {
   canGrantRole,
   permissionCeiling,
 } from './api-key-ceiling'
-import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
 import {
-  dayCount,
-  latestExpiryDate,
-  withinLifetime,
-} from '@/lib/credential-policy'
+  CUSTOM_DATE,
+  LONGEST_ALLOWED,
+  earliestExpiryDate,
+  effectiveExpiryChoice,
+  expiryChoices,
+  expiryFromDateInput,
+  linkExpiryPreset,
+  type ApiKeyExpiryChoice,
+} from './api-key-expiry'
+import { dayCount, latestExpiryDate } from '@/lib/credential-policy'
 import {
-  API_KEY_EXPIRY_DAYS,
   API_KEY_EXPIRY_LABELS,
   API_KEY_EXPIRY_PRESETS,
   DEFAULT_API_KEY_EXPIRY,
@@ -71,15 +75,12 @@ import {
   highRiskGrants,
   parseApiKeyLink,
   expiryFromPreset,
-  type ApiKeyExpiryPreset,
   type ApiKeyLinkAccess,
   type ApiKeyLinkIgnored,
   type ApiKeyLinkPrefill,
 } from './api-key-link'
 
 export const API_KEY_CREATE_PATH = '/settings/keys/new'
-const CUSTOM_DATE = 'custom'
-const LONGEST_ALLOWED = 'longest'
 /** How many names a notice or warning lists before "and N more". */
 const LIST_LIMIT = 12
 
@@ -253,16 +254,16 @@ function ApiKeyCreateForm({
     useSensitiveActionVerification()
 
   const [name, setName] = useState(prefill.name)
-  const [expiry, setExpiry] = useState<ApiKeyExpiryPreset | typeof CUSTOM_DATE>(
+  const [chosenExpiry, setExpiry] = useState<ApiKeyExpiryChoice>(
     prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
   )
   const [customDate, setCustomDate] = useState('')
   const { data: policy } = useQuery(getCredentialPolicyOptions())
-  const allowed = (preset: ApiKeyExpiryPreset) =>
-    withinLifetime(policy, API_KEY_EXPIRY_DAYS[preset])
   // The server's limit may be lower than the preset the form (or a link)
-  // starts with: leave the expiry to the server, which picks the longest one.
-  const presetTooLong = expiry !== CUSTOM_DATE && !allowed(expiry)
+  // starts with: that stands for the longest lifetime allowed, which stays
+  // a choice of its own whatever is selected.
+  const { presets: allowedPresets, longestDays } = expiryChoices(policy)
+  const expiry = effectiveExpiryChoice(chosenExpiry, policy)
   const latestDate = latestExpiryDate(policy)
   const [projectId, setProjectId] = useState<number | null>(
     prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
@@ -377,8 +378,9 @@ function ApiKeyCreateForm({
       expires_at:
         expiry === CUSTOM_DATE
           ? (expiryFromDateInput(customDate) ?? undefined)
-          : presetTooLong
-            ? undefined
+          : expiry === LONGEST_ALLOWED
+            ? // Left to the server, which gives the longest it allows.
+              undefined
             : expiryFromPreset(expiry),
     }
     createMutation.mutate(
@@ -395,7 +397,7 @@ function ApiKeyCreateForm({
   // stale; with a custom date selected, Copy link is disabled and says why.
   const linkQuery = buildApiKeyLinkQuery({
     name,
-    expiresIn: expiry === CUSTOM_DATE ? null : expiry,
+    expiresIn: linkExpiryPreset(expiry),
     scope:
       projectId === null
         ? { kind: 'account' }
@@ -439,21 +441,21 @@ function ApiKeyCreateForm({
             <div className="space-y-2">
               <Label htmlFor="expires-in">Expires in</Label>
               <Select
-                value={presetTooLong ? LONGEST_ALLOWED : expiry}
+                value={expiry}
                 onValueChange={(value) =>
-                  setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
+                  setExpiry(value as ApiKeyExpiryChoice)
                 }
               >
                 <SelectTrigger id="expires-in" className="w-full sm:w-[240px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {presetTooLong && policy?.max_lifetime_days != null && (
+                  {longestDays !== null && (
                     <SelectItem value={LONGEST_ALLOWED}>
-                      {dayCount(policy.max_lifetime_days)} (longest allowed)
+                      {dayCount(longestDays)} (longest allowed)
                     </SelectItem>
                   )}
-                  {API_KEY_EXPIRY_PRESETS.filter(allowed).map((preset) => (
+                  {allowedPresets.map((preset) => (
                     <SelectItem key={preset} value={preset}>
                       {API_KEY_EXPIRY_LABELS[preset]}
                     </SelectItem>

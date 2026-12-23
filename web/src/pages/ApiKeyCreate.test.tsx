@@ -443,3 +443,67 @@ test('verifying a sensitive action retries the create once, without a second sub
   expect(creates).toBe(2)
   api.restore()
 })
+
+test('the longest lifetime allowed stays a choice after picking a shorter one', async () => {
+  let submitted: Record<string, unknown> | undefined
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+    'GET /api-keys/policy': () =>
+      jsonResponse({
+        max_lifetime_days: 45,
+        require_expiry: false,
+        unused_warning_days: 90,
+      }),
+    'POST /api-keys': async (request) => {
+      submitted = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...submitted,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&access=reader'
+  )
+  await view.findByLabelText('Name')
+  const select = () => view.getByRole('combobox', { name: 'Expires in' })
+  // The form starts on a year, which this server does not allow.
+  await waitFor(() =>
+    expect(select().textContent).toContain('45 days (longest allowed)')
+  )
+  const choose = async (name: string) => {
+    await act(async () => {
+      fireEvent.keyDown(select(), { key: 'ArrowDown' })
+    })
+    await act(async () => {
+      fireEvent.click(await view.findByRole('option', { name }))
+    })
+  }
+  await choose('7 days')
+  expect(select().textContent).toContain('7 days')
+
+  // Without this the option was gone until the page was reloaded.
+  await act(async () => {
+    fireEvent.keyDown(select(), { key: 'ArrowDown' })
+  })
+  expect(view.queryByRole('option', { name: '1 year' })).toBeNull()
+  await act(async () => {
+    fireEvent.click(
+      await view.findByRole('option', { name: '45 days (longest allowed)' })
+    )
+  })
+  expect(select().textContent).toContain('45 days (longest allowed)')
+
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  await waitFor(() => expect(submitted).toBeDefined())
+  // The server picks the longest expiry it allows.
+  expect(submitted?.expires_at).toBeUndefined()
+  api.restore()
+})

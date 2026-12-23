@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { ApiKeyResponse } from '@/api/client'
+import type { ApiKeyResponse, ReportedCredential } from '@/api/client'
+import { format } from 'date-fns'
 import type { StatusTone } from '@temps-sdk/ds'
 import { dayCount } from '@/lib/credential-policy'
 
@@ -122,4 +123,25 @@ export function apiKeyNotes(
         : 'Not used for a long time'
     )
   return notes
+}
+
+/** A date of a reported credential, or "Never" for none. */
+export function reportDay(value: string | null | undefined): string {
+  return value ? format(new Date(value), 'MMM d, yyyy') : 'Never'
+}
+
+/**
+ * Both dates of a reported credential in one line: what the report's two
+ * date columns say, for under the name where a narrow table hides them.
+ */
+export function reportDates(
+  row: Pick<ReportedCredential, 'last_used_at' | 'expires_at'>
+): string {
+  const lastUsed = row.last_used_at
+    ? `Last used ${reportDay(row.last_used_at)}`
+    : 'Never used'
+  const expires = row.expires_at
+    ? `expires ${reportDay(row.expires_at)}`
+    : 'never expires'
+  return `${lastUsed} · ${expires}`
 }

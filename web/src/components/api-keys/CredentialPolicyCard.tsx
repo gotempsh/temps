@@ -3,11 +3,16 @@
 
 import {
   getCredentialPolicyOptions,
+  getCredentialPolicyQueryKey,
   getCredentialPolicyReportOptions,
   getCredentialPolicyReportQueryKey,
   updateCredentialPolicyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { CredentialPolicy, ReportedCredential } from '@/api/client'
+import type {
+  CredentialPolicy,
+  CredentialPolicyReport,
+  ReportedCredential,
+} from '@/api/client'
 import { zodResolver } from '@hookform/resolvers/zod'
 import {
   keepPreviousData,
@@ -16,7 +21,6 @@ import {
   useQueryClient,
 } from '@tanstack/react-query'
 import { DataTable, type DataTableColumn } from '@temps-sdk/ds'
-import { format } from 'date-fns'
 import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
@@ -31,7 +35,15 @@ import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
-import { POLICY_MAX_DAYS } from '@/lib/credential-policy'
+import { reportDates, reportDay } from './api-key-display'
+import {
+  DEFAULT_CREDENTIAL_POLICY,
+  POLICY_MAX_DAYS,
+  policyChanged,
+  policyUnreadable,
+} from '@/lib/credential-policy'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import { extractProblemDetails } from '@/utils/errorHandling'
 import { isForbiddenRead } from '@/lib/read-failure'
 import {
   credentialPolicySchema,
@@ -49,18 +61,21 @@ export const REPORT_PAGE_SIZE = 20
  */
 export function CredentialPolicyCard() {
   const policy = useQuery(getCredentialPolicyOptions())
+  // Stored limits that do not parse cannot be read by anyone until they are
+  // saved again, so that one failure still offers the form.
+  const replacing = policy.data === undefined && policyUnreadable(policy.error)
+  const canEdit = policy.data !== undefined || replacing
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-base">Limits for everyone</CardTitle>
       </CardHeader>
       <CardContent className="space-y-6">
-        {policy.isLoading ? (
-          <Skeleton className="h-28 w-full" />
-        ) : policy.isError || !policy.data ? (
+        {policy.isError && (
           <ReadFailure
             resource="Key limits"
             error={policy.error}
+            cached={policy.data !== undefined}
             onRetry={
               isForbiddenRead(policy.error)
                 ? undefined
@@ -68,26 +83,36 @@ export function CredentialPolicyCard() {
             }
             retrying={policy.isFetching}
           />
-        ) : (
-          <>
-            <CredentialPolicyForm
-              key={JSON.stringify(policy.data)}
-              policy={policy.data}
-            />
-            <CredentialReport />
-          </>
         )}
+        {policy.isLoading && <Skeleton className="h-28 w-full" />}
+        {/* Never keyed by what was read, and kept when a refresh fails: either
+            would throw away what the administrator was typing. */}
+        {canEdit && (
+          <CredentialPolicyForm policy={policy.data} replacing={replacing} />
+        )}
+        {policy.data !== undefined && <CredentialReport />}
       </CardContent>
     </Card>
   )
 }
 
-function CredentialPolicyForm({ policy }: { policy: CredentialPolicy }) {
+function CredentialPolicyForm({
+  policy,
+  replacing,
+}: {
+  /** `undefined` when the stored limits cannot be read. */
+  policy: CredentialPolicy | undefined
+  /** Saving replaces limits nobody could read, so there is no change to wait for. */
+  replacing: boolean
+}) {
   const queryClient = useQueryClient()
   const form = useForm<CredentialPolicyFormValues>({
     resolver: zodResolver(credentialPolicySchema),
     mode: 'onChange',
-    defaultValues: policyFormValues(policy),
+    // What another administrator saved in the meantime reaches the fields
+    // nobody is editing here; an unsaved edit stays.
+    values: policyFormValues(policy ?? DEFAULT_CREDENTIAL_POLICY),
+    resetOptions: { keepDirtyValues: true },
   })
   const { errors, isDirty } = form.formState
   const maxLifetime = useWatch({
@@ -100,12 +125,30 @@ function CredentialPolicyForm({ policy }: { policy: CredentialPolicy }) {
     ...updateCredentialPolicyMutation(),
     meta: { errorTitle: 'Failed to save the key limits' },
     onSuccess: (saved) => {
+      form.reset(policyFormValues(saved))
       queryClient.setQueryData(getCredentialPolicyOptions().queryKey, saved)
       void queryClient.invalidateQueries({
         queryKey: getCredentialPolicyReportQueryKey(),
       })
       void invalidateApiKeyQueries(queryClient)
       toast.success('Key limits saved')
+    },
+    onError: (error, _variables, _onMutateResult, context) => {
+      // Someone stored other limits after these were read, and nothing was
+      // written. Theirs are fetched and reach the fields not edited here;
+      // what was typed stays, to be checked and saved again.
+      if (policyChanged(error)) {
+        void queryClient.invalidateQueries({
+          queryKey: getCredentialPolicyQueryKey(),
+        })
+        toast.error('Key limits changed meanwhile', {
+          description:
+            'Nothing was saved. Check the limits shown now, then save again.',
+        })
+        return
+      }
+      // A handler here replaces the app-wide one, which announces failures.
+      announceMutationFailure(extractProblemDetails(error) ?? {}, context)
     },
   })
 
@@ -114,45 +157,61 @@ function CredentialPolicyForm({ policy }: { policy: CredentialPolicy }) {
       noValidate
       className="space-y-4"
       onSubmit={form.handleSubmit((values) =>
-        update.mutate({ body: policyRequest(values) })
+        update.mutate({ body: policyRequest(values, policy) })
       )}
     >
-      <div className="grid gap-4 sm:grid-cols-2">
-        <DaysField
-          id="policy-max-lifetime"
-          label="Longest lifetime (days)"
-          placeholder="No limit"
-          error={errors.maxLifetimeDays?.message}
-          {...form.register('maxLifetimeDays')}
+      {replacing && (
+        <p className="text-sm text-muted-foreground">
+          Saving replaces the stored limits, which cannot be read.
+        </p>
+      )}
+      {/* Locked while a save is on its way: what is typed then would be
+          replaced by the answer. */}
+      <fieldset
+        disabled={update.isPending}
+        className="m-0 min-w-0 space-y-4 border-0 p-0"
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <DaysField
+            id="policy-max-lifetime"
+            label="Longest lifetime (days)"
+            placeholder="No limit"
+            error={errors.maxLifetimeDays?.message}
+            {...form.register('maxLifetimeDays')}
+          />
+          <DaysField
+            id="policy-unused-warning"
+            label="Warn when unused for (days)"
+            placeholder="Never"
+            error={errors.unusedWarningDays?.message}
+            {...form.register('unusedWarningDays')}
+          />
+        </div>
+        <Controller
+          control={form.control}
+          name="requireExpiry"
+          render={({ field }) => (
+            <div className="flex items-center gap-3">
+              <Switch
+                id="policy-require-expiry"
+                // A longest lifetime cannot hold for a key that never ends.
+                checked={hasMaximum || field.value}
+                disabled={hasMaximum || update.isPending}
+                onCheckedChange={field.onChange}
+              />
+              <Label htmlFor="policy-require-expiry">
+                Every key and token must expire
+              </Label>
+            </div>
+          )}
         />
-        <DaysField
-          id="policy-unused-warning"
-          label="Warn when unused for (days)"
-          placeholder="Never"
-          error={errors.unusedWarningDays?.message}
-          {...form.register('unusedWarningDays')}
-        />
-      </div>
-      <Controller
-        control={form.control}
-        name="requireExpiry"
-        render={({ field }) => (
-          <div className="flex items-center gap-3">
-            <Switch
-              id="policy-require-expiry"
-              // A longest lifetime cannot hold for a key that never ends.
-              checked={hasMaximum || field.value}
-              disabled={hasMaximum}
-              onCheckedChange={field.onChange}
-            />
-            <Label htmlFor="policy-require-expiry">
-              Every key and token must expire
-            </Label>
-          </div>
-        )}
-      />
+      </fieldset>
       <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" size="sm" disabled={!isDirty || update.isPending}>
+        <Button
+          type="submit"
+          size="sm"
+          disabled={(!isDirty && !replacing) || update.isPending}
+        >
           {update.isPending && (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden />
           )}
@@ -196,10 +255,6 @@ function DaysField({
   )
 }
 
-function day(value: string | null | undefined): string {
-  return value ? format(new Date(value), 'MMM d, yyyy') : 'Never'
-}
-
 const REPORT_COLUMNS: DataTableColumn<ReportedCredential>[] = [
   {
     key: 'name',
@@ -212,6 +267,10 @@ const REPORT_COLUMNS: DataTableColumn<ReportedCredential>[] = [
             ? `Token of ${row.project_name ?? `project #${row.project_id}`}`
             : 'API key'}
           {row.user_email && ` · ${row.user_email}`}
+        </div>
+        {/* What the two date columns say, where they are hidden. */}
+        <div className="text-xs text-muted-foreground @3xl:hidden">
+          {reportDates(row)}
         </div>
       </div>
     ),
@@ -234,13 +293,13 @@ const REPORT_COLUMNS: DataTableColumn<ReportedCredential>[] = [
     key: 'last_used_at',
     header: 'Last used',
     className: 'hidden @3xl:table-cell',
-    render: (row) => day(row.last_used_at),
+    render: (row) => reportDay(row.last_used_at),
   },
   {
     key: 'expires_at',
     header: 'Expires',
     className: 'hidden @3xl:table-cell',
-    render: (row) => day(row.expires_at),
+    render: (row) => reportDay(row.expires_at),
   },
 ]
 
@@ -252,45 +311,65 @@ function CredentialReport() {
     }),
     placeholderData: keepPreviousData,
   })
-  const total = report.data?.total ?? 0
+  // The last page that loaded. When a request for another page fails,
+  // react-query drops the placeholder, so the table and pager keep this page
+  // and the administrator can go back to rows that did load.
+  const [lastLoaded, setLastLoaded] = useState<
+    { page: number; data: CredentialPolicyReport } | undefined
+  >(undefined)
+  if (
+    report.data &&
+    !report.isPlaceholderData &&
+    report.data !== lastLoaded?.data
+  )
+    setLastLoaded({ page, data: report.data })
+  const shown = report.data
+    ? { page, data: report.data }
+    : report.isError
+      ? lastLoaded
+      : undefined
+  const total = shown?.data.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / REPORT_PAGE_SIZE))
   if (report.data && !report.isPlaceholderData && page > totalPages)
     setPage(totalPages)
 
   if (report.isLoading) return <Skeleton className="h-16 w-full" />
-  if (report.isError || !report.data)
-    return (
-      <ReadFailure
-        resource="Keys to look at"
-        error={report.error}
-        onRetry={
-          isForbiddenRead(report.error)
-            ? undefined
-            : () => void report.refetch()
-        }
-        retrying={report.isFetching}
-      />
-    )
+  const failure = report.isError && (
+    <ReadFailure
+      resource="Keys to look at"
+      error={report.error}
+      cached={shown !== undefined}
+      onRetry={
+        isForbiddenRead(report.error) ? undefined : () => void report.refetch()
+      }
+      retrying={report.isFetching}
+    />
+  )
+  if (!shown) return failure || null
   if (total === 0)
     return (
-      <p className="text-sm text-muted-foreground">
-        No key or token is outside these limits or unused.
-      </p>
+      <div className="space-y-2">
+        {failure}
+        <p className="text-sm text-muted-foreground">
+          No key or token is outside these limits or unused.
+        </p>
+      </div>
     )
   return (
     <div className="@container space-y-2">
+      {failure}
       <h3 className="text-sm font-medium">
-        {`To look at: ${report.data.outside_policy} outside the limits, ${report.data.unused} unused`}
+        {`To look at: ${shown.data.outside_policy} outside the limits, ${shown.data.unused} unused`}
       </h3>
       <DataTable<ReportedCredential>
         columns={REPORT_COLUMNS}
-        rows={report.data.credentials}
+        rows={shown.data.credentials}
         rowKey={(row) => `${row.kind}-${row.id}`}
         isLoading={report.isPlaceholderData}
         pagination={
           total > REPORT_PAGE_SIZE
             ? {
-                page,
+                page: shown.page,
                 pageSize: REPORT_PAGE_SIZE,
                 total,
                 totalPages,

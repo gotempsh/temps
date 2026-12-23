@@ -41,8 +41,15 @@ export function policyFormValues(
   }
 }
 
+/**
+ * What to save. `replaces` is the limits the form was showing: the server
+ * refuses the save when someone stored others in between, instead of putting
+ * these back over theirs. Left out, the save replaces whatever is stored,
+ * which is how limits that cannot be read are repaired.
+ */
 export function policyRequest(
-  values: CredentialPolicyFormValues
+  values: CredentialPolicyFormValues,
+  replaces?: CredentialPolicy
 ): UpdateCredentialPolicyRequest {
   const parse = (value: string) =>
     value.trim() === '' ? null : Number(value.trim())
@@ -50,5 +57,6 @@ export function policyRequest(
     max_lifetime_days: parse(values.maxLifetimeDays),
     require_expiry: values.requireExpiry,
     unused_warning_days: parse(values.unusedWarningDays),
+    ...(replaces ? { replaces } : {}),
   }
 }
