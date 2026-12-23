@@ -6,8 +6,8 @@ use crate::audit::{
     AdminMfaResetAudit, AdminPasswordResetAudit, ConcurrentSessionDetectedAudit,
     EmailVerifiedAudit, LoginAudit, LoginFailedAudit, LogoutAudit, MfaDisabledAudit,
     MfaEnabledAudit, MfaSetupStartedAudit, MfaVerificationFailedAudit, MfaVerifiedAudit,
-    PasswordResetAudit, RoleAssignedAudit, RoleRemovedAudit, StepUpVerificationAudit,
-    UpdatedFields, UserCreatedAudit, UserDeletedAudit, UserRestoredAudit, UserUpdatedAudit,
+    PasswordResetAudit, RoleAssignedAudit, StepUpVerificationAudit, UpdatedFields,
+    UserCreatedAudit, UserDeletedAudit, UserRestoredAudit, UserUpdatedAudit,
 };
 use crate::avatar::generate_avatar_data_url;
 use crate::context::AuthContext;
@@ -46,6 +46,7 @@ use crate::types::{
 use temps_core::problemdetails::{new as problem_new, Problem};
 
 mod account_approval;
+mod role_audit;
 mod user_problem;
 
 const MAX_LOGIN_EMAIL_BYTES: usize = 254;
@@ -2104,7 +2105,7 @@ async fn assign_role(
     };
 
     for role in removed_roles {
-        audit_role_removed(&app_state, audit_context.clone(), &user_to_update, role).await;
+        role_audit::role_removed(&app_state, audit_context.clone(), &user_to_update, role).await;
     }
 
     let role_audit = RoleAssignedAudit {
@@ -2353,7 +2354,7 @@ async fn remove_role(
         user_agent: metadata.user_agent.as_str().to_string(),
     };
 
-    audit_role_removed(
+    role_audit::role_removed(
         &app_state,
         audit_context,
         &user_to_update,
@@ -2362,23 +2363,6 @@ async fn remove_role(
     .await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-async fn audit_role_removed(
-    app_state: &AuthState,
-    context: AuditContext,
-    user: &temps_entities::users::Model,
-    role: String,
-) {
-    let audit = RoleRemovedAudit {
-        context,
-        target_user_id: user.id,
-        role,
-        username: user.name.clone(),
-    };
-    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
 }
 
 /// Update current user's information
