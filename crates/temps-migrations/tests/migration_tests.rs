@@ -15165,7 +15165,7 @@ async fn second_person_approvals_migration_tracks_mfa_enrollment_and_round_trips
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261222_000002_second_person_approvals";
+    let target = "m20261223_000003_second_person_approvals";
     let migrations = Migrator::migrations();
     let migration = migrations.iter().find(|m| m.name() == target).unwrap();
     let manager = SchemaManager::new(&db);
