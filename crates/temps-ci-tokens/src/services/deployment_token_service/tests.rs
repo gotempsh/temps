@@ -2682,7 +2682,9 @@ async fn the_limit_leaves_the_tokens_temps_gives_an_app_alone() {
     let secret = service
         .get_or_create_deployment_token(project.id, None, None)
         .await
-        .unwrap();
+        .unwrap()
+        .into_token()
+        .expect("the app is given a token");
     assert!(service.validate_token(&secret).await.is_ok());
     let row = DeploymentTokenEntity::find()
         .one(db.db.as_ref())
