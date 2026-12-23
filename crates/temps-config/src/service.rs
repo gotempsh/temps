@@ -7934,6 +7934,42 @@ mod tests {
         );
     }
 
+    /// A credential policy that cannot be read stops issuance. Changing a
+    /// Cloud setting must not store the default, which limits nothing, in
+    /// its place.
+    #[tokio::test]
+    async fn update_cloud_features_keeps_a_credential_policy_it_cannot_read() {
+        let mut document = AppSettings::default().to_json();
+        document["credential_policy"] = serde_json::json!({ "max_lifetime_days": "ninety" });
+        let row = settings_row_with_document(document);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![row.clone()], vec![row]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let svc = ConfigService::new(test_config(), db.clone());
+
+        svc.update_cloud_features(Some(true), None, None, None)
+            .await
+            .expect("update_cloud_features must succeed");
+
+        drop(svc);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("the service was the only other holder")
+                .into_transaction_log()
+        );
+        assert!(
+            log.contains("ninety"),
+            "the unreadable policy was not written back as stored: {log}"
+        );
+    }
+
     fn config_with_listeners(admin: Option<&str>, ingress: Option<&str>) -> ServerConfig {
         let mut config = (*test_config()).clone();
         config.console_address = "127.0.0.1:8000".to_string();
