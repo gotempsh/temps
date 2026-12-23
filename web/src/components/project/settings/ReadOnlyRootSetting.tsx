@@ -7,16 +7,39 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useSaveReadOnlyRoot } from '@/hooks/useContainerSecurity'
 import { problemDetail } from '@/lib/api-problem'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { SaveRow } from '@temps-sdk/ds'
 import { useEffect, useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
+import { z } from 'zod'
 
-interface FormValues {
-  readOnly: boolean
-  /** One folder per line. */
-  folders: string
+const MAX_FOLDERS = 32
+
+/** The folders named in the text, one per line. */
+function folderList(text: string): string[] {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
 }
+
+/** What can be said before asking the server, which has the full rules. */
+const schema = z
+  .object({ readOnly: z.boolean(), folders: z.string() })
+  .superRefine((values, context) => {
+    if (!values.readOnly) return
+    const folders = folderList(values.folders)
+    const relative = folders.find((folder) => !folder.startsWith('/'))
+    const message = relative
+      ? `'${relative}' is not a full path. Start it with /, for example /var/cache/nginx.`
+      : folders.length > MAX_FOLDERS
+        ? `Name at most ${MAX_FOLDERS} folders.`
+        : null
+    if (message) context.addIssue({ code: 'custom', path: ['folders'], message })
+  })
+
+type FormValues = z.infer<typeof schema>
 
 function toForm(paths: string[] | null | undefined): FormValues {
   return { readOnly: paths != null, folders: (paths ?? []).join('\n') }
@@ -24,11 +47,7 @@ function toForm(paths: string[] | null | undefined): FormValues {
 
 /** What the form asks for: `null` is a writable root filesystem. */
 function writablePaths(values: FormValues): string[] | null {
-  if (!values.readOnly) return null
-  return values.folders
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
+  return values.readOnly ? folderList(values.folders) : null
 }
 
 /**
@@ -51,7 +70,10 @@ export function ReadOnlyRootSetting({
     reset,
     setError,
     formState: { errors, isDirty },
-  } = useForm<FormValues>({ defaultValues: toForm(stored) })
+  } = useForm<FormValues>({
+    resolver: zodResolver(schema),
+    defaultValues: toForm(stored),
+  })
   const readOnly = useWatch({ control, name: 'readOnly' })
   const canEdit = data.can_edit_read_only_root
 
@@ -93,7 +115,8 @@ export function ReadOnlyRootSetting({
           <p className="text-xs text-muted-foreground">
             A container cannot change its own files, so an intruder cannot leave
             anything behind. Volumes and {data.always_writable.join(', ')} stay
-            writable.
+            writable. A deployment that runs in a microVM is refused while this
+            is on.
           </p>
         </div>
         <Controller

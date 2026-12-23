@@ -1392,8 +1392,10 @@ async fn a_read_only_root_leaves_only_the_named_folders_writable() {
             return;
         }
     };
-    let name = "temps-read-only-root-test";
-    let _ = runtime.remove_container(name).await;
+    let name = format!(
+        "temps-read-only-root-test-{}",
+        uuid::Uuid::new_v4().simple()
+    );
     // The container's root user owns /var, so only the read-only root
     // filesystem can refuse that write. The mode is what lets any other user
     // of an image write to a folder.
@@ -1402,7 +1404,7 @@ async fn a_read_only_root_leaves_only_the_named_folders_writable() {
     let info = runtime
         .deploy_container(DeployRequest {
             image_name: "alpine:latest".to_string(),
-            container_name: name.to_string(),
+            container_name: name.clone(),
             environment_vars: HashMap::new(),
             secrets: HashMap::new(),
             port_mappings: vec![],

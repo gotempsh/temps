@@ -75,6 +75,32 @@ test('turning it on saves the folders that stay writable', async () => {
   })
 })
 
+test('a folder without its full path is refused before it is sent', async () => {
+  const bodies: unknown[] = []
+  mockApi({
+    [`PUT ${PATH}`]: async (request) => {
+      bodies.push(await request.json())
+      return jsonResponse(security({ read_only_root_paths: ['/run'] }))
+    },
+  })
+  const screen = renderSetting(security({ read_only_root_paths: [] }))
+  const folders = screen.getByRole('textbox')
+  fireEvent.change(folders, { target: { value: '/run\ncache' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    "'cache' is not a full path"
+  )
+  const many = Array.from({ length: 33 }, (_, i) => `/data/${i}`).join('\n')
+  fireEvent.change(folders, { target: { value: many } })
+  await waitFor(() =>
+    expect(screen.getByRole('alert').textContent).toContain('at most 32')
+  )
+  expect(bodies).toEqual([])
+  fireEvent.change(folders, { target: { value: '/run' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(bodies.length).toBe(1))
+})
+
 test('turning it off sends no list, and the server says why it refuses', async () => {
   const bodies: unknown[] = []
   mockApi({

@@ -155,7 +155,11 @@ pub struct UpdateReadOnlyRootRequest {
     pub expected_writable_paths: Option<Vec<String>>,
 }
 
-fn response(saved: ContainerSecurity, auth: &temps_auth::AuthContext) -> ContainerSecurityResponse {
+fn response(
+    saved: ContainerSecurity,
+    auth: &temps_auth::AuthContext,
+    can_write: bool,
+) -> ContainerSecurityResponse {
     ContainerSecurityResponse {
         allowed_capabilities: saved.allowed_capabilities,
         options: ContainerCapabilityOption::catalog(),
@@ -164,8 +168,20 @@ fn response(saved: ContainerSecurity, auth: &temps_auth::AuthContext) -> Contain
         edit_requirement: EDIT_REQUIREMENT,
         read_only_root_paths: saved.read_only_root.map(Vec::from),
         always_writable: vec![ReadOnlyRoot::ALWAYS_WRITABLE],
-        can_edit_read_only_root: auth.has_permission(&temps_auth::Permission::ProjectsWrite),
+        can_edit_read_only_root: can_write,
     }
+}
+
+/// What both updates ask first, so that the flag a reader gets and the answer
+/// to a save cannot differ.
+async fn require_project_write(
+    state: &ContainerSecurityAppState,
+    auth: &temps_auth::AuthContext,
+    id: i32,
+) -> Result<(), Problem> {
+    project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
+    project_scope_guard!(auth, id);
+    Ok(())
 }
 
 fn can_edit(auth: &temps_auth::AuthContext) -> bool {
@@ -199,7 +215,8 @@ pub async fn get_container_security(
     project_permission_guard!(auth, ProjectsRead, id, state.project_access_checker);
     project_scope_guard!(auth, id);
     let saved = state.container_security_service.get(id).await?;
-    Ok(Json(response(saved, &auth)))
+    let can_write = require_project_write(&state, &auth, id).await.is_ok();
+    Ok(Json(response(saved, &auth, can_write)))
 }
 
 #[utoipa::path(put, path = "/projects/{id}/container-security", tag = "Projects",
@@ -225,8 +242,7 @@ pub async fn update_container_security(
     confirmation: Option<Extension<temps_core::ai_tool_call::ConfirmedAiWrite>>,
     Json(request): Json<UpdateContainerSecurityRequest>,
 ) -> Result<Json<ContainerSecurityResponse>, Problem> {
-    project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
-    project_scope_guard!(auth, id);
+    require_project_write(&state, &auth, id).await?;
     require_admin(&auth)?;
     // Widening is the sensitive direction; narrowing back to fully hardened
     // is never challenged, so a person can always undo it quickly.
@@ -279,7 +295,7 @@ pub async fn update_container_security(
         );
     }
     let saved = state.container_security_service.get(id).await?;
-    Ok(Json(response(saved, &auth)))
+    Ok(Json(response(saved, &auth, true)))
 }
 
 #[utoipa::path(put, path = "/projects/{id}/container-security/read-only-root", tag = "Projects",
@@ -302,8 +318,7 @@ pub async fn update_read_only_root(
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<UpdateReadOnlyRootRequest>,
 ) -> Result<Json<ContainerSecurityResponse>, Problem> {
-    project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
-    project_scope_guard!(auth, id);
+    require_project_write(&state, &auth, id).await?;
     let change = state
         .container_security_service
         .update_read_only_root(
@@ -333,7 +348,7 @@ pub async fn update_read_only_root(
         );
     }
     let saved = state.container_security_service.get(id).await?;
-    Ok(Json(response(saved, &auth)))
+    Ok(Json(response(saved, &auth, true)))
 }
 
 /// `None` is a writable root filesystem.
@@ -531,13 +546,21 @@ mod tests {
     }
 
     fn harness(db: MockDatabase, policy: Policy) -> Harness {
+        harness_with(db, policy, None)
+    }
+
+    fn harness_with(
+        db: MockDatabase,
+        policy: Policy,
+        project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    ) -> Harness {
         let audit = Arc::new(RecordingAudit::default());
         let state = Arc::new(ContainerSecurityAppState {
             container_security_service: Arc::new(ContainerSecurityService::new(Arc::new(
                 db.into_connection(),
             ))),
             audit_service: audit.clone(),
-            project_access_checker: None,
+            project_access_checker,
             sensitive_action_authorizer: Arc::new(policy),
         });
         Harness {
@@ -638,6 +661,67 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "{method}"
             );
+        }
+    }
+
+    /// A project role that can only read, whatever the instance role allows.
+    struct ProjectViewer;
+
+    #[temps_core::async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for ProjectViewer {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(true)
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some(vec![Permission::ProjectsRead.to_string()]))
+        }
+    }
+
+    /// The console offers the form by this flag, so it must be the answer a
+    /// save would get.
+    #[tokio::test]
+    async fn a_member_who_can_only_read_the_project_is_not_offered_the_form() {
+        let writer = AuthContext::new_persisted_session(user(), Role::User, 42);
+        let viewer: Option<Arc<dyn temps_core::ProjectAccessChecker>> =
+            Some(Arc::new(ProjectViewer));
+        for (checker, can_edit) in [(None, true), (viewer, false)] {
+            let db = empty_db().append_query_results([vec![stored(&[])]]);
+            let h = harness_with(db, allow(), checker.clone());
+            let read = Call {
+                uri: URI,
+                method: "GET",
+                body: None,
+                auth: Some(writer.clone()),
+                ai: false,
+            };
+            let (status, body) = send(h.router, read).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["can_edit_read_only_root"], can_edit);
+            if can_edit {
+                continue;
+            }
+            let save = Call {
+                uri: "/projects/7/container-security/read-only-root",
+                method: "PUT",
+                body: Some(serde_json::json!({
+                    "writable_paths": [],
+                    "expected_writable_paths": null,
+                })),
+                auth: Some(writer.clone()),
+                ai: false,
+            };
+            let h = harness_with(empty_db(), allow(), checker);
+            let (status, body) = send(h.router, save).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         }
     }
 

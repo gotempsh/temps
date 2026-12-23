@@ -31,7 +31,7 @@ export const CONTAINER_SECURITY_SECTION_ID = 'container-security'
 
 const TITLE = 'Container security'
 const DESCRIPTION =
-  'What this service’s deployment containers may do. Compose services and microVMs are not affected. Applies from the next deployment.'
+  'What this service’s deployment containers may do. Compose services are not affected, and capabilities do not apply to microVMs. Applies from the next deployment.'
 
 /**
  * The project's container security section. Keyed by project, so a
