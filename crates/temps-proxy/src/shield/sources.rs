@@ -1157,9 +1157,10 @@ mod tests {
             sources.run_once().await;
             assert_eq!(hits.load(Ordering::SeqCst), 0);
         }
+        // It only compiled a snapshot without lists.
+        assert_eq!(sources_revision(&db).await, Some(1));
         sources.run_once().await;
-        let revision = sources_revision(&db).await;
-        assert_eq!(revision, Some(1));
+        assert_eq!(sources_revision(&db).await, Some(2));
         let lists = crate::shield::ShieldLists::default();
         assert!(lists.refresh(&db, &[]).await.unwrap());
         let ip = "198.18.3.4".parse().unwrap();
@@ -1181,7 +1182,7 @@ mod tests {
         // Claimed this hour: nothing is fetched or compiled again.
         sources.run_once().await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(sources_revision(&db).await, Some(1));
+        assert_eq!(sources_revision(&db).await, Some(2));
 
         // Due again: the server answers 304, the list is re-dated, and
         // nothing changed, so no revision.
