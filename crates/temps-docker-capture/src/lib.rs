@@ -185,7 +185,9 @@ impl FakeDocker {
     /// whose raw query string is `query` (`path=%2Fetc%2Fpasswd`) with the
     /// tar archive `archive`. A later answer to the same query wins.
     pub fn respond_archive(&self, query: &str, archive: Vec<u8>) {
-        lock(&self.state).archives.push((query.to_string(), archive));
+        lock(&self.state)
+            .archives
+            .push((query.to_string(), archive));
     }
 
     fn push_rule(
@@ -334,7 +336,13 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
     let (status, answer) = {
         let mut state = lock(&state);
         let archive = (method == Method::GET && path.ends_with("/archive"))
-            .then(|| state.archives.iter().rev().find(|(asked, _)| *asked == query))
+            .then(|| {
+                state
+                    .archives
+                    .iter()
+                    .rev()
+                    .find(|(asked, _)| *asked == query)
+            })
             .flatten()
             .map(|(_, archive)| archive.clone());
         state.calls.push(Call {

@@ -2489,7 +2489,10 @@ mod tests {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].0, "API_KEY_ROTATED");
         let entry: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
-        assert_eq!(entry["allowed_cidrs"], serde_json::json!(["203.0.113.0/24"]));
+        assert_eq!(
+            entry["allowed_cidrs"],
+            serde_json::json!(["203.0.113.0/24"])
+        );
         assert_eq!(entry["expires_at"], serde_json::json!(expires_at));
         let updated = statements(db)
             .into_iter()

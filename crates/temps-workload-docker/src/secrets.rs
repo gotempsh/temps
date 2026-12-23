@@ -776,8 +776,14 @@ mod tests {
         let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
         fake.allow_create("temps-account-files-");
         for (path, archive) in [
-            ("%2Fetc%2Fpasswd", link_archive("passwd", "/nix/store/accounts/passwd")),
-            ("%2Fnix%2Fstore%2Faccounts%2Fpasswd", file_archive("passwd", PASSWD)),
+            (
+                "%2Fetc%2Fpasswd",
+                link_archive("passwd", "/nix/store/accounts/passwd"),
+            ),
+            (
+                "%2Fnix%2Fstore%2Faccounts%2Fpasswd",
+                file_archive("passwd", PASSWD),
+            ),
             ("%2Fetc%2Fgroup", link_archive("group", "group.real")),
             ("%2Fetc%2Fgroup.real", file_archive("group.real", GROUP)),
         ] {
