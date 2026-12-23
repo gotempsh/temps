@@ -1,0 +1,8 @@
+{
+  "id": "temps-sandbox",
+  "name": "Temps sandbox",
+  "description": "Run Paseo agents in a Temps sandbox instead of on this machine",
+  "requirements": {
+    "paseo": ">=0.21.6"
+  }
+}

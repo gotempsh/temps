@@ -19,6 +19,7 @@ use std::sync::Arc;
 use temps_core::jobs::{AlarmFiredJob, AlarmResolvedJob};
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
+    CRON_MONITOR_ID_KEY,
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{Job, JobQueue};
@@ -262,6 +263,14 @@ impl AlarmSeverity {
             Self::Warning => "warning",
             Self::Critical => "critical",
         }
+    }
+
+    /// The severity an alarm row stores, `None` for one this server cannot
+    /// read.
+    fn parse(severity: &str) -> Option<Self> {
+        [Self::Info, Self::Warning, Self::Critical]
+            .into_iter()
+            .find(|known| known.as_str() == severity)
     }
 
     pub fn to_notification_priority(&self) -> NotificationPriority {
@@ -1883,6 +1892,11 @@ impl AlarmService {
             .filter(project_id_filter(project_id))
             .filter(alarms::Column::Id.is_in(target_ids.clone()))
             .filter(alarms::Column::Status.is_in(eligible.iter().copied()));
+        // The selection read no locks: an alarm whose status changed since,
+        // such as one acknowledged meanwhile, must no longer match.
+        if let BulkAlarmSelector::Matching(filters) = &selector {
+            update = update.filter(alarm_filters_condition(filters));
+        }
         update = match action {
             BulkAlarmAction::Acknowledge => update
                 .col_expr(
@@ -2407,7 +2421,8 @@ impl AlarmService {
         }
     }
 
-    /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
+    /// Send recovery notification when an alarm resolves (failure is logged, not propagated),
+    /// routed at the alarm's own severity.
     /// `detail`, when given, says why it resolved (an automatic recovery).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
         self.send_recovery_notification(alarm, detail, &mut ScopeNames::default(), &[])
@@ -2446,6 +2461,15 @@ impl AlarmService {
             }
         };
         metadata.insert("status".to_string(), "resolved".to_string());
+        // Tells apart, for throttling, the recoveries of monitors that share
+        // a title.
+        if let Some(monitor) = alarm
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(CRON_MONITOR_ID_KEY))
+        {
+            metadata.insert(CRON_MONITOR_ID_KEY.to_string(), monitor.to_string());
+        }
 
         let reason = detail
             .map(|detail| format!("{detail}\n"))
@@ -2459,7 +2483,7 @@ impl AlarmService {
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: None,
+            severity: recovery_severity(alarm),
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -2514,6 +2538,21 @@ struct ScopeNames(HashMap<AlarmScope, HashMap<String, String>>);
 
 /// An alarm's project, service and environment.
 type AlarmScope = (Option<i32>, Option<i32>, Option<i32>);
+
+/// The severity `alarm`'s recovery is routed at: its own, so the all-clear
+/// goes where the failure went. `None`, routed as a warning, when the stored
+/// one cannot be read.
+fn recovery_severity(alarm: &alarms::Model) -> Option<String> {
+    let severity = AlarmSeverity::parse(&alarm.severity);
+    if severity.is_none() {
+        warn!(
+            alarm_id = alarm.id,
+            severity = %alarm.severity,
+            "Unknown alarm severity; its recovery is routed as a warning"
+        );
+    }
+    severity.map(|severity| severity.as_str().to_string())
+}
 
 /// Filters for listing alarms
 #[derive(Debug, Default)]
@@ -3226,6 +3265,118 @@ mod tests {
             "digest metadata must be merged into the notification: {metadata:?}"
         );
         assert_eq!(metadata.get("rule_id").map(String::as_str), Some("9"));
+    }
+
+    /// A bulk action selects its alarms without a lock, so the write
+    /// re-applies the filter: an alarm acknowledged since the select is not
+    /// resolved by a bulk resolve of the firing ones.
+    #[tokio::test]
+    async fn a_bulk_action_rechecks_its_filter_in_the_write() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(1)),
+                }]])
+                .append_query_results([[maplit::btreemap! {
+                    "id" => sea_orm::Value::Int(Some(4)),
+                }]])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(1)),
+                }]])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let outcome = service
+            .bulk_update_alarms(
+                Some(1),
+                BulkAlarmSelector::Matching(AlarmFilters {
+                    status: Some(AlarmStatus::Firing),
+                    ..Default::default()
+                }),
+                BulkAlarmAction::Resolve,
+                9,
+            )
+            .await
+            .expect("bulk resolve");
+        assert!(
+            outcome.updated_ids.is_empty(),
+            "the alarm acknowledged meanwhile was left alone"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let update = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| &statement.sql)
+            .find(|sql| sql.starts_with("UPDATE \"alarms\""))
+            .expect("the guarded update ran");
+        let (_, condition) = update.split_once(" WHERE ").expect("a condition");
+        assert!(condition.contains(r#""status" = "#), "{update}");
+    }
+
+    /// A recovery goes out at its alarm's severity, or at none when that
+    /// cannot be read. (The routes this selects: `temps-notifications`,
+    /// `a_recovery_selects_the_routes_of_its_alarms_severity`.)
+    #[tokio::test]
+    async fn a_recovery_carries_its_alarms_severity() {
+        for (stored, sent) in [
+            ("critical", Some("critical")),
+            ("warning", Some("warning")),
+            ("info", Some("info")),
+            ("unheard-of", None),
+        ] {
+            let alarm = sample_alarm(1, "outage", stored, "firing");
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[alarm.clone()], [alarm]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            service.resolve_alarm(1, Some(1)).await.expect("resolves");
+            let recovery = notifications.last_notification.lock().expect("lock");
+            let recovery = recovery.as_ref().expect("a recovery was sent");
+            assert!(recovery.title.starts_with("Resolved: "));
+            assert_eq!(recovery.severity.as_deref(), sent, "stored as {stored}");
+        }
+    }
+
+    /// The recovery of a cron monitor's alarm names the monitor like its
+    /// failure did, so it is not taken for a repeat of the recovery of
+    /// another monitor with the same title; other alarms name none.
+    #[tokio::test]
+    async fn a_cron_recovery_names_its_monitor() {
+        for (metadata, named) in [
+            (Some(serde_json::json!({"cron_monitor_id": 42})), Some("42")),
+            (Some(serde_json::json!({})), None),
+            (None, None),
+        ] {
+            let mut alarm = sample_alarm(1, "cron_job_failed", "info", "firing");
+            alarm.metadata = metadata;
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[alarm.clone()], [alarm]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            service.resolve_alarm(1, Some(1)).await.expect("resolves");
+            let recovery = notifications.last_notification.lock().expect("lock");
+            let recovery = recovery.as_ref().expect("a recovery was sent");
+            let monitor = recovery.metadata.get(CRON_MONITOR_ID_KEY);
+            assert_eq!(monitor.map(String::as_str), named);
+        }
     }
 
     // ── AlarmService.resolve_alarm tests ──────────────────────────────

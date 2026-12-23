@@ -2590,6 +2590,10 @@
             "description": "True when the config is writable through this API. False when env\nvars are dictating the active config.",
             "type": "boolean"
           },
+          "open": {
+            "description": "True when neither list restricts anything: anyone who reaches this\nserver gets the console's sign-in page.",
+            "type": "boolean"
+          },
           "source": {
             "$ref": "#/components/schemas/AdminGateSource",
             "description": "Where the active config came from."
@@ -2604,7 +2608,8 @@
           "allowed_hosts",
           "trust_forwarded_for",
           "source",
-          "editable"
+          "editable",
+          "open"
         ],
         "type": "object"
       },
@@ -5544,7 +5549,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/AnalyticsIdentityMode",
-            "description": "`persistent` (the default): ids stored in a cookie or `localStorage`,\nvisitors recognised across days. `cookieless`: nothing stored on the\ndevice; a visitor is a new visitor every day."
+            "description": "`persistent`: ids stored in a cookie or `localStorage`, visitors\nrecognised across days. `cookieless` (the default for new projects):\nnothing stored on the device; a visitor is a new visitor every day."
           },
           "project_id": {
             "format": "int32",
@@ -22129,6 +22134,17 @@
             "format": "int32",
             "type": "integer"
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "monitor_type": {
             "type": "string"
           },
@@ -23723,6 +23739,17 @@
           "check_interval_seconds": {
             "description": "How often to check, in seconds (default 60, at least 30).",
             "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -58373,6 +58400,10 @@
             "$ref": "#/components/schemas/MonitorSchedule",
             "description": "A five-field crontab (`minute hour day-of-month month day-of-week`),\nor an interval of `minute`, `hour`, `day` or `week` units, at most one\nyear long."
           },
+          "severity": {
+            "$ref": "#/components/schemas/MonitorSeverity",
+            "description": "Severity of the alarm raised when the monitor fails: `info`, `warning`\nor `critical`. Defaults to `warning`."
+          },
           "timezone": {
             "description": "IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.\nDefaults to `UTC`.",
             "type": "string"
@@ -58427,6 +58458,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MonitorSchedule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorSeverity"
               },
               {
                 "type": "null"
@@ -58560,6 +58601,11 @@
               "null"
             ]
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.",
+            "format": "int32",
+            "type": "integer"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -58623,6 +58669,7 @@
           "check_kind",
           "probe_from_nodes",
           "check_interval_seconds",
+          "failure_threshold",
           "is_active",
           "created_at",
           "updated_at"
@@ -58674,6 +58721,15 @@
             "type": "object"
           }
         ]
+      },
+      "MonitorSeverity": {
+        "description": "Severity of a failing cron monitor's alarm, which notification routes\nfilter on.",
+        "enum": [
+          "info",
+          "warning",
+          "critical"
+        ],
+        "type": "string"
       },
       "MonitorStatus": {
         "properties": {
@@ -68061,6 +68117,71 @@
         ],
         "type": "object"
       },
+      "PostgresLoginDatabasePreview": {
+        "description": "What the next deployment would do to one linked database.",
+        "properties": {
+          "administrator_extensions": {
+            "description": "Installed extensions that only the service administrator can update.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "environment": {
+            "description": "Absent when every environment of the project shares the database.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "objects": {
+            "description": "Tables, functions and other objects whose owner would change.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PostgresLoginPreviewOutcome"
+          },
+          "reasons": {
+            "description": "Why the database is blocked, unsupported or could not be read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "database",
+          "outcome",
+          "reasons",
+          "objects",
+          "administrator_extensions"
+        ],
+        "type": "object"
+      },
+      "PostgresLoginPreviewOutcome": {
+        "enum": [
+          "new",
+          "ready",
+          "already_scoped",
+          "unsupported",
+          "blocked",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "PostgresWalHealth": {
         "properties": {
           "archive_backlog": {
@@ -70580,6 +70701,26 @@
         "required": [
           "team_id",
           "team_name"
+        ],
+        "type": "object"
+      },
+      "ProjectPostgresLoginPreview": {
+        "description": "What using the project's PostgreSQL login would do, before switching.",
+        "properties": {
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/PostgresLoginDatabasePreview"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "description": "The project has more databases than one preview inspects.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "databases",
+          "truncated"
         ],
         "type": "object"
       },
@@ -98646,6 +98787,10 @@
               "boolean",
               "null"
             ]
+          },
+          "expect_unconfigured": {
+            "description": "Refuse the change with a 409 if the monitor already has a\nconfiguration. Set it when `config` was written for a monitor read as\nunconfigured, so it cannot replace what a check-in has configured since.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -100386,6 +100531,17 @@
               "null"
             ]
           },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "description": "Display name; 1 to 255 characters after trimming.",
             "example": "API health",
@@ -101964,6 +102120,17 @@
           },
           "check_interval_seconds": {
             "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_threshold": {
+            "description": "Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.",
+            "example": 3,
+            "format": "int32",
+            "maximum": 10,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -109776,6 +109943,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Record performance metrics from client",
@@ -109853,6 +110030,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Update late performance metrics",
@@ -178087,7 +178274,7 @@
             "description": "Not found"
           },
           "409": {
-            "description": "Already exists"
+            "description": "Configured since it was read, with `expect_unconfigured`"
           },
           "429": {
             "description": "Monitor limit reached"
@@ -203652,6 +203839,56 @@
         ]
       }
     },
+    "/projects/{project_id}/postgres-login/preview": {
+      "get": {
+        "operationId": "preview_project_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginPreview"
+                }
+              }
+            },
+            "description": "What the next deployment would do to each linked database"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Report what using the project login would change, without changing it",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
     "/projects/{project_id}/proguard-mappings": {
       "get": {
         "operationId": "list_proguard_mappings",
@@ -225715,6 +225952,15 @@
               "format": "int32",
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)",
+            "in": "query",
+            "name": "session_env",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

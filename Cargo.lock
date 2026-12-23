@@ -12945,6 +12945,7 @@ name = "temps-analytics-events"
 version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "axum",
  "chrono",
@@ -13889,6 +13890,7 @@ name = "temps-docker-capture"
 version = "0.1.0-beta.68"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bollard",
  "serde_json",
  "tokio",
@@ -14359,11 +14361,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",
  "temps-geo",
  "temps-routes",
+ "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -15026,6 +15030,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "uuid",
 ]
@@ -15282,6 +15287,7 @@ dependencies = [
  "sea-orm-migration 1.1.20",
  "serde",
  "serde_json",
+ "temps-alarms",
  "temps-authz",
  "temps-cloud",
  "temps-cloud-protocol",
@@ -16350,6 +16356,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
+ "temps-analytics",
  "temps-authz",
  "temps-core",
  "temps-entities",

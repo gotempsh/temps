@@ -28,6 +28,23 @@ variable for it. The SDKs send nothing on `localhost` or from automated
 browsers, so seeing no analytics requests in the sandbox is expected, not a
 fault: check that the code builds, not that events arrive.
 
+## Store nothing on the device
+
+A new project is cookieless: Temps counts its visitors from each request, and
+tells the owner that nothing is stored on the visitor's device. The tracker
+has to be told too. Left on its default it writes a visitor id and a session
+id to `localStorage` on the first page view, before the visitor could consent
+to anything.
+
+So set the tracker to cookieless in every app you build, the way its section
+below shows, and install the SDK at exactly `0.1.0-beta.68`: the releases npm
+tags `latest` have no such setting and store the ids anyway.
+
+Leave the setting out only when you know the project's visitor identity is
+persistent: the user says so, or the project's Analytics settings show it.
+Keep the pinned release either way. In a cookieless app, do not add
+`identify` or session recording: neither records anything.
+
 ## Plan the events first
 
 Before writing the pages, decide the events from what the app is for, and list
@@ -59,16 +76,16 @@ when the button is pressed, and the `_failed` event when it does not.
 
 ## React and Next.js
 
-`npm install @temps-sdk/react-analytics`
+`npm install @temps-sdk/react-analytics@0.1.0-beta.68`
 
-Wrap the app once. In Next.js App Router, `app/layout.tsx` stays a server
+Wrap the app once, with `cookieless` on the provider. In Next.js App Router, `app/layout.tsx` stays a server
 component:
 
 ```tsx
 import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics'
 // …
 <body>
-  <TempsAnalyticsProvider>{children}</TempsAnalyticsProvider>
+  <TempsAnalyticsProvider cookieless>{children}</TempsAnalyticsProvider>
 </body>
 ```
 
@@ -98,26 +115,28 @@ Every `temps-data-*` attribute becomes a property.
 
 ## Vue
 
-`npm install @temps-sdk/vue-analytics`. In `src/main.ts`,
-`app.use(TempsAnalyticsPlugin)` before `app.mount`; in components,
-`const track = useTrackEvent()` and `track('plan_selected', { plan })`.
+`npm install @temps-sdk/vue-analytics@0.1.0-beta.68`. In `src/main.ts`,
+`app.use(TempsAnalyticsPlugin, { cookieless: true })` before `app.mount`; in
+components, `const track = useTrackEvent()` and
+`track('plan_selected', { plan })`.
 
 ## Svelte and SvelteKit
 
-`npm install @temps-sdk/svelte-analytics`. Call `initTempsAnalytics()` once at
-the root (`src/routes/+layout.svelte` in an `onMount`, or `src/main.ts`). Send
-events with `getTempsAnalytics().trackEvent('plan_selected', { plan })`
-inside the event handler, never at the top of a component: it throws until
-`initTempsAnalytics()` has run, which is never during server rendering.
+`npm install @temps-sdk/svelte-analytics@0.1.0-beta.68`. Call
+`initTempsAnalytics({ cookieless: true })` once at the root
+(`src/routes/+layout.svelte` in an `onMount`, or `src/main.ts`). Send events
+with `getTempsAnalytics().trackEvent('plan_selected', { plan })` inside the
+event handler, never at the top of a component: it throws until
+`initTempsAnalytics` has run, which is never during server rendering.
 
 ## Plain HTML and server-rendered templates
 
 For pages with no bundler (static HTML, or templates rendered by Express,
-Flask, Django, Go), add the script to every page's `<head>`, pinned to a
-version:
+Flask, Django, Go), add the script to every page's `<head>`, pinned to this
+version and with `data-cookieless="true"`:
 
 ```html
-<script defer src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@0.0.8/dist/temps.min.js"></script>
+<script defer data-cookieless="true" src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@0.1.0-beta.68/dist/temps.min.js"></script>
 ```
 
 Mark clicks with `temps-event-name` and `temps-data-*` attributes, and send
