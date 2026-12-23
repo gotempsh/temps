@@ -112,6 +112,11 @@ pub trait NotificationService: Send + Sync {
     }
 }
 
+/// The metadata key naming the cron monitor a notification is about, set on
+/// its failures and their recoveries. Two monitors can share a title (the same
+/// slug in two projects), so repeats are only counted within one monitor.
+pub const CRON_MONITOR_ID_KEY: &str = "cron_monitor_id";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationData {
     pub id: String,

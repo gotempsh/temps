@@ -59,6 +59,7 @@ use tokio_util::io::StreamReader;
 use utoipa::ToSchema;
 
 use super::sandboxes::sandbox_permission_guard;
+use super::terminal_session_env as session_env;
 use super::SandboxAppState;
 
 /// How often an attached terminal reports activity. Comfortably inside the
@@ -232,6 +233,13 @@ pub struct TerminalParams {
     /// Initial terminal height in rows. Defaults to 24.
     #[serde(default)]
     pub rows: Option<u16>,
+    /// When true, the server waits for one text frame
+    /// `{"type":"env","vars":{"NAME":"value",…}}` before opening the tab, and
+    /// hands those variables to the program the tab starts (a coding agent's
+    /// credential, say). They are never logged or stored, and are ignored
+    /// when the tab already exists. Defaults to false.
+    #[serde(default)]
+    pub session_env: Option<bool>,
 }
 
 /// Client → server control message on a text frame.
@@ -406,6 +414,7 @@ fn wrap_shell(cmd: &str, environ: Option<&str>) -> String {
         ("cmd" = Option<String>, Query, description = "Program to launch when the tab is created (default: login shell)"),
         ("cols" = Option<u16>, Query, description = "Initial columns (default 80)"),
         ("rows" = Option<u16>, Query, description = "Initial rows (default 24)"),
+        ("session_env" = Option<bool>, Query, description = "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)"),
     ),
     responses(
         (status = 101, description = "WebSocket established; PTY attached"),
@@ -485,14 +494,15 @@ pub async fn terminal(
         .await
         .map_err(Problem::from)?;
 
+    // A session that brings its own variables sends credentials through this
+    // channel, so on a worker node its input is encrypted to that node, or
+    // the attach is refused here, before the client sends them.
+    let await_session_env = params.session_env.unwrap_or(false);
+    let provider = state.sandbox_service.registry().provider();
     let attachment = bounded_attach(
         &id,
         ATTACH_TIMEOUT,
-        state
-            .sandbox_service
-            .registry()
-            .provider()
-            .attach_pty(&handle),
+        attach_for_session(provider, &handle, await_session_env),
     )
     .await?
     .map_err(|e| attach_failure_problem(&id, handle.backend, e))?;
@@ -536,6 +546,7 @@ pub async fn terminal(
                 cols,
                 rows,
                 work_dir,
+                await_session_env,
             };
             session.run().await;
         }))
@@ -554,6 +565,7 @@ struct TerminalSession {
     cols: u16,
     rows: u16,
     work_dir: String,
+    await_session_env: bool,
 }
 
 impl TerminalSession {
@@ -571,6 +583,7 @@ impl TerminalSession {
             cols,
             rows,
             work_dir,
+            await_session_env,
         } = self;
 
         let (mut ws_tx, mut ws_rx) = socket.split();
@@ -590,6 +603,34 @@ impl TerminalSession {
         // the first keystroke that landed mid-frame.
         let mut agent_out = FramedRead::new(StreamReader::new(agent_bytes), pty::FrameCodec);
 
+        // Variables for the program this tab starts, sent by the client as
+        // its first frame. Validated before the tab opens so a bad frame
+        // never starts an agent without its credential. Values are never
+        // logged; only how many arrived.
+        let env = if await_session_env {
+            match session_env::receive_session_env(&mut ws_rx, session_env::SESSION_ENV_TIMEOUT)
+                .await
+            {
+                Ok(vars) => {
+                    tracing::debug!(
+                        "Terminal on sandbox {} tab '{}' received {} session variable(s)",
+                        sandbox_id,
+                        tab,
+                        vars.len()
+                    );
+                    (!vars.is_empty()).then(|| session_env::session_shell_env(vars))
+                }
+                Err(e) => {
+                    send_error(&mut ws_tx, e.to_string()).await;
+                    let _ = agent_in.shutdown().await;
+                    let _ = ws_tx.close().await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         // OPEN the tab. Reattaches when it already exists, which is what
         // makes a long-running CLI survive disconnection.
         let open = pty::OpenRequest {
@@ -601,7 +642,7 @@ impl TerminalSession {
             replay_bytes: REPLAY_BYTES,
             label: Some(tab.clone()),
             cwd: Some(work_dir),
-            env: None,
+            env,
         };
         if let Err(e) = pty::write_json_frame(&mut agent_in, pty::OP_OPEN, &open).await {
             send_error(&mut ws_tx, format!("failed to open terminal tab: {}", e)).await;
@@ -1019,6 +1060,20 @@ fn attach_failure_problem(
                     sandbox_id, unexpected
                 ))
         }
+    }
+}
+
+/// Attach the terminal's byte channel: the sealed one when the client is
+/// about to send variables through it, the plain one otherwise.
+async fn attach_for_session(
+    provider: &dyn temps_sandbox_providers::SandboxProvider,
+    handle: &temps_sandbox_providers::SandboxHandle,
+    await_session_env: bool,
+) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError> {
+    if await_session_env {
+        provider.attach_pty_sealed(handle).await
+    } else {
+        provider.attach_pty(handle).await
     }
 }
 
@@ -1580,5 +1635,164 @@ mod tests {
         // The agent clamps this, but sending an absurd value would be a
         // pointless round trip. 64 KiB matches the agent's ring size.
         assert_eq!(REPLAY_BYTES, 64 * 1024);
+    }
+
+    /// A provider on a worker node that says which attach it was asked for.
+    struct AttachRecorder;
+
+    #[async_trait::async_trait]
+    impl temps_sandbox_providers::SandboxProvider for AttachRecorder {
+        async fn attach_pty(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "plain attach"))
+        }
+
+        async fn attach_pty_sealed(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<temps_sandbox_providers::PtyAttachment, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "sealed attach"))
+        }
+
+        async fn create(
+            &self,
+            config: temps_sandbox_providers::SandboxCreateConfig,
+        ) -> Result<temps_sandbox_providers::SandboxHandle, temps_agent_core::error::AgentError>
+        {
+            Err(temps_agent_core::error::AgentError::Validation {
+                message: format!("not exercised: create for run {}", config.run_id),
+            })
+        }
+
+        async fn exec(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _command: Vec<String>,
+            _environment: HashMap<String, String>,
+            _on_output: Option<temps_agent_core::OnEventCallback>,
+        ) -> Result<temps_sandbox_providers::SandboxExecResult, temps_agent_core::error::AgentError>
+        {
+            Err(not_exercised(handle, "exec"))
+        }
+
+        async fn is_alive(
+            &self,
+            _handle: &temps_sandbox_providers::SandboxHandle,
+        ) -> Result<bool, temps_agent_core::error::AgentError> {
+            Ok(true)
+        }
+
+        async fn write_file(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _path: &str,
+            _contents: &[u8],
+            _mode: u32,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "write_file"))
+        }
+
+        async fn read_file(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _path: &str,
+        ) -> Result<Vec<u8>, temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "read_file"))
+        }
+
+        async fn write_directory(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _local_dir: &std::path::Path,
+            _target_path: &str,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "write_directory"))
+        }
+
+        async fn kill_processes(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _pattern: &str,
+            _signal: temps_sandbox_providers::KillSignal,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "kill_processes"))
+        }
+
+        async fn destroy(
+            &self,
+            handle: &temps_sandbox_providers::SandboxHandle,
+            _purge_volumes: bool,
+        ) -> Result<(), temps_agent_core::error::AgentError> {
+            Err(not_exercised(handle, "destroy"))
+        }
+
+        async fn recover(
+            &self,
+            _run_id: i32,
+        ) -> Result<
+            Option<temps_sandbox_providers::SandboxHandle>,
+            temps_agent_core::error::AgentError,
+        > {
+            Ok(None)
+        }
+
+        fn name(&self) -> &str {
+            "attach-recorder"
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn image_status(
+            &self,
+        ) -> Result<(bool, String), temps_agent_core::error::AgentError> {
+            Ok((true, String::new()))
+        }
+
+        async fn rebuild_image(&self) -> Result<String, temps_agent_core::error::AgentError> {
+            Ok(String::new())
+        }
+    }
+
+    fn not_exercised(
+        handle: &temps_sandbox_providers::SandboxHandle,
+        what: &str,
+    ) -> temps_agent_core::error::AgentError {
+        temps_agent_core::error::AgentError::Validation {
+            message: format!("{what} asked of {}", handle.sandbox_name),
+        }
+    }
+
+    /// The client of a `session_env` terminal sends credentials as its first
+    /// frame, so on a worker node that terminal must be the sealed one, and
+    /// an ordinary terminal must stay the plain one (which older worker
+    /// agents still serve).
+    #[tokio::test]
+    async fn a_terminal_that_awaits_session_variables_asks_for_the_sealed_attach() {
+        let handle = temps_sandbox_providers::SandboxHandle {
+            node_id: Some(7),
+            sandbox_id: "c".into(),
+            sandbox_name: "temps-sandbox-x".into(),
+            work_dir: std::path::PathBuf::from("/workspace"),
+            backend: temps_sandbox_providers::SandboxBackend::Docker,
+            image: String::new(),
+            conditions: Vec::new(),
+        };
+        for (await_session_env, asked) in [(true, "sealed attach"), (false, "plain attach")] {
+            let Err(error) = attach_for_session(&AttachRecorder, &handle, await_session_env).await
+            else {
+                panic!("the recorder attached (session_env={await_session_env})");
+            };
+            assert_eq!(
+                error.to_string(),
+                not_exercised(&handle, asked).to_string(),
+                "session_env={await_session_env}"
+            );
+        }
     }
 }

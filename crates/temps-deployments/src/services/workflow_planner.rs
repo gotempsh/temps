@@ -317,6 +317,11 @@ fn control_plane_deploy_variables(
     variables
 }
 
+mod worker_addresses;
+use worker_addresses::rewrite_control_plane_addresses_for_worker;
+#[cfg(test)]
+use worker_addresses::with_private_host;
+
 /// Shared slot type for the optional [`temps_core::SecretsManagerResolver`].
 ///
 /// Mirrors the two-phase wiring pattern of
@@ -395,11 +400,26 @@ impl PublicBuildValues {
     }
 }
 
+/// How gathering a deployment's variables gets its deployment token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeploymentTokenAccess {
+    /// A deploy: the environment's injected token, minted when there is
+    /// none.
+    MintIfMissing,
+    /// Recomputing a running deployment's variables (a job cron's import on
+    /// a worker): only the injected token that exists. A deleted one is not
+    /// replaced and a withheld one is not injected.
+    ExistingOnly,
+}
+
 /// A deployment's resolved variables, with the record of which of their
 /// values are public.
 struct DeploymentVariables {
     values: std::collections::HashMap<String, String>,
     public: PublicBuildValues,
+    /// Whether the injected `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`
+    /// for the build's source-map upload, which requires full access.
+    token_uploads_source_maps: bool,
 }
 
 /// Derive an opaque, stable namespace for BuildKit cache mounts.
@@ -555,16 +575,15 @@ impl WorkflowPlanner {
     ///      Docusaurus                                    → `REACT_APP_SENTRY_DSN`
     ///      Angular and all backend / generic presets     → no extra var (use `SENTRY_DSN`)
     /// 4. Deployment token environment variables (TEMPS_API_URL and TEMPS_API_TOKEN) - for API access from deployed apps
-    /// 5. Cron secret (`CRON_SECRET`) - derived from the deployment token, used to authenticate
-    ///    cron job HTTP requests via `Authorization: Bearer <CRON_SECRET>` header
+    /// 5. Cron secret (`CRON_SECRET`) - a per-deployment secret derived from the instance key,
+    ///    not the deployment token, used to authenticate cron job HTTP requests via the
+    ///    `Authorization: Bearer <CRON_SECRET>` header
     /// 6. OpenTelemetry environment variables for automatic instrumentation:
     ///    - `OTEL_EXPORTER_OTLP_ENDPOINT` - OTLP endpoint URL
     ///    - `OTEL_EXPORTER_OTLP_PROTOCOL` - always `http/protobuf`
     ///    - `OTEL_EXPORTER_OTLP_HEADERS` - auth header with deployment token
     ///    - `OTEL_SERVICE_NAME` - project name
     ///    - `OTEL_SERVICE_VERSION` - commit SHA (when available)
-    /// 7. `CRON_SECRET` - the deployment token value, so deployed apps can verify
-    ///    that incoming cron requests are authentic
     ///
     /// IMPORTANT: If any external service fails to provide env vars, the entire deployment will fail
     /// with a meaningful error message. This prevents silent failures where containers would be
@@ -574,7 +593,8 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> anyhow::Result<(std::collections::HashMap<String, String>, PublicBuildValues)> {
+        token_access: DeploymentTokenAccess,
+    ) -> anyhow::Result<DeploymentVariables> {
         use std::collections::{BTreeMap, HashMap};
         use temps_entities::{env_var_environments, env_vars, project_services};
 
@@ -940,6 +960,11 @@ impl WorkflowPlanner {
             &self.encryption_service,
             deployment.id,
         );
+        super::env_resolver::apply_cron_secret(
+            &mut env_vars_map,
+            &self.encryption_service,
+            deployment.id,
+        );
 
         // 4. Get or create deployment token for API access
         // This provides TEMPS_API_URL and TEMPS_API_TOKEN environment variables
@@ -954,47 +979,58 @@ impl WorkflowPlanner {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
+        let otel_token;
+        let mut token_uploads_source_maps = false;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
                 public_values.record_present(&env_vars_map, &["TEMPS_API_URL"]);
 
-                // Get or create the deployment token
-                match self
-                    .deployment_token_service
-                    .get_or_create_deployment_token(
-                        project.id,
-                        Some(environment.id),
-                        Some(deployment.id),
-                    )
-                    .await
-                {
-                    Ok(token) => {
-                        debug!(
-                            "Got deployment token for project {} environment {} (prefix: {}...)",
+                let injected = match token_access {
+                    DeploymentTokenAccess::MintIfMissing => {
+                        let outcome = self
+                            .deployment_token_service
+                            .get_or_create_deployment_token(
+                                project.id,
+                                Some(environment.id),
+                                Some(deployment.id),
+                            )
+                            .await;
+                        super::env_resolver::insert_deployment_token(
+                            &mut env_vars_map,
+                            outcome,
                             project.id,
                             environment.id,
-                            &token[..8.min(token.len())]
-                        );
-                        env_vars_map.insert("TEMPS_API_TOKEN".to_string(), token.clone());
-
-                        // 5. CRON_SECRET - same token so the cron scheduler can send
-                        // Authorization: Bearer <CRON_SECRET> and the deployed app can verify it
-                        env_vars_map.insert("CRON_SECRET".to_string(), token);
+                        )
                     }
-                    Err(e) => {
-                        // Warn about deployment token failure but don't fail the deployment
-                        // Deployment tokens are optional for API access
-                        tracing::warn!(
-                            "Failed to get or create deployment token for project {} environment {}: {}. \
-                            TEMPS_API_TOKEN environment variable will NOT be included.",
+                    DeploymentTokenAccess::ExistingOnly => match self
+                        .deployment_token_service
+                        .find_deployment_token(project.id, Some(environment.id))
+                        .await
+                        .transpose()
+                    {
+                        Some(outcome) => super::env_resolver::insert_deployment_token(
+                            &mut env_vars_map,
+                            outcome,
                             project.id,
                             environment.id,
-                            e
-                        );
-                    }
-                }
+                        ),
+                        None => {
+                            info!(
+                                project_id = project.id,
+                                environment_id = environment.id,
+                                deployment_id = deployment.id,
+                                "The environment has no usable injected deployment token, and \
+                                 none is minted outside a deploy; TEMPS_API_TOKEN is left as the \
+                                 project set it"
+                            );
+                            super::env_resolver::without_deployment_token(&env_vars_map)
+                        }
+                    },
+                };
+                otel_token = injected.otel_token;
+                token_uploads_source_maps = injected.uploads_source_maps;
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1003,6 +1039,8 @@ impl WorkflowPlanner {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
+                otel_token =
+                    super::env_resolver::without_deployment_token(&env_vars_map).otel_token;
             }
         }
 
@@ -1021,14 +1059,16 @@ impl WorkflowPlanner {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when token provisioning
-            // succeeded (the token is already in TEMPS_API_TOKEN).
-            let token = env_vars_map.get("TEMPS_API_TOKEN").map(String::as_str);
+            // project context. Authorization is added when the deployment
+            // token was provided and may write telemetry.
             let existing_headers = env_vars_map
                 .get("OTEL_EXPORTER_OTLP_HEADERS")
                 .map(String::as_str);
-            let otel_headers =
-                super::env_resolver::otel_exporter_headers(token, existing_headers, &project.slug);
+            let otel_headers = super::env_resolver::otel_exporter_headers(
+                otel_token.as_deref(),
+                existing_headers,
+                &project.slug,
+            );
             env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());
@@ -1064,7 +1104,11 @@ impl WorkflowPlanner {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok((env_vars_map, public_values))
+        Ok(DeploymentVariables {
+            values: env_vars_map,
+            public: public_values,
+            token_uploads_source_maps,
+        })
     }
 
     /// Gathers secrets visible to this deployment, decrypted and keyed by name.
@@ -1614,7 +1658,9 @@ impl WorkflowPlanner {
     }
 
     /// The runtime variables `deployment`'s containers get, recomputed the
-    /// way planning computes them: the gathered variables without the
+    /// way planning computes them, except that the deployment token is only
+    /// looked up, never minted: a deleted or withheld one gives no
+    /// `TEMPS_API_TOKEN`. Otherwise: the gathered variables without the
     /// reserved BuildKit namespace, plus the deployment-owned ones, and on a
     /// worker the cross-node rewrite of linked-service addresses.
     ///
@@ -1629,9 +1675,16 @@ impl WorkflowPlanner {
         deployment: &deployments::Model,
         on_worker: bool,
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        let (mut env_vars, _) = self
-            .gather_environment_variables(project, environment, deployment)
-            .await?;
+        let mut env_vars = self
+            // Not a deploy: a scheduled job's import must never mint a token.
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::ExistingOnly,
+            )
+            .await?
+            .values;
         env_vars.remove(BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG);
         let default_port = if project.preset == temps_entities::preset::Preset::DockerCompose {
             None
@@ -1691,8 +1744,17 @@ impl WorkflowPlanner {
         );
 
         // Gather environment variables for the deployment
-        let (mut env_vars, mut public_values) = self
-            .gather_environment_variables(project, environment, deployment)
+        let DeploymentVariables {
+            values: mut env_vars,
+            public: mut public_values,
+            token_uploads_source_maps,
+        } = self
+            .gather_environment_variables(
+                project,
+                environment,
+                deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
             .await?;
 
         // This is a platform-owned build argument, not a tenant runtime
@@ -1819,6 +1881,7 @@ impl WorkflowPlanner {
                     DeploymentVariables {
                         values: env_vars,
                         public: public_values,
+                        token_uploads_source_maps,
                     },
                     remote_env_plan,
                     secrets,
@@ -1859,6 +1922,7 @@ impl WorkflowPlanner {
         let DeploymentVariables {
             values: mut env_vars,
             public: mut public_values,
+            token_uploads_source_maps,
         } = variables;
         let mut jobs = Vec::new();
 
@@ -1905,10 +1969,15 @@ impl WorkflowPlanner {
                 env_vars.insert("SENTRY_URL".to_string(), sentry_url);
             }
         }
-        if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
-            env_vars
-                .entry("SENTRY_AUTH_TOKEN".to_string())
-                .or_insert(api_token);
+        // Only a full-access token can upload source maps; a narrowed one
+        // would be refused, so it is not offered (a SENTRY_AUTH_TOKEN the
+        // project set is kept either way).
+        if token_uploads_source_maps {
+            if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
+                env_vars
+                    .entry("SENTRY_AUTH_TOKEN".to_string())
+                    .or_insert(api_token);
+            }
         }
         for (name, value) in [
             ("SENTRY_ORG", "default".to_string()),
@@ -3134,71 +3203,6 @@ fn image_ref_release(image_ref: &str) -> Option<String> {
     }
 
     None
-}
-
-/// Host names that reach the control plane only from its own machine: on a
-/// worker they name the worker itself. `host.docker.internal` is what a
-/// deployment on the control plane uses when no external URL is reachable.
-const CONTROL_PLANE_LOCAL_HOSTS: [&str; 3] = ["host.docker.internal", "localhost", "127.0.0.1"];
-
-/// `value` with its URL host replaced by `private_address` when that host is
-/// exactly one of [`CONTROL_PLANE_LOCAL_HOSTS`]; `None` otherwise. Only the
-/// host changes: scheme, user info (a DSN's key), port, path and query are
-/// kept as written, so `localhost.example.com` or a path that mentions
-/// `localhost` is never touched.
-fn with_private_host(value: &str, private_address: &str) -> Option<String> {
-    let authority_start = value.find("://")? + 3;
-    let authority_len = value[authority_start..]
-        .find(['/', '?', '#'])
-        .unwrap_or(value.len() - authority_start);
-    let authority = &value[authority_start..authority_start + authority_len];
-    let host_start = authority_start + authority.rfind('@').map_or(0, |at| at + 1);
-    let host_and_port = &value[host_start..authority_start + authority_len];
-    let host_len = host_and_port.find(':').unwrap_or(host_and_port.len());
-    let host = &host_and_port[..host_len];
-    if !CONTROL_PLANE_LOCAL_HOSTS
-        .iter()
-        .any(|local| host.eq_ignore_ascii_case(local))
-    {
-        return None;
-    }
-    Some(format!(
-        "{}{}{}",
-        &value[..host_start],
-        authority_host(private_address),
-        &value[host_start + host_len..]
-    ))
-}
-
-/// `address` as the host part of a URL authority: an IPv6 literal goes in
-/// brackets (`fd00::2` becomes `[fd00::2]`), anything else as it is.
-fn authority_host(address: &str) -> std::borrow::Cow<'_, str> {
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v6)) => std::borrow::Cow::Owned(format!("[{v6}]")),
-        _ => std::borrow::Cow::Borrowed(address),
-    }
-}
-
-/// Point the control-plane addresses a deployment received at
-/// `private_address` for a replica running on a worker node.
-///
-/// `TEMPS_API_URL`, the OTLP endpoint and the server-side
-/// `SENTRY_DSN` are each rewritten when their host is a local-only name for
-/// the control plane (a loopback address, or the container-host name chosen
-/// when no reachable external URL exists). Reachable public URLs, including
-/// ones whose name merely contains a local name, are left as they are.
-fn rewrite_control_plane_addresses_for_worker(
-    variables: &mut std::collections::HashMap<String, String>,
-    private_address: &str,
-) {
-    for key in ["TEMPS_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "SENTRY_DSN"] {
-        if let Some(rewritten) = variables
-            .get(key)
-            .and_then(|value| with_private_host(value, private_address))
-        {
-            variables.insert(key.to_string(), rewritten);
-        }
-    }
 }
 
 #[cfg(test)]

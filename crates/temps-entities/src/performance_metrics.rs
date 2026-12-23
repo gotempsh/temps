@@ -40,6 +40,10 @@ pub struct Model {
     pub viewport_width: Option<i16>,
     pub viewport_height: Option<i16>,
     pub language: Option<String>,
+    /// The session id the request carried, kept only when its
+    /// `request_sessions` row did not exist yet (`session_id` is then NULL),
+    /// so the page's late CLS/INP update still finds this sample.
+    pub session_key: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
