@@ -192,9 +192,14 @@ impl DeSecProvider {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body.clone());
             }
-            let response = self.auth(request).send().await.map_err(|error| {
-                DnsError::ApiError(format!("deSEC {context} request failed: {error}"))
-            })?;
+            // The transport error keeps its type: callers tell a connection
+            // that was never made (nothing sent, safe to repeat) from a lost
+            // response by it. It names the URL, never a header.
+            let response = self
+                .auth(request)
+                .send()
+                .await
+                .map_err(DnsError::Request)?;
             if response.status() != StatusCode::TOO_MANY_REQUESTS
                 || attempt + 1 >= REQUEST_RETRY_ATTEMPTS
             {

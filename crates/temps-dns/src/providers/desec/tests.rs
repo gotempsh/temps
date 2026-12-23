@@ -1084,3 +1084,31 @@ async fn invalid_credentials_and_permissions_are_not_reported_as_api_errors() {
         }
     }
 }
+
+/// A base URL nothing listens on: the port was free a moment ago.
+fn unreachable_base_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// The DNS-01 client retries a create only when the connection was never
+/// made, which it reads off the transport error itself.
+#[tokio::test]
+async fn a_connection_that_was_never_made_keeps_its_transport_error_and_hides_the_token() {
+    let provider = DeSecProvider::with_base_url(credentials(), &unreachable_base_url()).unwrap();
+
+    let error = provider
+        .create_record("example.com", txt_request("_acme-challenge", "value"))
+        .await
+        .expect_err("nothing listens there");
+
+    assert!(
+        matches!(&error, DnsError::Request(source) if source.is_connect()),
+        "{error:?}"
+    );
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(!text.contains(&credentials().api_token), "{text}");
+    }
+}
