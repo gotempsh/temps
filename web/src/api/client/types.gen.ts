@@ -54683,6 +54683,10 @@ export type UpdateOidcProviderErrors = {
      * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: ProblemDetails;
+    /**
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     */
+    409: ProblemDetails;
 };
 
 export type UpdateOidcProviderError = UpdateOidcProviderErrors[keyof UpdateOidcProviderErrors];
@@ -54728,6 +54732,10 @@ export type CreateOidcRoleMappingErrors = {
      * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: ProblemDetails;
+    /**
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     */
+    409: ProblemDetails;
 };
 
 export type CreateOidcRoleMappingError = CreateOidcRoleMappingErrors[keyof CreateOidcRoleMappingErrors];
@@ -54818,6 +54826,10 @@ export type DeleteOidcRoleMappingErrors = {
      * Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)
      */
     403: ProblemDetails;
+    /**
+     * An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     */
+    409: ProblemDetails;
 };
 
 export type DeleteOidcRoleMappingError = DeleteOidcRoleMappingErrors[keyof DeleteOidcRoleMappingErrors];
@@ -88566,7 +88578,7 @@ export type UpdateProjectErrors = {
      */
     404: unknown;
     /**
-     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
      */
     409: unknown;
     /**
@@ -88997,7 +89009,7 @@ export type ChangeProjectSourceErrors = {
      */
     404: unknown;
     /**
-     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
      */
     409: unknown;
     /**
@@ -107396,7 +107408,7 @@ export type UpdateGitSettingsErrors = {
      */
     404: unknown;
     /**
-     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
      */
     409: unknown;
     /**
@@ -112828,7 +112840,7 @@ export type UpdateProjectSettingsErrors = {
      */
     404: unknown;
     /**
-     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
+     * The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed
      */
     409: unknown;
     /**
@@ -122969,7 +122981,7 @@ export type UpdateUserErrors = {
      */
     404: unknown;
     /**
-     * Another account already uses that email address
+     * Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
      */
     409: unknown;
     /**
@@ -123013,7 +123025,7 @@ export type ResetUserMfaErrors = {
      */
     404: unknown;
     /**
-     * User is deleted, or has no MFA enrolled
+     * User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
      */
     409: unknown;
     /**
@@ -123061,7 +123073,7 @@ export type ResetUserPasswordErrors = {
      */
     404: unknown;
     /**
-     * User is deleted
+     * User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
      */
     409: unknown;
     /**
@@ -123113,7 +123125,7 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
-     * The user's original email now belongs to another account, or cannot be recovered
+     * The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)
      */
     409: unknown;
     /**
@@ -123160,6 +123172,10 @@ export type AssignRoleErrors = {
      * User or role not found
      */
     404: unknown;
+    /**
+     * An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

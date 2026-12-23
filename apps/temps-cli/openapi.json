@@ -112936,6 +112936,16 @@
               }
             },
             "description": "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed"
           }
         },
         "security": [
@@ -113029,6 +113039,16 @@
               }
             },
             "description": "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed"
           }
         },
         "security": [
@@ -113175,6 +113195,16 @@
               }
             },
             "description": "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed"
           }
         },
         "security": [
@@ -169916,7 +169946,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "500": {
             "description": "Internal server error"
@@ -170517,7 +170547,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "500": {
             "description": "Internal server error"
@@ -200015,7 +200045,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "500": {
             "description": "Internal server error"
@@ -208915,7 +208945,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
+            "description": "The project's source changed after this request was checked (`error_code` `PROJECT_SOURCE_CHANGED`), or it needs a second person by the time it is written, because approvals were turned on or an environment was protected meanwhile (`APPROVAL_NOW_REQUIRED`: send it again to have it approved), or an approved change no longer matches the project it was held against (`APPROVED_CHANGE_STALE`); the source was not changed"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -224677,7 +224707,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "Another account already uses that email address"
+            "description": "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"
           },
           "500": {
             "description": "Internal server error"
@@ -224731,7 +224761,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, or has no MFA enrolled"
+            "description": "User is deleted, or has no MFA enrolled, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"
@@ -224788,7 +224818,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted"
+            "description": "User is deleted, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"
@@ -224847,7 +224877,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "The user's original email now belongs to another account, or cannot be recovered"
+            "description": "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`)"
           },
           "500": {
             "description": "Internal server error"
@@ -224910,6 +224940,9 @@
           },
           "404": {
             "description": "User or role not found"
+          },
+          "409": {
+            "description": "An approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed"
           },
           "500": {
             "description": "Internal server error"
