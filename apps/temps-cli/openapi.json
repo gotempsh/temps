@@ -8558,7 +8558,7 @@
             ]
           },
           "request_fields": {
-            "description": "Every field the held request sets, whole. Present only when one\nrequest is read by someone who can decide it; values that are secrets\nare hidden, their names are not.",
+            "description": "Every field the held request sets, whole. Present only when one\nrequest is read in a browser session by someone who can decide it;\nvalues that are secrets are hidden, their names are not.",
             "items": {
               "$ref": "#/components/schemas/ApprovalRequestFieldResponse"
             },
@@ -110350,6 +110350,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Record performance metrics from client",
@@ -110427,6 +110437,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried"
           }
         },
         "summary": "Update late performance metrics",
@@ -126967,7 +126987,7 @@
     },
     "/approvals/requests/{id}": {
       "get": {
-        "description": "Someone who can decide it also gets `request_fields`: everything the held\nrequest sets, with the values of secrets hidden.",
+        "description": "Someone who can decide it and reads it in a browser session also gets\n`request_fields`: everything the held request sets, with the values of\nsecrets hidden. An API key never does, whatever its permissions.",
         "operationId": "get_approval_request",
         "parameters": [
           {
@@ -127230,7 +127250,7 @@
         ]
       },
       "put": {
-        "description": "A save that leaves approvals on needs another administrator who could\napprove under it: their second factor and their administrator role are at\nleast `approver_mfa_min_age_hours` old. While approvals are on, any change\nhere, turning them off included, is itself held for a second person's\napproval.",
+        "description": "A save that leaves approvals on needs another administrator who could\napprove under it: their second factor and their administrator role are at\nleast `approver_mfa_min_age_hours` old, and neither was ever shown the\nother's password by an approved reset. While approvals are on, any change\nhere, turning them off included, is itself held for a second person's\napproval.",
         "operationId": "update_approval_settings",
         "requestBody": {
           "content": {
@@ -127263,7 +127283,7 @@
             "description": "Insufficient permissions, or `APPROVAL_REQUIRED`: approvals are on, so the change was recorded and waits for a second person"
           },
           "409": {
-            "description": "Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"
+            "description": "Approvals cannot be on under these settings: no other administrator could approve for the caller, by the age of their second factor and role or because one of the two was shown the other's password (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved"
           },
           "500": {
             "description": "Internal server error"

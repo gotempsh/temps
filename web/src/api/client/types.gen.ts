@@ -4149,8 +4149,8 @@ export type ApprovalRequestResponse = {
     project_id?: number | null;
     /**
      * Every field the held request sets, whole. Present only when one
-     * request is read by someone who can decide it; values that are secrets
-     * are hidden, their names are not.
+     * request is read in a browser session by someone who can decide it;
+     * values that are secrets are hidden, their names are not.
      */
     request_fields?: Array<ApprovalRequestFieldResponse> | null;
     /**
@@ -53070,6 +53070,10 @@ export type RecordSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type RecordSpeedMetricsError = RecordSpeedMetricsErrors[keyof RecordSpeedMetricsErrors];
@@ -53114,6 +53118,10 @@ export type UpdateSpeedMetricsErrors = {
      * Internal server error
      */
     500: ErrorResponse;
+    /**
+     * The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried
+     */
+    503: ErrorResponse;
 };
 
 export type UpdateSpeedMetricsError = UpdateSpeedMetricsErrors[keyof UpdateSpeedMetricsErrors];
@@ -62239,7 +62247,7 @@ export type UpdateApprovalSettingsErrors = {
      */
     403: unknown;
     /**
-     * Approvals cannot be on under these settings: no other administrator has a second factor and the administrator role for as long as they ask (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved
+     * Approvals cannot be on under these settings: no other administrator could approve for the caller, by the age of their second factor and role or because one of the two was shown the other's password (`APPROVALS_NO_ELIGIBLE_APPROVER`); or the settings changed after this save was checked (`APPROVAL_SETTINGS_CHANGED`), or an approved change no longer matches them (`APPROVED_CHANGE_STALE`); nothing was saved
      */
     409: unknown;
     /**

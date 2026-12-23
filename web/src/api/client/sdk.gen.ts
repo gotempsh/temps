@@ -2482,8 +2482,9 @@ export const listApprovalRequests = <ThrowOnError extends boolean = false>(optio
 /**
  * Get an approval request
  *
- * Someone who can decide it also gets `request_fields`: everything the held
- * request sets, with the values of secrets hidden.
+ * Someone who can decide it and reads it in a browser session also gets
+ * `request_fields`: everything the held request sets, with the values of
+ * secrets hidden. An API key never does, whatever its permissions.
  */
 export const getApprovalRequest = <ThrowOnError extends boolean = false>(options: Options<GetApprovalRequestData, ThrowOnError>): RequestResult<GetApprovalRequestResponses, GetApprovalRequestErrors, ThrowOnError> => (options.client ?? client).get<GetApprovalRequestResponses, GetApprovalRequestErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -2545,7 +2546,8 @@ export const getApprovalSettings = <ThrowOnError extends boolean = false>(option
  *
  * A save that leaves approvals on needs another administrator who could
  * approve under it: their second factor and their administrator role are at
- * least `approver_mfa_min_age_hours` old. While approvals are on, any change
+ * least `approver_mfa_min_age_hours` old, and neither was ever shown the
+ * other's password by an approved reset. While approvals are on, any change
  * here, turning them off included, is itself held for a second person's
  * approval.
  */
