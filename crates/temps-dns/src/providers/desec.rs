@@ -35,7 +35,17 @@ const DEFAULT_TTL: u32 = 3600;
 /// Per-request timeout for the deSEC API.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_RETRY_ATTEMPTS: u32 = 3;
-const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// Longest one provider operation waits out deSEC throttling, all of its
+/// requests together. Callers bound an operation themselves (a DNS-01 step
+/// allows 30 seconds), so this stays well under that: it covers deSEC's
+/// per-second limits, and a longer wait is the caller's to schedule.
+const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// How long the provider operation running in this task has waited out
+    /// deSEC throttling so far.
+    static THROTTLE_WAITED: std::cell::Cell<Duration>;
+}
 
 #[derive(Debug, Deserialize)]
 struct DeSecDomain {
@@ -78,6 +88,9 @@ pub struct DeSecProvider {
     client: Client,
     credentials: DeSecCredentials,
     base_url: Url,
+    /// Longest one operation waits out deSEC throttling, all of its requests
+    /// together.
+    throttle_allowance: Duration,
 }
 
 impl std::fmt::Debug for DeSecProvider {
@@ -123,6 +136,7 @@ impl DeSecProvider {
             client,
             credentials,
             base_url,
+            throttle_allowance: MAX_THROTTLE_WAIT,
         })
     }
 
@@ -173,6 +187,60 @@ impl DeSecProvider {
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
+    /// Runs one provider operation with a single allowance for waiting out
+    /// deSEC throttling, shared by every request it makes.
+    async fn operation<T>(future: impl std::future::Future<Output = T>) -> T {
+        if THROTTLE_WAITED.try_with(|_| ()).is_ok() {
+            // Part of an operation that already has its allowance.
+            return future.await;
+        }
+        THROTTLE_WAITED
+            .scope(std::cell::Cell::new(Duration::ZERO), future)
+            .await
+    }
+
+    /// Waits out one throttled response, if the wait deSEC asks for fits what
+    /// is left of the operation's allowance. A longer one is refused at once:
+    /// the caller has a deadline of its own and learns the delay instead.
+    async fn wait_out_throttle(
+        &self,
+        response: &reqwest::Response,
+        context: &str,
+        attempt: u32,
+    ) -> Result<(), DnsError> {
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(Self::parse_retry_after)
+            .unwrap_or_else(|| {
+                temps_core::retry::RetryConfig::new(REQUEST_RETRY_ATTEMPTS)
+                    .with_base_delay(Duration::from_millis(250))
+                    .with_max_delay(Duration::from_secs(2))
+                    .compute_delay(attempt)
+            });
+        let waited = THROTTLE_WAITED
+            .try_with(std::cell::Cell::get)
+            .unwrap_or_default();
+        if delay > self.throttle_allowance.saturating_sub(waited) {
+            return Err(DnsError::RateLimited(format!(
+                "deSEC rate limited the {context} and asks to retry after {} seconds, longer than the {} seconds one operation waits; nothing was sent again, retry after that delay",
+                delay.as_secs_f64().ceil(),
+                self.throttle_allowance.as_secs_f64()
+            )));
+        }
+        warn!(
+            context,
+            attempt = attempt + 1,
+            retry_after_ms = delay.as_millis() as u64,
+            "deSEC rate limited the request; retrying"
+        );
+        tokio::time::sleep(delay).await;
+        // Outside an operation there is nothing to add up.
+        let _ = THROTTLE_WAITED.try_with(|total| total.set(waited + delay));
+        Ok(())
+    }
+
     /// Send a request and retry deSEC throttling responses. A 429 response is
     /// safe to retry: deSEC rejects the write before applying it. Other errors
     /// are returned immediately, and the number of attempts is always bounded.
@@ -183,9 +251,6 @@ impl DeSecProvider {
         body: Option<Vec<u8>>,
         context: &str,
     ) -> Result<reqwest::Response, DnsError> {
-        let retry = temps_core::retry::RetryConfig::new(REQUEST_RETRY_ATTEMPTS)
-            .with_base_delay(Duration::from_millis(250))
-            .with_max_delay(Duration::from_secs(2));
         for attempt in 0..REQUEST_RETRY_ATTEMPTS {
             let mut request = self.client.request(method.clone(), url.clone());
             if let Some(body) = &body {
@@ -196,36 +261,13 @@ impl DeSecProvider {
             // The transport error keeps its type: callers tell a connection
             // that was never made (nothing sent, safe to repeat) from a lost
             // response by it. It names the URL, never a header.
-            let response = self
-                .auth(request)
-                .send()
-                .await
-                .map_err(DnsError::Request)?;
+            let response = self.auth(request).send().await.map_err(DnsError::Request)?;
             if response.status() != StatusCode::TOO_MANY_REQUESTS
                 || attempt + 1 >= REQUEST_RETRY_ATTEMPTS
             {
                 return Ok(response);
             }
-
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(Self::parse_retry_after);
-            if retry_after.is_some_and(|delay| delay > Duration::from_secs(MAX_RETRY_AFTER_SECS)) {
-                // Do not hold a control-plane request open for an unbounded
-                // server-supplied delay. Return the 429 as a typed error so
-                // the caller can retry after the advertised window.
-                return Ok(response);
-            }
-            let retry_after = retry_after.unwrap_or_else(|| retry.compute_delay(attempt));
-            warn!(
-                context,
-                attempt = attempt + 1,
-                retry_after_ms = retry_after.as_millis() as u64,
-                "deSEC rate limited the request; retrying"
-            );
-            tokio::time::sleep(retry_after).await;
+            self.wait_out_throttle(&response, context, attempt).await?;
         }
         Err(DnsError::RateLimited(format!(
             "deSEC {context} remained rate limited after {REQUEST_RETRY_ATTEMPTS} attempts"
@@ -958,54 +1000,66 @@ impl DnsProvider for DeSecProvider {
     }
 
     async fn test_connection(&self) -> Result<bool, DnsError> {
-        // A rejected token keeps its typed error: `Ok(false)` would be
-        // reported as an unreachable provider.
-        self.list_zones().await.map(|_| true)
+        Self::operation(async {
+            // A rejected token keeps its typed error: `Ok(false)` would be
+            // reported as an unreachable provider.
+            self.list_zones().await.map(|_| true)
+        })
+        .await
     }
 
     async fn list_zones(&self) -> Result<Vec<DnsZone>, DnsError> {
-        let url = self.endpoint(&["domains"])?;
-        let domains: Vec<DeSecDomain> = self.list_all(url, "domain listing").await?;
-        Ok(domains
-            .into_iter()
-            .map(|domain| DnsZone {
-                id: domain.name.clone(),
-                name: domain.name,
-                status: "active".to_string(),
-                nameservers: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .collect())
+        Self::operation(async {
+            let url = self.endpoint(&["domains"])?;
+            let domains: Vec<DeSecDomain> = self.list_all(url, "domain listing").await?;
+            Ok(domains
+                .into_iter()
+                .map(|domain| DnsZone {
+                    id: domain.name.clone(),
+                    name: domain.name,
+                    status: "active".to_string(),
+                    nameservers: Vec::new(),
+                    metadata: HashMap::new(),
+                })
+                .collect())
+        })
+        .await
     }
 
     async fn get_zone(&self, domain: &str) -> Result<Option<DnsZone>, DnsError> {
-        match self.resolve_zone(domain).await {
-            Ok(zone) => Ok(Some(DnsZone {
-                id: zone.name.clone(),
-                name: zone.name,
-                status: "active".to_string(),
-                nameservers: Vec::new(),
-                metadata: zone
-                    .minimum_ttl
-                    .map(|ttl| HashMap::from([("minimum_ttl".to_string(), ttl.to_string())]))
-                    .unwrap_or_default(),
-            })),
-            Err(DnsError::ZoneNotFound(_)) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Self::operation(async {
+            match self.resolve_zone(domain).await {
+                Ok(zone) => Ok(Some(DnsZone {
+                    id: zone.name.clone(),
+                    name: zone.name,
+                    status: "active".to_string(),
+                    nameservers: Vec::new(),
+                    metadata: zone
+                        .minimum_ttl
+                        .map(|ttl| HashMap::from([("minimum_ttl".to_string(), ttl.to_string())]))
+                        .unwrap_or_default(),
+                })),
+                Err(DnsError::ZoneNotFound(_)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
     }
 
     async fn check_zone_access(&self, domain: &str) -> Result<(), DnsError> {
-        self.resolve_zone(domain).await.map(|_| ())
+        Self::operation(async { self.resolve_zone(domain).await.map(|_| ()) }).await
     }
 
     async fn list_records(&self, domain: &str) -> Result<Vec<DnsRecord>, DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        let url = self.rrsets_endpoint(&zone.name)?;
-        let rrsets: Vec<DeSecRrset> = self
-            .list_all(url, &format!("RRset listing for zone {}", zone.name))
-            .await?;
-        Ok(rrsets.iter().flat_map(Self::convert_rrset).collect())
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            let url = self.rrsets_endpoint(&zone.name)?;
+            let rrsets: Vec<DeSecRrset> = self
+                .list_all(url, &format!("RRset listing for zone {}", zone.name))
+                .await?;
+            Ok(rrsets.iter().flat_map(Self::convert_rrset).collect())
+        })
+        .await
     }
 
     async fn get_record(
@@ -1014,11 +1068,14 @@ impl DnsProvider for DeSecProvider {
         name: &str,
         record_type: DnsRecordType,
     ) -> Result<Option<DnsRecord>, DnsError> {
-        Ok(self
-            .get_records(domain, name, record_type)
-            .await?
-            .into_iter()
-            .next())
+        Self::operation(async {
+            Ok(self
+                .get_records(domain, name, record_type)
+                .await?
+                .into_iter()
+                .next())
+        })
+        .await
     }
 
     async fn get_records(
@@ -1027,14 +1084,17 @@ impl DnsProvider for DeSecProvider {
         name: &str,
         record_type: DnsRecordType,
     ) -> Result<Vec<DnsRecord>, DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        let subname = Self::to_subname(name, &zone.name)?;
-        let type_name = record_type.to_string().to_ascii_uppercase();
-        Ok(self
-            .get_rrset(&zone.name, &subname, &type_name)
-            .await?
-            .map(|rrset| Self::convert_rrset(&rrset))
-            .unwrap_or_default())
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            let subname = Self::to_subname(name, &zone.name)?;
+            let type_name = record_type.to_string().to_ascii_uppercase();
+            Ok(self
+                .get_rrset(&zone.name, &subname, &type_name)
+                .await?
+                .map(|rrset| Self::convert_rrset(&rrset))
+                .unwrap_or_default())
+        })
+        .await
     }
 
     async fn create_record(
@@ -1042,8 +1102,11 @@ impl DnsProvider for DeSecProvider {
         domain: &str,
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        self.create_record_in_zone(&zone, request).await
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            self.create_record_in_zone(&zone, request).await
+        })
+        .await
     }
 
     async fn update_record(
@@ -1052,99 +1115,105 @@ impl DnsProvider for DeSecProvider {
         record_id: &str,
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        let (old_subname, old_type, old_value) = Self::parse_record_id(record_id)?;
-        let new_subname = Self::to_subname(&request.name, &zone.name)?;
-        let new_type = request
-            .content
-            .record_type()
-            .to_string()
-            .to_ascii_uppercase();
-        let new_value = Self::format_content(&request.content);
-        if old_subname != new_subname || old_type != new_type {
-            // A destination that already holds the value is a conflict, so
-            // the value rolled back below is always the one added here.
-            let new_record = self.create_record_in_zone(&zone, request).await?;
-            if let Err(remove_error) = self
-                .remove_value(&zone.name, &old_subname, &old_type, &old_value)
-                .await
-            {
-                if let Err(rollback_error) = self
-                    .remove_value(&zone.name, &new_subname, &new_type, &new_value)
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            let (old_subname, old_type, old_value) = Self::parse_record_id(record_id)?;
+            let new_subname = Self::to_subname(&request.name, &zone.name)?;
+            let new_type = request
+                .content
+                .record_type()
+                .to_string()
+                .to_ascii_uppercase();
+            let new_value = Self::format_content(&request.content);
+            if old_subname != new_subname || old_type != new_type {
+                // A destination that already holds the value is a conflict, so
+                // the value rolled back below is always the one added here.
+                let new_record = self.create_record_in_zone(&zone, request).await?;
+                if let Err(remove_error) = self
+                    .remove_value(&zone.name, &old_subname, &old_type, &old_value)
                     .await
                 {
-                    return Err(DnsError::ApiError(format!(
-                        "Failed to remove old {old_type} value from '{old_subname}' in zone {}: {remove_error}; rollback of newly added {new_type} value at '{new_subname}' also failed: {rollback_error}",
-                        zone.name
-                    )));
+                    if let Err(rollback_error) = self
+                        .remove_value(&zone.name, &new_subname, &new_type, &new_value)
+                        .await
+                    {
+                        return Err(DnsError::ApiError(format!(
+                            "Failed to remove old {old_type} value from '{old_subname}' in zone {}: {remove_error}; rollback of newly added {new_type} value at '{new_subname}' also failed: {rollback_error}",
+                            zone.name
+                        )));
+                    }
+                    return Err(remove_error);
                 }
-                return Err(remove_error);
+                return Ok(new_record);
             }
-            return Ok(new_record);
-        }
-        let _lock = self.lock_rrset(&zone.name, &old_subname, &old_type).await;
-        let rrset = self
-            .get_rrset(&zone.name, &old_subname, &old_type)
-            .await?
-            .ok_or_else(|| {
-                DnsError::RecordNotFound(format!(
-                    "{old_type} RRset '{old_subname}' in zone {}",
-                    zone.name
-                ))
-            })?;
-        let mut records = rrset.records.clone();
-        let old_canonical = Self::canonical_value(&old_type, &old_value);
-        let new_canonical = Self::canonical_value(&old_type, &new_value);
-        let old_index = records
-            .iter()
-            .position(|value| Self::canonical_value(&old_type, value) == old_canonical)
-            .ok_or_else(|| {
-                DnsError::RecordNotFound(format!(
-                    "{old_type} record '{old_value}' at {old_subname}.{}",
-                    zone.name
-                ))
-            })?;
-        // Taking over a value another record of the set already holds would
-        // hand back that record's ID, and with it the right to delete it.
-        if new_canonical != old_canonical
-            && records
+            let _lock = self.lock_rrset(&zone.name, &old_subname, &old_type).await;
+            let rrset = self
+                .get_rrset(&zone.name, &old_subname, &old_type)
+                .await?
+                .ok_or_else(|| {
+                    DnsError::RecordNotFound(format!(
+                        "{old_type} RRset '{old_subname}' in zone {}",
+                        zone.name
+                    ))
+                })?;
+            let mut records = rrset.records.clone();
+            let old_canonical = Self::canonical_value(&old_type, &old_value);
+            let new_canonical = Self::canonical_value(&old_type, &new_value);
+            let old_index = records
                 .iter()
-                .any(|value| Self::canonical_value(&old_type, value) == new_canonical)
-        {
-            return Err(DnsError::RecordConflict {
-                domain: zone.name.clone(),
+                .position(|value| Self::canonical_value(&old_type, value) == old_canonical)
+                .ok_or_else(|| {
+                    DnsError::RecordNotFound(format!(
+                        "{old_type} record '{old_value}' at {old_subname}.{}",
+                        zone.name
+                    ))
+                })?;
+            // Taking over a value another record of the set already holds would
+            // hand back that record's ID, and with it the right to delete it.
+            if new_canonical != old_canonical
+                && records
+                    .iter()
+                    .any(|value| Self::canonical_value(&old_type, value) == new_canonical)
+            {
+                return Err(DnsError::RecordConflict {
+                    domain: zone.name.clone(),
+                    name: Self::display_name(&old_subname),
+                    record_type: old_type.clone(),
+                    reason:
+                        "another value in this deSEC record set already holds the requested content"
+                            .to_string(),
+                });
+            }
+            records[old_index] = new_value.clone();
+            let ttl = if records.len() == 1 {
+                Self::requested_ttl(&zone, request.ttl, Some(rrset.ttl))
+            } else {
+                Self::kept_ttl(&zone, &rrset)
+            };
+            self.write_rrset(&zone.name, &old_subname, &old_type, &records, ttl, true)
+                .await?;
+            Ok(DnsRecord {
+                id: Some(Self::record_id(&old_subname, &old_type, &new_canonical)),
+                zone: zone.name.clone(),
                 name: Self::display_name(&old_subname),
-                record_type: old_type.clone(),
-                reason:
-                    "another value in this deSEC record set already holds the requested content"
-                        .to_string(),
-            });
-        }
-        records[old_index] = new_value.clone();
-        let ttl = if records.len() == 1 {
-            Self::requested_ttl(&zone, request.ttl, Some(rrset.ttl))
-        } else {
-            Self::kept_ttl(&zone, &rrset)
-        };
-        self.write_rrset(&zone.name, &old_subname, &old_type, &records, ttl, true)
-            .await?;
-        Ok(DnsRecord {
-            id: Some(Self::record_id(&old_subname, &old_type, &new_canonical)),
-            zone: zone.name.clone(),
-            name: Self::display_name(&old_subname),
-            fqdn: Self::fqdn(&old_subname, &zone.name),
-            content: request.content,
-            ttl,
-            proxied: false,
-            metadata: HashMap::new(),
+                fqdn: Self::fqdn(&old_subname, &zone.name),
+                content: request.content,
+                ttl,
+                proxied: false,
+                metadata: HashMap::new(),
+            })
         })
+        .await
     }
 
     async fn delete_record(&self, domain: &str, record_id: &str) -> Result<(), DnsError> {
-        let zone = self.resolve_zone(domain).await?;
-        let (subname, record_type, value) = Self::parse_record_id(record_id)?;
-        self.remove_value(&zone.name, &subname, &record_type, &value)
-            .await
+        Self::operation(async {
+            let zone = self.resolve_zone(domain).await?;
+            let (subname, record_type, value) = Self::parse_record_id(record_id)?;
+            self.remove_value(&zone.name, &subname, &record_type, &value)
+                .await
+        })
+        .await
     }
 }
 

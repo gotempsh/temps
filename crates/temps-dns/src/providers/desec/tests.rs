@@ -1145,7 +1145,10 @@ fn zone_state(rrsets: &[(&str, &str, &[&str], u32)]) -> ZoneState {
             .map(|(subname, record_type, records, ttl)| {
                 (
                     (subname.to_string(), record_type.to_string()),
-                    (records.iter().map(|record| record.to_string()).collect(), *ttl),
+                    (
+                        records.iter().map(|record| record.to_string()).collect(),
+                        *ttl,
+                    ),
                 )
             })
             .collect(),
@@ -1250,6 +1253,79 @@ async fn create_of_an_address_that_loses_the_race_to_another_value_is_a_conflict
 
     assert!(
         matches!(&error, DnsError::RecordConflict { reason, .. } if reason.contains("192.0.2.10")),
+        "{error:?}"
+    );
+}
+
+/// A DNS-01 step gives a provider call 30 seconds. A wait deSEC asks for
+/// that does not fit the operation's allowance is refused at once, with
+/// the delay, instead of being slept through.
+#[tokio::test]
+async fn a_retry_after_longer_than_the_allowance_is_rate_limited_at_once_with_the_delay() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "20")
+                .set_body_string("slow down"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server);
+    let error = tokio::time::timeout(Duration::from_secs(3), provider.list_zones())
+        .await
+        .expect("a 20 second wait must not be slept through")
+        .expect_err("deSEC throttled the request");
+
+    assert!(
+        matches!(&error, DnsError::RateLimited(message) if message.contains("20 seconds")),
+        "{error:?}"
+    );
+}
+
+/// The allowance covers the whole operation: waits on its separate
+/// requests add up, and the one that would exceed it is not made.
+#[tokio::test]
+async fn throttle_waits_of_one_operation_share_a_single_allowance() {
+    let server = MockServer::start().await;
+    let throttled = |times: u64| {
+        ResponseTemplate::new(429)
+            .set_body_string("slow down")
+            .insert_header("x-throttled", times.to_string().as_str())
+    };
+    // The zone lookup and the RRset read are each throttled once, with no
+    // Retry-After: the first waits 250 ms, the second would wait 250 ms more.
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(throttled(1))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+        .respond_with(throttled(1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    refuse_writes(&server).await;
+
+    let mut provider = provider(&server);
+    provider.throttle_allowance = Duration::from_millis(400);
+    let error = provider
+        .create_record("example.com", txt_request("_acme-challenge", "value"))
+        .await
+        .expect_err("the second wait does not fit what is left of the allowance");
+
+    assert!(
+        matches!(&error, DnsError::RateLimited(message) if message.contains("RRset")),
         "{error:?}"
     );
 }
