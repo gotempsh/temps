@@ -33,6 +33,7 @@ temps-metrics = { path = "../temps-metrics" }
 temps-dns = { path = "../temps-dns" }
 temps-queue = { path = "../temps-queue" }
 temps-providers = { path = "../temps-providers" }
+temps-registry-logins = { path = "../temps-registry-logins" }
 temps-presets = { path = "../temps-presets", features = ["openapi"] }
 temps-screenshots = { path = "../temps-screenshots" }
 temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }

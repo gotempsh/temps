@@ -116,6 +116,7 @@ fn deploy_request(values: bool) -> DeployRequest {
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     }
 }
@@ -288,6 +289,7 @@ fn build_request(source: &std::path::Path, value: Option<&str>) -> crate::BuildR
     std::fs::write(source.join("app"), "hello").unwrap();
     crate::BuildRequest {
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "web:worker".to_string(),

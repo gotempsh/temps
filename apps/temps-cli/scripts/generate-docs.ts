@@ -26,6 +26,7 @@ import { registerBackupsCommands } from '../src/commands/backups/index.js'
 import { registerRuntimeLogsCommand } from '../src/commands/runtime-logs.js'
 import { registerNotificationsCommands } from '../src/commands/notifications/index.js'
 import { registerDnsCommands } from '../src/commands/dns/index.js'
+import { registerRegistryLoginsCommands } from '../src/commands/registry-logins/index.js'
 import { registerServicesCommands } from '../src/commands/services/index.js'
 import { registerSettingsCommands } from '../src/commands/settings/index.js'
 import { registerPlatformCommands } from '../src/commands/platform/index.js'
@@ -38,6 +39,8 @@ import { registerFlagsCommands } from '../src/commands/flags/index.js'
 import { registerDataCommands } from '../src/commands/data/index.js'
 import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
 import { registerPluginCommands } from '../src/commands/plugin/index.js'
+import { registerRunCommand } from '../src/commands/run/index.js'
+import { registerSandboxCommands } from '../src/commands/sandbox/index.js'
 
 interface CommandInfo {
   name: string
@@ -370,6 +373,7 @@ registerProjectsCommands(program)
   registerRuntimeLogsCommand(program)
   registerNotificationsCommands(program)
   registerDnsCommands(program)
+  registerRegistryLoginsCommands(program)
   registerServicesCommands(program)
   registerSettingsCommands(program)
   registerPlatformCommands(program)
@@ -382,6 +386,8 @@ registerProjectsCommands(program)
   registerDataCommands(program)
   registerAnalyticsCommands(program)
   registerPluginCommands(program)
+  registerSandboxCommands(program)
+  registerRunCommand(program)
 
   // Guard: this file keeps its own hand-maintained registration list rather
   // than auto-discovering, so a new command group is silently absent from the

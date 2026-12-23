@@ -423,6 +423,7 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
     paths(
         deploy_container,
         deploy_container_v2,
+        deploy_container_v3,
         stop_container,
         start_container,
         remove_container,
@@ -696,6 +697,27 @@ impl utoipa::Modify for SecurityAddon {
     security(("bearer_auth" = []))
 )]
 pub async fn deploy_container_v2(
+    state: State<Arc<AgentState>>,
+    request: Json<DeployRequest>,
+) -> impl IntoResponse {
+    deploy_container(state, request).await
+}
+
+/// Deploy with a read-only root filesystem. Older workers do not expose this
+/// route, so a new control plane cannot silently get a writable one.
+#[utoipa::path(
+    tag = "Containers",
+    post,
+    path = "/agent/v3/containers/deploy",
+    request_body = DeployRequest,
+    responses(
+        (status = 200, description = "Container deployed", body = AgentResponse<temps_deployer::DeployResult>),
+        (status = 401, description = "Unauthorized — invalid or missing bearer token"),
+        (status = 500, description = "Deploy failed")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn deploy_container_v3(
     state: State<Arc<AgentState>>,
     request: Json<DeployRequest>,
 ) -> impl IntoResponse {

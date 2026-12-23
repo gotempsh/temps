@@ -27,6 +27,7 @@ function monitor(
     check_kind: 'environment',
     probe_from_nodes: false,
     check_interval_seconds: 60,
+    failure_threshold: 1,
     is_active: true,
     created_at: '',
     updated_at: '',

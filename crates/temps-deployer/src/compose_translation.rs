@@ -719,6 +719,7 @@ impl<'a> Context<'a> {
                 .map(|value| self.scalar(name, "user", value))
                 .transpose()?,
             capabilities: Vec::new(),
+            read_only_root: None,
         };
 
         let environment = self.environment(name, definition)?;
@@ -1800,6 +1801,8 @@ impl<'a> Context<'a> {
             }
             Some(_) => return Err(self.invalid(name, "labels", "expected a mapping or a list")),
         }
+        // Not the file's to set; the deploy path removes them too.
+        labels.retain(|key, _| !temps_workload::labels::is_reserved(key));
         // The legacy labels override: Temps' labels win, plus the service.
         if !self.input.labels.is_empty() {
             labels.extend(

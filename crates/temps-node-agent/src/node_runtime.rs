@@ -138,6 +138,10 @@ impl ControlPlaneLink for HttpControlPlaneLink {
         let response = self
             .client
             .get(format!("{}/instances/{instance_id}/env", self.base))
+            .header(
+                temps_workload::stream::NODE_CAPABILITIES_HEADER,
+                temps_workload::stream::READ_ONLY_ROOT_CAPABILITY,
+            )
             .bearer_auth(&self.token)
             .timeout(CALL_TIMEOUT)
             .send()

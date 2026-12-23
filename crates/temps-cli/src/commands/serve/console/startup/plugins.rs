@@ -266,6 +266,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
     plugin_manager.register_table(&[
         // Project management (depends on providers, config, queue, templates).
         || Box::new(ProjectsPlugin::new()),
+        // Logins to container registries (depends on config; before
+        // DeploymentsPlugin, which pulls private images with them).
+        || Box::new(RegistryLoginsPlugin::new()),
         // Container deployment (depends on Docker).
         || Box::new(DeployerPlugin::new()),
         // Screenshot capture services (depends on config).
@@ -548,6 +551,7 @@ mod tests {
         "ingress",
         "environments",
         "projects",
+        "registry-logins",
         "deployer",
         "screenshots",
         "error-tracking",

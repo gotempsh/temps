@@ -357,6 +357,22 @@ pub struct SandboxSummary {
     pub access: Option<SandboxAccess>,
 }
 
+/// Where a sandbox's files are, as its backend mounts them. The row is
+/// written before the backend is chosen and always holds the container path,
+/// which on a microVM is not the workspace. Until the backend is recorded
+/// (the create is still running) there is only the row to go by.
+fn effective_work_dir(m: &sandboxes::Model) -> String {
+    m.backend
+        .as_deref()
+        .and_then(temps_sandbox_providers::driver::backend_named)
+        .map(|backend| {
+            temps_sandbox_providers::driver::work_dir_for(backend)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| m.work_dir.clone())
+}
+
 impl From<&sandboxes::Model> for SandboxSummary {
     fn from(m: &sandboxes::Model) -> Self {
         Self {
@@ -370,7 +386,7 @@ impl From<&sandboxes::Model> for SandboxSummary {
             name: m.name.clone(),
             status: m.status.clone(),
             image: m.image.clone(),
-            work_dir: m.work_dir.clone(),
+            work_dir: effective_work_dir(m),
             created_at: m.created_at,
             expires_at: m.expires_at,
             preview_password_hint: m.preview_password_hint.clone(),

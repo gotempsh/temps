@@ -25,6 +25,7 @@ use temps_entities::{deployment_jobs, deployments, environments, projects};
 use temps_error_tracking::services::SourceMapService;
 use temps_git::GitProviderManagerTrait;
 use temps_presets::templates::TemplateProvenanceTelemetry;
+use temps_registry_logins::RegistryCredentialSource;
 use tokio::sync::OnceCell;
 use tracing::{debug, error, info, warn};
 
@@ -530,6 +531,8 @@ pub struct WorkflowExecutionService {
     /// The instance the runner routes also use: a CI build's output is masked
     /// with what this service registers there.
     ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+    /// The logins that pull private images, on this host and on workers.
+    registry_logins: Arc<dyn RegistryCredentialSource>,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -586,6 +589,7 @@ impl WorkflowExecutionService {
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
         ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
+        registry_logins: Arc<dyn RegistryCredentialSource>,
     ) -> Self {
         Self {
             db,
@@ -603,6 +607,7 @@ impl WorkflowExecutionService {
             capture_guard,
             docker_handle,
             ci_dispatch,
+            registry_logins,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
@@ -3065,6 +3070,7 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 pub(crate) mod tests {
     mod abandoned_cleanup;
     mod ci_build_output;
+    mod registry_logins;
 
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
@@ -4365,6 +4371,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4400,6 +4407,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         ))
     }
 
@@ -5308,6 +5316,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Should fail with NoJobsFound error
@@ -5388,6 +5397,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5469,6 +5479,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5920,6 +5931,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let reread = |id: i32| {
@@ -6065,6 +6077,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6147,6 +6160,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6270,6 +6284,7 @@ pub(crate) mod tests {
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         let removed = service
@@ -6389,6 +6404,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6782,6 +6798,7 @@ pub(crate) mod tests {
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
             test_ci_dispatch(&db),
+            temps_registry_logins::NoRegistryLogins::source(),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it
