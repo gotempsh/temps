@@ -402,9 +402,8 @@ pub struct NodePolicyReport {
     /// plane counts a node as enforcing by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_revision: Option<i64>,
-    /// The workloads the previous pass found with an instance this node
-    /// cannot filter whatever it applied: with nftables, one on the host's
-    /// network.
+    /// The workloads the previous pass found with an instance on the host's
+    /// network, which this node cannot filter whatever it applied.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unenforceable: BTreeSet<WorkloadRef>,
 }
@@ -438,8 +437,8 @@ pub trait PolicySource: Send + Sync {
     /// merged in: what other nodes need to know about this one. Called on
     /// every pass outside `off`.
     fn observed(&self, _local: &IdentityMap) {}
-    /// The local workloads a pass found with an instance this node cannot
-    /// filter: with nftables, one on the host's network. Called next to
+    /// The local workloads a pass found with an instance no node can filter
+    /// completely: one on the host's network. Called next to
     /// [`Self::observed`].
     fn unenforceable(&self, _workloads: &BTreeSet<WorkloadRef>) {}
     /// A pass succeeded with `outcome`: whatever it decided is in force.
@@ -1302,9 +1301,10 @@ impl NodeEnforcer {
                 continue;
             };
             local.insert(workload);
-            // nftables filters by container address, which such a container
-            // does not have; the eBPF datapath filters it by its cgroup.
-            if container.host_network && self.datapath.is_none() {
+            // Whatever the datapath: nftables has no address to filter by,
+            // and the eBPF programs let loopback through, which for such a
+            // container is the host's, with every port published there.
+            if container.host_network {
                 unenforceable.insert(workload);
             }
             for addr in container_addresses(container) {
@@ -2775,27 +2775,16 @@ mod tests {
         assert!(h.policies.last_unenforceable().is_empty());
     }
 
-    /// The eBPF datapath filters by cgroup, so a container on the host's
-    /// network is covered like any other.
+    /// The eBPF programs judge such a container's traffic by its cgroup, but
+    /// never its loopback, which is the host's: it is reported all the same.
     #[tokio::test]
-    async fn the_datapath_filters_a_host_network_instance() {
-        let (mut h, record, _) = with_datapath(harness(NodeMode::Enforce), NO_PINS);
+    async fn the_datapath_reports_a_host_network_instance_too() {
+        let (mut h, _, _) = with_datapath(harness(NodeMode::Enforce), NO_PINS);
         for container in h.instances.containers.lock().unwrap().iter_mut() {
             container.host_network = true;
-            for endpoint in &mut container.endpoints {
-                endpoint.ipv4 = None;
-            }
         }
         h.enforcer.reconcile().await.unwrap();
-        assert!(h.policies.last_unenforceable().is_empty());
-        let record = record.lock().unwrap();
-        assert!(
-            record.applies[0]
-                .1
-                .iter()
-                .any(|target| target.workload == sandbox(1)),
-            "its cgroup is a target of the programs"
-        );
+        assert!(h.policies.last_unenforceable().contains(&sandbox(1)));
     }
 
     /// In `enforce`, this node's workloads are kept from other nodes'
