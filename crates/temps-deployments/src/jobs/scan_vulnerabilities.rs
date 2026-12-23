@@ -172,8 +172,11 @@ impl ScanVulnerabilitiesJob {
 
     /// Write log message to job-specific log file
     async fn log(&self, message: String) -> Result<(), WorkflowError> {
-        let level = Self::detect_log_level(&message);
+        self.log_at(Self::detect_log_level(&message), message).await
+    }
 
+    /// As [`Self::log`], at a level that does not depend on the wording.
+    async fn log_at(&self, level: LogLevel, message: String) -> Result<(), WorkflowError> {
         if let (Some(log_id), Some(log_service)) = (&self.log_id, &self.log_service) {
             log_service
                 .append_structured_log(log_id, level, message)
@@ -595,8 +598,16 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
             self.deployment_id, scan_result.total_count, scan_result.critical_count, scan_result.high_count
         );
 
-        self.log("✅ Vulnerability scan completed successfully".to_string())
-            .await?;
+        // A scan with an old database completes, and finds only what that
+        // database lists: the log says so instead of calling it a success.
+        match stale_database_warning(&scan_result) {
+            // The reason is the scanner's own wording, so the level is given.
+            Some(warning) => self.log_at(LogLevel::Warning, warning).await?,
+            None => {
+                self.log("✅ Vulnerability scan completed successfully".to_string())
+                    .await?
+            }
+        }
 
         // Set output in context
         let mut updated_context = context.clone();
@@ -611,6 +622,23 @@ impl WorkflowTask for ScanVulnerabilitiesJob {
 
         Ok(JobResult::success(updated_context))
     }
+}
+
+/// What the deployment log says about a completed scan whose vulnerability
+/// database could not be refreshed, and nothing for any other scan.
+fn stale_database_warning(scan: &temps_entities::vulnerability_scans::Model) -> Option<String> {
+    let reason = scan.database_refresh_error.as_deref()?;
+    let database = match scan.database_updated_at {
+        Some(published) => format!(
+            "the database published {}",
+            published.format("%Y-%m-%d %H:%M UTC")
+        ),
+        None => "an older database".to_string(),
+    };
+    Some(format!(
+        "⚠️  Scanned with {database}. It could not be refreshed, so newer advisories are \
+         missing: {reason}"
+    ))
 }
 
 #[cfg(test)]
@@ -742,6 +770,7 @@ mod tests {
             scanner: "trivy".to_string(),
             scanner_version: Some("0.58.1".to_string()),
             database_updated_at: None,
+            database_refresh_error: None,
             findings: (0..findings)
                 .map(|index| ImageScanFinding {
                     vulnerability_id: format!("CVE-2000-{index:04}"),
@@ -811,6 +840,80 @@ mod tests {
         );
         assert!(fixture.local_store.images.lock().unwrap().is_empty());
         assert!(fixture.local_scanner.scanned.lock().unwrap().is_empty());
+    }
+
+    /// What a node says about its database arrives with its findings: a scan
+    /// that found nothing with an old database is not mistaken for a clean one.
+    #[tokio::test]
+    async fn node_report_carries_a_database_that_could_not_be_refreshed() {
+        let published = chrono::DateTime::from_timestamp(1_766_000_000, 0);
+        let node = ScanningNode::new(
+            FakeImageStore::default(),
+            Ok(Some(ImageScanReport {
+                database_updated_at: published,
+                database_refresh_error: Some("failed to download vulnerability DB".to_string()),
+                ..report(0)
+            })),
+        );
+        let result = fixture(node).scanner.scan_image("app:1").await.unwrap();
+        assert_eq!(result.total_count, 0);
+        assert_eq!(result.database_updated_at, published);
+        assert_eq!(
+            result.database_refresh_error.as_deref(),
+            Some("failed to download vulnerability DB")
+        );
+    }
+
+    fn completed_scan(
+        database_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        database_refresh_error: Option<&str>,
+    ) -> temps_entities::vulnerability_scans::Model {
+        let now = chrono::Utc::now();
+        temps_entities::vulnerability_scans::Model {
+            id: 7,
+            project_id: 1,
+            environment_id: None,
+            deployment_id: None,
+            branch: None,
+            commit_hash: None,
+            scanner_type: "trivy".to_string(),
+            scanner_version: None,
+            status: "completed".to_string(),
+            total_count: 0,
+            critical_count: 0,
+            high_count: 0,
+            medium_count: 0,
+            low_count: 0,
+            unknown_count: 0,
+            error_message: None,
+            database_updated_at,
+            database_refresh_error: database_refresh_error.map(str::to_string),
+            started_at: now,
+            completed_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The deployment log warns about a scan that could not refresh its
+    /// database, with the date of the one it used when that is known.
+    #[test]
+    fn the_deployment_log_warns_about_a_scan_with_an_old_database() {
+        let published = chrono::DateTime::from_timestamp(1_766_000_000, 0);
+        assert_eq!(
+            stale_database_warning(&completed_scan(published, None)),
+            None
+        );
+        assert_eq!(stale_database_warning(&completed_scan(None, None)), None);
+
+        let dated =
+            stale_database_warning(&completed_scan(published, Some("timeout"))).expect("a warning");
+        assert!(dated.contains("published 2025-12-17 19:33 UTC"), "{dated}");
+        assert!(dated.ends_with("missing: timeout"), "{dated}");
+
+        let undated =
+            stale_database_warning(&completed_scan(None, Some("timeout"))).expect("a warning");
+        assert!(undated.contains("an older database"), "{undated}");
     }
 
     /// A clean image is a successful scan with no findings.

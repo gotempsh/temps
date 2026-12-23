@@ -3518,6 +3518,7 @@ mod tests {
             scanner: "trivy".into(),
             scanner_version: Some("0.58.1".into()),
             database_updated_at: None,
+            database_refresh_error: None,
             findings: Vec::new(),
         })
         .unwrap();
