@@ -1184,7 +1184,9 @@ mod dump_tests {
     const TARGET_IMAGE: &str = "postgres:18-alpine";
     const SIDECAR_IMAGE: &str = "postgres:18";
 
-    async fn docker_or_skip(test: &str) -> Option<bollard::Docker> {
+    /// Docker, and the image to start the dump sidecar from. That one is not
+    /// always [`SIDECAR_IMAGE`]: a host without the tag gets the pinned digest.
+    async fn docker_or_skip(test: &str) -> Option<(bollard::Docker, String)> {
         let docker = match bollard::Docker::connect_with_local_defaults() {
             Ok(docker) => docker,
             Err(e) => {
@@ -1196,15 +1198,19 @@ mod dump_tests {
             println!("Docker daemon not reachable, skipping {test}: {e}");
             return None;
         }
+        let mut ready = Vec::new();
         for image in [TARGET_IMAGE, SIDECAR_IMAGE] {
-            if let Err(e) =
-                super::super::image_pull::ensure_image_pulled_v2(image, ENGINE_KEY).await
-            {
-                println!("Could not pull {image}, skipping {test}: {e}");
-                return None;
+            match super::super::image_pull::ensure_image_pulled_v2(image, ENGINE_KEY).await {
+                Ok(pulled) => ready.push(pulled.into_reference()),
+                Err(e) => {
+                    println!("Could not pull {image}, skipping {test}: {e}");
+                    return None;
+                }
             }
         }
-        Some(docker)
+        // The target is a service image and keeps its name.
+        assert_eq!(ready[0], TARGET_IMAGE);
+        Some((docker, ready.remove(1)))
     }
 
     /// Run a command in a container; return its exit code and output.
@@ -1446,7 +1452,7 @@ mod dump_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn control_plane_dump_round_trips_over_host_networking_without_a_bind_mount() {
-        let Some(docker) = docker_or_skip(
+        let Some((docker, sidecar_image)) = docker_or_skip(
             "control_plane_dump_round_trips_over_host_networking_without_a_bind_mount",
         )
         .await
@@ -1474,7 +1480,7 @@ mod dump_tests {
         let spec = control_plane_dump_spec(
             &attempt,
             0,
-            SIDECAR_IMAGE,
+            &sidecar_image,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
             "host".to_string(),
             &["public.proxy_logs".to_string()],
@@ -1533,7 +1539,7 @@ mod dump_tests {
     /// namespace, so the address Temps connects to works for it too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn control_plane_dump_round_trips_on_another_containers_network() {
-        let Some(docker) =
+        let Some((docker, sidecar_image)) =
             docker_or_skip("control_plane_dump_round_trips_on_another_containers_network").await
         else {
             return;
@@ -1551,7 +1557,7 @@ mod dump_tests {
         let spec = control_plane_dump_spec(
             &attempt,
             0,
-            SIDECAR_IMAGE,
+            &sidecar_image,
             &target("127.0.0.1", 5432, TEST_PASSWORD),
             format!("container:temps-test-cp-pg-{run_id}"),
             &[],
@@ -1580,7 +1586,7 @@ mod dump_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_user_that_does_not_administer_its_cluster_gets_a_dump_that_restores() {
         use base64::Engine as _;
-        let Some(docker) =
+        let Some((docker, sidecar_image)) =
             docker_or_skip("a_user_that_does_not_administer_its_cluster_gets_a_dump_that_restores")
                 .await
         else {
@@ -1673,7 +1679,7 @@ mod dump_tests {
             let spec = control_plane_dump_spec(
                 &attempt,
                 0,
-                SIDECAR_IMAGE,
+                &sidecar_image,
                 &plane,
                 "host".to_string(),
                 &[],
@@ -1743,7 +1749,7 @@ mod dump_tests {
             }
         }
         let (pg_dump, pg_dumpall) = (tools.remove(0), tools.remove(0));
-        let Some(docker) = docker_or_skip(test).await else {
+        let Some((docker, _)) = docker_or_skip(test).await else {
             return;
         };
         let run_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -1845,7 +1851,7 @@ mod dump_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn control_plane_retry_after_a_failed_attempt_ignores_its_leftovers() {
-        let Some(docker) =
+        let Some((docker, sidecar_image)) =
             docker_or_skip("control_plane_retry_after_a_failed_attempt_ignores_its_leftovers")
                 .await
         else {
@@ -1871,7 +1877,7 @@ mod dump_tests {
                         .build(),
                 ),
                 bollard::models::ContainerCreateBody {
-                    image: Some(SIDECAR_IMAGE.to_string()),
+                    image: Some(sidecar_image.clone()),
                     cmd: Some(vec!["true".to_string()]),
                     ..Default::default()
                 },
@@ -1894,7 +1900,7 @@ mod dump_tests {
         let spec = control_plane_dump_spec(
             &first,
             0,
-            SIDECAR_IMAGE,
+            &sidecar_image,
             &target("127.0.0.1", 1, TEST_PASSWORD),
             "host".to_string(),
             &[],
@@ -1938,7 +1944,7 @@ mod dump_tests {
         let spec = control_plane_dump_spec(
             &second,
             0,
-            SIDECAR_IMAGE,
+            &sidecar_image,
             &target("127.0.0.1", cp.port, TEST_PASSWORD),
             "host".to_string(),
             &[],

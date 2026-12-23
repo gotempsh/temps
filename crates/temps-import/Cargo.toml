@@ -13,7 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 # Workspace dependencies
-temps-docker-util = { path = "../temps-docker-util" }
 temps-import-types = { path = "../temps-import-types" }
 temps-import-docker = { path = "../temps-import-docker" }
 temps-import-kubernetes = { path = "../temps-import-kubernetes" }

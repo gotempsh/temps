@@ -35,7 +35,7 @@ use thiserror::Error;
 use super::postgres::{project_login::ProjectLoginAccess, shell_escape, validate_pg_username};
 
 /// Runs the copy and probe sidecars of an upgrade.
-const BUSYBOX_IMAGE: &str = temps_image_pins::BUSYBOX.reference;
+const BUSYBOX_IMAGE: &str = "busybox:latest";
 
 /// Pre-upgrade backup provider trait.
 ///
@@ -883,7 +883,8 @@ impl PostgresUpgradeOrchestrator {
             reason: e.to_string(),
         })?;
 
-        self.ensure_busybox_pulled(row).await?;
+        // Before the downtime starts: the copy cannot run without it.
+        self.ensure_busybox(row.id).await?;
         self.create_volume_if_missing(row, &rollback_volume).await?;
 
         // Stop the live container BEFORE copying so writes can't race the
@@ -959,11 +960,10 @@ impl PostgresUpgradeOrchestrator {
         let dump_volume = format!("{}_pgdump_{}", container_name, row.id);
         let dump_container = format!("temps_pg_upgrade_{}_dumper", row.id);
 
-        self.ensure_busybox_pulled(row).await?;
         self.create_volume_if_missing(row, &dump_volume).await?;
 
         // Idempotency check: has a previous attempt already finished?
-        if self.dump_marker_present(&dump_volume).await? {
+        if self.dump_marker_present(row.id, &dump_volume).await? {
             self.log_info(&row.log_id, "phase=dump skipped (marker present)")
                 .await?;
             self.advance_phase(row.id, phase::NEW_CONTAINER).await?;
@@ -1490,13 +1490,18 @@ impl PostgresUpgradeOrchestrator {
     /// marker written atomically by a prior successful pg_dumpall. Uses a
     /// throwaway busybox sidecar since we can't introspect volume contents
     /// directly via the Docker API.
-    async fn dump_marker_present(&self, dump_volume: &str) -> Result<bool, PostgresUpgradeError> {
+    async fn dump_marker_present(
+        &self,
+        upgrade_id: i32,
+        dump_volume: &str,
+    ) -> Result<bool, PostgresUpgradeError> {
+        let image = self.ensure_busybox(upgrade_id).await?;
         let probe_name = format!(
             "temps_pg_upgrade_probe_{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some(BUSYBOX_IMAGE.to_string()),
+            image: Some(image),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -1728,18 +1733,14 @@ impl PostgresUpgradeOrchestrator {
             .unwrap_or(-1))
     }
 
-    /// Pull busybox for copy/init sidecars. Idempotent — Docker returns fast
-    /// if the image is already present.
-    async fn ensure_busybox_pulled(
-        &self,
-        row: &postgres_major_upgrades::Model,
-    ) -> Result<(), PostgresUpgradeError> {
-        crate::utils::pull_image_with_retry(&self.docker, BUSYBOX_IMAGE, None)
+    /// Make sure busybox is on the host for the copy and probe sidecars, and
+    /// return the image to create them from. Cheap once it is there, so every
+    /// sidecar asks for itself: Temps can have been updated, and with it the
+    /// digest, between an upgrade and its rollback.
+    async fn ensure_busybox(&self, upgrade_id: i32) -> Result<String, PostgresUpgradeError> {
+        crate::utils::ensure_helper_image(&self.docker, BUSYBOX_IMAGE)
             .await
-            .map_err(|e| PostgresUpgradeError::Docker {
-                upgrade_id: row.id,
-                reason: e,
-            })
+            .map_err(|reason| PostgresUpgradeError::Docker { upgrade_id, reason })
     }
 
     /// Create a named Docker volume. Ignores "already exists" — we treat
@@ -1783,6 +1784,7 @@ impl PostgresUpgradeOrchestrator {
         use futures::TryStreamExt;
         use std::time::{Duration, Instant};
 
+        let image = self.ensure_busybox(row.id).await?;
         let copy_container_name = format!(
             "temps_pg_upgrade_{}_copy_{}",
             row.id,
@@ -1790,7 +1792,7 @@ impl PostgresUpgradeOrchestrator {
         );
 
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some(BUSYBOX_IMAGE.to_string()),
+            image: Some(image),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -2186,6 +2188,10 @@ impl PostgresUpgradeOrchestrator {
                 });
             }
         }
+
+        // The copy back needs it, and by then the live volume is gone. Asked
+        // for first, so that a host that cannot get it changes nothing.
+        self.ensure_busybox(upgrade_id).await?;
 
         // Mark the row actively rolling back *before* touching any
         // container or volume, so `ensure_no_active_upgrade` blocks a

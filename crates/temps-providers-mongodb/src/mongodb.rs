@@ -2066,7 +2066,7 @@ impl MongodbService {
         password: &str,
     ) -> Result<()> {
         // Pull the sidecar image (no-op if already present).
-        crate::utils::pull_image_with_retry(&self.docker, MONGO_SIDECAR_IMAGE, None)
+        let sidecar_image = crate::utils::ensure_helper_image(&self.docker, MONGO_SIDECAR_IMAGE)
             .await
             .map_err(|e| {
                 EngineError::failed(
@@ -2159,7 +2159,7 @@ impl MongodbService {
         });
 
         let create_body = bollard::models::ContainerCreateBody {
-            image: Some(MONGO_SIDECAR_IMAGE.to_string()),
+            image: Some(sidecar_image),
             entrypoint: Some(vec!["mongorestore".to_string()]),
             cmd: Some(cmd_args),
             user: Some("root".to_string()),

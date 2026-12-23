@@ -13,7 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 temps-core = { path = "../temps-core" }
-temps-image-pins = { path = "../temps-image-pins" }
 temps-database = { path = "../temps-database" }
 temps-entities = { path = "../temps-entities" }
 temps-providers-core = { path = "../temps-providers-core" }

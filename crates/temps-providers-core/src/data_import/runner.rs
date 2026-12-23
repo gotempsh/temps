@@ -213,16 +213,14 @@ fn pick_network(
     }
 }
 
-/// Make sure `image` is present, pulling it if needed.
+/// Make sure `image` is present, pulling it if needed. Returns the reference
+/// to create the helper from.
 async fn ensure_image(
     docker: &Docker,
     service_id: i32,
     image: &str,
-) -> Result<(), DataImportError> {
-    if docker.inspect_image(image).await.is_ok() {
-        return Ok(());
-    }
-    crate::utils::pull_image_with_retry(docker, image, None)
+) -> Result<String, DataImportError> {
+    crate::utils::ensure_helper_image(docker, image)
         .await
         .map_err(|e| DataImportError::Helper {
             service_id,
@@ -255,7 +253,7 @@ pub async fn create_helper(
     request: &HelperRequest<'_>,
 ) -> Result<String, DataImportError> {
     let service_id = request.service_id;
-    ensure_image(docker, service_id, &request.plan.image).await?;
+    let image = ensure_image(docker, service_id, &request.plan.image).await?;
 
     let script = compose_script(&request.plan.producer, &request.plan.consumer);
     let env: Vec<String> = request
@@ -265,7 +263,7 @@ pub async fn create_helper(
         .map(|e| format!("{}={}", e.name, e.value))
         .collect();
     let body = ContainerCreateBody {
-        image: Some(request.plan.image.clone()),
+        image: Some(image),
         entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
         cmd: Some(vec![script]),
         env: Some(env),
@@ -672,10 +670,10 @@ mod tests {
             return;
         }
         let image = "python:3.13-slim";
-        if ensure_image(&docker, 1, image).await.is_err() {
+        let Ok(image) = ensure_image(&docker, 1, image).await else {
             println!("{image} not available, skipping");
             return;
-        }
+        };
         let name = format!(
             "temps-data-import-stop-test-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -684,7 +682,7 @@ mod tests {
             .create_container(
                 Some(CreateContainerOptionsBuilder::new().name(&name).build()),
                 ContainerCreateBody {
-                    image: Some(image.to_string()),
+                    image: Some(image),
                     cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
                     labels: Some(helper_labels(-1, 1)),
                     ..Default::default()

@@ -188,16 +188,12 @@ pub async fn pull_image_with_retry(
     image: &str,
     registry_credentials: Option<DockerCredentials>,
 ) -> Result<(), String> {
-    let retry = RetryConfig::new(3)
-        .with_base_delay(Duration::from_secs(2))
-        .with_max_delay(Duration::from_secs(15));
-
-    for attempt in 0..retry.max_attempts {
-        let timeouts = PullTimeouts {
-            idle: PULL_IDLE_TIMEOUT,
-            total: PULL_ATTEMPT_TIMEOUT,
-        };
-        let pulled = match &registry_credentials {
+    let timeouts = PullTimeouts {
+        idle: PULL_IDLE_TIMEOUT,
+        total: PULL_ATTEMPT_TIMEOUT,
+    };
+    let pulled = with_pull_retry(image, || async {
+        match &registry_credentials {
             // A login means the operator's own registry, never a pinned image.
             Some(credentials) => {
                 let spec = PullSpec::new(image)
@@ -208,39 +204,80 @@ pub async fn pull_image_with_retry(
             None => temps_image_pins::pull(docker, image, Some(timeouts))
                 .await
                 .map(|_| ()),
-        };
-        let attempt_error = match pulled {
-            Ok(()) => return Ok(()),
-            Err(e) => e,
-        };
-        let e = attempt_error.cause_text();
-
-        let is_last_attempt = attempt + 1 >= retry.max_attempts;
-        if is_terminal_pull_attempt(&attempt_error) || is_last_attempt {
-            if docker.inspect_image(image).await.is_ok() {
-                warn!(
-                    "Failed to pull image '{}' ({}); using the copy already present on this host",
-                    image, e
-                );
-                return Ok(());
-            }
-            warn!("Failed to pull image '{}': {}", image, e);
-            return Err(format!("failed to pull image '{}': {}", image, e));
         }
+    })
+    .await;
+    let Err(e) = pulled else {
+        return Ok(());
+    };
+    if docker.inspect_image(image).await.is_ok() {
+        warn!(
+            "Failed to pull image '{}' ({}); using the copy already present on this host",
+            image, e
+        );
+        return Ok(());
+    }
+    warn!("Failed to pull image '{}': {}", image, e);
+    Err(format!("failed to pull image '{}': {}", image, e))
+}
 
+/// Make sure the image of a helper container is on this host, and return the
+/// reference to create the container from.
+///
+/// A helper Temps pins (`temps-image-pins`) comes back as its digest, whatever
+/// the host calls by the tag. A host that cannot download the digest but still
+/// has the tag of an earlier release gets that tag back, so the container must
+/// be created from what this returns and not from `image`. Any other image
+/// comes back as given, and a copy already on the host is used as it is.
+pub async fn ensure_helper_image(docker: &Docker, image: &str) -> Result<String, String> {
+    let helper = temps_image_pins::find(image)
+        .filter(|pin| pin.used_as == temps_image_pins::ImageUse::Helper);
+    let Some(pin) = helper else {
+        if docker.inspect_image(image).await.is_err() {
+            pull_image_with_retry(docker, image, None).await?;
+        }
+        return Ok(image.to_string());
+    };
+    let timeouts = PullTimeouts {
+        idle: PULL_IDLE_TIMEOUT,
+        total: PULL_ATTEMPT_TIMEOUT,
+    };
+    with_pull_retry(pin.reference, || {
+        temps_image_pins::ready(docker, pin, Some(timeouts))
+    })
+    .await
+    .map(str::to_string)
+    .map_err(|e| format!("failed to pull image '{}': {}", pin.reference, e))
+}
+
+/// Run `pull` until it succeeds, fails for good or runs out of attempts.
+/// `Err` is the cause of the last failure.
+async fn with_pull_retry<T, F, Fut>(image: &str, pull: F) -> Result<T, String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, temps_docker_util::DockerUtilError>>,
+{
+    let retry = RetryConfig::new(3)
+        .with_base_delay(Duration::from_secs(2))
+        .with_max_delay(Duration::from_secs(15));
+    let mut attempt = 0;
+    loop {
+        let error = match pull().await {
+            Ok(pulled) => return Ok(pulled),
+            Err(error) => error,
+        };
+        let cause = error.cause_text();
+        if is_terminal_pull_attempt(&error) || attempt + 1 >= retry.max_attempts {
+            return Err(cause);
+        }
         let delay = retry.compute_delay(attempt);
+        attempt += 1;
         warn!(
             "Pull attempt {}/{} for image '{}' failed, retrying in {:?}: {}",
-            attempt + 1,
-            retry.max_attempts,
-            image,
-            delay,
-            e
+            attempt, retry.max_attempts, image, delay, cause
         );
         tokio::time::sleep(delay).await;
     }
-
-    unreachable!("loop always returns Ok or Err before exhausting max_attempts")
 }
 
 #[cfg(test)]
@@ -330,6 +367,74 @@ mod tests {
             err.contains("temps-nonexistent-image-fixture:does-not-exist"),
             "error should name the image that failed to pull: {err}"
         );
+    }
+
+    fn local_image(fake: &temps_docker_capture::FakeDocker, reference: &str) {
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            &format!("/images/{reference}/json"),
+            200,
+            serde_json::json!({ "Id": "sha256:local" }),
+        );
+    }
+
+    fn registry_has_nothing(fake: &temps_docker_capture::FakeDocker) {
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/images/create",
+            404,
+            serde_json::json!({ "message": "manifest unknown" }),
+        );
+    }
+
+    /// Every helper the engines name by tag, so that none is left out of the
+    /// table of pins and followed by its tag.
+    #[tokio::test]
+    async fn a_pinned_helper_is_run_by_digest_whatever_its_tag_names_here() {
+        for tag in ["busybox:latest", "python:3.13-slim", "mongo:7.0"] {
+            let fake = temps_docker_capture::FakeDocker::start()
+                .await
+                .expect("start the fake Docker API");
+            local_image(&fake, tag);
+            let image = ensure_helper_image(&fake.docker(), tag)
+                .await
+                .expect("the helper is ready");
+            assert!(image.starts_with(&format!("{tag}@sha256:")), "{image}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cannot_be_downloaded_runs_from_the_tag_the_host_has() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        registry_has_nothing(&fake);
+        let error = ensure_helper_image(&fake.docker(), "busybox:latest")
+            .await
+            .expect_err("nothing to run");
+        assert!(error.contains("busybox:latest@sha256:"), "{error}");
+
+        local_image(&fake, "busybox:latest");
+        assert_eq!(
+            ensure_helper_image(&fake.docker(), "busybox:latest").await,
+            Ok("busybox:latest".to_string())
+        );
+    }
+
+    /// A data import can run in the image of the service itself.
+    #[tokio::test]
+    async fn an_image_temps_does_not_pin_is_used_as_the_host_has_it() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        registry_has_nothing(&fake);
+        let chosen = "registry.example.com/team/postgres:18";
+        local_image(&fake, chosen);
+        assert_eq!(
+            ensure_helper_image(&fake.docker(), chosen).await,
+            Ok(chosen.to_string())
+        );
+        assert!(fake.calls().iter().all(|call| call.method != "POST"));
     }
 
     /// A registry failure must not stop a service whose image is already on

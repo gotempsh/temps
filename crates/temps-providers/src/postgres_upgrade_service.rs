@@ -1208,6 +1208,89 @@ mod tests {
         }
     }
 
+    /// A service on the new image, whose container must not be touched.
+    struct UpgradedLifecycle;
+
+    #[async_trait]
+    impl PostgresContainerLifecycle for UpgradedLifecycle {
+        async fn container_name(&self, service_id: i32) -> Result<String, String> {
+            StubLifecycle.container_name(service_id).await
+        }
+
+        async fn connection_params(&self, service_id: i32) -> Result<PostgresConnection, String> {
+            StubLifecycle.connection_params(service_id).await
+        }
+
+        async fn docker_image(&self, _service_id: i32) -> Result<String, String> {
+            Ok("gotempsh/postgres-walg:17-bookworm".to_string())
+        }
+
+        async fn stop_and_remove(&self, service_id: i32) -> Result<(), String> {
+            panic!("service {service_id} must keep running")
+        }
+
+        async fn create_and_start(&self, service_id: i32, _image: &str) -> Result<(), String> {
+            panic!("service {service_id} must not get a new container")
+        }
+
+        async fn set_docker_image(&self, service_id: i32, _image: &str) -> Result<(), String> {
+            panic!("service {service_id} must keep its stored image")
+        }
+    }
+
+    /// A rollback deletes the live volume and copies the old one back with a
+    /// helper container. Without the helper's image it must not begin.
+    #[tokio::test]
+    async fn a_rollback_without_its_helper_image_leaves_the_database_running() {
+        use temps_docker_capture::{FakeDocker, Method};
+
+        let fake = FakeDocker::start().await.expect("fake Docker");
+        fake.respond(
+            Method::POST,
+            "/images/create",
+            404,
+            serde_json::json!({ "message": "manifest unknown" }),
+        );
+        let now = chrono::Utc::now();
+        let row = postgres_major_upgrades::Model {
+            rollback_volume_name: Some("postgres-7_data_rollback_3".to_string()),
+            rollback_volume_expires_at: Some(now + chrono::Duration::days(1)),
+            ..sample_upgrade(3, 7, now)
+        };
+        // Only the lookup of the upgrade: a status write would fail the mock.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![row]])
+                .into_connection(),
+        );
+        let logs = tempfile::tempdir().expect("create log tempdir");
+        let service = PostgresUpgradeService::new(
+            db,
+            Arc::new(DockerHandle::available(Arc::new(fake.docker()))),
+            Arc::new(StubProvider),
+            Arc::new(UpgradedLifecycle),
+            Arc::new(LogService::new(logs.path().to_path_buf())),
+        );
+
+        let error = service
+            .rollback_major_upgrade(3)
+            .await
+            .expect_err("there is no helper to copy the data back with");
+
+        assert!(
+            matches!(&error, PostgresUpgradeError::Docker { upgrade_id: 3, reason }
+                if reason.contains("busybox")),
+            "{error}"
+        );
+        let other_requests: Vec<_> = fake
+            .calls()
+            .into_iter()
+            .map(|call| format!("{} {}", call.method, call.path))
+            .filter(|call| !call.contains("/images/"))
+            .collect();
+        assert_eq!(other_requests, Vec::<String>::new());
+    }
+
     /// The major-upgrade route works on the derived container too, so it
     /// refuses an imported service before inserting a row or starting a task.
     #[tokio::test]
