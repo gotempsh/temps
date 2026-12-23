@@ -50,7 +50,9 @@ describe('the analytics hand-off prompt and identity mode', () => {
 
   test('a persistent project’s examples leave the prop out', () => {
     const tags = providerTags(prompt(false))
-    expect(tags).toHaveLength(2)
+    // The setup, the "Provider Configuration" example, and the disabled
+    // provider of a browser whose sign-out could not reset the visitor.
+    expect(tags).toHaveLength(3)
     for (const tag of tags) expect(hasCookielessProp(tag)).toBe(false)
   })
 })
@@ -200,13 +202,20 @@ describe('identifying users and identity mode', () => {
   // The pinned release's `identify` is real. On a shared browser the
   // signed-out user stays the visitor until `reset()`, and the next person's
   // `identify` relabels that visitor.
-  test('a persistent project resets the visitor at sign-out, before the app signs out', () => {
+  test('a persistent project signs out of the app, resets the visitor, then loads a new page', () => {
     const section = identifySection(prompt(false))
     expect(section).toContain('const { reset } = useTempsAnalytics();')
-    const reset = section.indexOf('await resetAnalytics();')
     const signOut = section.indexOf('await signOut();')
-    expect(reset).toBeGreaterThan(-1)
-    expect(signOut).toBeGreaterThan(reset)
+    const reset = section.indexOf('await resetAnalytics()')
+    const load = section.indexOf("window.location.assign('/');")
+    // The app's sign-out never waits on analytics.
+    expect(signOut).toBeGreaterThan(-1)
+    expect(reset).toBeGreaterThan(signOut)
+    // Temps issues the next visitor with a page it serves: after a reset in
+    // the same document, `identify` answers `visitor_not_found`.
+    expect(load).toBeGreaterThan(reset)
+    expect(section).toContain('not a client-side route change')
+    expect(section).toContain('`identify` answers `visitor_not_found`')
   })
 
   // `reset()` rejects when the server did not confirm it; its cookie still
@@ -214,11 +223,23 @@ describe('identifying users and identity mode', () => {
   test('a persistent project is told to retry a reset Temps did not confirm', () => {
     const section = identifySection(prompt(false))
     expect(section).toContain('`reset()` rejects when Temps did not confirm it')
-    expect(section).toMatch(/catch \(error\) \{[\s\S]*throw error;/)
-    expect(section).toContain(
-      'never call `identify` for anyone else before a reset has succeeded'
+    expect(section).toMatch(/attempt <= 3[\s\S]*await reset\(\);[\s\S]*catch/)
+  })
+
+  // A reset put off to a later page load would let the provider send the
+  // next person's page views under the signed-out user's cookie first.
+  test('a reset that stays unconfirmed turns tracking off, and is not put off', () => {
+    const section = identifySection(prompt(false))
+    expect(section).toMatch(
+      /if \(!\(await resetAnalytics\(\)\)\) \{\s*localStorage\.setItem\(ANALYTICS_OFF_KEY, '1'\);/
     )
-    expect(section).toContain('If every attempt fails')
+    expect(section).toContain(
+      'While that key is set, render `<TempsAnalyticsProvider disabled>`'
+    )
+    expect(section).toContain('Do not put the reset off to a later page load')
+    expect(section).toContain('before the provider first renders')
+    expect(section).not.toContain('reset is owed')
+    expect(section).not.toContain('on the next page load, before any')
   })
 
   test('a cookieless project gets no sign-out code: it has no visitor to forget', () => {

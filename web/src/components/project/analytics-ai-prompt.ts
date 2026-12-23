@@ -114,36 +114,49 @@ function UserProfile({ user }) {
 }
 \`\`\`
 
-When the user signs out, call \`reset()\`. Until it runs, this browser is still that user's visitor: what the next person does on it is recorded as theirs, and the next \`identify\` puts the new user's name on that same visitor, earlier activity included.
+When the user signs out, call \`reset()\` and then load a new page from the server. Until a reset is confirmed, this browser is still that user's visitor: what the next person does on it is recorded as theirs, and the next \`identify\` puts the new user's name on that same visitor, earlier activity included.
 
-\`reset()\` rejects when Temps did not confirm it (the device was offline, or the request failed). The tracking cookie Temps set still names the signed-out visitor until a reset reaches it, so try again, and never call \`identify\` for anyone else before a reset has succeeded.
+Three rules, all of them needed on a browser more than one person uses:
+
+1. Sign the user out of the app first. Never keep someone signed in because analytics could not be reached.
+2. After \`reset()\`, leave with a full page load (\`window.location.assign\`), not a client-side route change. Temps gives the browser its new, anonymous visitor when it serves a page. Without one, \`identify\` answers \`visitor_not_found\` and the next user is never identified.
+3. \`reset()\` rejects when Temps did not confirm it (the device was offline, or the request failed): the tracking cookie Temps set still names the signed-out visitor. Try again. If it still fails, turn tracking off in this browser. Do not put the reset off to a later page load: until it ran, the tracker would send the next person's page views under that cookie.
 
 \`\`\`tsx
 'use client';
 import { useTempsAnalytics } from '@temps-sdk/react-analytics';
 
+// Set when a sign-out could not reset the visitor.
+export const ANALYTICS_OFF_KEY = 'analytics-reset-unconfirmed';
+
 function SignOutButton({ signOut }) {
   const { reset } = useTempsAnalytics();
 
   async function resetAnalytics() {
-    for (let attempt = 1; ; attempt += 1) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
         await reset();
-        return;
-      } catch (error) {
+        return true;
+      } catch {
         // Temps did not confirm: the visitor is still the signed-out user's.
-        if (attempt === 3) throw error;
-        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+        if (attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+        }
       }
     }
+    return false;
   }
 
   return (
     <button
       onClick={async () => {
-        // Before the app's own sign-out, which may leave this page.
-        await resetAnalytics();
+        // The app's own sign-out, without navigating away yet.
         await signOut();
+        if (!(await resetAnalytics())) {
+          localStorage.setItem(ANALYTICS_OFF_KEY, '1');
+        }
+        // A full page load: Temps issues the new visitor with the page.
+        window.location.assign('/');
       }}
     >
       Sign out
@@ -152,7 +165,7 @@ function SignOutButton({ signOut }) {
 }
 \`\`\`
 
-If every attempt fails, do not sign the user out as if the browser were clean: show the error and let them try again, or record in the app's own state that a reset is owed and call \`reset()\` on the next page load, before any \`identify\`.`
+While that key is set, render \`<TempsAnalyticsProvider disabled>\`: nothing is sent under the signed-out user's visitor, and \`identify\` does nothing. Read the key before the provider first renders (in a server-rendered app, keep it in a cookie the server reads instead), because the provider sends its first page view as soon as it mounts. Tracking then stays off in that browser. \`reset()\` is skipped too while the provider is disabled, so do not clear the key to try again.`
 }
 
 /**
