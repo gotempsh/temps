@@ -38,8 +38,7 @@ const MARIADB_IMAGE_REFERENCE_EXAMPLE: &str =
 /// The managed MariaDB image: MariaDB 11.4 with WAL-G, pinned by digest to
 /// the image `.github/workflows/mariadb-walg-image.yml` published, the same
 /// one the console's "Managed + WAL-G" preset names.
-pub const MARIADB_WALG_IMAGE: &str =
-    "ghcr.io/gotempsh/mariadb-walg@sha256:fa4c9247f82c47ace7c1aa9b77010870f4905bbae57c4f0aa24ae6ba3b6cdbf3";
+pub const MARIADB_WALG_IMAGE: &str = temps_image_pins::MARIADB_WALG.reference;
 
 /// Default image for a MariaDB service that doesn't request a specific one:
 /// the managed WAL-G image, so a service created without naming one passes
