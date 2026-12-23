@@ -237,6 +237,9 @@ struct MockDnsProvider {
     records: Mutex<Vec<DnsRecord>>,
     next_id: AtomicU32,
     fail_create_after: Option<u32>,
+    /// Creates after this many are answered as rate limited, with nothing
+    /// written.
+    throttle_create_after: Option<u32>,
     /// Creates after this many are applied, but answer with an error, as a
     /// provider whose response is lost or arrives after the deadline.
     lose_create_response_after: Option<u32>,
@@ -359,6 +362,7 @@ impl MockDnsProvider {
             records: Mutex::new(Vec::new()),
             next_id: AtomicU32::new(1),
             fail_create_after: None,
+            throttle_create_after: None,
             lose_create_response_after: None,
             conflict_on_create: false,
             refuse_duplicate_values: false,
@@ -380,6 +384,7 @@ impl MockDnsProvider {
             records: Mutex::new(Vec::new()),
             next_id: AtomicU32::new(1),
             fail_create_after: Some(successful_creates),
+            throttle_create_after: None,
             lose_create_response_after: None,
             conflict_on_create: false,
             refuse_duplicate_values: false,
@@ -393,6 +398,13 @@ impl MockDnsProvider {
     fn losing_create_responses_after(acknowledged_creates: u32) -> Self {
         Self {
             lose_create_response_after: Some(acknowledged_creates),
+            ..Self::new()
+        }
+    }
+
+    fn throttling_creates_after(acknowledged_creates: u32) -> Self {
+        Self {
+            throttle_create_after: Some(acknowledged_creates),
             ..Self::new()
         }
     }
@@ -524,6 +536,14 @@ impl DnsProvider for MockDnsProvider {
             .is_some_and(|limit| id.parse::<u32>().unwrap_or(u32::MAX) > limit)
         {
             return Err(DnsError::ApiError("injected create failure".to_string()));
+        }
+        if self
+            .throttle_create_after
+            .is_some_and(|limit| id.parse::<u32>().unwrap_or(u32::MAX) > limit)
+        {
+            return Err(DnsError::RateLimited(
+                "injected: retry after 60 seconds".to_string(),
+            ));
         }
         let record = DnsRecord {
             id: Some(id),
@@ -1191,6 +1211,102 @@ fn only_refusals_before_any_write_are_left_out_of_the_receipt() {
     assert!(!create_refused_before_writing(&DnsError::ConnectionFailed(
         "reset by peer".to_string()
     )));
+}
+
+/// The deSEC client answers "rate limited" or "never connected" only while
+/// nothing of the create was written: every request before its write is a
+/// read, and deSEC applies nothing of a write it throttles. That holds for
+/// deSEC's client, so other providers keep the entry.
+#[tokio::test]
+async fn a_desec_create_that_never_reached_the_zone_is_not_a_manual_cleanup_entry() {
+    use temps_dns::errors::DnsError;
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let never_connected = DnsError::Request(
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{closed_port}/"))
+            .send()
+            .await
+            .expect_err("nothing listens there"),
+    );
+    let throttled = DnsError::RateLimited("retry after 60 seconds".to_string());
+
+    for error in [&never_connected, &throttled] {
+        assert!(desec_create_wrote_nothing(DnsProviderType::DeSec, error));
+        assert!(!desec_create_wrote_nothing(
+            DnsProviderType::Cloudflare,
+            error
+        ));
+        assert!(!create_refused_before_writing(error));
+    }
+    for uncertain in [
+        DnsError::ApiError("gateway timeout".to_string()),
+        DnsError::ConnectionFailed("no answer in time".to_string()),
+    ] {
+        assert!(!desec_create_wrote_nothing(
+            DnsProviderType::DeSec,
+            &uncertain
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_throttled_desec_create_leaves_no_manual_cleanup_entry() {
+    for (provider_type, expected) in [
+        (DnsProviderType::DeSec, vec![("acknowledged-token", "1")]),
+        (
+            DnsProviderType::Cloudflare,
+            vec![("acknowledged-token", "1"), ("throttled-token", "")],
+        ),
+    ] {
+        let provider =
+            MockDnsProvider::throttling_creates_after(1).with_provider_type(provider_type);
+        let store = RecordingCleanupReceiptStore::default();
+        let records = vec![
+            (
+                "_acme-challenge.example.com".to_string(),
+                "acknowledged-token".to_string(),
+            ),
+            (
+                "_acme-challenge.example.com".to_string(),
+                "throttled-token".to_string(),
+            ),
+        ];
+
+        let outcome = execute_dns_setup(
+            &provider,
+            &store,
+            test_acme_order(None),
+            42,
+            "example.com",
+            &records,
+        )
+        .await
+        .expect("the receipt is saved whatever the provider answered");
+        assert_eq!(outcome.records_created, 1);
+
+        let order = store
+            .saved
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a receipt is saved");
+        let receipt = load_dns_cleanup_plan(&order)
+            .expect("the receipt decodes")
+            .expect("the receipt exists");
+        assert_eq!(
+            receipt
+                .records
+                .iter()
+                .map(|record| (record.value.as_str(), record.record_id.as_str()))
+                .collect::<Vec<_>>(),
+            expected,
+            "{provider_type:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -4257,7 +4257,9 @@ async fn create_acme_txt_record(
                 // lost or cut off by a deadline): kept with an empty ID, it is
                 // reported for manual removal at cleanup. A provider that
                 // refused before writing created nothing to remove.
-                (!create_refused_before_writing(&e)).then(|| DnsCleanupRecord {
+                (!create_refused_before_writing(&e)
+                    && !desec_create_wrote_nothing(provider.provider_type(), &e))
+                .then(|| DnsCleanupRecord {
                     name: record_name,
                     value: value.to_string(),
                     record_id: String::new(),
@@ -4314,6 +4316,29 @@ fn create_refused_before_writing(error: &temps_dns::errors::DnsError) -> bool {
             | DnsError::Validation(_)
             | DnsError::NotSupported(_)
     )
+}
+
+/// Whether a failed deSEC TXT create wrote nothing, for two failures the
+/// list above cannot vouch for across providers: deSEC throttled it, or the
+/// connection to deSEC was never made.
+///
+/// It holds for the deSEC client because every request it makes before the
+/// write is a read, deSEC applies nothing of a write it throttles, and a
+/// request whose connection was never made was not sent. The DNS-01 client
+/// repeats a create only after one of these two failures, so the last
+/// attempt failing this way means no attempt wrote. A timeout or a lost
+/// response is neither, and keeps its entry.
+fn desec_create_wrote_nothing(
+    provider_type: temps_dns::providers::DnsProviderType,
+    error: &temps_dns::errors::DnsError,
+) -> bool {
+    use temps_dns::errors::DnsError;
+    provider_type == temps_dns::providers::DnsProviderType::DeSec
+        && match error {
+            DnsError::RateLimited(_) => true,
+            DnsError::Request(source) => source.is_connect(),
+            _ => false,
+        }
 }
 
 /// Query parameters for listing on-demand cert attempts.
