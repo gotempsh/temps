@@ -230233,6 +230233,10 @@
       "name": "Notification Preferences"
     },
     {
+      "description": "Which security events notify, and which destinations an administrator approved to receive them",
+      "name": "Security Notifications"
+    },
+    {
       "description": "DNS provider management endpoints",
       "name": "DNS Providers"
     },
@@ -230639,10 +230643,6 @@
     {
       "description": "Which other projects may call a project's *.temps.local addresses",
       "name": "Internal Access"
-    },
-    {
-      "description": "Which security events notify, and which destinations an administrator approved to receive them",
-      "name": "Security Notifications"
     }
   ]
 }
