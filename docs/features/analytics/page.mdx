@@ -1034,14 +1034,14 @@ Both calls resolve to `{ applied, outcome, message }`. `outcome` is one of:
   <Property name="unchanged">The visitor already had exactly this identity.</Property>
   <Property name="visitor_not_found">The request has no visitor yet, for example before its first page view was recorded. The browser tracker waits for the page view in flight before identifying.</Property>
   <Property name="no_visitor">Backend only: the request has no `_temps_visitor_id` cookie and no `visitorId` was given, so nothing was sent. A cookieless project sets no such cookie, so this is what its backend gets.</Property>
-  <Property name="cookieless_project">The call named a visitor, but the project is cookieless, so nothing was stored (see below).</Property>
+  <Property name="cookieless_project">The project is cookieless, so nothing was stored (see below).</Property>
   <Property name="browser_identify_refused">The project only accepts identify from the backend.</Property>
   <Property name="server_identity_kept">The browser named a different user than the one your backend set; the backend's identity stays.</Property>
 </Properties>
 
 ### Cookieless projects
 
-In a [cookieless](#cookieless) project identify stores nothing, from the browser or from your backend. A cookieless visitor is a new visitor every day, and putting the same user id on each day's visitor would link those days together, which is exactly what cookieless tracking rules out. The browser tracker in cookieless mode does not send the call at all. Your backend's call finds no visitor cookie on the request, so it sends nothing and answers `no_visitor`. A call that does name a visitor, with an explicit `visitorId` or a cookie left from when the project was persistent, is answered `cookieless_project`.
+In a [cookieless](#cookieless) project identify stores nothing, from the browser or from your backend. A cookieless visitor is a new visitor every day, and putting the same user id on each day's visitor would link those days together, which is exactly what cookieless tracking rules out. From the browser the answer is `cookieless_project`; the tracker in cookieless mode gives it without sending the call at all. Your backend's call finds no visitor cookie on the request, so it sends nothing and answers `no_visitor`; when it does name a visitor, with an explicit `visitorId` or a cookie left from when the project was persistent, the answer is `cookieless_project` too.
 
 ### Finding a user
 
