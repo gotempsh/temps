@@ -8019,6 +8019,7 @@ mod tests {
                     })),
                     enabled: None,
                 },
+                &ProviderChangeApproval::EveryProject,
             )
             .await
             .expect_err("a Telegram update must not land on a Slack provider");
@@ -8058,6 +8059,7 @@ mod tests {
                     config: None,
                     enabled: None,
                 },
+                &ProviderChangeApproval::EveryProject,
             )
             .await
             .expect("a missing provider is not an error");
