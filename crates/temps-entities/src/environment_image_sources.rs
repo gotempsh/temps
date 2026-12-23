@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The image an environment follows in a registry (ADR-134).
+//! The image an environment follows in a registry (ADR-140).
 //!
 //! One optional row per environment. The reconciler scans the registry on the
 //! row's interval, resolves the tag its policy selects to a digest, and queues

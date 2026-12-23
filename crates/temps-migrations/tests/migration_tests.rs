@@ -15633,7 +15633,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
     Ok(())
 }
 
-/// `environment_image_sources` is a new table (ADR-134): an environment can
+/// `environment_image_sources` is a new table (ADR-140): an environment can
 /// follow one image, the checks refuse a policy or an interval the scanner
 /// could not honour, the source goes with its environment, `down` drops the
 /// table and nothing else, and `up` creates it again.

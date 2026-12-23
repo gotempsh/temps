@@ -298,7 +298,8 @@ test('a scan is watched from when it is due until its result arrives', () => {
   expect(running.interval).toBe(5000)
   expect(running.watch).toEqual(due.watch)
 
-  // The result arrived: nothing left to wait for.
+  // The result arrived: sleep until the next scan is due (10:05:02, less
+  // the 20 seconds a scan counts as due in advance).
   expect(
     nextPoll(
       source({
@@ -309,7 +310,7 @@ test('a scan is watched from when it is due until its result arrives', () => {
       running.watch,
       now + 10_000
     )
-  ).toEqual({ interval: false, watch: null })
+  ).toEqual({ interval: 272_000, watch: null })
 })
 
 test('a first scan is watched too, and a result that never comes is given up on', () => {
@@ -324,12 +325,12 @@ test('a first scan is watched too, and a result that never comes is given up on'
   const claimed = source({ next_scan_at: '2026-12-23T10:05:00Z' })
   expect(nextPoll(claimed, due.watch, now + 60_000).interval).toBe(5000)
   expect(nextPoll(claimed, due.watch, now + 90_000)).toEqual({
-    interval: false,
+    interval: 190_000,
     watch: null,
   })
 })
 
-test('nothing is polled for a paused or absent source, or one whose scan is far off', () => {
+test('nothing is polled for a paused or absent source', () => {
   const now = Date.parse('2026-12-23T10:00:00Z')
   const watch = { lastScanAt: null, until: now + 90_000 }
   expect(nextPoll(null, watch, now)).toEqual({ interval: false, watch: null })
@@ -340,7 +341,29 @@ test('nothing is polled for a paused or absent source, or one whose scan is far 
       now
     )
   ).toEqual({ interval: false, watch: null })
+})
+
+test('a card left open wakes up for every later scan', () => {
+  const now = Date.parse('2026-12-23T10:00:00Z')
+  const asleep = (nextScanAt: string) =>
+    nextPoll(source({ next_scan_at: nextScanAt }), null, now)
+
+  // Five minutes off: asked again when that scan is about to be due.
+  expect(asleep('2026-12-23T10:05:00Z')).toEqual({
+    interval: 280_000,
+    watch: null,
+  })
+  // A day off: still asked every five minutes, so a change made elsewhere
+  // (another person, the CLI) shows up.
+  expect(asleep('2026-12-24T10:00:00Z').interval).toBe(300_000)
+  // Never faster than the watch itself, and never a stop.
+  expect(asleep('2026-12-23T10:00:21Z').interval).toBe(5000)
+  expect(asleep('not a date').interval).toBe(300_000)
+
+  // Once that scan is due the watch starts again.
+  const later = Date.parse('2026-12-23T10:04:40Z')
   expect(
-    nextPoll(source({ next_scan_at: '2026-12-23T10:05:00Z' }), null, now)
-  ).toEqual({ interval: false, watch: null })
+    nextPoll(source({ next_scan_at: '2026-12-23T10:05:00Z' }), null, later)
+      .interval
+  ).toBe(5000)
 })

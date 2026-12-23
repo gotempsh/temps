@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Which tag an image source deploys (ADR-134 D2).
+//! Which tag an image source deploys (ADR-140 D2).
 //!
 //! `tag` follows one tag and reacts to its digest moving. The other three
 //! choose among the repository's tags: the highest semantic version inside a

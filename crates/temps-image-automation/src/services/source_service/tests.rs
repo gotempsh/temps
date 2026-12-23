@@ -321,6 +321,44 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
 }
 
 #[tokio::test]
+async fn a_shorter_interval_applies_to_the_scan_already_scheduled() {
+    let Some(test) = database().await else { return };
+    let service = ImageSourceService::new(test.connection_arc());
+    let mut daily = follow_tag("ghcr.io/org/app", "latest");
+    daily.interval_seconds = Some(86_400);
+    service
+        .put(PROJECT, ENVIRONMENT, daily, Some(USER))
+        .await
+        .unwrap();
+    // The claim schedules the next scan about a day ahead.
+    let claimed = service.claim_due(8).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert!((claimed[0].next_scan_at - chrono::Utc::now()).num_seconds() > 70_000);
+
+    let mut every_minute = follow_tag("ghcr.io/org/app", "latest");
+    every_minute.interval_seconds = Some(60);
+    let faster = service
+        .put(PROJECT, ENVIRONMENT, every_minute, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(faster.interval_seconds, 60);
+    within(faster.next_scan_at, 60, 5);
+
+    // A longer interval does not push a scan that is already close: the
+    // next claim applies it.
+    let mut hourly = follow_tag("ghcr.io/org/app", "latest");
+    hourly.interval_seconds = Some(3600);
+    let slower = service
+        .put(PROJECT, ENVIRONMENT, hourly, Some(USER))
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(slower.interval_seconds, 3600);
+    assert_eq!(slower.next_scan_at, faster.next_scan_at);
+}
+
+#[tokio::test]
 async fn deleting_one_environments_source_leaves_its_neighbour() {
     let Some(test) = database().await else { return };
     let service = ImageSourceService::new(test.connection_arc());

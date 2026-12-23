@@ -86,7 +86,7 @@ temps environments image-source set production --project web \
   --policy numerical --tag-pattern "main-[0-9a-f]+-(\d+)"
 ```
 
-The interval is how often the registry is read: 60 seconds to one day, 5 minutes by default.
+The interval is how often the registry is read: 60 seconds to one day, 5 minutes by default. A shorter interval applies at once: the next scan happens within one new interval.
 
 ---
 
@@ -121,7 +121,7 @@ If the environment already runs exactly that image, nothing is deployed. `sync` 
 
 ## Private registries {{ anchor: true, id: 'private-registries' }}
 
-Scans authenticate with the registry configured under **Settings → Docker registry**, when the followed image is on that registry. Images on any other registry are read anonymously, which works for public images.
+Scans authenticate with the registry configured under **Settings → Docker registry**, when the followed image is on that registry. Images on any other registry are read anonymously, which works for public images. For a private image on Docker Hub, the registry address has to be `docker.io`: that is the name the image is pulled by.
 
 The registry must be served over HTTPS. A registry on a private network address is read only when that network is listed under **Settings → Security → Trusted private networks**.
 
@@ -167,6 +167,6 @@ The Image source section and `temps environments image-source show` report the l
 | `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
 | `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan waits as long as the registry asked. A longer interval avoids it |
 | `is not an allowed destination` | The registry is not served over HTTPS at a public address | Add its network under **Settings → Security → Trusted private networks** |
-| `has more than 30000 tags` | The repository has too many tags to list on every scan | Follow one tag with the `tag` policy |
+| `has more than 30000 tags`, or `the tag list did not end within 300 pages` | The repository has too many tags to list on every scan | Follow one tag with the `tag` policy |
 
 After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time.

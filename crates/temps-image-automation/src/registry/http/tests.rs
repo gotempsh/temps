@@ -528,6 +528,164 @@ async fn a_next_link_to_another_host_is_refused() {
     );
 }
 
+/// `host:port` of a mock server, as it appears in a scheme-relative reference.
+fn authority(server: &MockServer) -> String {
+    server.address().to_string()
+}
+
+#[tokio::test]
+async fn a_next_link_whose_path_names_another_host_is_refused() {
+    // `<registry>//other-host/...` has the registry's origin, and its path
+    // alone (`//other-host/...`) resolves to the other host when it is
+    // joined again.
+    let registry = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(
+                        r#"<{}//{}/probe?x=1>; rel="next""#,
+                        registry.uri(),
+                        authority(&elsewhere)
+                    )
+                    .as_str(),
+                )
+                .set_body_json(serde_json::json!({"tags": ["1.0.0"]})),
+        )
+        .expect(1)
+        .mount(&registry)
+        .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"tags": []})))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+
+    let error = resolve(&registry, &with_credentials(), &semver("*"))
+        .await
+        .expect_err("pagination must stay on the registry");
+
+    assert!(
+        matches!(error, RegistryError::InvalidResponse { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_is_held_to_the_registry_where_it_leaves() {
+    // Whatever produced the path, `send` is the last check before a request
+    // carries this session's authorization somewhere.
+    let registry = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+    let origin = Origin::Fixed(Url::parse(&registry.uri()).expect("mock registry URL"));
+    let repository = repository();
+    let access = with_credentials();
+    let mut session = Session::open(&origin, &repository, &access)
+        .await
+        .expect("session");
+
+    for path in [
+        format!("//{}/probe", authority(&elsewhere)),
+        format!("http://{}/probe", authority(&elsewhere)),
+    ] {
+        let error = session
+            .send(Method::GET, &path, "application/json", "probe", "tags")
+            .await
+            .expect_err("the request must not leave the registry");
+        assert!(
+            matches!(error, RegistryError::InvalidResponse { .. }),
+            "{path}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_registry_that_serves_small_pages_is_read_past_thirty_of_them() {
+    // Some registries cap a page at 100 tags whatever is asked for.
+    const PAGES: u32 = 45;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(move |request: &wiremock::Request| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "page")
+                .and_then(|(_, value)| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let tags: Vec<String> = (0..100).map(|n| format!("1.{page}.{n}")).collect();
+            let response =
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "tags": tags }));
+            if page + 1 < PAGES {
+                response.insert_header(
+                    "link",
+                    format!(r#"</v2/org/app/tags/list?page={}>; rel="next""#, page + 1).as_str(),
+                )
+            } else {
+                response
+            }
+        })
+        .expect(u64::from(PAGES))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v2/org/app/manifests/1.44.99"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .mount(&server)
+        .await;
+
+    let resolved = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect("4,500 tags in pages of 100 are within the limit");
+
+    assert_eq!(resolved.map(|image| image.tag), Some("1.44.99".to_string()));
+}
+
+#[tokio::test]
+async fn more_tags_than_the_limit_is_said_as_such() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/org/app/tags/list"))
+        .respond_with(move |request: &wiremock::Request| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "page")
+                .and_then(|(_, value)| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let tags: Vec<String> = (0..1000).map(|n| format!("1.{page}.{n}")).collect();
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(r#"</v2/org/app/tags/list?page={}>; rel="next""#, page + 1).as_str(),
+                )
+                .set_body_json(serde_json::json!({ "tags": tags }))
+        })
+        .mount(&server)
+        .await;
+
+    let error = resolve(&server, &RegistryAccess::default(), &semver("*"))
+        .await
+        .expect_err("bounded");
+
+    assert_eq!(
+        error,
+        RegistryError::TooManyTags {
+            host: "registry.example.com".to_string(),
+            repository: "org/app".to_string(),
+            limit: MAX_TAGS,
+        }
+    );
+}
+
 #[tokio::test]
 async fn endless_pagination_stops_at_the_page_limit() {
     let server = MockServer::start().await;
@@ -556,10 +714,14 @@ async fn endless_pagination_stops_at_the_page_limit() {
         .await
         .expect_err("bounded");
 
-    assert!(
-        matches!(error, RegistryError::TooManyTags { .. }),
-        "{error:?}"
-    );
+    // Thirty tags are nowhere near the tag limit, so the message must not
+    // claim the repository has too many.
+    match error {
+        RegistryError::InvalidResponse { reason, .. } => {
+            assert!(reason.contains("did not end within"), "{reason}")
+        }
+        other => panic!("expected the page limit, got {other:?}"),
+    }
 }
 
 #[tokio::test]

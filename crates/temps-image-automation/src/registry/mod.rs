@@ -6,7 +6,7 @@
 //! [`ImageRegistry`] answers one question for the reconciler: which tag does
 //! this policy select right now, and which digest does that tag resolve to.
 //! [`HttpImageRegistry`] asks a registry over the distribution API
-//! (ADR-134 D6); tests substitute their own implementation.
+//! (ADR-140 D6); tests substitute their own implementation.
 
 mod challenge;
 mod http;

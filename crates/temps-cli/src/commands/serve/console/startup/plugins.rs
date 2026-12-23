@@ -314,7 +314,7 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // Deployment orchestration (depends on deployer, screenshots, and
         // vulnerability scanner).
         || Box::new(DeploymentsPlugin::new()),
-        // Environments that follow an image in a registry (ADR-134). Depends
+        // Environments that follow an image in a registry (ADR-140). Depends
         // on config, queue and audit, and follows DeploymentsPlugin because
         // the jobs it queues are the ones that plugin consumes.
         //
