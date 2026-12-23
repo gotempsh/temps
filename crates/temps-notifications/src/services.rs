@@ -2379,11 +2379,31 @@ impl NotificationService {
         }
     }
 
+    /// The throttle row a notification counts against. It includes the
+    /// severity it is routed at: notifications of different severities reach
+    /// different routes, so one must never hold back the other (a warning
+    /// all-clear would silence a critical one sent to a critical-only route).
+    /// One about a cron monitor also includes which: monitors of different
+    /// projects can share a title, and the first failure of one must not be
+    /// taken for a repeat of the other's.
+    /// Rows stored under the older `type:priority:title` key no longer match,
+    /// so after an upgrade each notification is sent once before throttling
+    /// resumes.
     fn get_batch_key(notification: &Notification) -> String {
-        format!(
-            "{}:{}:{}",
-            notification.notification_type, notification.priority, notification.title
-        )
+        let key = format!(
+            "{}:{}:{}:{}",
+            notification.notification_type,
+            notification.priority,
+            notification.effective_severity(),
+            notification.title
+        );
+        match notification
+            .metadata
+            .get(temps_core::notifications::CRON_MONITOR_ID_KEY)
+        {
+            Some(monitor) => format!("{key}:cron_monitor:{monitor}"),
+            None => key,
+        }
     }
 
     async fn get_enabled_providers(
@@ -3867,7 +3887,7 @@ fn episode_marked(metadata: &str, marker: &str) -> bool {
 }
 
 /// The core trait's notification as this crate's.
-fn notification_from_core(notification_data: NotificationData) -> Notification {
+pub(crate) fn notification_from_core(notification_data: NotificationData) -> Notification {
     Notification {
         id: notification_data.id,
         title: notification_data.title,
@@ -4523,6 +4543,157 @@ mod tests {
         assert!(delivered.expect("send"));
     }
 
+    /// Notifications routed at different severities never share a throttle
+    /// row; ones routed at the same severity do, whether it was set or
+    /// derived from the priority.
+    #[test]
+    fn the_throttle_key_follows_the_routing_severity() {
+        let at = |severity: Option<NotificationSeverity>| {
+            NotificationService::get_batch_key(&Notification {
+                severity,
+                ..Notification::new("Resolved: job", "m")
+            })
+        };
+        assert_eq!(
+            at(Some(NotificationSeverity::Critical)),
+            "Info:Normal:critical:Resolved: job"
+        );
+        assert_ne!(
+            at(Some(NotificationSeverity::Warning)),
+            at(Some(NotificationSeverity::Critical))
+        );
+        assert_eq!(
+            at(None),
+            at(Some(NotificationSeverity::Warning)),
+            "a normal priority is routed as a warning"
+        );
+    }
+
+    /// Two monitors with the same slug fail and recover under the same
+    /// titles. Neither's first failure nor its all-clear counts as a repeat
+    /// of the other's, while its own repeats are still batched.
+    #[tokio::test]
+    async fn monitors_sharing_a_title_do_not_throttle_each_other() {
+        let test_db = test_database_or_skip!();
+        let service = service_with_managed_sender(
+            test_db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "monitor-throttle-test",
+            )),
+            Arc::new(MockManagedNotificationSender::new(true, true)),
+        );
+        let service: &dyn CoreNotificationService = &service;
+        for (title, priority) in [
+            (
+                "Cron monitor nightly is failing",
+                temps_core::notifications::NotificationPriority::Low,
+            ),
+            (
+                "Resolved: Cron monitor nightly is failing",
+                temps_core::notifications::NotificationPriority::Normal,
+            ),
+        ] {
+            for (monitor, delivered) in [("1", true), ("2", true), ("1", false), ("2", false)] {
+                let sent = service
+                    .send_notification_confirmed(NotificationData {
+                        title: title.into(),
+                        message: "m".into(),
+                        notification_type: temps_core::notifications::NotificationType::Info,
+                        priority: priority.clone(),
+                        severity: Some("info".into()),
+                        metadata: [(
+                            temps_core::notifications::CRON_MONITOR_ID_KEY.to_string(),
+                            monitor.to_string(),
+                        )]
+                        .into(),
+                        bypass_throttling: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("send");
+                assert_eq!(sent, delivered, "{title}, monitor {monitor}");
+            }
+        }
+    }
+
+    /// A warning all-clear does not hold back a critical one with the same
+    /// title within its throttle window, so the critical-only route hears
+    /// it; a repeat at the same severity is still batched.
+    #[tokio::test]
+    async fn a_recovery_is_throttled_only_by_recoveries_of_its_severity() {
+        let test_db = test_database_or_skip!();
+        let service = service_with_managed_sender(
+            test_db.db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "severity-throttle-test",
+            )),
+            Arc::new(MockManagedNotificationSender::new(true, true)),
+        );
+        let service: &dyn CoreNotificationService = &service;
+        let data = |severity: &str, kind, priority, title: &str| NotificationData {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            message: "m".into(),
+            notification_type: kind,
+            priority,
+            severity: Some(severity.into()),
+            timestamp: Utc::now(),
+            metadata: Default::default(),
+            bypass_throttling: false,
+        };
+        use temps_core::notifications::{NotificationPriority as P, NotificationType as T};
+        let failing = "Cron monitor nightly is failing";
+        let resolved = "Resolved: Cron monitor nightly is failing";
+        for (severity, kind, priority, title, delivered, what) in [
+            (
+                "warning",
+                T::Info,
+                P::Normal,
+                resolved,
+                true,
+                "the warning all-clear",
+            ),
+            (
+                "critical",
+                T::Error,
+                P::Critical,
+                failing,
+                true,
+                "the critical failure",
+            ),
+            (
+                "critical",
+                T::Info,
+                P::Normal,
+                resolved,
+                true,
+                "the critical all-clear",
+            ),
+            (
+                "critical",
+                T::Info,
+                P::Normal,
+                resolved,
+                false,
+                "a repeated critical all-clear",
+            ),
+            (
+                "warning",
+                T::Info,
+                P::Normal,
+                resolved,
+                false,
+                "a repeated warning all-clear",
+            ),
+        ] {
+            let sent = service
+                .send_notification_confirmed(data(severity, kind, priority, title))
+                .await
+                .expect("send");
+            assert_eq!(sent, delivered, "{what}");
+        }
+    }
+
     #[tokio::test]
     async fn a_cleared_episode_is_not_closed_twice() {
         let db = Arc::new(
@@ -5001,7 +5172,7 @@ mod tests {
     fn test_batch_key_generation() {
         let notification = create_test_notification();
         let key = NotificationService::get_batch_key(&notification);
-        assert_eq!(key, "Info:Normal:Test Notification");
+        assert_eq!(key, "Info:Normal:warning:Test Notification");
     }
 
     /// Helper: assert `actual` falls within `expected ± tolerance_secs`.

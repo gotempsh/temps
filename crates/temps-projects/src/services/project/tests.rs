@@ -6072,6 +6072,58 @@ async fn test_create_project_succeeds_and_creates_default_environment() {
 }
 
 #[tokio::test]
+async fn a_new_project_starts_cookieless_and_an_existing_one_keeps_its_mode() {
+    // A project nobody configured must not have the proxy set tracking
+    // cookies before consent (issue 2404), so new projects start cookieless.
+    // Projects that already exist keep the mode they were stored with.
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    use temps_entities::analytics_identity_mode::AnalyticsIdentityMode;
+
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let existing = project_service
+        .create_project(create_request("Existing Site"))
+        .await
+        .expect("create_project should succeed");
+    projects::Entity::update(projects::ActiveModel {
+        id: Set(existing.id),
+        analytics_identity_mode: Set(AnalyticsIdentityMode::Persistent),
+        ..Default::default()
+    })
+    .exec(db.as_ref())
+    .await
+    .unwrap();
+
+    let created = project_service
+        .create_project(create_request("New Site"))
+        .await
+        .expect("create_project should succeed");
+
+    let mode_of = |id: i32| {
+        let db = db.clone();
+        async move {
+            projects::Entity::find_by_id(id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .expect("project row should exist")
+                .analytics_identity_mode
+        }
+    };
+    assert_eq!(mode_of(created.id).await, AnalyticsIdentityMode::Cookieless);
+    assert_eq!(
+        mode_of(existing.id).await,
+        AnalyticsIdentityMode::Persistent,
+        "creating a project changes no other project's mode"
+    );
+}
+
+#[tokio::test]
 async fn test_create_project_applies_resource_profile_to_default_environment() {
     use temps_entities::environments;
 
