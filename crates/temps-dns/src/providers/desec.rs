@@ -774,11 +774,15 @@ impl DeSecProvider {
         }
     }
 
+    /// Adds one value to the (subname, type) RRset, keeping every value
+    /// already there. Adding a value the RRset already holds is a conflict,
+    /// never a silent success: the returned ID would let a later delete
+    /// remove a value temps did not create.
     async fn create_record_in_zone(
         &self,
         zone: &DeSecDomain,
         request: DnsRecordRequest,
-    ) -> Result<(DnsRecord, bool), DnsError> {
+    ) -> Result<DnsRecord, DnsError> {
         let subname = Self::to_subname(&request.name, &zone.name)?;
         let type_name = request
             .content
@@ -787,18 +791,29 @@ impl DeSecProvider {
             .to_ascii_uppercase();
         let value = Self::format_content(&request.content);
         let canonical_value = Self::canonical_value(&type_name, &value);
+        let holds_value = |records: &[String]| {
+            records
+                .iter()
+                .any(|record| Self::canonical_value(&type_name, record) == canonical_value)
+        };
+        let already_present = || {
+            DnsError::RecordConflict {
+            domain: zone.name.clone(),
+            name: Self::display_name(&subname),
+            record_type: type_name.clone(),
+            reason: "deSEC already holds this exact value at this name and type, and a create never claims a value it did not add".to_string(),
+        }
+        };
         let _lock = self.lock_rrset(&zone.name, &subname, &type_name).await;
         let existing = self.get_rrset(&zone.name, &subname, &type_name).await?;
         let mut records = existing
             .as_ref()
             .map(|rrset| rrset.records.clone())
             .unwrap_or_default();
-        let mut value_added = !records
-            .iter()
-            .any(|record| Self::canonical_value(&type_name, record) == canonical_value);
-        if value_added {
-            records.push(value);
+        if holds_value(&records) {
+            return Err(already_present());
         }
+        records.push(value.clone());
         let minimum_ttl = zone.minimum_ttl.unwrap_or(DEFAULT_TTL);
         if let Some(requested_ttl) = request.ttl.filter(|ttl| *ttl < minimum_ttl) {
             warn!(
@@ -814,62 +829,45 @@ impl DeSecProvider {
             existing.as_ref().map(|rrset| rrset.ttl),
             DEFAULT_TTL,
         );
-        if existing
-            .as_ref()
-            .is_none_or(|rrset| rrset.records != records || ttl != rrset.ttl)
-        {
-            let outcome = self
-                .write_rrset(
-                    &zone.name,
-                    &subname,
-                    &type_name,
-                    &records,
-                    ttl,
-                    existing.is_some(),
-                )
-                .await?;
-            if outcome == RrsetWriteOutcome::AlreadyExists {
-                let rrset = self
-                    .get_rrset(&zone.name, &subname, &type_name)
-                    .await?
-                    .ok_or_else(|| {
-                        DnsError::ApiError(format!(
-                            "deSEC reported that {type_name} RRset '{subname}' already exists in zone {}, but it could not be read",
-                            zone.name
-                        ))
-                    })?;
-                let mut merged_records = rrset.records;
-                value_added = !merged_records
-                    .iter()
-                    .any(|record| Self::canonical_value(&type_name, record) == canonical_value);
-                if value_added {
-                    merged_records.push(canonical_value.clone());
-                }
-                ttl = Self::effective_ttl(
-                    Some(minimum_ttl),
-                    request.ttl,
-                    Some(rrset.ttl),
-                    DEFAULT_TTL,
-                );
-                if value_added || ttl != rrset.ttl {
-                    self.write_rrset(&zone.name, &subname, &type_name, &merged_records, ttl, true)
-                        .await?;
-                }
-            }
-        }
-        Ok((
-            DnsRecord {
-                id: Some(Self::record_id(&subname, &type_name, &canonical_value)),
-                zone: zone.name.clone(),
-                name: Self::display_name(&subname),
-                fqdn: Self::fqdn(&subname, &zone.name),
-                content: request.content,
+        let outcome = self
+            .write_rrset(
+                &zone.name,
+                &subname,
+                &type_name,
+                &records,
                 ttl,
-                proxied: false,
-                metadata: HashMap::new(),
-            },
-            value_added,
-        ))
+                existing.is_some(),
+            )
+            .await?;
+        if outcome == RrsetWriteOutcome::AlreadyExists {
+            let rrset = self
+                .get_rrset(&zone.name, &subname, &type_name)
+                .await?
+                .ok_or_else(|| {
+                    DnsError::ApiError(format!(
+                        "deSEC reported that {type_name} RRset '{subname}' already exists in zone {}, but it could not be read",
+                        zone.name
+                    ))
+                })?;
+            let mut merged_records = rrset.records;
+            if holds_value(&merged_records) {
+                return Err(already_present());
+            }
+            merged_records.push(value);
+            ttl = Self::effective_ttl(Some(minimum_ttl), request.ttl, Some(rrset.ttl), DEFAULT_TTL);
+            self.write_rrset(&zone.name, &subname, &type_name, &merged_records, ttl, true)
+                .await?;
+        }
+        Ok(DnsRecord {
+            id: Some(Self::record_id(&subname, &type_name, &canonical_value)),
+            zone: zone.name.clone(),
+            name: Self::display_name(&subname),
+            fqdn: Self::fqdn(&subname, &zone.name),
+            content: request.content,
+            ttl,
+            proxied: false,
+            metadata: HashMap::new(),
+        })
     }
 }
 
@@ -992,9 +990,7 @@ impl DnsProvider for DeSecProvider {
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         let zone = self.resolve_zone(domain).await?;
-        self.create_record_in_zone(&zone, request)
-            .await
-            .map(|(record, _)| record)
+        self.create_record_in_zone(&zone, request).await
     }
 
     async fn update_record(
@@ -1013,21 +1009,21 @@ impl DnsProvider for DeSecProvider {
             .to_ascii_uppercase();
         let new_value = Self::format_content(&request.content);
         if old_subname != new_subname || old_type != new_type {
-            let (new_record, value_added) = self.create_record_in_zone(&zone, request).await?;
+            // A destination that already holds the value is a conflict, so
+            // the value rolled back below is always the one added here.
+            let new_record = self.create_record_in_zone(&zone, request).await?;
             if let Err(remove_error) = self
                 .remove_value(&zone.name, &old_subname, &old_type, &old_value)
                 .await
             {
-                if value_added {
-                    if let Err(rollback_error) = self
-                        .remove_value(&zone.name, &new_subname, &new_type, &new_value)
-                        .await
-                    {
-                        return Err(DnsError::ApiError(format!(
-                            "Failed to remove old {old_type} value from '{old_subname}' in zone {}: {remove_error}; rollback of newly added {new_type} value at '{new_subname}' also failed: {rollback_error}",
-                            zone.name
-                        )));
-                    }
+                if let Err(rollback_error) = self
+                    .remove_value(&zone.name, &new_subname, &new_type, &new_value)
+                    .await
+                {
+                    return Err(DnsError::ApiError(format!(
+                        "Failed to remove old {old_type} value from '{old_subname}' in zone {}: {remove_error}; rollback of newly added {new_type} value at '{new_subname}' also failed: {rollback_error}",
+                        zone.name
+                    )));
                 }
                 return Err(remove_error);
             }
@@ -1044,23 +1040,34 @@ impl DnsProvider for DeSecProvider {
                 ))
             })?;
         let mut records = rrset.records.clone();
+        let old_canonical = Self::canonical_value(&old_type, &old_value);
+        let new_canonical = Self::canonical_value(&old_type, &new_value);
         let old_index = records
             .iter()
-            .position(|value| {
-                Self::canonical_value(&old_type, value)
-                    == Self::canonical_value(&old_type, &old_value)
-            })
+            .position(|value| Self::canonical_value(&old_type, value) == old_canonical)
             .ok_or_else(|| {
                 DnsError::RecordNotFound(format!(
                     "{old_type} record '{old_value}' at {old_subname}.{}",
                     zone.name
                 ))
             })?;
-        if !records.contains(&new_value) || new_value == old_value {
-            records[old_index] = new_value.clone();
-        } else {
-            records.remove(old_index);
+        // Taking over a value another record of the set already holds would
+        // hand back that record's ID, and with it the right to delete it.
+        if new_canonical != old_canonical
+            && records
+                .iter()
+                .any(|value| Self::canonical_value(&old_type, value) == new_canonical)
+        {
+            return Err(DnsError::RecordConflict {
+                domain: zone.name.clone(),
+                name: Self::display_name(&old_subname),
+                record_type: old_type.clone(),
+                reason:
+                    "another value in this deSEC record set already holds the requested content"
+                        .to_string(),
+            });
         }
+        records[old_index] = new_value.clone();
         if let Some(requested_ttl) = request
             .ttl
             .filter(|ttl| zone.minimum_ttl.is_some_and(|minimum| *ttl < minimum))
@@ -1076,11 +1083,7 @@ impl DnsProvider for DeSecProvider {
         self.write_rrset(&zone.name, &old_subname, &old_type, &records, ttl, true)
             .await?;
         Ok(DnsRecord {
-            id: Some(Self::record_id(
-                &old_subname,
-                &old_type,
-                &Self::canonical_value(&old_type, &new_value),
-            )),
+            id: Some(Self::record_id(&old_subname, &old_type, &new_canonical)),
             zone: zone.name.clone(),
             name: Self::display_name(&old_subname),
             fqdn: Self::fqdn(&old_subname, &zone.name),
@@ -1124,6 +1127,17 @@ mod tests {
 
     fn provider(server: &MockServer) -> DeSecProvider {
         DeSecProvider::with_base_url(credentials(), &server.uri()).unwrap()
+    }
+
+    /// Fail the test if the provider sends any write.
+    async fn refuse_writes(server: &MockServer) {
+        for write in ["POST", "PUT", "PATCH", "DELETE"] {
+            Mock::given(method(write))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(server)
+                .await;
+        }
     }
 
     #[test]
@@ -1298,9 +1312,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_does_not_patch_when_clamped_ttl_already_matches_rrset() {
+    async fn create_of_a_new_rrset_raises_the_ttl_to_the_zone_minimum() {
         let server = MockServer::start().await;
-        let rrset_path = "/domains/example.com/rrsets/_acme-challenge.api/TXT/";
         Mock::given(method("GET"))
             .and(path("/domains/"))
             .and(query_param("owns_qname", "api.example.com"))
@@ -1311,21 +1324,21 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(rrset_path))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "domain": "example.com",
+            .and(path("/domains/example.com/rrsets/_acme-challenge.api/TXT/"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/domains/example.com/rrsets/"))
+            .and(body_json(json!({
                 "subname": "_acme-challenge.api",
                 "type": "TXT",
                 "records": ["\"challenge\""],
                 "ttl": 3600
             })))
+            .respond_with(ResponseTemplate::new(201))
             .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path(rrset_path))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(0)
             .mount(&server)
             .await;
 
@@ -1346,6 +1359,102 @@ mod tests {
 
         assert_eq!(record.ttl, 3600);
         assert_eq!(record.name, "_acme-challenge.api");
+    }
+
+    /// The ID a create returns lets its caller delete that value later, so a
+    /// value that was already there (another ACME client's, an operator's)
+    /// is refused instead of handed over.
+    #[tokio::test]
+    async fn create_of_a_value_already_present_is_a_conflict_and_writes_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/domains/"))
+            .and(query_param("owns_qname", "example.com"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/domains/example.com/rrsets/_acme-challenge/TXT/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rrset_json(
+                "_acme-challenge",
+                &["\"another-clients-challenge\"", "\"shared-value\""],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        refuse_writes(&server).await;
+
+        let error = provider(&server)
+            .create_record(
+                "example.com",
+                DnsRecordRequest {
+                    name: "_acme-challenge".into(),
+                    content: DnsRecordContent::TXT {
+                        content: "shared-value".into(),
+                    },
+                    ttl: Some(120),
+                    proxied: false,
+                },
+            )
+            .await
+            .expect_err("a value temps did not add must not be returned as created");
+
+        assert!(
+            matches!(
+                &error,
+                DnsError::RecordConflict { domain, name, record_type, .. }
+                    if domain == "example.com" && name == "_acme-challenge" && record_type == "TXT"
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_to_a_value_another_record_holds_is_a_conflict_and_writes_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/domains/"))
+            .and(query_param("owns_qname", "example.com"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/domains/example.com/rrsets/app/A/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "domain": "example.com",
+                "subname": "app",
+                "type": "A",
+                "records": ["192.0.2.1", "192.0.2.2"],
+                "ttl": 300
+            })))
+            .mount(&server)
+            .await;
+        refuse_writes(&server).await;
+
+        let error = provider(&server)
+            .update_record(
+                "example.com",
+                &DeSecProvider::record_id("app", "A", "192.0.2.1"),
+                DnsRecordRequest {
+                    name: "app".into(),
+                    content: DnsRecordContent::A {
+                        address: "192.0.2.2".into(),
+                    },
+                    ttl: None,
+                    proxied: false,
+                },
+            )
+            .await
+            .expect_err("the other record's value must not be taken over");
+
+        assert!(
+            matches!(error, DnsError::RecordConflict { .. }),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -1458,15 +1567,30 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // The RRset appears with the create, respelled the way deSEC stores it.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_count = reads.clone();
         Mock::given(method("GET"))
             .and(path(rrset_path))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "domain": "example.com",
-                "subname": "app",
-                "type": "AAAA",
-                "records": ["2001:db8::1"],
-                "ttl": 300
-            })))
+            .respond_with(move |_request: &wiremock::Request| {
+                if read_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "domain": "example.com",
+                        "subname": "app",
+                        "type": "AAAA",
+                        "records": ["2001:db8::1"],
+                        "ttl": 300
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/domains/example.com/rrsets/"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
