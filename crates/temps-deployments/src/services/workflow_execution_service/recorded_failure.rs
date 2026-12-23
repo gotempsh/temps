@@ -15,6 +15,12 @@
 //! in the `UPDATE` that changes it and announces only when that write won.
 //! [`WorkflowExecutionService::announce_job_recorded_failure`] makes the
 //! workflow that ran the job the one owner of that announcement.
+//!
+//! A third: the announcement is lost. Once `failed` is committed, recording
+//! the failure again changes nothing and announces nothing, so whatever the
+//! announcement needs is read before the write, and a failure a job already
+//! committed is announced with what the workflow knows when the row cannot
+//! be read.
 
 use super::*;
 use crate::workflow::{WorkflowConfig, WorkflowTask};
@@ -53,6 +59,17 @@ impl WorkflowExecutionService {
         deployment_id: i32,
         reason: Option<String>,
     ) -> Result<(), WorkflowExecutionError> {
+        // Everything the announcement needs is read before the write. Once
+        // `failed` is committed, a second call changes nothing and announces
+        // nothing: a read that failed after the write would lose the event
+        // for good. One that fails here has recorded nothing, and the caller
+        // can try again. Also what reports a deployment that does not exist.
+        let mut deployment = self.get_deployment(deployment_id).await?;
+        let environment_name = environments::Entity::find_by_id(deployment.environment_id)
+            .one(self.db.as_ref())
+            .await?
+            .map(|environment| environment.name);
+
         let now = chrono::Utc::now();
         let mut update = deployments::Entity::update_many()
             .col_expr(deployments::Column::State, Expr::value("failed"))
@@ -67,28 +84,34 @@ impl WorkflowExecutionService {
             );
         }
         let recorded = update.exec(self.db.as_ref()).await?.rows_affected > 0;
-
-        // Also what reports a deployment that does not exist.
-        let deployment = self.get_deployment(deployment_id).await?;
         if !recorded {
             info!(
                 deployment_id,
-                state = %deployment.state,
+                state_read_before = %deployment.state,
                 "Deployment had already ended; it was not recorded as failed and no failure is announced"
             );
             return Ok(());
         }
 
-        let environment = environments::Entity::find_by_id(deployment.environment_id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| {
-                WorkflowExecutionError::Validation(format!(
-                    "Environment {} not found for deployment {}",
-                    deployment.environment_id, deployment_id
-                ))
-            })?;
-        self.announce_deployment_failed(&deployment, environment.name, reason)
+        // The row as this write left it, without reading it again.
+        deployment.state = "failed".to_string();
+        deployment.finished_at = Some(now);
+        deployment.updated_at = now;
+        if reason.is_some() {
+            deployment.cancelled_reason = reason.clone();
+        }
+        // An environment deleted under its deployment: the failure is still
+        // announced, naming none, rather than recorded and never told.
+        let environment_name = environment_name.unwrap_or_else(|| {
+            warn!(
+                deployment_id,
+                environment_id = deployment.environment_id,
+                "Environment of a failed deployment not found; DeploymentFailed published without its name"
+            );
+            String::new()
+        });
+        let event_message = reason.clone();
+        self.publish_deployment_failure(&deployment, environment_name, reason, event_message)
             .await;
         Ok(())
     }
@@ -103,14 +126,18 @@ impl WorkflowExecutionService {
     /// stored can hold a probed URL, and webhooks forward the event as it is.
     ///
     /// The failed state is already committed and nothing announces it again,
-    /// so a read that fails is retried; one that keeps failing is logged and
-    /// the deployment still shows as failed. A deployment that is no longer
-    /// `failed` is left to whoever changed it.
+    /// so a read that fails is retried. When it keeps failing, the failure
+    /// is announced all the same, with what the workflow knows without the
+    /// row: the deployment and the `environment` it ran in, and no cause.
+    /// The listeners read the deployment themselves and leave one that is
+    /// not failed alone; an event nobody sent is one they cannot make up
+    /// for. A deployment read as no longer `failed` is left to whoever
+    /// changed it.
     pub(super) async fn announce_job_recorded_failure(
         &self,
         jobs: &[Arc<dyn WorkflowTask>],
         deployment_id: i32,
-        environment_name: &str,
+        environment: &environments::Model,
     ) {
         if !jobs.iter().any(|job| job.recorded_deployment_failure()) {
             return;
@@ -135,7 +162,7 @@ impl WorkflowExecutionService {
                 .map(|failure| failure.title);
                 self.publish_deployment_failure(
                     &deployment,
-                    environment_name.to_string(),
+                    environment.name.clone(),
                     reason,
                     cause,
                 )
@@ -159,8 +186,18 @@ impl WorkflowExecutionService {
                     deployment_id,
                     %error,
                     attempts = RECORDED_FAILURE_LOOKUP_ATTEMPTS,
-                    "Could not load the deployment a job recorded as failed; DeploymentFailed not published"
+                    "Could not load the deployment a job recorded as failed; DeploymentFailed published without its cause"
                 );
+                let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
+                    deployment_id,
+                    project_id: environment.project_id,
+                    environment_id: environment.id,
+                    environment_name: environment.name.clone(),
+                    error_message: None,
+                });
+                if let Err(error) = self.queue.send(event).await {
+                    error!(deployment_id, %error, "Failed to send DeploymentFailed event");
+                }
             }
         }
     }

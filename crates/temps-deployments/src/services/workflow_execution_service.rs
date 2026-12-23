@@ -998,7 +998,7 @@ impl WorkflowExecutionService {
                 }
 
                 // Skipped above as already ended: a failure a job recorded itself.
-                self.announce_job_recorded_failure(&jobs, deployment_id, &environment.name)
+                self.announce_job_recorded_failure(&jobs, deployment_id, &environment)
                     .await;
                 Err(WorkflowExecutionError::WorkflowFailed(e))
             }
@@ -3092,6 +3092,7 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 pub(crate) mod tests {
     mod abandoned_cleanup;
     mod ci_build_output;
+    mod recorded_failure;
     mod registry_logins;
 
     #[test]
