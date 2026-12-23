@@ -10,8 +10,10 @@ mod bitbucket;
 mod gitea;
 mod github;
 mod gitlab;
+mod turn;
 
 pub(super) use github::repository_target_changed;
+pub(super) use turn::WebhookTurns;
 
 /// Resolve the git webhook delivery base from the settings row:
 /// `public_ingress_url` when set, `external_url` otherwise, and the local
@@ -52,7 +54,8 @@ impl ProjectService {
     /// ones. Returns the project as stored.
     ///
     /// Runs after the save is committed, so a save that is refused never
-    /// touches the provider. Best-effort: the save stands whatever happens
+    /// touches the provider, and within the save's [`Self::webhook_turn`], so
+    /// no other save's calls are mixed with these. Best-effort: the save stands whatever happens
     /// here, and a webhook that could not be installed can be reinstalled
     /// from the project's settings.
     pub(super) async fn move_webhooks(
@@ -329,9 +332,9 @@ impl ProjectService {
         }
     }
 
-    /// Store the webhooks installed for `project` on its row, unless another
-    /// save has moved the project to another repository since: then they are
-    /// removed again. GitHub refuses a second hook with the same URL, so one
+    /// Store the webhooks installed for `project` on its row, unless the
+    /// project was deleted or its settings moved it to another repository
+    /// since: then they are removed again. GitHub refuses a second hook with the same URL, so one
     /// left behind without its ID could not be replaced later.
     async fn store_moved_webhooks(
         &self,

@@ -237,6 +237,10 @@ impl ProjectService {
             active_project.is_public_repo = Set(is_public);
         }
 
+        // Held until the webhooks have moved: an overlapping save waits here,
+        // and then reads the repository and webhooks this one stored.
+        let webhook_turn = self.webhook_turn(project_id).await?;
+
         // Same rollback-together reasoning as `update_project_settings`: publish
         // the reload on the transaction that carries the write, so a failure to
         // signal leaves nothing persisted.
@@ -340,6 +344,7 @@ impl ProjectService {
                 git_provider_connection_id.is_some(),
             )
             .await;
+        webhook_turn.release().await;
 
         Ok(self.map_written_project(updated_project).await)
     }

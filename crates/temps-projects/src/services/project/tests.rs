@@ -966,6 +966,210 @@ async fn a_webhook_installed_for_a_repository_the_project_has_left_is_removed() 
     assert_eq!(stored.github_webhook_signing_token, Some(secret));
 }
 
+/// A GitHub that remembers its webhooks and, like the real one, refuses a
+/// second one with the same URL. The first removal waits until it is let go.
+struct FakeGithub {
+    /// Hook IDs by repository name.
+    hooks: std::sync::Mutex<std::collections::BTreeMap<String, Vec<i64>>>,
+    removal_started: tokio::sync::Semaphore,
+    let_removal_go: tokio::sync::Semaphore,
+}
+
+impl FakeGithub {
+    async fn start(hooks: &[(&str, i64)]) -> (Arc<Self>, String) {
+        let github = Arc::new(Self {
+            hooks: std::sync::Mutex::new(
+                hooks
+                    .iter()
+                    .map(|(repo, id)| (repo.to_string(), vec![*id]))
+                    .collect(),
+            ),
+            removal_started: tokio::sync::Semaphore::new(0),
+            let_removal_go: tokio::sync::Semaphore::new(0),
+        });
+        let app = axum::Router::new()
+            .fallback(Self::answer)
+            .with_state(github.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (github, url)
+    }
+
+    async fn answer(
+        axum::extract::State(github): axum::extract::State<Arc<Self>>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        use axum::http::StatusCode;
+        let reply = |status, body| (status, axum::Json(body));
+        let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
+        match (method.as_str(), parts.as_slice()) {
+            ("GET", ["repos", _, _, "commits", "main"]) => reply(
+                StatusCode::OK,
+                serde_json::json!({
+                    "sha": "0123456789abcdef0123456789abcdef01234567",
+                    "commit": {
+                        "message": "main",
+                        "author": {
+                            "name": "Example Author",
+                            "email": "author@example.com",
+                            "date": "2026-01-01T00:00:00Z"
+                        }
+                    }
+                }),
+            ),
+            ("POST", ["repos", _, repo, "hooks"]) => {
+                let mut hooks = github.hooks.lock().unwrap();
+                let id = 100 + hooks.values().flatten().max().copied().unwrap_or(0);
+                let on_repo = hooks.entry(repo.to_string()).or_default();
+                if !on_repo.is_empty() {
+                    return reply(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        serde_json::json!({"message": "Hook already exists on this repository"}),
+                    );
+                }
+                on_repo.push(id);
+                reply(StatusCode::CREATED, serde_json::json!({ "id": id }))
+            }
+            ("DELETE", ["repos", _, repo, "hooks", id]) => {
+                github.removal_started.add_permits(1);
+                // Every removal after the first passes at once.
+                let go = github.let_removal_go.acquire().await.unwrap();
+                drop(go);
+                let id: i64 = id.parse().unwrap();
+                let mut hooks = github.hooks.lock().unwrap();
+                hooks
+                    .entry(repo.to_string())
+                    .or_default()
+                    .retain(|hook| *hook != id);
+                reply(StatusCode::NO_CONTENT, serde_json::Value::Null)
+            }
+            _ => reply(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"message": "Not Found"}),
+            ),
+        }
+    }
+
+    fn hooks_on(&self, repo: &str) -> Vec<i64> {
+        self.hooks
+            .lock()
+            .unwrap()
+            .get(repo)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Save `repo` as the repository of project `project_id`, on `service`.
+fn save_repository(
+    service: &ProjectService,
+    project_id: i32,
+    connection_id: i32,
+    repo: &'static str,
+) -> tokio::task::JoinHandle<Result<Project, ProjectError>> {
+    let service = service.clone();
+    tokio::spawn(async move {
+        service
+            .update_git_settings(
+                project_id,
+                Some(connection_id),
+                "main".to_string(),
+                "example-owner".to_string(),
+                repo.to_string(),
+                None,
+                ".".to_string(),
+                None,
+                None,
+                None,
+                None,
+                DeployCaller::default(),
+            )
+            .await
+    })
+}
+
+/// A save moves the project away and, while GitHub is still removing its old
+/// webhook, another one moves it back. The second runs in another server
+/// process (a service of its own shares no memory with the first), and must
+/// still end with the project's repository having a webhook it knows.
+#[tokio::test]
+async fn overlapping_saves_away_and_back_leave_the_webhook_the_project_needs() {
+    let Some(test_db) = migrated_test_database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let first_server = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let second_server = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let (github, url) = FakeGithub::start(&[("example-repository", 11)]).await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), url).await;
+    let project = insert_project_with_github_hook(
+        db.as_ref(),
+        "away-and-back",
+        connection_id,
+        11,
+        test_db_encrypt("secret"),
+    )
+    .await;
+
+    let away = save_repository(&first_server, project.id, connection_id, "other-repository");
+    // From here on the first save is committed and waiting for GitHub.
+    github.removal_started.acquire().await.unwrap().forget();
+    let back = save_repository(
+        &second_server,
+        project.id,
+        connection_id,
+        "example-repository",
+    );
+    // Long enough for the second save to reach GitHub if nothing held it.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        !back.is_finished(),
+        "the second save waits for the first one's provider calls"
+    );
+    github.let_removal_go.add_permits(1);
+    away.await.unwrap().unwrap();
+    back.await.unwrap().unwrap();
+
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.repo_name, "example-repository");
+    let hook_id = stored
+        .github_webhook_id
+        .expect("the project knows its webhook");
+    assert_eq!(github.hooks_on("example-repository"), [hook_id]);
+    assert_eq!(github.hooks_on("other-repository"), [] as [i64; 0]);
+}
+
+/// A save that ends early gives its turn back: the next one is not kept
+/// waiting, and other projects never are.
+#[tokio::test]
+async fn a_webhook_turn_ends_with_the_change_that_took_it() {
+    let Some(test_db) = migrated_test_database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let first_server = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let second_server = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let soon = std::time::Duration::from_secs(10);
+
+    let turn = first_server.webhook_turn(1).await.unwrap();
+    let other_project = tokio::time::timeout(soon, second_server.webhook_turn(2)).await;
+    assert!(
+        matches!(other_project, Ok(Ok(_))),
+        "another project does not wait"
+    );
+    drop(other_project);
+    // Dropped, not released, as when a save returns an error.
+    drop(turn);
+    let next = tokio::time::timeout(soon, second_server.webhook_turn(1)).await;
+    assert!(matches!(next, Ok(Ok(_))), "the dropped turn was given back");
+}
+
 /// A second connection like `like`, personal to a new user.
 async fn insert_github_connection_taken_back(db: &temps_database::DbConnection, like: i32) -> i32 {
     use temps_entities::git_provider_connections::{self, GitConnectionScope};

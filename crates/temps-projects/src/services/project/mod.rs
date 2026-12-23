@@ -189,6 +189,8 @@ pub struct ProjectService {
     /// (late-bound, optional: empty without the ingress plugin).
     environment_addresses:
         std::sync::OnceLock<Arc<temps_core::environment_address::EnvironmentAddressSlot>>,
+    /// Keeps overlapping changes of one project's webhooks apart.
+    webhook_turns: webhooks::WebhookTurns,
 }
 
 impl ProjectService {
@@ -204,6 +206,7 @@ impl ProjectService {
         let env_var_service = Arc::new(EnvVarService::new(db.clone(), encryption_service.clone()));
 
         ProjectService {
+            webhook_turns: webhooks::WebhookTurns::for_pool(&db),
             db: db.clone(),
             queue_service,
             config_service: config_service.clone(),

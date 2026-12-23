@@ -2485,7 +2485,7 @@ pub async fn update_automatic_deploy(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden, or choosing a git connection that is someone else's and not shared, or another repository through it, (`code: connection_not_shared`)"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again"),
+        (status = 409, description = "The project's git connection or repository changed while the request was being saved; reload it and try again. Or another change to its git settings or webhook is still running; try again in a moment"),
         (status = 400, description = "Invalid git configuration or branch does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -2632,6 +2632,7 @@ fn require_git_settings_permissions(auth: &AuthContext) -> Result<(), Problem> {
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "Another change to the project's git settings or webhook is still running; try again in a moment"),
         (status = 400, description = "Project is not connected to a GitLab repository"),
         (status = 500, description = "Internal server error")
     ),
@@ -2715,6 +2716,7 @@ pub async fn reinstall_gitlab_webhook(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "Another change to the project's git settings or webhook is still running; try again in a moment"),
         (status = 500, description = "Internal server error")
     ),
     params(

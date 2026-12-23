@@ -1473,6 +1473,9 @@ impl From<ProjectError> for Problem {
                     .with_title("Project Changed Meanwhile")
                     .with_detail(error.to_string())
             }
+            ProjectError::GitChangeInProgress { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Another Git Change In Progress")
+                .with_detail(error.to_string()),
             ProjectError::GitProviderConnectionNotFound { connection_id } => {
                 problemdetails::new(StatusCode::NOT_FOUND)
                     .with_title("Git Provider Connection Not Found")

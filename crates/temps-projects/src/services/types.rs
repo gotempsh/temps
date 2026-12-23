@@ -547,6 +547,13 @@ pub enum ProjectError {
     GitConnectionAccess(#[from] temps_git::ConnectionAccessError),
     #[error("The connection or repository of project {project_id} changed while this request was being saved, so git connection {connection_id} was not checked for it. Reload the project and try again")]
     GitSourceChangedMeanwhile { project_id: i32, connection_id: i32 },
+    /// Another change of the project's git settings or webhooks is still
+    /// talking to the git provider. Nothing was changed.
+    #[error("Another change to the git settings or webhook of project {project_id} was still running after {waited_seconds} seconds, so this one was not made. Try again in a moment")]
+    GitChangeInProgress {
+        project_id: i32,
+        waited_seconds: u64,
+    },
 
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
