@@ -2165,13 +2165,17 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("the service was dropped"))
         .into_transaction_log();
+    // The log's debug form escapes the quotes around identifiers.
     let update = log
         .iter()
-        .map(|t| format!("{t:?}"))
-        .find(|t| t.contains("UPDATE"))
+        .map(|t| format!("{t:?}").replace("\\\"", "\""))
+        .find(|t| t.contains("UPDATE \"deployment_tokens\""))
         .expect("the token is updated");
-    // The transaction also holds the locking read; look at the UPDATE alone.
-    let update = &update[update.find("UPDATE \"deployment_tokens\"").unwrap_or(0)..];
+    // The transaction also holds the locking read (`FOR UPDATE`); look at
+    // the UPDATE statement alone.
+    let update = &update[update
+        .find("UPDATE \"deployment_tokens\"")
+        .expect("the UPDATE statement")..];
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
@@ -2903,9 +2907,10 @@ async fn rotation_and_update_read_the_token_under_its_row_lock() {
         let log = Arc::try_unwrap(db)
             .unwrap_or_else(|_| panic!("the service was dropped"))
             .into_transaction_log();
+        // The log's debug form escapes the quotes around identifiers.
         let transaction = log
             .iter()
-            .map(|t| format!("{t:?}"))
+            .map(|t| format!("{t:?}").replace("\\\"", "\""))
             .find(|t| t.contains("UPDATE \"deployment_tokens\""))
             .expect("the token is updated");
         assert!(

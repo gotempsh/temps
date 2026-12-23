@@ -2745,9 +2745,10 @@ async fn rotation_reads_the_key_under_its_row_lock() {
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("the service was dropped"))
         .into_transaction_log();
+    // The log's debug form escapes the quotes around identifiers.
     let transaction = log
         .iter()
-        .map(|t| format!("{t:?}"))
+        .map(|t| format!("{t:?}").replace("\\\"", "\""))
         .find(|t| t.contains("UPDATE \"api_keys\""))
         .expect("the key is updated");
     assert!(
