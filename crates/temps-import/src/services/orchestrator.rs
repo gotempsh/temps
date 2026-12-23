@@ -762,83 +762,10 @@ impl ImportOrchestrator {
         let created_services = if dry_run {
             Vec::new()
         } else {
-            let (steps, created, _resources) = self
-                .resource_executor
-                .create_services(&plan, &context.project_name)
+            let (steps, created) = self
+                .create_services(&session_id, &project_name, &mut plan)
                 .await;
             pre_steps.extend(steps);
-
-            // Phase 2: rewrite env vars — source database URLs point at the
-            // new managed services, source-generated domains point at the
-            // environment's preview hostname.
-            match self.config_service.get_settings().await {
-                Ok(settings) => {
-                    let preview_host = super::resource_executor::preview_hostname(
-                        &settings.preview_domain,
-                        &plan.environment.subdomain,
-                    );
-                    // Connection URLs first: they match on server and database,
-                    // not on the exact string the source platform reported.
-                    let db_urls =
-                        super::resource_executor::rewrite_database_urls(&mut plan, &created);
-                    let rewrites = super::resource_executor::build_env_rewrites(
-                        &plan,
-                        &created,
-                        &preview_host,
-                    );
-                    let changed = db_urls.rewritten
-                        + super::resource_executor::apply_env_rewrites(
-                            &mut plan,
-                            &rewrites,
-                            &db_urls.handled,
-                        );
-                    if !db_urls.left_on_source.is_empty() {
-                        let detail = db_urls
-                            .left_on_source
-                            .iter()
-                            .map(|(key, reason)| format!("{key} {reason}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        warn!(
-                            "Import {}: {} env var(s) still point at the source database server: {}",
-                            session_id,
-                            db_urls.left_on_source.len(),
-                            detail
-                        );
-                        pre_steps.push(temps_import_types::StepResult {
-                            step_id: "rewrite-env-vars-unmigrated-databases".to_string(),
-                            step_title:
-                                "Environment variables still pointing at the old database server"
-                                    .to_string(),
-                            success: false,
-                            skipped: false,
-                            message: detail,
-                            created_resources: vec![],
-                            duration_seconds: 0.0,
-                        });
-                    }
-                    if changed > 0 {
-                        pre_steps.push(temps_import_types::StepResult {
-                            step_id: "rewrite-env-vars".to_string(),
-                            step_title: "Rewrite environment variables for temps".to_string(),
-                            success: true,
-                            skipped: false,
-                            message: format!(
-                                "Rewrote {} environment variable(s): source database URLs now point at the new managed service(s) and source-generated domains at '{}'",
-                                changed, preview_host
-                            ),
-                            created_resources: vec![],
-                            duration_seconds: 0.0,
-                        });
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Could not load settings for env-var rewriting during import {}: {} — imported values are unchanged",
-                        session_id, e
-                    );
-                }
-            }
             created
         };
 
@@ -973,6 +900,92 @@ impl ImportOrchestrator {
             deployment_id: outcome.deployment_id,
             step_results,
         })
+    }
+
+    /// Create the managed services `plan` asks for and point its variables at
+    /// them. Returns what was done, and the services.
+    async fn create_services(
+        &self,
+        session_id: &str,
+        project_name: &str,
+        plan: &mut ImportPlan,
+    ) -> (
+        Vec<temps_import_types::StepResult>,
+        Vec<super::resource_executor::CreatedServiceRecord>,
+    ) {
+        let (mut pre_steps, created, _resources) = self
+            .resource_executor
+            .create_services(plan, project_name)
+            .await;
+
+        // Phase 2: rewrite env vars — source database URLs point at the
+        // new managed services, source-generated domains point at the
+        // environment's preview hostname.
+        match self.config_service.get_settings().await {
+            Ok(settings) => {
+                let preview_host = super::resource_executor::preview_hostname(
+                    &settings.preview_domain,
+                    &plan.environment.subdomain,
+                );
+                // Connection URLs first: they match on server and database,
+                // not on the exact string the source platform reported.
+                let db_urls = super::resource_executor::rewrite_database_urls(plan, &created);
+                let rewrites =
+                    super::resource_executor::build_env_rewrites(plan, &created, &preview_host);
+                let changed = db_urls.rewritten
+                    + super::resource_executor::apply_env_rewrites(
+                        plan,
+                        &rewrites,
+                        &db_urls.handled,
+                    );
+                if !db_urls.left_on_source.is_empty() {
+                    let detail = db_urls
+                        .left_on_source
+                        .iter()
+                        .map(|(key, reason)| format!("{key} {reason}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    warn!(
+                        "Import {}: {} env var(s) still point at the source database server: {}",
+                        session_id,
+                        db_urls.left_on_source.len(),
+                        detail
+                    );
+                    pre_steps.push(temps_import_types::StepResult {
+                        step_id: "rewrite-env-vars-unmigrated-databases".to_string(),
+                        step_title:
+                            "Environment variables still pointing at the old database server"
+                                .to_string(),
+                        success: false,
+                        skipped: false,
+                        message: detail,
+                        created_resources: vec![],
+                        duration_seconds: 0.0,
+                    });
+                }
+                if changed > 0 {
+                    pre_steps.push(temps_import_types::StepResult {
+                        step_id: "rewrite-env-vars".to_string(),
+                        step_title: "Rewrite environment variables for temps".to_string(),
+                        success: true,
+                        skipped: false,
+                        message: format!(
+                            "Rewrote {} environment variable(s): source database URLs now point at the new managed service(s) and source-generated domains at '{}'",
+                            changed, preview_host
+                        ),
+                        created_resources: vec![],
+                        duration_seconds: 0.0,
+                    });
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "Could not load settings for env-var rewriting during import {}: {} — imported values are unchanged",
+                    session_id, e
+                );
+            }
+        }
+        (pre_steps, created)
     }
 
     /// The newest project there is, soft-deleted ones included.

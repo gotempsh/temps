@@ -832,7 +832,7 @@ async fn a_service_another_project_uses_is_reported_and_kept() {
     db.execute_unprepared(&format!(
         "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
          VALUES (9703, 'Neighbour', 'neighbour', '', '', '.', 'main', 'nixpacks', now(), now()); \
-         INSERT INTO project_services (project_id, service_id) VALUES (9703, {})",
+         INSERT INTO project_services (project_id, service_id, created_at, updated_at) VALUES (9703, {}, now(), now())",
         service.id
     ))
     .await
