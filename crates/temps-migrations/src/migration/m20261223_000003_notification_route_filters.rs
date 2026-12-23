@@ -157,6 +157,6 @@ mod tests {
     fn is_registered() {
         assert!(crate::migration::Migrator::migrations()
             .into_iter()
-            .any(|m| m.name() == "m20261222_000001_notification_route_filters"));
+            .any(|m| m.name() == "m20261223_000003_notification_route_filters"));
     }
 }
