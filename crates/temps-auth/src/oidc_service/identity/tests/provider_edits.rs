@@ -492,6 +492,7 @@ async fn a_sign_in_verified_before_the_provider_changed_is_refused() {
         .member(&verified, "subject-1", "person@example.test")
         .await;
     let unlinked = fx.user("unlinked@example.test", RoleType::User).await;
+    let accounts = fx.user_count().await;
     let changes = [
         issuer("https://new-idp.example.test"),
         // Back to the issuer the token came from, but disabled.
@@ -505,6 +506,7 @@ async fn a_sign_in_verified_before_the_provider_changed_is_refused() {
         for (subject, email) in [
             ("subject-1", "person@example.test"),
             ("subject-2", "unlinked@example.test"),
+            ("subject-3", "stranger@example.test"),
         ] {
             assert!(
                 matches!(
@@ -526,6 +528,89 @@ async fn a_sign_in_verified_before_the_provider_changed_is_refused() {
     assert!(fx.identities(unlinked.id).await.is_empty());
     assert!(open_elevation(&fx, returning).await.is_none());
     assert!(open_elevation(&fx, unlinked.id).await.is_none());
+    assert_eq!(fx.user_count().await, accounts, "no account was left");
+}
+
+/// A sign-in judged by rules the provider no longer has starts again under
+/// the new ones. Above all a first sign-in: the account it creates must not
+/// hold admin because confirmation was switched on a moment too late.
+#[tokio::test]
+async fn a_sign_in_judged_by_rules_that_changed_since_is_refused() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider_with("directory", false, "user").await;
+    let provider_id = provider.id;
+    let person = fx
+        .member(&provider, "subject-1", "person@example.test")
+        .await;
+    let accounts = fx.user_count().await;
+    let edits = [
+        UpdateOidcProviderRequest {
+            confirm_privileged_roles: Some(true),
+            ..no_change()
+        },
+        UpdateOidcProviderRequest {
+            trust_idp_email: Some(true),
+            ..no_change()
+        },
+        UpdateOidcProviderRequest {
+            role_claim: Some("groups".to_string()),
+            ..no_change()
+        },
+        UpdateOidcProviderRequest {
+            group_claim: Some("teams".to_string()),
+            ..no_change()
+        },
+        UpdateOidcProviderRequest {
+            jit_provisioning: Some(false),
+            ..no_change()
+        },
+    ];
+    for edit in edits {
+        let verified = fx.service.get_provider(provider_id).await.unwrap();
+        fx.edit(provider_id, edit.clone()).await;
+        for (subject, email) in [
+            ("subject-new", "new@example.test"),
+            ("subject-1", "person@example.test"),
+        ] {
+            let judged_before = fx
+                .service
+                .resolve_verified_user(&verified, &claims(subject, email), &admin_role_claim())
+                .await
+                .map(|resolved| resolved.user.id);
+            assert!(
+                matches!(
+                    judged_before,
+                    Err(OidcError::ProviderRevokedDuringLogin { provider_id: id }) if id == provider_id
+                ),
+                "{email} after {edit:?}: {judged_before:?}"
+            );
+        }
+        assert_eq!(fx.user_count().await, accounts, "{edit:?}");
+    }
+
+    // What does not judge a sign-in does not interrupt one.
+    let verified = fx.service.get_provider(provider_id).await.unwrap();
+    fx.edit(
+        provider_id,
+        UpdateOidcProviderRequest {
+            name: Some("Company directory".to_string()),
+            client_secret: Some("rotated".into()),
+            ..no_change()
+        },
+    )
+    .await;
+    let signed_in = fx
+        .service
+        .resolve_verified_user(
+            &verified,
+            &claims("subject-1", "person@example.test"),
+            &no_groups(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_in.user.id, person);
 }
 
 /// A provider nobody is linked at has nobody to warn about.

@@ -203,8 +203,8 @@ impl OidcService {
     /// the module's rules allow it, with its roles synced to the claims.
     ///
     /// `provider` is the row the token was verified against. If the provider
-    /// was disabled, removed or pointed at another issuer since, nothing is
-    /// written and the sign-in is refused.
+    /// was disabled, removed, pointed at another issuer or given other sign-in
+    /// rules since, nothing is written and the sign-in is refused.
     pub async fn resolve_verified_user(
         &self,
         provider: &oidc_providers::Model,
@@ -365,37 +365,32 @@ impl OidcService {
             .map(|s| s.to_string())
             .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
 
-        // A role that needs an administrator's confirmation is not granted
-        // at creation either: the account starts with the unprivileged one
-        // and `apply_sso_role` below records the request.
-        let initial_role = if super::role_elevation::needs_confirmation(provider, &role) {
-            super::role_elevation::unprivileged_role(provider)
-        } else {
-            role.clone()
-        };
-        let created = self
-            .user_service
-            .create_user(display_name, email.clone(), None, vec![initial_role], false)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user creation failed: {e}"),
-            })?;
-
         // Same rule as the link path above: only flip
         // `email_verified` to true when the IdP actually asserted it.
         // Under `trust_idp_email=true` the gate is bypassed but the
         // local state should still reflect what the IdP said.
         let idp_verified = claims.email_verified() == Some(true);
+        // The account, its identity and its role commit together, decided by
+        // the provider as it is under the lock: an account that existed
+        // before the lock would hold its first role whatever the provider
+        // says by then, and stay behind if the sign-in is refused.
         let txn = self.db.begin().await?;
         let provider = lock_verified_provider(&txn, provider).await?;
-        let user = users::Entity::find_by_id(created.user.id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or(OidcError::DiscoveryFailed {
+        // A role that needs an administrator's confirmation is not granted
+        // at creation either: the account starts with the unprivileged one
+        // and `apply_sso_role_on` below records the request.
+        let initial_role = if super::role_elevation::needs_confirmation(&provider, &role) {
+            super::role_elevation::unprivileged_role(&provider)
+        } else {
+            role.clone()
+        };
+        let user = self
+            .user_service
+            .create_passwordless_user_on(&txn, display_name, email, initial_role)
+            .await
+            .map_err(|e| OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user {} not found after creation", created.user.id),
+                reason: format!("JIT user creation failed: {e}"),
             })?;
         let identity_id = bind_identity(&txn, user.id, provider_id, sub).await?;
         let mut user = record_latest_identity(&txn, user, provider_id, sub).await?;

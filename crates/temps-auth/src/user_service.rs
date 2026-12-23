@@ -970,163 +970,35 @@ impl UserService {
         roles: Vec<RoleType>,
         must_change_password: bool,
     ) -> Result<UserWithRoles, UserServiceError> {
-        let now = Utc::now();
-
-        let username = username.trim().to_string();
-        let username_chars = username.chars().count();
-        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
-            || username.chars().any(char::is_control)
-        {
-            return Err(UserServiceError::Validation(format!(
-                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
-            )));
-        }
-
-        let email = normalize_user_email(&email).ok_or_else(|| {
-            UserServiceError::Validation("A valid email address is required".to_string())
-        })?;
-
-        if roles.is_empty() {
-            return Err(UserServiceError::Validation(
-                "At least one valid role is required".to_string(),
-            ));
-        }
-
-        let mut role_names = std::collections::HashSet::new();
-        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
-            return Err(UserServiceError::Validation(
-                "Duplicate roles are not allowed".to_string(),
-            ));
-        }
-
-        if must_change_password && password.is_none() {
-            return Err(UserServiceError::Validation(
-                "A temporary password is required when first-login password change is enabled"
-                    .to_string(),
-            ));
-        }
-
-        // Hash password if provided using Argon2 (same as auth_service for consistency)
-        let password_hash = if let Some(pwd) = password {
-            // Validate password complexity
-            crate::auth_service::validate_password_complexity(&pwd)
-                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
-            debug!("Hashing password with Argon2 for user: {}", username);
-            use argon2::PasswordHasher;
-
-            let argon2 = argon2::Argon2::default();
-            let hash = argon2
-                .hash_password(pwd.as_bytes())
-                .map_err(|e| {
-                    error!(
-                        "Failed to hash password with Argon2 for user {}: {}",
-                        username, e
-                    );
-                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
-                })?
-                .to_string();
-            Some(hash)
-        } else {
-            warn!(
-                "No password provided for user: {} - password_hash will be NULL",
-                username
-            );
-            None
-        };
-
+        let new_user = NewUser::prepare(username, email, password, roles, must_change_password)?;
         let transaction = self.db.begin().await?;
-
-        // Resolve every role before writing the user. This both produces a
-        // precise error and prevents a missing role from creating an account
-        // that cannot be administered as intended.
-        let mut resolved_roles = Vec::with_capacity(roles.len());
-        for role_type in roles {
-            let role = temps_entities::roles::Entity::find()
-                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
-                .one(&transaction)
-                .await?
-                .ok_or_else(|| {
-                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
-                });
-
-            match role {
-                Ok(role) => resolved_roles.push(role),
-                Err(error) => {
-                    transaction.rollback().await.map_err(|rollback_error| {
-                        UserServiceError::Database {
-                            reason: format!(
-                                "failed to roll back user creation after {error}: {rollback_error}"
-                            ),
-                        }
-                    })?;
-                    return Err(error);
-                }
-            }
-        }
-
-        // The unique index compares case-sensitively; an account an older
-        // release stored as `Someone@…` must still block `someone@…`.
-        if let Some(holder) = other_user_with_email(&transaction, None, &email).await? {
-            warn!(
-                holder_user_id = holder.id,
-                "Refusing to create user: another account already holds the email"
-            );
-            return Err(UserServiceError::EmailTaken { email });
-        }
-
-        // Create the user and all role assignments atomically. If any write
-        // fails, dropping the uncommitted transaction rolls back every write.
-        let new_user = temps_entities::users::ActiveModel {
-            name: Set(username.clone()),
-            email: Set(email.clone()),
-            deleted_at: Set(None),
-            mfa_enabled: Set(false),
-            mfa_secret: Set(None),
-            mfa_recovery_codes: Set(None),
-            password_hash: Set(password_hash),
-            email_verified: Set(false),
-            email_verification_token: Set(None),
-            email_verification_expires: Set(None),
-            password_reset_token: Set(None),
-            password_reset_expires: Set(None),
-            must_change_password: Set(must_change_password),
-            ..Default::default()
-        };
-
-        let user = new_user
-            .insert(&transaction)
-            .await
-            .map_err(|error| email_taken_or(error, &email))?;
-
         // Build the response from the records already resolved inside this
         // transaction. Once commit succeeds there must be no fallible read
         // that can turn a successfully-created account into an HTTP 500.
-        let response_roles = resolved_roles
-            .iter()
-            .cloned()
-            .map(ServiceRole::from)
-            .collect();
-
-        // Assign roles
-        for role in resolved_roles {
-            let new_user_role = temps_entities::user_roles::ActiveModel {
-                user_id: Set(user.id),
-                role_id: Set(role.id),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            };
-
-            new_user_role.insert(&transaction).await?;
-        }
-
+        let (user, roles) = new_user.insert_on(&transaction).await?;
         transaction.commit().await?;
 
         info!("Created new user with id: {}", user.id);
         Ok(UserWithRoles {
             user: ServiceUser::from(user),
-            roles: response_roles,
+            roles: roles.into_iter().map(ServiceRole::from).collect(),
         })
+    }
+
+    /// [`Self::create_user`] inside the caller's transaction, for an account
+    /// that signs in without a password. On an error the caller must not
+    /// commit.
+    pub(crate) async fn create_passwordless_user_on<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        username: String,
+        email: String,
+        role: RoleType,
+    ) -> Result<temps_entities::users::Model, UserServiceError> {
+        let (user, _) = NewUser::prepare(username, email, None, vec![role], false)?
+            .insert_on(conn)
+            .await?;
+        Ok(user)
     }
 
     pub async fn delete_user(
@@ -1941,6 +1813,181 @@ fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
         }
     } else {
         error.into()
+    }
+}
+
+/// An account checked and ready to be written.
+struct NewUser {
+    username: String,
+    email: String,
+    password_hash: Option<String>,
+    roles: Vec<RoleType>,
+    must_change_password: bool,
+}
+
+impl NewUser {
+    /// Check what the caller asked for and hash the password, which takes
+    /// long enough to keep out of the transaction that writes the account.
+    fn prepare(
+        username: String,
+        email: String,
+        password: Option<String>,
+        roles: Vec<RoleType>,
+        must_change_password: bool,
+    ) -> Result<Self, UserServiceError> {
+        let username = username.trim().to_string();
+        let username_chars = username.chars().count();
+        if !(1..=MAX_USER_NAME_CHARS).contains(&username_chars)
+            || username.chars().any(char::is_control)
+        {
+            return Err(UserServiceError::Validation(format!(
+                "Name must contain between 1 and {MAX_USER_NAME_CHARS} characters"
+            )));
+        }
+
+        let email = normalize_user_email(&email).ok_or_else(|| {
+            UserServiceError::Validation("A valid email address is required".to_string())
+        })?;
+
+        if roles.is_empty() {
+            return Err(UserServiceError::Validation(
+                "At least one valid role is required".to_string(),
+            ));
+        }
+
+        let mut role_names = std::collections::HashSet::new();
+        if roles.iter().any(|role| !role_names.insert(role.as_str())) {
+            return Err(UserServiceError::Validation(
+                "Duplicate roles are not allowed".to_string(),
+            ));
+        }
+
+        if must_change_password && password.is_none() {
+            return Err(UserServiceError::Validation(
+                "A temporary password is required when first-login password change is enabled"
+                    .to_string(),
+            ));
+        }
+
+        // Hash password if provided using Argon2 (same as auth_service for consistency)
+        let password_hash = if let Some(pwd) = password {
+            // Validate password complexity
+            crate::auth_service::validate_password_complexity(&pwd)
+                .map_err(|e| UserServiceError::Validation(e.to_string()))?;
+            debug!("Hashing password with Argon2 for user: {}", username);
+            use argon2::PasswordHasher;
+
+            let argon2 = argon2::Argon2::default();
+            let hash = argon2
+                .hash_password(pwd.as_bytes())
+                .map_err(|e| {
+                    error!(
+                        "Failed to hash password with Argon2 for user {}: {}",
+                        username, e
+                    );
+                    UserServiceError::Internal(format!("Failed to hash password: {}", e))
+                })?
+                .to_string();
+            Some(hash)
+        } else {
+            warn!(
+                "No password provided for user: {} - password_hash will be NULL",
+                username
+            );
+            None
+        };
+
+        Ok(Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        })
+    }
+
+    /// Write the account and its roles through `conn`. The caller's
+    /// transaction makes it all or nothing: on an error it must not commit.
+    async fn insert_on<C: sea_orm::ConnectionTrait>(
+        self,
+        conn: &C,
+    ) -> Result<
+        (
+            temps_entities::users::Model,
+            Vec<temps_entities::roles::Model>,
+        ),
+        UserServiceError,
+    > {
+        let Self {
+            username,
+            email,
+            password_hash,
+            roles,
+            must_change_password,
+        } = self;
+        let now = Utc::now();
+
+        // Resolve every role before writing the user. This both produces a
+        // precise error and prevents a missing role from creating an account
+        // that cannot be administered as intended.
+        let mut resolved_roles = Vec::with_capacity(roles.len());
+        for role_type in roles {
+            let role = temps_entities::roles::Entity::find()
+                .filter(temps_entities::roles::Column::Name.eq(role_type.as_str()))
+                .one(conn)
+                .await?
+                .ok_or_else(|| {
+                    UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
+                })?;
+            resolved_roles.push(role);
+        }
+
+        // The unique index compares case-sensitively; an account an older
+        // release stored as `Someone@…` must still block `someone@…`.
+        if let Some(holder) = other_user_with_email(conn, None, &email).await? {
+            warn!(
+                holder_user_id = holder.id,
+                "Refusing to create user: another account already holds the email"
+            );
+            return Err(UserServiceError::EmailTaken { email });
+        }
+
+        let new_user = temps_entities::users::ActiveModel {
+            name: Set(username.clone()),
+            email: Set(email.clone()),
+            deleted_at: Set(None),
+            mfa_enabled: Set(false),
+            mfa_secret: Set(None),
+            mfa_recovery_codes: Set(None),
+            password_hash: Set(password_hash),
+            email_verified: Set(false),
+            email_verification_token: Set(None),
+            email_verification_expires: Set(None),
+            password_reset_token: Set(None),
+            password_reset_expires: Set(None),
+            must_change_password: Set(must_change_password),
+            ..Default::default()
+        };
+
+        let user = new_user
+            .insert(conn)
+            .await
+            .map_err(|error| email_taken_or(error, &email))?;
+
+        // Assign roles
+        for role in &resolved_roles {
+            let new_user_role = temps_entities::user_roles::ActiveModel {
+                user_id: Set(user.id),
+                role_id: Set(role.id),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+
+            new_user_role.insert(conn).await?;
+        }
+
+        Ok((user, resolved_roles))
     }
 }
 

@@ -171,10 +171,23 @@ fn sign_in_rules_changed(
     .collect()
 }
 
+/// Whether `before` and `after` decide alike about the same token: who may be
+/// linked or provisioned, and with what role.
+fn judges_sign_ins_alike(before: &oidc_providers::Model, after: &oidc_providers::Model) -> bool {
+    before.jit_provisioning == after.jit_provisioning
+        && before.trust_idp_email == after.trust_idp_email
+        && before.confirm_privileged_roles == after.confirm_privileged_roles
+        && before.admin_only_role_required == after.admin_only_role_required
+        && before.default_role == after.default_role
+        && before.role_claim == after.role_claim
+        && before.group_claim == after.group_claim
+}
+
 /// Lock the provider a sign-in was verified against, shared, and return the
-/// row as it is now. Refused when it was removed or disabled since, or now
-/// vouches for other people: the identity in hand was asserted by a party the
-/// provider no longer stands for.
+/// row as it is now. Refused when it was removed or disabled since, now
+/// vouches for other people (the identity in hand was asserted by a party the
+/// provider no longer stands for), or has other rules than the ones this
+/// sign-in was judged by before the lock: starting again applies them.
 ///
 /// Taken before any user row, the order every path that locks both uses.
 pub(super) async fn lock_verified_provider<C: ConnectionTrait>(
@@ -185,7 +198,11 @@ pub(super) async fn lock_verified_provider<C: ConnectionTrait>(
         .lock_shared()
         .one(txn)
         .await?
-        .filter(|current| current.enabled && vouches_for_same_people(verified, current))
+        .filter(|current| {
+            current.enabled
+                && vouches_for_same_people(verified, current)
+                && judges_sign_ins_alike(verified, current)
+        })
         .ok_or(OidcError::ProviderRevokedDuringLogin {
             provider_id: verified.id,
         })

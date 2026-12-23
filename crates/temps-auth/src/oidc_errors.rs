@@ -118,14 +118,14 @@ pub enum OidcError {
         issuer_url: String,
     },
 
-    /// SECURITY: the provider was revoked, disabled or given another issuer
-    /// while this login was in flight, so nothing was linked
+    /// SECURITY: the provider was revoked, disabled, or given another issuer or
+    /// other sign-in rules while this login was in flight, so nothing was linked
     /// (`provider_change::lock_verified_provider`), or the credential it had
     /// just issued (session, MFA challenge or required password change) was
     /// discarded again before the cookie was written -- see
     /// `OidcService::assert_provider_live_for_credential`.
     #[error(
-        "OIDC provider {provider_id} was revoked, disabled or given another issuer while this login was in progress; it issued no credential"
+        "OIDC provider {provider_id} was revoked, disabled or changed while this login was in progress; it issued no credential"
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 

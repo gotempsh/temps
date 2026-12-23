@@ -86,6 +86,10 @@ sent with `unlink_users: true`; the console asks, and the CLI has
 `--unlink-users`. The server decides, so no client compares issuers itself. A
 sign-in whose token was verified before the edit is refused after it: it holds
 the provider row shared and compares it with the one it was verified against.
+The same goes for the rules it was judged by (JIT, email trust, claims, default
+role, confirmation): if one changed, the person starts again under the new
+ones. A first sign-in creates the account, binds it and gives it its role in
+that one transaction.
 Temps Cloud moving console access to another issuer unlinks the same way,
 without the question: nobody is editing it here.
 
