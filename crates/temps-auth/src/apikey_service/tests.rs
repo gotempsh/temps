@@ -3,7 +3,7 @@
 
 use super::*;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+use sea_orm::{sea_query::Expr, ActiveModelTrait, ConnectionTrait, Set};
 use temps_entities::{api_keys, users};
 use temps_test_utils::TestDatabase;
 
@@ -2394,15 +2394,15 @@ fn key_expiring(name: &str, expires_at: Option<UtcDateTime>) -> CreateApiKeyRequ
 
 /// Moves a key's creation and last change into the past.
 async fn age_key(db: &TestDatabase, id: i32, days: i64) {
-    let row = ApiKeyEntity::find_by_id(id)
-        .one(db.db.as_ref())
+    // Not through the entity: saving it sets `updated_at` to now.
+    let made = days_from_now(-days);
+    ApiKeyEntity::update_many()
+        .col_expr(api_keys::Column::CreatedAt, Expr::value(made))
+        .col_expr(api_keys::Column::UpdatedAt, Expr::value(made))
+        .filter(api_keys::Column::Id.eq(id))
+        .exec(db.db.as_ref())
         .await
-        .unwrap()
         .unwrap();
-    let mut row: api_keys::ActiveModel = row.into();
-    row.created_at = Set(days_from_now(-days));
-    row.updated_at = Set(days_from_now(-days));
-    row.update(db.db.as_ref()).await.unwrap();
 }
 
 #[tokio::test]

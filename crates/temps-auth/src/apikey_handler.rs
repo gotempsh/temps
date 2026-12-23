@@ -1108,20 +1108,27 @@ mod tests {
     }
 
     /// API key state over a mock database holding `row` as the result of
-    /// each of `reads` queries (and one delete), with a [`CutListener`].
+    /// each of `reads` queries (and one delete), with a [`CutListener`]. No
+    /// server settings are stored: a rotation reads its limits right after
+    /// the key.
     fn cut_harness(
         row: temps_entities::api_keys::Model,
         reads: usize,
         confirm: bool,
     ) -> CutHarness {
+        let mut db =
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([[row.clone()]]);
+        if reads > 1 {
+            db = db
+                .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+                .append_query_results(vec![vec![row]; reads - 1]);
+        }
         let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results(vec![vec![row]; reads])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
+            db.append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
         );
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
