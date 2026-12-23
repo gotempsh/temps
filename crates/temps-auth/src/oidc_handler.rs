@@ -22,6 +22,7 @@ use temps_core::{ApprovedChange, AuditContext, CookieCrypto, RequestMetadata, Se
 use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
+use crate::approvals::HeldState;
 use crate::audit::{
     LoginAudit, OidcProviderCreatedAudit, OidcProviderDeletedAudit, OidcProviderUpdatedAudit,
     OidcRoleMappingCreatedAudit, OidcRoleMappingDeletedAudit,
@@ -629,6 +630,8 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         OidcError::IssuerMatchesManagedCloudProvider { .. }
         | OidcError::ManagedIssuerAlreadyUsed { .. } => "issuer_managed_by_cloud",
         OidcError::ProviderRevokedDuringLogin { .. } => "provider_revoked",
+        // Only a configuration write answers this, never a login.
+        OidcError::ApprovedChangeStale(_) => "provider_conflict",
         OidcError::Database(_) => "internal_error",
     }
 }
@@ -1007,7 +1010,8 @@ pub async fn get_oidc_provider(
     request_body = UpdateOidcProviderRequest,
     responses(
         (status = 200, description = "OIDC provider updated", body = OidcProviderResponse),
-        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1084,7 +1088,7 @@ pub async fn update_oidc_provider(
 
     let provider = state
         .oidc_service
-        .update_provider(provider_id, request)
+        .update_provider(provider_id, request, &HeldState::of(approved.as_deref()))
         .await?;
 
     if let Err(e) = state
@@ -1253,7 +1257,8 @@ pub async fn list_oidc_role_mappings(
     request_body = CreateOidcRoleMappingRequest,
     responses(
         (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse),
-        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1283,7 +1288,7 @@ pub async fn create_oidc_role_mapping(
         .await?;
     let mapping = state
         .oidc_service
-        .create_role_mapping(provider_id, request)
+        .create_role_mapping(provider_id, request, &HeldState::of(approved.as_deref()))
         .await?;
 
     if let Err(e) = state
@@ -1313,7 +1318,8 @@ pub async fn create_oidc_role_mapping(
     path = "/admin/oidc/role-mappings/{mapping_id}",
     responses(
         (status = 204, description = "Role mapping deleted"),
-        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails)
+        (status = 403, description = "Insufficient permissions, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`); nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1338,7 +1344,10 @@ pub async fn delete_oidc_role_mapping(
             || approval::delete_mapping(&provider, &mapping, held.clone().without_body()),
         )
         .await?;
-    state.oidc_service.delete_role_mapping(mapping_id).await?;
+    state
+        .oidc_service
+        .delete_role_mapping(mapping_id, &HeldState::of(approved.as_deref()))
+        .await?;
 
     if let Err(e) = state
         .audit_service

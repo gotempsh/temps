@@ -25,6 +25,7 @@ use sea_orm::{
 };
 use tokio::sync::Mutex;
 
+use crate::approvals::HeldState;
 use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
@@ -47,6 +48,13 @@ use temps_entities::users;
 
 pub(crate) const LOGIN_STATE_TTL_MINUTES: i64 = 10;
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Everything the provider row holds, so an approved change is refused when
+/// the provider is no longer the one the approver read about.
+pub(crate) fn provider_fingerprint(provider: &oidc_providers::Model) -> String {
+    // The row does not serialize its sealed secret, so it is named here.
+    temps_core::state_fingerprint(&(provider, &provider.client_secret_encrypted))
+}
+
 /// Hard cap on how long an OIDC discovery or token-exchange round-trip
 /// can take. openidconnect 4.x lets us own the `reqwest::Client`, so
 /// we set this once at service init instead of relying on the default
@@ -452,10 +460,14 @@ impl OidcService {
         Ok(provider)
     }
 
+    /// Change a provider. `held` is what an approved change was held against:
+    /// it is refused when the provider is not that one any more, so it never
+    /// undoes a change made since, above all a disable.
     pub async fn update_provider(
         &self,
         provider_id: i32,
         request: UpdateOidcProviderRequest,
+        held: &HeldState,
     ) -> Result<oidc_providers::Model, OidcError> {
         let provider = self.get_provider(provider_id).await?;
         // ADR-045 §4: the Cloud-managed console-access provider's credentials
@@ -535,13 +547,8 @@ impl OidcService {
         // `delete_provider`: an admin disabling a provider in an incident
         // expects the SSO-linked users to lose access right away, not at
         // session-cookie expiry.
-        let was_enabled = oidc_providers::Entity::find_by_id(provider_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or(OidcError::ProviderNotFound { provider_id })?
-            .enabled;
-        let disabling = request.enabled == Some(false) && was_enabled;
+        let locked = Self::lock_provider_as_held(&txn, provider_id, held).await?;
+        let disabling = request.enabled == Some(false) && locked.enabled;
         let updated = active.update(&txn).await?;
         if disabling {
             Self::revoke_sessions_for_provider(&txn, provider_id).await?;
@@ -550,6 +557,22 @@ impl OidcService {
         self.discovery_cache.lock().await.remove(&provider_id);
 
         Ok(updated)
+    }
+
+    /// Lock the provider a write is about to change, and refuse an approved
+    /// change when it is no longer the provider the approver read about.
+    async fn lock_provider_as_held(
+        txn: &sea_orm::DatabaseTransaction,
+        provider_id: i32,
+        held: &HeldState,
+    ) -> Result<oidc_providers::Model, OidcError> {
+        let locked = oidc_providers::Entity::find_by_id(provider_id)
+            .lock_exclusive()
+            .one(txn)
+            .await?
+            .ok_or(OidcError::ProviderNotFound { provider_id })?;
+        held.ensure(|| provider_fingerprint(&locked))?;
+        Ok(locked)
     }
 
     /// Delete every active `sessions` row owned by a user linked to
@@ -1059,10 +1082,13 @@ impl OidcService {
         Ok(mappings.iter().map(role_mapping_to_response).collect())
     }
 
+    /// Map a group to a role. `held`: as for [`Self::update_provider`], since
+    /// what a mapping grants depends on who the provider lets in.
     pub async fn create_role_mapping(
         &self,
         provider_id: i32,
         request: CreateOidcRoleMappingRequest,
+        held: &HeldState,
     ) -> Result<OidcRoleMappingResponse, OidcError> {
         let provider = self.get_provider(provider_id).await?;
         // SECURITY: the managed provider's mappings *are* its role gate. An
@@ -1099,6 +1125,8 @@ impl OidcService {
             });
         }
         let role = parse_sso_role(&request.role)?;
+        let txn = self.db.begin().await?;
+        Self::lock_provider_as_held(&txn, provider_id, held).await?;
         let mapping = oidc_role_mappings::ActiveModel {
             provider_id: Set(provider_id),
             priority: Set(request.priority),
@@ -1106,8 +1134,9 @@ impl OidcService {
             role: Set(role.as_str().to_string()),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await?;
+        txn.commit().await?;
         Ok(role_mapping_to_response(&mapping))
     }
 
@@ -1124,7 +1153,12 @@ impl OidcService {
         Ok((provider, mapping))
     }
 
-    pub async fn delete_role_mapping(&self, mapping_id: i32) -> Result<(), OidcError> {
+    /// Remove a mapping. `held`: as for [`Self::create_role_mapping`].
+    pub async fn delete_role_mapping(
+        &self,
+        mapping_id: i32,
+        held: &HeldState,
+    ) -> Result<(), OidcError> {
         // Resolve the owning provider first: deleting the managed provider's
         // `owner -> admin` / `admin -> admin` rows would leave only the
         // `* -> user` wildcard, locking every Cloud owner and admin out of
@@ -1134,12 +1168,15 @@ impl OidcService {
         let (provider, _) = self.role_mapping(mapping_id).await?;
         Self::reject_managed_cloud_mapping_change(&provider)?;
 
+        let txn = self.db.begin().await?;
+        Self::lock_provider_as_held(&txn, provider.id, held).await?;
         let deleted = oidc_role_mappings::Entity::delete_by_id(mapping_id)
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
         if deleted.rows_affected == 0 {
             return Err(OidcError::RoleMappingNotFound { mapping_id });
         }
+        txn.commit().await?;
         Ok(())
     }
 
@@ -3136,6 +3173,7 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                 },
+                &HeldState::default(),
             )
             .await
             .expect_err("editing the Cloud-managed provider manually must be refused");
@@ -3267,6 +3305,7 @@ mod tests {
                     default_role: None,
                     trust_idp_email: None,
                 },
+                &HeldState::default(),
             )
             .await
             .expect_err(
@@ -3446,6 +3485,7 @@ mod tests {
                     // Ahead of the canonical rows, so it would win.
                     priority: -1,
                 },
+                &HeldState::default(),
             )
             .await
             .expect_err("adding a role mapping to the managed provider must be refused");
@@ -3472,7 +3512,7 @@ mod tests {
             .find(|m| m.idp_group == "owner")
             .expect("the canonical owner mapping must exist");
         let lockout = service
-            .delete_role_mapping(owner_mapping.id)
+            .delete_role_mapping(owner_mapping.id, &HeldState::default())
             .await
             .expect_err("deleting a managed provider's role mapping must be refused");
         assert!(matches!(
@@ -3513,11 +3553,12 @@ mod tests {
                     role: "admin".to_string(),
                     priority: 0,
                 },
+                &HeldState::default(),
             )
             .await
             .expect("an ordinary provider's mappings must remain editable");
         service
-            .delete_role_mapping(mapping.id)
+            .delete_role_mapping(mapping.id, &HeldState::default())
             .await
             .expect("an ordinary provider's mappings must remain deletable");
         assert!(service
@@ -3948,7 +3989,7 @@ mod tests {
         enabled.update(&enabling).await.expect("enable");
         let disable = tokio::spawn(async move {
             service
-                .update_provider(provider.id, disable_request())
+                .update_provider(provider.id, disable_request(), &HeldState::default())
                 .await
         });
         wait_until_blocked_by(&db.db, &enabling).await;
@@ -3962,6 +4003,54 @@ mod tests {
                 .expect("query must succeed")
                 .is_none(),
             "a session issued while the provider was enabled must end with it"
+        );
+    }
+
+    /// An administrator disables a provider in an incident while an approved
+    /// change that enables it is being applied: the disable stands.
+    #[tokio::test]
+    async fn an_approved_change_never_undoes_a_disable_that_lands_before_it() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = example_provider(&db.db, true).await;
+        let approved = temps_core::ApprovedChange::new(41, "update_oidc_provider")
+            .with_precondition(Some(provider_fingerprint(&provider)));
+
+        // The disable holds the row, and commits while the change waits.
+        let disabling = db.db.begin().await.expect("begin");
+        let mut disabled: oidc_providers::ActiveModel = provider.clone().into();
+        disabled.enabled = Set(false);
+        disabled.update(&disabling).await.expect("disable");
+        let service = Arc::new(service);
+        let change = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .update_provider(
+                        provider.id,
+                        UpdateOidcProviderRequest {
+                            enabled: Some(true),
+                            ..disable_request()
+                        },
+                        &HeldState::of(Some(&approved)),
+                    )
+                    .await
+            }
+        });
+        wait_until_blocked_by(&db.db, &disabling).await;
+        disabling.commit().await.expect("commit disable");
+
+        assert!(matches!(
+            change.await.expect("task"),
+            Err(OidcError::ApprovedChangeStale(stale)) if stale.request_id == 41
+        ));
+        assert!(
+            !service
+                .get_provider(provider.id)
+                .await
+                .expect("provider exists")
+                .enabled
         );
     }
 
@@ -4003,7 +4092,7 @@ mod tests {
             .await
             .expect("hide the grants table");
         service
-            .update_provider(provider.id, disable_request())
+            .update_provider(provider.id, disable_request(), &HeldState::default())
             .await
             .expect_err("grants cannot be revoked");
         db.execute_sql("ALTER TABLE unavailable_grants RENAME TO ingress_login_grants")
@@ -4019,7 +4108,7 @@ mod tests {
         );
 
         let disabled = service
-            .update_provider(provider.id, disable_request())
+            .update_provider(provider.id, disable_request(), &HeldState::default())
             .await
             .expect("disable again");
         assert!(!disabled.enabled);
@@ -4107,13 +4196,16 @@ mod tests {
                         priority: 0,
                         idp_group: "*".into(),
                         role: "admin".into()
-                    }
+                    },
+                    &HeldState::default(),
                 )
                 .await,
             Err(OidcError::ManagedByCloudRoleMapping { .. })
         ));
         assert!(matches!(
-            service.delete_role_mapping(mappings[0].id).await,
+            service
+                .delete_role_mapping(mappings[0].id, &HeldState::default())
+                .await,
             Err(OidcError::ManagedByCloudRoleMapping { .. })
         ));
         assert_eq!(

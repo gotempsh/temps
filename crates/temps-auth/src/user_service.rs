@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::approvals::HeldState;
 use crate::avatar::generate_avatar_data_url;
 use base64::Engine;
 use chrono::Utc;
@@ -64,6 +65,20 @@ pub(crate) fn normalize_user_email(email: &str) -> Option<String> {
     }
 
     Some(normalized)
+}
+
+/// Who the account belongs to. An approval of "make this account an
+/// administrator" is for the person it named then, not for whoever signs in
+/// with it by the time it runs.
+pub(crate) fn owner_fingerprint(user: &temps_entities::users::Model) -> String {
+    temps_core::state_fingerprint(&(
+        user.id,
+        &user.name,
+        &user.email,
+        user.deleted_at,
+        user.oidc_provider_id,
+        &user.oidc_subject,
+    ))
 }
 
 const DELETED_EMAIL_PREFIX: &str = "deleted_";
@@ -210,6 +225,10 @@ pub enum UserServiceError {
 
     #[error("Validation error: {0}")]
     Validation(String),
+
+    /// The account changed between the approval's check and the write.
+    #[error(transparent)]
+    ApprovedChangeStale(#[from] crate::approvals::StaleApprovedChange),
 
     #[error("A user with email {email} already exists")]
     EmailTaken { email: String },
@@ -758,10 +777,15 @@ impl UserService {
     /// they now hold. The grant and the read-back are one transaction: when
     /// the read fails the grant is rolled back, so a caller is never told an
     /// assignment failed while it is in fact stored.
+    ///
+    /// `held` is what an approved change was held against. Here and in every
+    /// other write that takes it, the change is refused when the locked
+    /// account is not the one the approver read about.
     pub async fn assign_role_returning_user(
         &self,
         user_id: i32,
         role_type: RoleType,
+        held: &HeldState,
     ) -> Result<UserWithRoles, UserServiceError> {
         let role = self
             .get_role_by_type(role_type.clone())
@@ -770,10 +794,12 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
         let txn = self.db.begin().await?;
-        temps_entities::users::Entity::find_by_id(user_id)
+        let user = temps_entities::users::Entity::find_by_id(user_id)
+            .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&user))?;
         let now = Utc::now();
         temps_entities::user_roles::ActiveModel {
             user_id: Set(user_id),
@@ -799,6 +825,7 @@ impl UserService {
         &self,
         user_id: i32,
         role_type: RoleType,
+        held: &HeldState,
     ) -> Result<(UserWithRoles, Vec<String>), UserServiceError> {
         let role = self
             .get_role_by_type(role_type.clone())
@@ -807,11 +834,12 @@ impl UserService {
                 UserServiceError::RoleNotFound(format!("Role {} not found", role_type.as_str()))
             })?;
         let txn = self.db.begin().await?;
-        temps_entities::users::Entity::find_by_id(user_id)
+        let user = temps_entities::users::Entity::find_by_id(user_id)
             .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&user))?;
         let held = temps_entities::user_roles::Entity::find()
             .find_also_related(temps_entities::roles::Entity)
             .filter(temps_entities::user_roles::Column::UserId.eq(user_id))
@@ -1288,6 +1316,7 @@ impl UserService {
         user_id: i32,
         email_p: Option<String>,
         name_p: Option<String>,
+        held: &HeldState,
     ) -> Result<UserWithRoles, UserServiceError> {
         // The same rule `create_user` applies to a new username, checked
         // before touching the database.
@@ -1317,6 +1346,7 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&existing_user))?;
 
         let email = match email_p {
             Some(requested) if requested != existing_user.email => {
@@ -1421,6 +1451,7 @@ impl UserService {
         &self,
         user_id: i32,
         shown_to: Option<PasswordRecipient>,
+        held: &HeldState,
     ) -> Result<(temps_entities::users::Model, String), UserServiceError> {
         let temporary_password = generate_temporary_password();
 
@@ -1441,6 +1472,7 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&user))?;
 
         if user.deleted_at.is_some() {
             return Err(UserServiceError::PasswordResetOnDeletedUser { user_id });
@@ -1495,6 +1527,7 @@ impl UserService {
     pub async fn admin_reset_mfa(
         &self,
         user_id: i32,
+        held: &HeldState,
     ) -> Result<ClearedMfaEnrollment, UserServiceError> {
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
@@ -1502,6 +1535,7 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&user))?;
 
         if user.deleted_at.is_some() {
             return Err(UserServiceError::MfaResetOnDeletedUser { user_id });
@@ -1528,8 +1562,12 @@ impl UserService {
     /// Restore then refuses with [`UserServiceError::RestoreEmailTaken`] and
     /// changes nothing: the other account keeps its address. An administrator
     /// can give the deleted user a different email and restore again.
-    pub async fn restore_user(&self, user_id: i32) -> Result<UserWithRoles, UserServiceError> {
-        Self::restore_deleted_user(self.db.as_ref(), user_id).await
+    pub async fn restore_user(
+        &self,
+        user_id: i32,
+        held: &HeldState,
+    ) -> Result<UserWithRoles, UserServiceError> {
+        Self::restore_in(self.db.as_ref(), user_id, held).await
     }
 
     /// The deleted accounts that held `email` when they were deleted, for an
@@ -1566,6 +1604,14 @@ impl UserService {
         db: &DatabaseConnection,
         user_id: i32,
     ) -> Result<UserWithRoles, UserServiceError> {
+        Self::restore_in(db, user_id, &HeldState::default()).await
+    }
+
+    async fn restore_in(
+        db: &DatabaseConnection,
+        user_id: i32,
+        held: &HeldState,
+    ) -> Result<UserWithRoles, UserServiceError> {
         // The row lock serializes this with a concurrent delete or restore of
         // the same user; the unique index on `users.email` settles a race
         // with another account claiming the address.
@@ -1575,6 +1621,7 @@ impl UserService {
             .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
+        held.ensure(|| owner_fingerprint(&user))?;
 
         let Some(deleted_at) = user.deleted_at else {
             return Err(UserServiceError::NotDeleted(user_id));
@@ -2089,7 +2136,9 @@ mod tests {
         let db = Arc::new(db);
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.assign_role_returning_user(7, RoleType::Admin).await;
+        let result = service
+            .assign_role_returning_user(7, RoleType::Admin, &HeldState::default())
+            .await;
         assert!(result.is_err(), "a failed read-back is reported");
 
         drop(service);
@@ -2126,7 +2175,7 @@ mod tests {
         let service = UserService::new(Arc::new(db), crate::mfa_guard::test_support::encryption());
 
         let updated = service
-            .assign_role_returning_user(7, RoleType::Admin)
+            .assign_role_returning_user(7, RoleType::Admin, &HeldState::default())
             .await
             .unwrap();
         assert_eq!(updated.user.id, 7);
@@ -2169,7 +2218,7 @@ mod tests {
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
         let (updated, removed) = service
-            .replace_roles_returning_user(7, RoleType::Admin)
+            .replace_roles_returning_user(7, RoleType::Admin, &HeldState::default())
             .await
             .expect("replaced");
         assert_eq!(updated.roles.len(), 1);
@@ -2202,7 +2251,7 @@ mod tests {
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
         let (_, removed) = service
-            .replace_roles_returning_user(7, RoleType::Admin)
+            .replace_roles_returning_user(7, RoleType::Admin, &HeldState::default())
             .await
             .expect("nothing to do");
         assert!(removed.is_empty());
@@ -2771,7 +2820,9 @@ mod tests {
         );
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.admin_reset_password(7, None).await;
+        let result = service
+            .admin_reset_password(7, None, &HeldState::default())
+            .await;
         assert!(matches!(
             result,
             Err(UserServiceError::PasswordResetOnDeletedUser { user_id: 7 })
@@ -3006,7 +3057,10 @@ mod tests {
         }
 
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
-        let cleared = service.admin_reset_mfa(users[0].0).await.unwrap();
+        let cleared = service
+            .admin_reset_mfa(users[0].0, &HeldState::default())
+            .await
+            .unwrap();
         assert_eq!(cleared.sessions_revoked, 1);
         assert!(
             crate::ingress_grants::test_support::is_revoked(&db.db, users[0].1).await,
@@ -3205,7 +3259,10 @@ mod tests {
         let deleted = service.delete_user(user_id).await.unwrap();
         assert_ne!(deleted.email, "restored@example.test");
 
-        let restored = service.restore_user(user_id).await.unwrap();
+        let restored = service
+            .restore_user(user_id, &HeldState::default())
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "restored@example.test");
         assert!(restored.user.deleted_at.is_none());
         assert_eq!(restored.roles.len(), 1, "roles survive the round trip");
@@ -3271,7 +3328,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let result = service.restore_user(original.user.id).await;
+        let result = service
+            .restore_user(original.user.id, &HeldState::default())
+            .await;
         assert!(
             matches!(
                 &result,
@@ -3321,7 +3380,9 @@ mod tests {
         .await
         .unwrap();
 
-        let result = service.restore_user(deleted.id).await;
+        let result = service
+            .restore_user(deleted.id, &HeldState::default())
+            .await;
         assert!(
             matches!(
                 &result,
@@ -3360,7 +3421,10 @@ mod tests {
         .await
         .unwrap();
 
-        let restored = service.restore_user(deleted.id).await.unwrap();
+        let restored = service
+            .restore_user(deleted.id, &HeldState::default())
+            .await
+            .unwrap();
 
         assert!(restored.user.deleted_at.is_none());
         assert_eq!(restored.user.email, legacy, "not stripped to legacy@...");
@@ -3401,7 +3465,9 @@ mod tests {
         .await
         .unwrap();
 
-        let result = service.restore_user(deleted.id).await;
+        let result = service
+            .restore_user(deleted.id, &HeldState::default())
+            .await;
         assert!(
             matches!(
                 &result,
@@ -3448,7 +3514,12 @@ mod tests {
             service.delete_user(user_id).await.unwrap();
 
             let edited = service
-                .update_user(user_id, Some(replacement.to_string()), None)
+                .update_user(
+                    user_id,
+                    Some(replacement.to_string()),
+                    None,
+                    &HeldState::default(),
+                )
                 .await
                 .unwrap();
             assert!(edited.user.deleted_at.is_some());
@@ -3457,7 +3528,10 @@ mod tests {
                 "a deleted account does not hold the plain address"
             );
 
-            let restored = service.restore_user(user_id).await.unwrap();
+            let restored = service
+                .restore_user(user_id, &HeldState::default())
+                .await
+                .unwrap();
             assert!(restored.user.deleted_at.is_none());
             restored_emails.push(restored.user.email);
         }
@@ -3485,7 +3559,12 @@ mod tests {
         let before = stored_user(&db, deleted_id).await;
 
         let error = service
-            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .update_user(
+                deleted_id,
+                Some("alice@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .expect_err("the stored form collides with the active account");
 
@@ -3508,10 +3587,18 @@ mod tests {
 
         // The deleted account still comes back with its own address, and the
         // requested one was free all along.
-        let restored = service.restore_user(deleted_id).await.unwrap();
+        let restored = service
+            .restore_user(deleted_id, &HeldState::default())
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "gone@example.test");
         let edited = service
-            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .update_user(
+                deleted_id,
+                Some("alice@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .unwrap();
         assert_eq!(edited.user.email, "alice@example.test");
@@ -3566,7 +3653,10 @@ mod tests {
             "stored {:?}",
             deleted.email
         );
-        let restored = service.restore_user(user_id).await.unwrap();
+        let restored = service
+            .restore_user(user_id, &HeldState::default())
+            .await
+            .unwrap();
         assert_eq!(restored.user.email, "new@example.test");
     }
 
@@ -3633,7 +3723,12 @@ mod tests {
         let mover_before = stored_user(&db, mover).await;
 
         let result = service
-            .update_user(mover, Some("holder@example.test".to_string()), None)
+            .update_user(
+                mover,
+                Some("holder@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await;
 
         assert!(
@@ -3667,7 +3762,12 @@ mod tests {
 
         for variant in ["HOLDER@example.test", "Holder@Example.Test"] {
             let result = service
-                .update_user(mover, Some(variant.to_string()), None)
+                .update_user(
+                    mover,
+                    Some(variant.to_string()),
+                    None,
+                    &HeldState::default(),
+                )
                 .await;
             assert!(
                 matches!(&result, Err(UserServiceError::EmailTaken { .. })),
@@ -3700,7 +3800,12 @@ mod tests {
             "   ",
         ] {
             let result = service
-                .update_user(user_id, Some(invalid.to_string()), None)
+                .update_user(
+                    user_id,
+                    Some(invalid.to_string()),
+                    None,
+                    &HeldState::default(),
+                )
                 .await;
             assert!(
                 matches!(&result, Err(UserServiceError::Validation(_))),
@@ -3730,6 +3835,7 @@ mod tests {
                 user_id,
                 Some("  New.Address@Example.Test  ".to_string()),
                 None,
+                &HeldState::default(),
             )
             .await
             .expect("a valid address is accepted");
@@ -3744,7 +3850,12 @@ mod tests {
         // Re-stating the account's own address in another case is not a
         // conflict with itself.
         let same = service
-            .update_user(user_id, Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()), None)
+            .update_user(
+                user_id,
+                Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .expect("an account may restate its own address");
         assert_eq!(same.user.email, "new.address@example.test");
@@ -3797,7 +3908,12 @@ mod tests {
 
         // A name-only edit, with and without the unchanged email resent.
         service
-            .update_user(upper, None, Some("Upper Renamed".to_string()))
+            .update_user(
+                upper,
+                None,
+                Some("Upper Renamed".to_string()),
+                &HeldState::default(),
+            )
             .await
             .expect("an edit that does not touch the email still works");
         service
@@ -3805,6 +3921,7 @@ mod tests {
                 upper,
                 Some("SHARED@example.test".to_string()),
                 Some("Upper Renamed Again".to_string()),
+                &HeldState::default(),
             )
             .await
             .expect("resending the stored email unchanged is not an email change");
@@ -3818,7 +3935,12 @@ mod tests {
         // Moving the mixed-case row onto its twin's exact address is a
         // collision, not a normalization: refused, nothing written.
         let result = service
-            .update_user(upper, Some("shared@example.test".to_string()), None)
+            .update_user(
+                upper,
+                Some("shared@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "shared@example.test"),
@@ -3832,7 +3954,12 @@ mod tests {
         // And a third account cannot join them, by update or by create.
         let third = create_account(&service, "Third", "third@example.test").await;
         let result = service
-            .update_user(third, Some("Shared@Example.Test".to_string()), None)
+            .update_user(
+                third,
+                Some("Shared@Example.Test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::EmailTaken { .. })),
@@ -3854,7 +3981,12 @@ mod tests {
         let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
 
         let updated = service
-            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .update_user(
+                solo,
+                Some("solo@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .expect("an address only this account holds is free for it to take");
         assert_eq!(updated.user.email, "solo@example.test");
@@ -3912,7 +4044,12 @@ mod tests {
         let bystander_before = stored_user(&db, bystander).await;
 
         service
-            .update_user(mover, Some("moved@example.test".to_string()), None)
+            .update_user(
+                mover,
+                Some("moved@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .expect("an unused address is free to take");
 
@@ -3925,7 +4062,12 @@ mod tests {
 
         // The address the mover left is free for the bystander to take.
         service
-            .update_user(bystander, Some("mover@example.test".to_string()), None)
+            .update_user(
+                bystander,
+                Some("mover@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await
             .expect("a released address can be claimed");
         assert_eq!(
@@ -3944,7 +4086,12 @@ mod tests {
         let service = user_service_with_roles(&db).await;
 
         let result = service
-            .update_user(987_654, Some("ghost@example.test".to_string()), None)
+            .update_user(
+                987_654,
+                Some("ghost@example.test".to_string()),
+                None,
+                &HeldState::default(),
+            )
             .await;
         assert!(
             matches!(&result, Err(UserServiceError::NotFound(message)) if message.contains("987654")),

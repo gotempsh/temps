@@ -12,6 +12,7 @@ use temps_core::{ApprovalDetail, ChangeRequester};
 use temps_entities::{approval_settings, user_roles};
 
 use super::*;
+use crate::approvals::HeldState;
 use crate::permissions::Role;
 
 const REQUESTER: i32 = 3;
@@ -3362,7 +3363,7 @@ async fn a_later_reset_does_not_make_someone_shown_the_password_a_second_person_
             approval_request_id,
         };
         accounts
-            .admin_reset_password(account, Some(shown_to))
+            .admin_reset_password(account, Some(shown_to), &HeldState::default())
             .await
             .expect("reset");
     }

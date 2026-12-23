@@ -330,3 +330,83 @@ async fn an_approval_is_for_the_person_it_named_not_for_whoever_has_the_account_
     assert!(!approved.was_claimed());
     assert!(!app.statements().contains("INSERT"));
 }
+
+/// The gate reads the account without a lock. When it changes hands between
+/// that and the write, the write itself refuses.
+#[tokio::test]
+async fn an_approved_change_is_refused_when_the_account_changes_before_it_is_written() {
+    let role = temps_entities::roles::Model {
+        id: 1,
+        name: "admin".to_string(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    for (method, uri, body, action, reads_role) in [
+        (
+            "POST",
+            "/users/8/roles",
+            Some(json!({ "role_type": "admin" })),
+            "assign_role",
+            true,
+        ),
+        (
+            "POST",
+            "/users/8/roles",
+            Some(json!({ "role_type": "admin", "replace_other_roles": true })),
+            "assign_role",
+            true,
+        ),
+        (
+            "PATCH",
+            "/users/8",
+            Some(json!({ "email": "elsewhere@example.com" })),
+            "change_user_email",
+            false,
+        ),
+        ("POST", "/users/8/restore", None, "restore_user", false),
+        (
+            "POST",
+            "/users/8/password",
+            None,
+            "reset_user_password",
+            false,
+        ),
+        ("DELETE", "/users/8/mfa", None, "reset_user_mfa", false),
+    ] {
+        let mut approved_for = user(TARGET, true);
+        if action == "restore_user" {
+            approved_for.deleted_at = Some(chrono::Utc::now());
+        }
+        let mut locked = approved_for.clone();
+        locked.email = "someone-else@example.com".to_string();
+        // The gate's read, then the row under the lock of the write.
+        let mut db = mock().append_query_results([vec![approved_for.clone()]]);
+        if reads_role {
+            db = db.append_query_results([vec![role.clone()]]);
+        }
+        let app = gated(
+            db.append_query_results([vec![locked]]),
+            SensitiveActionDecision::RequireApproval,
+        );
+        let approved = ApprovedChange::new(41, action)
+            .with_precondition(Some(super::owner_fingerprint(&approved_for)));
+
+        let (status, problem) = read_json(
+            app.send(method, uri, administrator(), Some(approved.clone()), body)
+                .await,
+        )
+        .await;
+
+        assert!(approved.was_claimed(), "{action}: the gate let it through");
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {problem}");
+        assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE", "{action}");
+        let statements = app.statements();
+        assert!(statements.contains("FOR UPDATE"), "{action}: {statements}");
+        assert!(
+            ["INSERT", r#"UPDATE "users""#, "DELETE", "COMMIT"]
+                .iter()
+                .all(|write| !statements.contains(write)),
+            "{action} wrote: {statements}"
+        );
+    }
+}

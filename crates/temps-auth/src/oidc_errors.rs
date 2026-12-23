@@ -127,6 +127,10 @@ pub enum OidcError {
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
+    /// The provider changed between the approval's check and the write.
+    #[error(transparent)]
+    ApprovedChangeStale(#[from] crate::approvals::StaleApprovedChange),
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -254,6 +258,7 @@ impl From<OidcError> for Problem {
                     .with_title("Issuer Matches Managed Provider")
                     .with_detail(err.to_string())
             }
+            OidcError::ApprovedChangeStale(stale) => stale.into(),
             OidcError::Database(err) => {
                 // Don't return the raw Sea-ORM error text to the
                 // caller: it can include table names, column names,

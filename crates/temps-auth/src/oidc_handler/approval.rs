@@ -11,6 +11,7 @@ use temps_core::url_validation::redact_url_password;
 use temps_core::{ApprovalDetail, ReplayableRequest};
 use temps_entities::{oidc_providers, oidc_role_mappings};
 
+use crate::oidc_service::provider_fingerprint;
 use crate::oidc_types::{
     CreateOidcProviderRequest, CreateOidcRoleMappingRequest, UpdateOidcProviderRequest,
 };
@@ -32,13 +33,6 @@ fn submission(
         request,
         precondition,
     }
-}
-
-/// Everything the provider row holds, so an approved change is refused when
-/// the provider is no longer the one the approver read about.
-fn fingerprint(provider: &oidc_providers::Model) -> String {
-    // The row does not serialize its sealed secret, so it is named here.
-    temps_core::state_fingerprint(&(provider, &provider.client_secret_encrypted))
 }
 
 fn provider_detail(provider: &oidc_providers::Model) -> ApprovalDetail {
@@ -153,7 +147,7 @@ pub(super) fn update_provider(
         format!("Change the identity provider {}", provider.name),
         details,
         held,
-        Some(fingerprint(provider)),
+        Some(provider_fingerprint(provider)),
     )
 }
 
@@ -174,7 +168,7 @@ pub(super) fn create_mapping(
             ApprovalDetail::new("Priority", request.priority.to_string()),
         ],
         held,
-        Some(fingerprint(provider)),
+        Some(provider_fingerprint(provider)),
     )
 }
 
@@ -204,7 +198,7 @@ pub(super) fn delete_mapping(
             ),
         ],
         held,
-        Some(fingerprint(provider)),
+        Some(provider_fingerprint(provider)),
     )
 }
 

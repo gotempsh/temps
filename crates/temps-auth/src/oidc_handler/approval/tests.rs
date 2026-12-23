@@ -192,7 +192,7 @@ async fn only_a_request_that_disables_and_changes_nothing_else_is_not_an_update(
 async fn a_disable_held_as_an_update_still_runs_as_the_approved_update() {
     let app = gated(mock().append_query_results([vec![provider()]]));
     let approved = ApprovedChange::new(41, "update_oidc_provider")
-        .with_precondition(Some(super::fingerprint(&provider())));
+        .with_precondition(Some(super::provider_fingerprint(&provider())));
 
     app.send(
         "PATCH",
@@ -212,7 +212,7 @@ async fn an_approved_change_to_a_provider_changed_since_is_refused() {
     now.issuer_url = "https://somewhere-else.example.net".to_string();
     let app = gated(mock().append_query_results([vec![now]]));
     let approved = ApprovedChange::new(41, "create_oidc_role_mapping")
-        .with_precondition(Some(super::fingerprint(&provider())));
+        .with_precondition(Some(super::provider_fingerprint(&provider())));
 
     let (status, problem) = read_json(
         app.send(
@@ -230,4 +230,68 @@ async fn an_approved_change_to_a_provider_changed_since_is_refused() {
     assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE");
     assert!(!approved.was_claimed());
     assert!(!app.statements().contains("INSERT"));
+}
+
+/// The gate reads the provider without a lock. When it changes between that
+/// and the write, the write itself refuses.
+#[tokio::test]
+async fn an_approved_change_is_refused_when_the_provider_changes_before_it_is_written() {
+    for (method, uri, body, action) in [
+        (
+            "PATCH",
+            "/admin/oidc/providers/2",
+            Some(json!({ "enabled": true })),
+            "update_oidc_provider",
+        ),
+        (
+            "POST",
+            "/admin/oidc/providers/2/role-mappings",
+            Some(json!({ "idp_group": "admins", "role": "admin", "priority": 1 })),
+            "create_oidc_role_mapping",
+        ),
+        (
+            "DELETE",
+            "/admin/oidc/role-mappings/5",
+            None,
+            "delete_oidc_role_mapping",
+        ),
+    ] {
+        let mut db = mock();
+        // The gate's read and the service's own, before it locks the row.
+        for _ in 0..2 {
+            if method == "DELETE" {
+                db = db.append_query_results([vec![mapping()]]);
+            }
+            db = db.append_query_results([vec![provider()]]);
+        }
+        let mut disabled = provider();
+        disabled.enabled = false;
+        let app = gated(db.append_query_results([vec![disabled]]));
+        let approved = ApprovedChange::new(41, action)
+            .with_precondition(Some(super::provider_fingerprint(&provider())));
+
+        let (status, problem) = read_json(
+            app.send(
+                method,
+                uri,
+                session_of(ADMIN, Role::Admin),
+                Some(approved.clone()),
+                body,
+            )
+            .await,
+        )
+        .await;
+
+        assert!(approved.was_claimed(), "{action}: the gate let it through");
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {problem}");
+        assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE", "{action}");
+        let statements = app.statements();
+        assert!(statements.contains("FOR UPDATE"), "{action}: {statements}");
+        assert!(
+            ["INSERT", r#"UPDATE "oidc"#, "DELETE", "COMMIT"]
+                .iter()
+                .all(|write| !statements.contains(write)),
+            "{action} wrote: {statements}"
+        );
+    }
 }

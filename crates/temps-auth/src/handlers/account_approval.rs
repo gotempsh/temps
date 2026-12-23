@@ -19,7 +19,7 @@ use temps_entities::users;
 use crate::context::AuthContext;
 use crate::permissions::Permission;
 use crate::types::CreateUserRequest;
-use crate::user_service::{normalize_user_email, UserServiceError};
+use crate::user_service::{normalize_user_email, owner_fingerprint, UserServiceError};
 use crate::{ApprovalGate, ApprovalSubmission};
 
 /// Told to a caller who creates an account with a password while the request
@@ -47,20 +47,6 @@ fn submission(
         request,
         precondition,
     }
-}
-
-/// Who the account belongs to. An approval of "make this account an
-/// administrator" is for the person it named then, not for whoever signs in
-/// with it by the time it runs.
-fn owner_fingerprint(user: &users::Model) -> String {
-    temps_core::state_fingerprint(&(
-        user.id,
-        &user.name,
-        &user.email,
-        user.deleted_at,
-        user.oidc_provider_id,
-        &user.oidc_subject,
-    ))
 }
 
 fn account(user: &users::Model) -> ApprovalDetail {
