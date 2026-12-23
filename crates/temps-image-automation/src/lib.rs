@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! temps-image-automation: pull-based image deployments (ADR-134).
+//! temps-image-automation: pull-based image deployments (ADR-140).
 //!
 //! An environment can follow an image in a registry. Temps scans the
 //! registry on an interval, chooses a tag with the source's policy, resolves

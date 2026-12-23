@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The distribution-API client behind [`ImageRegistry`] (ADR-134 D6).
+//! The distribution-API client behind [`ImageRegistry`] (ADR-140 D6).
 //!
 //! One scan is one [`Session`]: a client pinned to the addresses the registry
 //! host resolved to, and whatever authorization the registry's challenge led
@@ -39,8 +39,10 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
      application/vnd.docker.distribution.manifest.v2+json";
 
 const TAG_PAGE_SIZE: usize = 1000;
-const MAX_TAG_PAGES: usize = 30;
-const MAX_TAGS: usize = TAG_PAGE_SIZE * MAX_TAG_PAGES;
+const MAX_TAGS: usize = 30_000;
+/// A registry may serve fewer tags per page than asked (some cap a page at
+/// 100), so the page budget is sized for that, not for `TAG_PAGE_SIZE`.
+const MAX_TAG_PAGES: usize = 300;
 const MAX_TAG_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
@@ -182,7 +184,7 @@ impl<'a> Session<'a> {
     }
 
     /// Every tag of the repository that is a valid tag, following the
-    /// registry's pagination up to a fixed number of pages.
+    /// registry's pagination up to a fixed number of tags and of pages.
     async fn list_tags(&mut self) -> Result<Vec<String>, RegistryError> {
         const OPERATION: &str = "list the repository's tags";
         #[derive(Deserialize)]
@@ -216,7 +218,11 @@ impl<'a> Session<'a> {
                     .filter(|tag| is_valid_tag(tag)),
             );
             if tags.len() > MAX_TAGS {
-                break;
+                return Err(RegistryError::TooManyTags {
+                    host: self.host.clone(),
+                    repository: self.repository.repository.clone(),
+                    limit: MAX_TAGS,
+                });
             }
             match next {
                 // A registry that keeps naming the page it just served would
@@ -225,16 +231,17 @@ impl<'a> Session<'a> {
                 Some(_) | None => return Ok(tags),
             }
         }
-        Err(RegistryError::TooManyTags {
+        Err(RegistryError::InvalidResponse {
             host: self.host.clone(),
-            repository: self.repository.repository.clone(),
-            limit: MAX_TAGS,
+            operation: OPERATION,
+            reason: format!("the tag list did not end within {MAX_TAG_PAGES} pages"),
         })
     }
 
     /// The path and query of the `rel="next"` link, if the response has one.
     /// A link to another origin is an error rather than a request this
-    /// session would send its authorization to.
+    /// session would send its authorization to. The path is resolved again
+    /// by `send`, which holds the result to the same origin.
     fn next_page(
         &self,
         headers: &HeaderMap,
@@ -265,7 +272,9 @@ impl<'a> Session<'a> {
                     .base
                     .join(target)
                     .map_err(|_| invalid("the next-page link is not a URL"))?;
-                if url.origin() != self.base.origin() {
+                // A path starting with `//` would resolve to another host
+                // when it is joined again.
+                if url.origin() != self.base.origin() || url.path().starts_with("//") {
                     return Err(invalid("the next-page link points at another host"));
                 }
                 return Ok(Some(match url.query() {
@@ -287,14 +296,23 @@ impl<'a> Session<'a> {
         operation: &'static str,
         reference: &str,
     ) -> Result<Response, RegistryError> {
+        let invalid = |reason: &str| RegistryError::InvalidResponse {
+            host: self.host.clone(),
+            operation,
+            reason: reason.to_string(),
+        };
         let url = self
             .base
             .join(path)
-            .map_err(|_| RegistryError::InvalidResponse {
-                host: self.host.clone(),
-                operation,
-                reason: "the request path is not a URL".to_string(),
-            })?;
+            .map_err(|_| invalid("the request path is not a URL"))?;
+        // The client is checked and pinned for this session's host only, and
+        // carries its authorization. A path the registry supplied (a
+        // next-page link) can be a reference that resolves elsewhere, such
+        // as one starting with `//`, so every request is held to the origin
+        // here, where it leaves, whatever was checked upstream.
+        if url.origin() != self.base.origin() {
+            return Err(invalid("a request would leave the registry's host"));
+        }
 
         let mut challenged = false;
         loop {

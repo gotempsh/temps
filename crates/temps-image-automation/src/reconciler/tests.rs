@@ -137,7 +137,7 @@ async fn an_unchanged_registry_deploys_nothing_more() {
     assert_eq!(h.registry.calls().len(), 3);
 }
 
-/// ADR-134 D4. An operator rolled the environment back because the new image
+/// ADR-140 D4. An operator rolled the environment back because the new image
 /// is bad. The registry still serves that image; the poller must leave the
 /// rollback alone until something new is pushed.
 #[tokio::test]
@@ -192,7 +192,7 @@ async fn a_rollback_is_not_undone_until_the_registry_changes() {
     );
 }
 
-/// ADR-134 D5. Two control-plane processes share one database.
+/// ADR-140 D5. Two control-plane processes share one database.
 #[tokio::test]
 async fn two_reconcilers_on_one_database_deploy_once() {
     let Some(test) = database().await else { return };

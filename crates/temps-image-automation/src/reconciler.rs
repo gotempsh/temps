@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The loop that turns "the registry serves something new" into a deployment
-//! (ADR-134 D3 to D5).
+//! (ADR-140 D3 to D5).
 //!
 //! A tick claims the sources that are due, scans each one against its
 //! registry, and queues a digest-pinned deployment for every source whose

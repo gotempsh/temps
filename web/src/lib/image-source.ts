@@ -197,6 +197,10 @@ export function scanSummary(source: ImageSourceResponse): ScanSummary {
   }
 }
 
+// How early a scan counts as due, and the longest the card goes without asking.
+const DUE_SOON_MS = 20_000
+const IDLE_MAX_MS = 5 * 60_000
+
 /**
  * Whether a scan is due or about to be. A paused source is never due.
  */
@@ -205,7 +209,7 @@ export function scanIsDue(
   now: number = Date.now()
 ): boolean {
   if (!source || source.paused) return false
-  return new Date(source.next_scan_at).getTime() <= now + 20_000
+  return new Date(source.next_scan_at).getTime() <= now + DUE_SOON_MS
 }
 
 /** A scan that was due, remembered until its result arrives. */
@@ -219,6 +223,16 @@ export interface ScanWatch {
 const POLL_MS = 5000
 // The scanner picks a due source up within seconds and gives a scan a minute.
 const RESULT_WAIT_MS = 90_000
+/**
+ * How long to wait before asking again when no scan is due: until the next
+ * one is, and never longer than `IDLE_MAX_MS`, so a card left open follows
+ * every scheduled scan and a source another person changed.
+ */
+function untilDue(source: ImageSourceResponse, now: number): number {
+  const dueAt = new Date(source.next_scan_at).getTime()
+  if (Number.isNaN(dueAt)) return IDLE_MAX_MS
+  return Math.min(IDLE_MAX_MS, Math.max(POLL_MS, dueAt - now - DUE_SOON_MS))
+}
 
 /**
  * Whether the card should ask for the source again, and what to remember.
@@ -227,6 +241,7 @@ const RESULT_WAIT_MS = 90_000
  * finishes, so "due" alone would stop the polling while the scan is still
  * running and its result would never be shown. A scan seen as due is
  * therefore watched until `last_scan_at` changes, or for a bounded time.
+ * Between scans the card sleeps until the next one is due.
  */
 export function nextPoll(
   source: ImageSourceResponse | null | undefined,
@@ -244,5 +259,7 @@ export function nextPoll(
   if (watch && watch.lastScanAt === lastScanAt && now < watch.until) {
     return { interval: POLL_MS, watch }
   }
-  return { interval: false, watch: null }
+  // Not `false`: the interval is only computed again when the query updates,
+  // so stopping here would leave an open card on its first result for good.
+  return { interval: untilDue(source, now), watch: null }
 }

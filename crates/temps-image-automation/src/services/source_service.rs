@@ -200,6 +200,7 @@ impl ImageSourceService {
                     || current.semver_range != semver_range
                     || current.tag_pattern != tag_pattern;
                 let resumed = current.paused && !config.paused;
+                let rescheduled = current.interval_seconds != interval_seconds;
                 let generation = current.generation.wrapping_add(1);
 
                 let mut model = current.into_active_model();
@@ -230,6 +231,8 @@ impl ImageSourceService {
                     .map_err(ImageAutomationError::database("update the image source"))?;
                 if retargeted || resumed {
                     Self::make_due(&txn, updated.id).await?
+                } else if rescheduled {
+                    Self::bring_forward(&txn, updated.id).await?
                 } else {
                     updated
                 }
@@ -611,6 +614,36 @@ RETURNING s.*
     // ------------------------------------------------------------------
 
     /// Set `next_scan_at` to the database's `now()` and return the row.
+    /// Apply a changed interval to the scan that is already scheduled: it
+    /// happens no later than one new interval from now. The scheduled time
+    /// was computed from the old interval (or from a failure backoff), so
+    /// without this a source changed from daily to every minute would still
+    /// wait out the day. A longer interval moves nothing: the next claim
+    /// applies it.
+    async fn bring_forward<C: ConnectionTrait>(
+        connection: &C,
+        source_id: i32,
+    ) -> Result<sources::Model, ImageAutomationError> {
+        const OPERATION: &str = "apply the image source's new interval";
+        sources::Model::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+UPDATE environment_image_sources
+SET next_scan_at = LEAST(next_scan_at, now() + interval_seconds * interval '1 second')
+WHERE id = $1
+RETURNING *
+"#,
+            [source_id.into()],
+        ))
+        .one(connection)
+        .await
+        .map_err(ImageAutomationError::database(OPERATION))?
+        .ok_or(ImageAutomationError::Database {
+            operation: OPERATION,
+            source: sea_orm::DbErr::RecordNotUpdated,
+        })
+    }
+
     async fn make_due<C: ConnectionTrait>(
         connection: &C,
         source_id: i32,

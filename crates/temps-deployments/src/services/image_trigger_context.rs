@@ -6,7 +6,7 @@
 
 /// Why a queued image deployment exists, as stored in the deployment's
 /// `context_vars`. A failover names the deployment it recovers, an
-/// image-source scan (ADR-134) names the source and what it resolved, and
+/// image-source scan (ADR-140) names the source and what it resolved, and
 /// anything else is the template one-click flow.
 pub(super) fn image_deployment_trigger_context(
     job: &temps_core::DeployImageRequestedJob,

@@ -15259,7 +15259,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .try_get::<i64>("", "n")?)
 }
 
-/// `environment_image_sources` is a new table (ADR-134): an environment can
+/// `environment_image_sources` is a new table (ADR-140): an environment can
 /// follow one image, the checks refuse a policy or an interval the scanner
 /// could not honour, the source goes with its environment, `down` drops the
 /// table and nothing else, and `up` creates it again.

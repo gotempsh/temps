@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-134: An environment can follow an image in a registry
+# ADR-140: An environment can follow an image in a registry
 
 **Status:** Proposed
 **Date:** 2026-12-23
@@ -93,7 +93,9 @@ environment's current deployment already runs exactly that reference.
 Every tick claims due rows with `FOR UPDATE SKIP LOCKED` and, in the same
 statement, moves `next_scan_at` one interval ahead (±10% jitter). A second
 control-plane process sees no due row, and a crashed one leaves a row that
-becomes due again by itself. No leader election. Marking a digest attempted is
+becomes due again by itself. No leader election. Saving a different interval
+brings the scheduled scan forward to at most one new interval from now, so a
+source changed from daily to every minute does not wait out the day. Marking a digest attempted is
 a compare-and-set on the row, so two scans that both resolved the same digest
 enqueue one deployment; the queue's own duplicate key (the pinned reference) is
 the second guard.
@@ -107,7 +109,9 @@ of a source that was repointed while it ran.
 - HTTPS only. The registry host and the token realm are resolved, checked
   against the outbound address rules (operator-trusted private networks
   included) and the connection is pinned to the checked addresses. Redirects are
-  not followed.
+  not followed, and every request is held to the registry's origin where it is
+  sent: a next-page link is data from the registry, and one whose path starts
+  with `//` would otherwise resolve to another host.
 - Credentials are sent to the registry host and to the token realm it names,
   which may be another host: a self-managed GitLab and Docker Hub both serve
   tokens from one. The engine's pull of the same image answers the same
@@ -116,8 +120,10 @@ of a source that was repointed while it ran.
   must be HTTPS, is address-checked and pinned like the registry, and is
   verified against the default trust store plus the CA configured for the
   registry. The registry's skip-verification setting never extends to it.
-- Reads are capped: 1 MiB per tag page, 30 pages, 64 KiB for a token, 4 MiB for
-  a manifest. Requests time out, and a whole scan has a deadline.
+- Reads are capped: 4 MiB per tag page, 30,000 tags, 300 pages, 64 KiB for a
+  token, 4 MiB for a manifest. The page limit is sized for registries that
+  serve 100 tags a page whatever is asked for. Requests time out, and a whole
+  scan has a deadline.
 - `429` and `Retry-After` push back every source on that registry host. Other
   failures back off exponentially up to six hours and are shown on the source
   (`last_scan_status`, `last_scan_error`).
@@ -126,9 +132,14 @@ of a source that was repointed while it ran.
 
 The poller authenticates with the instance-wide `docker_registry` setting when
 its host is the source's host, and anonymously otherwise: it can watch exactly
-what the platform can already pull. Per-project registry credentials are a
-later change that has to reach the poller, the control-plane pull and the
-worker pull together.
+what the platform can already pull. The hosts are compared the way the pull
+compares them, as `host[:port]` with no other spelling of a registry folded
+in. A setting written as `https://index.docker.io/v1/` is not used by the pull
+for a `docker.io/...` image, so the poller does not use it either; a scan that
+authenticated where the pull will not would report a private image as found
+and queue a deployment that cannot pull it. Per-project registry credentials
+are a later change that has to reach the poller, the control-plane pull and
+the worker pull together.
 
 ### D8. Who deployed
 

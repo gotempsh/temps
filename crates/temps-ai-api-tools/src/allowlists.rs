@@ -1137,7 +1137,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_environment_egress_recording",
     "list_environment_egress_records",
     // The image an environment follows in a registry and how its last scan
-    // went (ADR-134): repository, policy, the tag and digest it resolved, and
+    // went (ADR-140): repository, policy, the tag and digest it resolved, and
     // the registry's error when a scan failed. No credential is in it.
     // Changing what is followed is withheld (see `EXCLUDED`).
     "get_image_source",

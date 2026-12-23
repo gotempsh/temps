@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! HTTP handlers for image sources (ADR-134).
+//! HTTP handlers for image sources (ADR-140).
 //!
 //! Reading a source needs `deployments:read`. Every write needs
 //! `deployments:create`: whoever can point an environment at an image can

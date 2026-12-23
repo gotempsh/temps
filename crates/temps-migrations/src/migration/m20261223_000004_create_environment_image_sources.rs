@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Create `environment_image_sources`: the image an environment follows in a
-//! registry (ADR-134).
+//! registry (ADR-140).
 //!
 //! At most one row per environment, and none by default: an environment
 //! without a row is deployed only by a push, exactly as before, so there is

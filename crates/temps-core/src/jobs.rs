@@ -116,7 +116,7 @@ pub struct PreviewBranchClosedJob {
     pub reason: PreviewBranchCloseReason,
 }
 
-/// What an image-source scan resolved (ADR-134), carried on the deployment
+/// What an image-source scan resolved (ADR-140), carried on the deployment
 /// it queued so the deployment records why it exists.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct ImageAutomationTrigger {
@@ -164,7 +164,7 @@ pub struct DeployImageRequestedJob {
     /// project rather than allowed by omission.
     #[serde(default)]
     pub docker_socket_authorized: bool,
-    /// Set when an image-source scan queued this deployment (ADR-134).
+    /// Set when an image-source scan queued this deployment (ADR-140).
     /// `None` for every other caller and for jobs queued before the field
     /// existed.
     #[serde(default)]
