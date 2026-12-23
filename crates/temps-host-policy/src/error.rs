@@ -43,10 +43,10 @@ pub enum HostPolicyError {
     NotAFile { path: PathBuf },
 
     #[error(
-        "Host policy file {path} is a symbolic link whose target does not exist. Fix the link \
-         or remove it; a broken link is never read as \"no host policy\""
+        "Host policy file {path} cannot be reached: {link} is a symbolic link whose target does \
+         not exist. Fix the link or remove it; a broken link is never read as \"no host policy\""
     )]
-    BrokenSymlink { path: PathBuf },
+    BrokenSymlink { path: PathBuf, link: PathBuf },
 
     #[error(
         "Host policy file {path} is {bytes} bytes, more than the {limit} bytes a host policy \

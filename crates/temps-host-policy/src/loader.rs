@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::de::IntoDeserializer;
 use serde::Deserialize;
@@ -139,7 +139,7 @@ impl HostPolicy {
 /// The path is examined before it is opened, so a FIFO or a device is
 /// refused rather than blocking startup in `open(2)`, and a link to a missing
 /// target is told apart from an absent path (both make `open` fail with
-/// `NotFound`). [`read_policy`] checks the opened handle again, so the file
+/// `NotFound`). The link may be the file or any directory above it. [`read_policy`] checks the opened handle again, so the file
 /// checked is still the file read.
 fn open(path: &Path) -> Result<Option<std::fs::File>, HostPolicyError> {
     let unreadable = |source| HostPolicyError::Unreadable {
@@ -148,7 +148,15 @@ fn open(path: &Path) -> Result<Option<std::fs::File>, HostPolicyError> {
     };
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match broken_link_above(path).map_err(unreadable)? {
+                Some(link) => Err(HostPolicyError::BrokenSymlink {
+                    path: path.to_path_buf(),
+                    link,
+                }),
+                None => Ok(None),
+            }
+        }
         Err(source) => return Err(unreadable(source)),
     }
     let target = match std::fs::metadata(path) {
@@ -156,6 +164,7 @@ fn open(path: &Path) -> Result<Option<std::fs::File>, HostPolicyError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(HostPolicyError::BrokenSymlink {
                 path: path.to_path_buf(),
+                link: path.to_path_buf(),
             })
         }
         Err(source) => return Err(unreadable(source)),
@@ -166,6 +175,27 @@ fn open(path: &Path) -> Result<Option<std::fs::File>, HostPolicyError> {
         });
     }
     std::fs::File::open(path).map(Some).map_err(unreadable)
+}
+
+/// The link that hides `path`, when the deepest directory above it that has an
+/// entry is a link to nothing. The policy may well exist behind it (a disk not
+/// mounted yet, a renamed directory), so the path is not plainly absent.
+fn broken_link_above(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let absent = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    for directory in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(directory) {
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return match std::fs::metadata(directory) {
+                    Ok(_) => Ok(None),
+                    Err(error) if absent(&error) => Ok(Some(directory.to_path_buf())),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Check and read an opened file. The metadata comes from the open handle,
@@ -473,10 +503,58 @@ compose_exceptions = ["privileged", "docker_socket", "capabilities", "devices", 
         std::os::unix::fs::symlink(dir.path().join("missing.toml"), &default_path).unwrap();
         let error = HostPolicy::load_from(None, &default_path).unwrap_err();
         assert!(
-            matches!(&error, HostPolicyError::BrokenSymlink { path } if path == &default_path),
+            matches!(&error, HostPolicyError::BrokenSymlink { path, link }
+                if path == &default_path && link == &default_path),
             "{error}"
         );
         assert!(error.to_string().contains("host-policy.toml"), "{error}");
+    }
+
+    /// The same for a directory on the way: `/etc/temps` linked to a disk that
+    /// is not mounted yet hides the policy, it does not remove it.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_above_the_default_path_refuses_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("temps");
+        std::os::unix::fs::symlink(dir.path().join("not-mounted"), &link).unwrap();
+        for default_path in [
+            link.join("host-policy.toml"),
+            link.join("nested/host-policy.toml"),
+        ] {
+            let error = HostPolicy::load_from(None, &default_path).unwrap_err();
+            assert!(
+                matches!(&error, HostPolicyError::BrokenSymlink { path, link: at }
+                    if path == &default_path && at == &link),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains(&link.display().to_string()),
+                "{error}"
+            );
+        }
+    }
+
+    /// A working link to a directory without the file, and a directory that
+    /// was never created, are both an install with no policy file.
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_file_behind_a_working_link_or_no_directory_restricts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("temps");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for default_path in [
+            link.join("host-policy.toml"),
+            dir.path().join("never-created/host-policy.toml"),
+        ] {
+            let policy = HostPolicy::load_from(None, &default_path).unwrap();
+            assert_eq!(
+                policy.source(),
+                &crate::policy::HostPolicySource::DefaultAbsent(default_path)
+            );
+        }
     }
 
     /// A FIFO is refused from its type, without opening it: opening one with
