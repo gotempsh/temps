@@ -523,7 +523,6 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
             ShapeField::Labels,
             ShapeField::RestartPolicy,
             ShapeField::PidsLimit,
-            ShapeField::NoNewPrivileges,
             ShapeField::Init,
             ShapeField::Healthcheck,
             ShapeField::LogConfig,
@@ -547,7 +546,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
     );
     assert_eq!(difference(ShapeField::RestartPolicy).expected, "always");
     assert_eq!(difference(ShapeField::PidsLimit).expected, "512");
-    assert_eq!(difference(ShapeField::NoNewPrivileges).actual, "false");
+    assert_eq!(difference(ShapeField::PidsLimit).actual, "4096");
     assert!(difference(ShapeField::Healthcheck)
         .expected
         .contains("redis-cli ping"));
@@ -891,12 +890,12 @@ async fn shadow_pass_computes_a_spec_for_every_database_engine() {
             // The control-plane engines already send the Data host config;
             // only the worker's label set is missing.
             None => vec![ShapeField::Labels],
-            // The worker's generic request: defect 1, for every engine.
+            // The worker's generic request: defect 1, for every engine. Its
+            // privileges are limited like the control plane's.
             Some(_) => vec![
                 ShapeField::Labels,
                 ShapeField::RestartPolicy,
                 ShapeField::PidsLimit,
-                ShapeField::NoNewPrivileges,
                 ShapeField::Init,
                 ShapeField::Healthcheck,
                 ShapeField::LogConfig,

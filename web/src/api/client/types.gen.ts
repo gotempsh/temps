@@ -2961,10 +2961,6 @@ export type ApiCallersResponse = {
 
 export type ApiKeyListResponse = {
     api_keys: Array<ApiKeyResponse>;
-    /**
-     * What a new key has to meet, and when one counts as unused.
-     */
-    policy: CredentialPolicy;
     summary: ApiKeySummary;
     /**
      * Every key the caller owns, across all pages.
@@ -2993,11 +2989,6 @@ export type ApiKeyResponse = {
     key_prefix: string;
     last_used_at?: string | null;
     name: string;
-    /**
-     * It never expires although new keys have to, or has longer to live than
-     * one made now could. It keeps working. Set in the list of keys only.
-     */
-    outside_policy?: boolean;
     permissions?: Array<string> | null;
     /**
      * Immutable optional deployment resource scope.
@@ -3005,11 +2996,6 @@ export type ApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     status: ApiKeyStatus;
-    /**
-     * Active and not used for the policy's `unused_warning_days`. Set in the
-     * list of keys only.
-     */
-    unused?: boolean;
 };
 
 /**
@@ -3359,13 +3345,6 @@ export type AppSettings = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
-    /**
-     * How long API keys and project tokens may live, and after how long
-     * without use one is pointed out. Owned by `PUT /api-keys/policy`; the
-     * generic settings update preserves the stored value. Whoever issues a
-     * credential reads it with [`CredentialPolicy::load`], never from here.
-     */
-    credential_policy?: CredentialPolicy;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -11523,6 +11502,35 @@ export type CreateProviderRequest = {
     provider_type: string;
 };
 
+export type CreateRegistryLoginRequest = {
+    /**
+     * Defaults to true
+     */
+    enabled?: boolean | null;
+    /**
+     * When the password stops working, to be warned a week before
+     */
+    expires_at?: string | null;
+    /**
+     * Defaults to the registry host
+     */
+    name?: string | null;
+    /**
+     * Password or access token
+     */
+    password: SecretString;
+    /**
+     * The projects that may use it; leave it out for every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host with an optional port; `http://` in front for a registry
+     * without TLS
+     */
+    registry: string;
+    username: string;
+};
+
 /**
  * Request body for creating an empty repository through a git connection.
  */
@@ -12122,53 +12130,6 @@ export type CredentialHelp = {
      * HTTPS page where this service's key or token is created.
      */
     url?: string | null;
-};
-
-/**
- * Which kind of credential a report row is.
- */
-export type CredentialKind = 'api_key' | 'project_token';
-
-/**
- * Server-wide limits for API keys and project tokens made by hand.
- */
-export type CredentialPolicy = {
-    /**
-     * The most days a credential may live, counted from its creation.
-     * `null` for no limit. Implies `require_expiry`.
-     */
-    max_lifetime_days?: number | null;
-    /**
-     * Refuse a credential that would never expire.
-     */
-    require_expiry?: boolean;
-    /**
-     * Point out credentials that were not used for this many days. `null`
-     * to not point any out. It stops nothing.
-     */
-    unused_warning_days?: number | null;
-};
-
-/**
- * Live credentials of every user and project that the policy points out.
- */
-export type CredentialPolicyReport = {
-    /**
-     * This page, newest first.
-     */
-    credentials: Array<ReportedCredential>;
-    /**
-     * Those outside the policy, across all pages.
-     */
-    outside_policy: number;
-    /**
-     * Every credential pointed out, across all pages.
-     */
-    total: number;
-    /**
-     * Those not used for a long time, across all pages.
-     */
-    unused: number;
 };
 
 export type CronExecutionInfo = {
@@ -36849,6 +36810,78 @@ export type RegisterWireguardMeshResponse = {
 };
 
 /**
+ * One page of registry logins, newest first.
+ */
+export type RegistryLoginList = {
+    /**
+     * The items on this page.
+     */
+    items: Array<RegistryLoginResponse>;
+    /**
+     * The page served, starting at 1.
+     */
+    page: number;
+    /**
+     * The page size served (at most 100).
+     */
+    page_size: number;
+    /**
+     * Items across all pages.
+     */
+    total: number;
+};
+
+/**
+ * A login to a container registry. The password is never returned.
+ */
+export type RegistryLoginResponse = {
+    checked_at?: string | null;
+    created_at: string;
+    enabled: boolean;
+    expires_at?: string | null;
+    /**
+     * This login was taken over from the Docker registry settings. This
+     * release keeps a copy there, not encrypted, so that the previous
+     * release still pulls private images after a downgrade
+     */
+    from_settings: boolean;
+    /**
+     * Always true: a login cannot be stored without a password
+     */
+    has_password: boolean;
+    id: number;
+    name: string;
+    /**
+     * The registry is reached over HTTP
+     */
+    plain_http: boolean;
+    /**
+     * The projects that may use it; absent when every project may
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Registry host, compared with the one an image names
+     */
+    registry: string;
+    /**
+     * Send it back with a change to have a newer one refused
+     */
+    revision: number;
+    status: RegistryLoginStatus;
+    /**
+     * Why the last check did not succeed
+     */
+    status_detail?: string | null;
+    updated_at: string;
+    username: string;
+};
+
+/**
+ * Whether the registry accepts the login
+ */
+export type RegistryLoginStatus = 'unchecked' | 'working' | 'rejected' | 'unreachable' | 'blocked';
+
+/**
  * Response for `POST /projects/{project_id}/github/reinstall-webhook`
  */
 export type ReinstallGithubWebhookResponse = {
@@ -37212,38 +37245,6 @@ export type RepointContinuousArchiveSourceRequest = {
  */
 export type ReportWireguardHandshakesRequest = {
     peers: Array<WireguardHandshakeReport>;
-};
-
-/**
- * A live credential the policy points out.
- */
-export type ReportedCredential = {
-    created_at: string;
-    expires_at?: string | null;
-    id: number;
-    kind: CredentialKind;
-    last_used_at?: string | null;
-    name: string;
-    /**
-     * It never expires although it has to, or has longer to live than one
-     * made now could. It keeps working until someone changes it.
-     */
-    outside_policy: boolean;
-    /**
-     * The first characters of the secret.
-     */
-    prefix: string;
-    project_id?: number | null;
-    project_name?: string | null;
-    /**
-     * Not used for `unused_warning_days`.
-     */
-    unused: boolean;
-    user_email?: string | null;
-    /**
-     * The user the key belongs to, or who made the token.
-     */
-    user_id?: number | null;
 };
 
 export type RepositoryCatalogPermission = {
@@ -47641,27 +47642,6 @@ export type UpdateContainerSecurityRequest = {
     expected_allowed_capabilities: Array<string>;
 };
 
-/**
- * The policy to store, replacing the one there is.
- */
-export type UpdateCredentialPolicyRequest = {
-    /**
-     * The most days a new credential may live, 1 to 3650, or `null` for no
-     * limit. Setting it also requires an expiry.
-     */
-    max_lifetime_days?: number | null;
-    replaces?: CredentialPolicy | null;
-    /**
-     * Refuse a new credential that would never expire.
-     */
-    require_expiry: boolean;
-    /**
-     * Point out credentials not used for this many days, 1 to 3650, or
-     * `null` for none.
-     */
-    unused_warning_days?: number | null;
-};
-
 export type UpdateCronMonitor = {
     config?: MonitorConfigPatch | null;
     enabled?: boolean | null;
@@ -48960,6 +48940,32 @@ export type UpdatePublicIngressSettingsRequest = {
      * What DNS points at, or `None` for the listen address.
      */
     public_address?: string | null;
+};
+
+/**
+ * A field left out keeps its value
+ */
+export type UpdateRegistryLoginRequest = {
+    enabled?: boolean | null;
+    /**
+     * The revision this change is based on; a newer one is refused with 409
+     */
+    expected_revision?: number | null;
+    /**
+     * `null` removes the date
+     */
+    expires_at?: string | null;
+    name?: string | null;
+    password?: SecretString | null;
+    /**
+     * `null` gives it to every project
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * Moving a login to another registry needs its password again
+     */
+    registry?: string | null;
+    username?: string | null;
 };
 
 export type UpdateRouteRequest = {
@@ -52045,13 +52051,6 @@ export type AppSettingsWritable = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
-    /**
-     * How long API keys and project tokens may live, and after how long
-     * without use one is pointed out. Owned by `PUT /api-keys/policy`; the
-     * generic settings update preserves the stored value. Whoever issues a
-     * credential reads it with [`CredentialPolicy::load`], never from here.
-     */
-    credential_policy?: CredentialPolicy;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -61816,116 +61815,6 @@ export type GetApiKeyPermissionsResponses = {
 };
 
 export type GetApiKeyPermissionsResponse = GetApiKeyPermissionsResponses[keyof GetApiKeyPermissionsResponses];
-
-export type GetCredentialPolicyData = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/api-keys/policy';
-};
-
-export type GetCredentialPolicyErrors = {
-    /**
-     * Unauthorized
-     */
-    401: unknown;
-    /**
-     * Insufficient permissions
-     */
-    403: unknown;
-    /**
-     * The policy could not be read
-     */
-    500: unknown;
-};
-
-export type GetCredentialPolicyResponses = {
-    /**
-     * The stored policy; without one, the default that limits nothing
-     */
-    200: CredentialPolicy;
-};
-
-export type GetCredentialPolicyResponse = GetCredentialPolicyResponses[keyof GetCredentialPolicyResponses];
-
-export type UpdateCredentialPolicyData = {
-    body: UpdateCredentialPolicyRequest;
-    path?: never;
-    query?: never;
-    url: '/api-keys/policy';
-};
-
-export type UpdateCredentialPolicyErrors = {
-    /**
-     * A number of days outside 1 to 3650
-     */
-    400: unknown;
-    /**
-     * Unauthorized
-     */
-    401: unknown;
-    /**
-     * Only an instance administrator can change it
-     */
-    403: unknown;
-    /**
-     * Other limits were stored since the ones in `replaces` were read; nothing was written
-     */
-    409: unknown;
-    /**
-     * The policy could not be written
-     */
-    500: unknown;
-};
-
-export type UpdateCredentialPolicyResponses = {
-    /**
-     * The stored policy
-     */
-    200: CredentialPolicy;
-};
-
-export type UpdateCredentialPolicyResponse = UpdateCredentialPolicyResponses[keyof UpdateCredentialPolicyResponses];
-
-export type GetCredentialPolicyReportData = {
-    body?: never;
-    path?: never;
-    query?: {
-        /**
-         * Page number (default: 1)
-         */
-        page?: number;
-        /**
-         * Items per page (default: 20, max: 100)
-         */
-        page_size?: number;
-    };
-    url: '/api-keys/policy/report';
-};
-
-export type GetCredentialPolicyReportErrors = {
-    /**
-     * Unauthorized
-     */
-    401: unknown;
-    /**
-     * Only an instance administrator sees every user's credentials
-     */
-    403: unknown;
-    /**
-     * Internal server error
-     */
-    500: unknown;
-};
-
-export type GetCredentialPolicyReportResponses = {
-    /**
-     * What the policy points out
-     */
-    200: CredentialPolicyReport;
-};
-
-export type GetCredentialPolicyReportResponse = GetCredentialPolicyReportResponses[keyof GetCredentialPolicyReportResponses];
 
 export type DeleteApiKeyData = {
     body?: never;
@@ -115121,6 +115010,253 @@ export type GetProxyLogByIdResponses = {
 };
 
 export type GetProxyLogByIdResponse = GetProxyLogByIdResponses[keyof GetProxyLogByIdResponses];
+
+export type ListRegistryLoginsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number, starting at 1 (default 1).
+         */
+        page?: number;
+        /**
+         * Items per page (default 20, max 100).
+         */
+        page_size?: number;
+    };
+    url: '/registry-logins';
+};
+
+export type ListRegistryLoginsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListRegistryLoginsResponses = {
+    /**
+     * Registry logins, newest first
+     */
+    200: RegistryLoginList;
+};
+
+export type ListRegistryLoginsResponse = ListRegistryLoginsResponses[keyof ListRegistryLoginsResponses];
+
+export type CreateRegistryLoginData = {
+    body: CreateRegistryLoginRequest;
+    path?: never;
+    query?: never;
+    url: '/registry-logins';
+};
+
+export type CreateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateRegistryLoginResponses = {
+    /**
+     * Login stored
+     */
+    201: RegistryLoginResponse;
+};
+
+export type CreateRegistryLoginResponse = CreateRegistryLoginResponses[keyof CreateRegistryLoginResponses];
+
+export type DeleteRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type DeleteRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteRegistryLoginResponses = {
+    /**
+     * Login deleted
+     */
+    204: void;
+};
+
+export type DeleteRegistryLoginResponse = DeleteRegistryLoginResponses[keyof DeleteRegistryLoginResponses];
+
+export type GetRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type GetRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRegistryLoginResponses = {
+    /**
+     * The login, without its password
+     */
+    200: RegistryLoginResponse;
+};
+
+export type GetRegistryLoginResponse = GetRegistryLoginResponses[keyof GetRegistryLoginResponses];
+
+export type UpdateRegistryLoginData = {
+    body: UpdateRegistryLoginRequest;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}';
+};
+
+export type UpdateRegistryLoginErrors = {
+    /**
+     * Invalid registry, field or project, or the password is needed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * It changed since it was read, or the registry already has a login for these projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateRegistryLoginResponses = {
+    /**
+     * Login changed
+     */
+    200: RegistryLoginResponse;
+};
+
+export type UpdateRegistryLoginResponse = UpdateRegistryLoginResponses[keyof UpdateRegistryLoginResponses];
+
+export type CheckRegistryLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Registry login ID
+         */
+        login_id: number;
+    };
+    query?: never;
+    url: '/registry-logins/{login_id}/check';
+};
+
+export type CheckRegistryLoginErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Registry login not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CheckRegistryLoginResponses = {
+    /**
+     * The login with the registry's answer in `status`
+     */
+    200: RegistryLoginResponse;
+};
+
+export type CheckRegistryLoginResponse = CheckRegistryLoginResponses[keyof CheckRegistryLoginResponses];
 
 export type ListSyncedRepositoriesData = {
     body?: never;
