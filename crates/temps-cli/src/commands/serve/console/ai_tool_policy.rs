@@ -22,7 +22,10 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
-        &["get_project_postgres_login", "set_project_postgres_login"],
+        &[
+            "get_project_postgres_login", "preview_project_postgres_login",
+            "set_project_postgres_login",
+        ],
     ),
     (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
