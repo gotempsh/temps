@@ -12,7 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-temps-docker-util = { path = "../temps-docker-util" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-workload = { path = "../temps-workload" }
 temps-netpol-ebpf-common = { path = "../temps-netpol-ebpf-common" }
 arc-swap = { workspace = true }
@@ -41,6 +41,7 @@ libc = { workspace = true }
 temps-netpol-ebpf-common = { path = "../temps-netpol-ebpf-common", features = ["user"] }
 
 [dev-dependencies]
+temps-docker-capture = { path = "../temps-docker-capture" }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
