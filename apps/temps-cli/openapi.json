@@ -83433,6 +83433,44 @@
         ],
         "type": "object"
       },
+      "ScanListResponse": {
+        "description": "One page of a project's scans, newest first.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ScanResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "example": 1,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "description": "The page size that was served, after the limits were applied.",
+            "example": 20,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "description": "Scans of the project, on every page.",
+            "example": 42,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
       "ScanResponse": {
         "properties": {
           "branch": {
@@ -83463,7 +83501,7 @@
             "type": "integer"
           },
           "database_refresh_error": {
-            "description": "Why the vulnerability database could not be refreshed, when the scan\nran with the one it already had. Such a scan completes, but it misses\nthe advisories published after `database_updated_at`, so a scan with\nno findings is not a clean result. Absent when the database was\nrefreshed, or when that is not known.",
+            "description": "Why a database of the scanner could not be refreshed, when the scan\nran with the one it already had. Such a scan completes, but it misses\nwhat was added to that database since, so a scan with no findings is\nnot a clean result. `stale_database` says which database it is. Absent\nwhen the databases were refreshed, or when that is not known.",
             "example": "failed to download vulnerability DB: i/o timeout",
             "type": [
               "string",
@@ -83506,6 +83544,14 @@
             "format": "int32",
             "type": "integer"
           },
+          "java_database_updated_at": {
+            "description": "When the index of Java libraries the scan used was published. Present\nwhen that index is the database that could not be refreshed and its\ndate is known.",
+            "example": "2025-10-02T00:21:07Z",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "low_count": {
             "format": "int32",
             "type": "integer"
@@ -83525,6 +83571,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "stale_database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StaleDatabase",
+                "description": "Which database `database_refresh_error` is about: `vulnerability`, the\nadvisories dated by `database_updated_at`, or `java`, the index of\nJava libraries dated by `java_database_updated_at`. With `java`,\n`database_updated_at` is the date of a vulnerability database that is\nup to date. Absent when no refresh failed, or when the scanner did not\nsay which one did: no date is then the date of the old database."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "started_at": {
@@ -91290,6 +91347,14 @@
           "digested_segments"
         ],
         "type": "object"
+      },
+      "StaleDatabase": {
+        "description": "A database a scanner keeps and refreshes on its own schedule.",
+        "enum": [
+          "vulnerability",
+          "java"
+        ],
+        "type": "string"
       },
       "StaleSlot": {
         "properties": {
@@ -209942,14 +210007,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/ScanResponse"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/ScanListResponse"
                 }
               }
             },
-            "description": "List of vulnerability scans"
+            "description": "One page of the project's vulnerability scans"
           },
           "401": {
             "content": {

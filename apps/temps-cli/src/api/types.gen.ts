@@ -39277,6 +39277,22 @@ export type ScalewayCredentialsRequest = {
     project_id: string;
 };
 
+/**
+ * One page of a project's scans, newest first.
+ */
+export type ScanListResponse = {
+    data: Array<ScanResponse>;
+    page: number;
+    /**
+     * The page size that was served, after the limits were applied.
+     */
+    page_size: number;
+    /**
+     * Scans of the project, on every page.
+     */
+    total: number;
+};
+
 export type ScanResponse = {
     branch?: string | null;
     commit_hash?: string | null;
@@ -39284,11 +39300,11 @@ export type ScanResponse = {
     created_at: string;
     critical_count: number;
     /**
-     * Why the vulnerability database could not be refreshed, when the scan
+     * Why a database of the scanner could not be refreshed, when the scan
      * ran with the one it already had. Such a scan completes, but it misses
-     * the advisories published after `database_updated_at`, so a scan with
-     * no findings is not a clean result. Absent when the database was
-     * refreshed, or when that is not known.
+     * what was added to that database since, so a scan with no findings is
+     * not a clean result. `stale_database` says which database it is. Absent
+     * when the databases were refreshed, or when that is not known.
      */
     database_refresh_error?: string | null;
     /**
@@ -39301,11 +39317,18 @@ export type ScanResponse = {
     error_message?: string | null;
     high_count: number;
     id: number;
+    /**
+     * When the index of Java libraries the scan used was published. Present
+     * when that index is the database that could not be refreshed and its
+     * date is known.
+     */
+    java_database_updated_at?: string | null;
     low_count: number;
     medium_count: number;
     project_id: number;
     scanner_type: string;
     scanner_version?: string | null;
+    stale_database?: StaleDatabase | null;
     started_at: string;
     status: string;
     total_count: number;
@@ -43036,6 +43059,11 @@ export type SpoolStatus = {
     torn_bytes: number;
     written_events: number;
 };
+
+/**
+ * A database a scanner keeps and refreshes on its own schedule.
+ */
+export type StaleDatabase = 'vulnerability' | 'java';
 
 export type StaleSlot = {
     active: boolean;
@@ -112627,9 +112655,9 @@ export type ListProjectScansError = ListProjectScansErrors[keyof ListProjectScan
 
 export type ListProjectScansResponses = {
     /**
-     * List of vulnerability scans
+     * One page of the project's vulnerability scans
      */
-    200: Array<ScanResponse>;
+    200: ScanListResponse;
 };
 
 export type ListProjectScansResponse = ListProjectScansResponses[keyof ListProjectScansResponses];

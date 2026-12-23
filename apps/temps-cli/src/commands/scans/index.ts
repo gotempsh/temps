@@ -150,7 +150,8 @@ async function listScans(options: ListOptions): Promise<void> {
   const page = options.page ? parseInt(options.page, 10) : undefined
   const pageSize = options.pageSize ? parseInt(options.pageSize, 10) : undefined
 
-  const scansData = await withSpinner('Fetching vulnerability scans...', async () => {
+  // The server answers with one page: the scans are in its `data`.
+  const scansPage = await withSpinner('Fetching vulnerability scans...', async () => {
     const { data, error } = await listProjectScans({
       client,
       path: { project_id: projectId },
@@ -162,16 +163,17 @@ async function listScans(options: ListOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data ?? []
+    return data
   })
 
   if (options.json) {
-    json(scansData)
+    json(scansPage ?? { data: [], total: 0, page: page ?? 1, page_size: pageSize ?? 20 })
     return
   }
 
+  const scansData = scansPage?.data ?? []
   newline()
-  header(`${icons.info} Vulnerability Scans for Project ${projectId} (${scansData.length})`)
+  header(`${icons.info} Vulnerability Scans for Project ${projectId} (${scansPage?.total ?? scansData.length})`)
 
   if (scansData.length === 0) {
     info('No vulnerability scans found')
@@ -189,7 +191,7 @@ async function listScans(options: ListOptions): Promise<void> {
     { header: 'Medium', accessor: (s) => String(s.medium_count), color: (v) => parseInt(v, 10) > 0 ? colors.warning(v) : colors.muted(v) },
     { header: 'Low', accessor: (s) => String(s.low_count), color: (v) => colors.muted(v) },
     { header: 'Total', accessor: (s) => String(s.total_count) },
-    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => v === DATABASE_NOT_REFRESHED ? colors.warning(v) : colors.muted(v) },
+    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => NOT_REFRESHED_CELLS.includes(v) ? colors.warning(v) : colors.muted(v) },
     { header: 'Started', accessor: (s) => formatRelativeTime(s.started_at), color: (v) => colors.muted(v) },
   ]
 
@@ -310,7 +312,7 @@ async function environmentsScans(options: EnvironmentsOptions): Promise<void> {
     { header: 'Medium', accessor: (s) => String(s.medium_count), color: (v) => parseInt(v, 10) > 0 ? colors.warning(v) : colors.muted(v) },
     { header: 'Low', accessor: (s) => String(s.low_count), color: (v) => colors.muted(v) },
     { header: 'Total', accessor: (s) => String(s.total_count) },
-    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => v === DATABASE_NOT_REFRESHED ? colors.warning(v) : colors.muted(v) },
+    { header: 'Database', accessor: (s) => scanDatabaseCell(s), color: (v) => NOT_REFRESHED_CELLS.includes(v) ? colors.warning(v) : colors.muted(v) },
     { header: 'Started', accessor: (s) => formatRelativeTime(s.started_at), color: (v) => colors.muted(v) },
   ]
 
@@ -519,39 +521,58 @@ function displayScanDetails(scan: ScanResponse): void {
   newline()
 }
 
-type ScanDatabaseState = Pick<ScanResponse, 'status' | 'database_updated_at' | 'database_refresh_error'>
+type ScanDatabaseState = Pick<
+  ScanResponse,
+  'status' | 'database_updated_at' | 'database_refresh_error' | 'stale_database' | 'java_database_updated_at'
+>
 
-/** Table cell for a completed scan that ran with a database it could not refresh. */
+/** Table cell for a completed scan that ran with a vulnerability database it could not refresh. */
 export const DATABASE_NOT_REFRESHED = 'not refreshed'
 
+/** The same when the database that is old is the index of Java libraries. */
+export const JAVA_INDEX_NOT_REFRESHED = 'Java index not refreshed'
+
+const NOT_REFRESHED_CELLS = [DATABASE_NOT_REFRESHED, JAVA_INDEX_NOT_REFRESHED]
+
 /**
- * Why a completed scan's vulnerability database could not be refreshed. Such a
- * scan misses the advisories published since, so zero findings is not a clean
- * result.
+ * Why a database of a completed scan's scanner could not be refreshed. Such a
+ * scan misses what was added to that database since, so zero findings is not a
+ * clean result.
  */
 function staleDatabaseReason(scan: ScanDatabaseState): string | undefined {
   if (scan.status.toLowerCase() !== 'completed') return undefined
   return scan.database_refresh_error || undefined
 }
 
-/** One table cell: that the database was not refreshed, else how old it is. */
+/** One table cell: which database was not refreshed, else how old the vulnerability database is. */
 export function scanDatabaseCell(scan: ScanDatabaseState): string {
-  if (staleDatabaseReason(scan)) return DATABASE_NOT_REFRESHED
+  if (staleDatabaseReason(scan)) {
+    return scan.stale_database === 'java' ? JAVA_INDEX_NOT_REFRESHED : DATABASE_NOT_REFRESHED
+  }
   return scan.database_updated_at ? formatRelativeTime(scan.database_updated_at) : '-'
 }
 
 /**
- * What a scan's details say about the database it used, as label, value and
- * whether the line is a warning.
+ * What a scan's details say about the databases it used, as label, value and
+ * whether the line is a warning. Each database has its own date, and the
+ * failed refresh is reported against the one it was.
  */
 export function scanDatabaseFacts(scan: ScanDatabaseState): Array<[string, string, boolean]> {
   const facts: Array<[string, string, boolean]> = []
   if (scan.database_updated_at) {
     facts.push(['Database Published', formatDate(scan.database_updated_at), false])
   }
+  if (scan.java_database_updated_at) {
+    facts.push(['Java Index Published', formatDate(scan.java_database_updated_at), false])
+  }
   const reason = staleDatabaseReason(scan)
-  if (reason) {
+  if (!reason) return facts
+  if (scan.stale_database === 'java') {
+    facts.push(['Java Index Refresh', `failed, so newer Java libraries may not be recognised: ${reason}`, true])
+  } else if (scan.stale_database === 'vulnerability') {
     facts.push(['Database Refresh', `failed, so newer advisories are missing: ${reason}`, true])
+  } else {
+    facts.push(['Database Refresh', `failed, so what was added since is missing: ${reason}`, true])
   }
   return facts
 }
