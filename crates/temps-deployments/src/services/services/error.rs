@@ -189,6 +189,37 @@ pub enum DeploymentError {
         source: temps_host_policy::HostPolicyDenied,
     },
 
+    /// A worker answered `403` to a terminal the control plane relays, with a
+    /// reason this binary cannot read (a capability it does not know). On the
+    /// agent's terminal route a `403` comes only from the worker's host policy
+    /// gate (ADR-135); bad credentials are `401`.
+    #[error(
+        "Worker {node} refused to open a terminal in container {container_id}. If its host \
+         policy denies container_exec, Settings → Nodes → Host policy shows which machines do."
+    )]
+    WorkerTerminalRefused { container_id: String, node: String },
+
+    /// A worker could not open a terminal the control plane relays: it was
+    /// unreachable, or answered something other than an accepted terminal.
+    /// `reason` never carries the worker's address or its token.
+    #[error("Worker {node} could not open a terminal in container {container_id}: {reason}")]
+    WorkerTerminalUnavailable {
+        container_id: String,
+        node: String,
+        reason: String,
+    },
+
+    /// A worker did not answer a terminal request in time.
+    #[error(
+        "Worker {node} did not answer within {timeout_seconds} seconds when asked to open a \
+         terminal in container {container_id}"
+    )]
+    WorkerTerminalTimeout {
+        container_id: String,
+        node: String,
+        timeout_seconds: u64,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 }

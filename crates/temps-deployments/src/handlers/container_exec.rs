@@ -240,7 +240,8 @@ pub async fn exec_command(
         (status = 101, description = "WebSocket connection established for terminal"),
         (status = 400, description = "Exec not enabled"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions, or this server's host policy denies `container_exec` (`code`: `host_policy_denied`)"),
+        (status = 403, description = "Insufficient permissions, or a host policy denies `container_exec` on this server or on the container's node (`code`: `host_policy_denied`)"),
+        (status = 500, description = "The container's node could not open the terminal"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -280,12 +281,19 @@ pub async fn container_terminal(
         .await
         .map_err(Problem::from)?;
 
-    Ok(ws.on_upgrade(move |socket| async move {
-        operations
-            .serve_terminal(socket, verified_container_id)
-            .await;
-    }))
+    // Before the upgrade: a worker whose own host policy denies
+    // `container_exec` (ADR-135), or one that cannot be reached, is answered
+    // with a typed error instead of a WebSocket that opens and closes.
+    let terminal = operations
+        .open_terminal(verified_container_id)
+        .await
+        .map_err(Problem::from)?;
+
+    Ok(ws.on_upgrade(move |socket| terminal.serve(socket)))
 }
+
+#[cfg(test)]
+mod terminal_tests;
 
 #[cfg(test)]
 mod tests {

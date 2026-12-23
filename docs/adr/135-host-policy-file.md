@@ -249,6 +249,16 @@ agent's exec and terminal endpoints. The agent answers with the capability and
 its node name, and the control plane returns that as the same typed `403`, so
 the caller learns which machine refused.
 
+A terminal is a WebSocket, and an answer given after the upgrade is no longer
+an HTTP status. The control plane therefore opens the terminal on the worker
+first, within a deadline, and accepts the caller's WebSocket only once the
+worker has accepted its own. A worker that refuses is the typed `403`; a `403`
+whose reason this control plane cannot read (a capability only a newer worker
+knows) is still a `403` naming the worker; a worker that cannot be reached, or
+answers anything else, is a `502`, and one that does not answer in time a
+`504`, neither carrying the worker's address. If the caller leaves before its
+upgrade completes, the connection to the worker is closed with it.
+
 The worker refuses every agent route that runs a command in a container, not
 only the two a person opens: the deployment probe route runs whatever command
 it is sent, so it is behind the same check. A worker that denies

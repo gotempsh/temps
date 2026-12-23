@@ -587,6 +587,21 @@ impl From<crate::services::services::DeploymentError> for Problem {
             }
             // ADR-135: the typed 403 naming the capability and the machine.
             DeploymentError::HostPolicyDenied { source } => source.into(),
+            DeploymentError::WorkerTerminalRefused { .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Terminal Refused By Worker")
+                    .with_detail(err.to_string())
+            }
+            DeploymentError::WorkerTerminalUnavailable { .. } => {
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("Worker Terminal Unavailable")
+                    .with_detail(err.to_string())
+            }
+            DeploymentError::WorkerTerminalTimeout { .. } => {
+                problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
+                    .with_title("Worker Terminal Timeout")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(msg),
