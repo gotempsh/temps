@@ -68,7 +68,8 @@ use temps_monitoring::alarm_service::{
 };
 use temps_notifications::types::NotificationSeverity;
 use temps_notifications::{
-    NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
+    provider_types_on, NotificationChannel, NotificationPreferences, NotificationPreferencesError,
+    NotificationPreferencesService,
 };
 use tracing::{debug, error, info, warn};
 
@@ -284,16 +285,19 @@ fn notifies_at(severity: NotificationSeverity, preferences: &NotificationPrefere
 }
 
 /// The kinds of notification provider the operator's channel switches keep
-/// a failed deployment's notifications away from: the email providers while
-/// "Email notifications" is off, the Slack providers while "Slack
-/// notifications" is. Providers of every other kind follow their routes.
+/// a failed deployment's notifications away from: every provider that
+/// delivers email while "Email notifications" is off (SMTP and Cloudflare
+/// Email alike, as [`provider_types_on`] lists them), the Slack providers
+/// while "Slack notifications" is. Providers of every other kind follow
+/// their routes.
 fn channels_turned_off(preferences: &NotificationPreferences) -> Vec<&'static str> {
     [
-        ("email", preferences.email_enabled),
-        ("slack", preferences.slack_enabled),
+        (NotificationChannel::Email, preferences.email_enabled),
+        (NotificationChannel::Slack, preferences.slack_enabled),
     ]
     .into_iter()
-    .filter_map(|(kind, enabled)| (!enabled).then_some(kind))
+    .filter(|(_, enabled)| !enabled)
+    .flat_map(|(channel, _)| provider_types_on(channel))
     .collect()
 }
 

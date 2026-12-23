@@ -315,6 +315,45 @@ const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
     TELEGRAM_PROVIDER_TYPE,
 ];
 
+/// The channel a notification provider delivers on: what an operator's
+/// "Email notifications" or "Slack notifications" switch turns off, whatever
+/// service carries the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationChannel {
+    /// A message to a mailbox: SMTP (`email`) and Cloudflare Email Sending
+    /// (`cloudflare`).
+    Email,
+    Slack,
+    Webhook,
+    Telegram,
+}
+
+/// The channel a provider of `provider_type` delivers on, `None` for a type
+/// that is not one of [`SUPPORTED_PROVIDER_TYPES`]. A provider type added
+/// there gets its channel here: this is the one place that says which
+/// providers send email, and a test holds the two lists together.
+pub fn notification_channel_of(provider_type: &str) -> Option<NotificationChannel> {
+    match provider_type {
+        "email" | "cloudflare" => Some(NotificationChannel::Email),
+        "slack" => Some(NotificationChannel::Slack),
+        "webhook" => Some(NotificationChannel::Webhook),
+        TELEGRAM_PROVIDER_TYPE => Some(NotificationChannel::Telegram),
+        _ => None,
+    }
+}
+
+/// Every provider type that delivers on `channel`: the kinds a sender leaves
+/// out of a notification
+/// ([`temps_core::notifications::NotificationService::send_notification_excluding`])
+/// while the operator has that channel turned off.
+pub fn provider_types_on(channel: NotificationChannel) -> Vec<&'static str> {
+    SUPPORTED_PROVIDER_TYPES
+        .iter()
+        .copied()
+        .filter(|provider_type| notification_channel_of(provider_type) == Some(channel))
+        .collect()
+}
+
 /// The sender as delivery parses it: a bare address, the display name lives
 /// in `from_name`.
 fn validate_sender_address(address: &str) -> std::result::Result<(), String> {
@@ -4294,6 +4333,9 @@ impl NotificationPreferencesService {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod provider_channel_tests;
 
 #[cfg(test)]
 mod tests {

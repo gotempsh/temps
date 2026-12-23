@@ -663,8 +663,10 @@ async fn a_failure_event_for_a_deployment_that_is_no_longer_failed_raises_nothin
 
 /// The "Email notifications" and "Slack notifications" switches decide
 /// whether the email and Slack providers get a failed deployment's
-/// notification. Both are on until the operator turns one off: a Slack
-/// provider set up and nothing else touched gets the failure.
+/// notification. Email is every provider that sends one: with the switch
+/// off a Cloudflare Email route is left out like an SMTP one. Both are on
+/// until the operator turns one off: a Slack provider set up and nothing
+/// else touched gets the failure.
 #[tokio::test]
 async fn a_channel_that_is_turned_off_is_left_out_of_the_failure_notification() {
     let slack_off = NotificationPreferences {
@@ -683,8 +685,8 @@ async fn a_channel_that_is_turned_off_is_left_out_of_the_failure_notification() 
     let cases: [(NotificationPreferences, &[&str]); 4] = [
         (NotificationPreferences::default(), &[]),
         (slack_off, &["slack"]),
-        (email_off, &["email"]),
-        (both_off, &["email", "slack"]),
+        (email_off, &["email", "cloudflare"]),
+        (both_off, &["email", "cloudflare", "slack"]),
     ];
     for (preferences, left_out) in cases {
         let handled = handle(
@@ -813,7 +815,8 @@ async fn a_recovery_follows_the_preferences_as_they_are_when_it_closes() {
 }
 
 /// A channel turned off when the alarm closes is left out of the recovery
-/// notification, as it is of the failure's.
+/// notification, as it is of the failure's: with email off, the SMTP and
+/// the Cloudflare Email providers alike.
 #[tokio::test]
 async fn a_channel_that_is_turned_off_is_left_out_of_the_recovery_notification() {
     let email_off = NotificationPreferences {
@@ -824,7 +827,7 @@ async fn a_channel_that_is_turned_off_is_left_out_of_the_recovery_notification()
         recoveries_under(&email_off, vec![open_alarm(11, "deployment")], &[11]).await,
         [(
             "Resolved: failure 11".to_string(),
-            vec!["email".to_string()]
+            vec!["email".to_string(), "cloudflare".to_string()]
         )]
     );
     let slack_off = NotificationPreferences {
@@ -2029,6 +2032,16 @@ async fn resolving_a_failure_alarm_by_hand_follows_the_preferences_in_force() {
                 ..Default::default()
             },
             None,
+        ),
+        // Email was turned off after the alarm fired: every provider that
+        // sends email is left out, a Cloudflare Email route like an SMTP one.
+        (
+            NotificationPreferences::default(),
+            NotificationPreferences {
+                email_enabled: false,
+                ..Default::default()
+            },
+            Some(vec!["email".to_string(), "cloudflare".to_string()]),
         ),
     ];
     for (index, (raised_under, resolved_under, recovery_leaves_out)) in
