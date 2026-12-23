@@ -29181,9 +29181,10 @@ export type NotificationRoute = {
     created_at: string;
     enabled: boolean;
     /**
-     * The route also forwards projects the caller cannot access. They are
-     * left out of `projects`, and the caller cannot save or delete the
-     * route: only someone who can access every project it forwards can.
+     * The route also forwards projects the caller cannot access: some left
+     * out of `projects`, or every project (no project filter) while the
+     * caller's access is limited to some. The caller cannot save or delete
+     * the route: only someone who can access every project it forwards can.
      */
     has_hidden_projects: boolean;
     id: number;
@@ -48626,6 +48627,13 @@ export type UpdateNotificationEmailProviderRequest = {
 export type UpdateNotificationRouteRequest = {
     enabled?: boolean | null;
     /**
+     * The route's `updated_at` as you read it. When given, the update is
+     * refused with 409 if the route was saved since, so a list built from an
+     * older read does not put back a project or a notification type someone
+     * else removed meanwhile. Reload the route and apply the change again.
+     */
+    expected_updated_at?: string | null;
+    /**
      * Highest severity the route matches, same values as `min_severity`.
      * Case-insensitive; stored lower-case.
      */
@@ -50681,6 +50689,43 @@ export type VulnerabilityResponse = {
 export type VxlanEntry = {
     port: number;
     vni: number;
+};
+
+/**
+ * Whether a database's WAL archiving alarms would notify anyone.
+ *
+ * The alarm is a critical metric alert raised for one of the projects the
+ * database is linked to, any of them, with no environment; linked to none,
+ * it carries no project. A route filtered to other projects or other kinds
+ * of notification does not deliver it, so the answer holds only when every
+ * project it can be raised for has a destination.
+ */
+export type WalAlarmCoverageResponse = {
+    /**
+     * Whether the alarms reach a destination whichever linked project they
+     * are raised for.
+     */
+    configured: boolean;
+    /**
+     * Whether the database is linked to a project. Linked to none, its
+     * alarms carry no project, and only a route without a project filter
+     * delivers them.
+     */
+    linked: boolean;
+    /**
+     * Why the alarms may not be delivered, when `configured` is false.
+     */
+    reason?: string | null;
+    /**
+     * Console path that fixes the gap, when `configured` is false.
+     */
+    setup_path?: string | null;
+    /**
+     * When `configured` is false: true when the alarms may still reach a
+     * destination (some linked project has one, or not every case could be
+     * checked), false when they reach nobody.
+     */
+    uncertain: boolean;
 };
 
 /**
@@ -72688,6 +72733,48 @@ export type UpgradeServiceResponses = {
 
 export type UpgradeServiceResponse = UpgradeServiceResponses[keyof UpgradeServiceResponses];
 
+export type GetWalAlarmCoverageData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/wal-archive/alarm-coverage';
+};
+
+export type GetWalAlarmCoverageErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetWalAlarmCoverageError = GetWalAlarmCoverageErrors[keyof GetWalAlarmCoverageErrors];
+
+export type GetWalAlarmCoverageResponses = {
+    /**
+     * Whether the service's WAL archiving alarms would notify anyone
+     */
+    200: WalAlarmCoverageResponse;
+};
+
+export type GetWalAlarmCoverageResponse = GetWalAlarmCoverageResponses[keyof GetWalAlarmCoverageResponses];
+
 export type TestWalArchiveTargetData = {
     body?: never;
     path: {
@@ -83053,7 +83140,7 @@ export type UpdateNotificationRouteErrors = {
      */
     404: unknown;
     /**
-     * Route name already exists, or the route forwards other projects than when the request was authorized
+     * Route name already exists, the route was saved after `expected_updated_at`, or it forwards other projects than when the request was authorized
      */
     409: unknown;
     /**
