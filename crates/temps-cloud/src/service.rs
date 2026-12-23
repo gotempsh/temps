@@ -2822,14 +2822,16 @@ mod tests {
         }
         Arc::new(
             db.append_query_results(vec![vec![managed_provider_row()]])
+                // Nobody signs in through it.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 // upsert: delete old mappings; revoke: login states, sessions,
-                // ingress grants, mappings, provider.
+                // ingress grants, role requests, mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    6
+                    7
                 ])
                 .into_connection(),
         )
@@ -3411,16 +3413,19 @@ mod tests {
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results(vec![
                     vec![managed_provider_row()],
+                    // Nobody signs in through it.
+                    vec![],
                     // The provider is gone by the second look.
                     vec![],
                 ])
-                // Login states, sessions, ingress grants, mappings, provider.
+                // Login states, sessions, ingress grants, role requests,
+                // mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    5
+                    6
                 ])
                 .into_connection(),
         );
