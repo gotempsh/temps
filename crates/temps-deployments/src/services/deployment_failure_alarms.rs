@@ -24,6 +24,9 @@
 //! notification; providers of another kind are not theirs to turn off. The
 //! recovery notification of a closed alarm follows the preferences as they
 //! are when it closes, and an alarm nobody was told about closes unannounced.
+//! That holds whoever closes it: an operator resolving it in the console
+//! asks [`FailedDeploymentRecoveryAudience`], which the listener registers
+//! with the alarm service.
 //!
 //! An alarm is about an environment that exists. A failure handled after its
 //! environment was deleted (a preview whose branch is gone) raises nothing,
@@ -61,6 +64,7 @@ use temps_core::{
 use temps_entities::{alarms, deployments, environments, projects};
 use temps_monitoring::alarm_service::{
     stored_silently, AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
+    RecoveryAudience, RecoveryAudiencePolicy, RecoveryAudiences,
 };
 use temps_notifications::types::NotificationSeverity;
 use temps_notifications::{
@@ -293,6 +297,80 @@ fn channels_turned_off(preferences: &NotificationPreferences) -> Vec<&'static st
     .collect()
 }
 
+/// Whether the recovery of `alarm`, raised here, is announced under
+/// `preferences` as they are now: only while warnings notify and its kind of
+/// failure still does, and never for an alarm nobody was told about.
+fn announces_recovery(alarm: &alarms::Model, preferences: &NotificationPreferences) -> bool {
+    notifies_at(NotificationSeverity::Warning, preferences)
+        && !stored_silently(alarm)
+        && FailureKind::of_alarm(alarm).enabled_in(preferences)
+}
+
+/// Whether [`failed_deployment_alarm`] raised `alarm`: it names the kind of
+/// failure, which a failover recovery's alarm does not. The same test as
+/// [`raised_by_failure_alarms`], on a row already read.
+fn raised_here(alarm: &alarms::Model) -> bool {
+    alarm.alarm_type == AlarmType::DeploymentFailed.as_str()
+        && alarm
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("failure_kind"))
+            .is_some_and(|kind| !kind.is_null())
+}
+
+/// Who hears that an alarm raised here resolved when something else than a
+/// successful deployment closes it: an operator in the console, or a sweep.
+/// The preferences decide as they do for
+/// [`DeploymentFailureAlarms::on_deployment_succeeded`], as they are when
+/// the alarm closes: the channel switches, the minimum severity and whether
+/// its kind of failure still notifies. Alarms of any other origin are not
+/// this policy's to decide.
+pub struct FailedDeploymentRecoveryAudience {
+    preferences: Arc<NotificationPreferencesService>,
+}
+
+impl FailedDeploymentRecoveryAudience {
+    pub fn new(preferences: Arc<NotificationPreferencesService>) -> Self {
+        Self { preferences }
+    }
+}
+
+impl RecoveryAudiencePolicy for FailedDeploymentRecoveryAudience {
+    fn recovery_audiences<'a>(&'a self, alarms: &'a [&'a alarms::Model]) -> RecoveryAudiences<'a> {
+        Box::pin(async move {
+            // Read once, and only when an alarm raised here is among them.
+            if !alarms.iter().any(|alarm| raised_here(alarm)) {
+                return vec![None; alarms.len()];
+            }
+            let preferences = match self.preferences.get_preferences().await {
+                Ok(preferences) => Some(preferences),
+                Err(error) => {
+                    // The alarm is already resolved. A recovery nobody
+                    // hears of is the lesser harm than one sent to a
+                    // channel the operator may have turned off.
+                    warn!(
+                        %error,
+                        "Could not read the notification preferences for the recovery of a \
+                         failed-deployment alarm; no recovery notification is sent"
+                    );
+                    None
+                }
+            };
+            alarms
+                .iter()
+                .map(|alarm| {
+                    raised_here(alarm).then(|| match &preferences {
+                        Some(preferences) if announces_recovery(alarm, preferences) => {
+                            RecoveryAudience::RoutedExcept(channels_turned_off(preferences))
+                        }
+                        Some(_) | None => RecoveryAudience::Nobody,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
 /// The alarm for an ordinary failed deployment. It names the classified
 /// cause and its fix, never the raw reason: that can hold a failing command
 /// line or container output, and credentials in them.
@@ -407,11 +485,18 @@ pub struct DeploymentFailureAlarms {
 }
 
 impl DeploymentFailureAlarms {
+    /// Also registers with `alarm_service` who hears of the recovery of an
+    /// alarm raised here that something else resolves
+    /// ([`FailedDeploymentRecoveryAudience`]), so that wherever these
+    /// alarms are raised, resolving one by hand follows the preferences too.
     pub fn new(
         db: Arc<DatabaseConnection>,
         alarm_service: Arc<AlarmService>,
         preferences: Arc<NotificationPreferencesService>,
     ) -> Self {
+        alarm_service.set_recovery_audience_policy(Arc::new(
+            FailedDeploymentRecoveryAudience::new(preferences.clone()),
+        ));
         Self {
             db,
             alarm_service,
@@ -721,15 +806,12 @@ impl DeploymentFailureAlarms {
                 })?,
             };
             let preferences: &NotificationPreferences = preferences.insert(current);
-            let warnings_notify = notifies_at(NotificationSeverity::Warning, preferences);
             // An alarm nobody was told about closes without a recovery
             // notification, and so does one whose kind of failure no longer
             // notifies.
-            let (announced, quiet): (Vec<_>, Vec<_>) = open.into_iter().partition(|alarm| {
-                warnings_notify
-                    && !stored_silently(alarm)
-                    && FailureKind::of_alarm(alarm).enabled_in(preferences)
-            });
+            let (announced, quiet): (Vec<_>, Vec<_>) = open
+                .into_iter()
+                .partition(|alarm| announces_recovery(alarm, preferences));
             closed += self
                 .alarm_service
                 .resolve_open_alarms_excluding(

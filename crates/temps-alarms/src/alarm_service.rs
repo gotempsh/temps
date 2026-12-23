@@ -15,7 +15,9 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use temps_core::jobs::{AlarmFiredJob, AlarmResolvedJob};
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
@@ -28,6 +30,8 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 mod auto_resolve;
+#[cfg(test)]
+mod recovery_audience_tests;
 mod summary;
 #[cfg(test)]
 mod test_support;
@@ -578,6 +582,9 @@ pub struct AlarmService {
     job_queue: Arc<dyn JobQueue>,
     /// Minimum time between firing identical alarms (same type + deployment + container)
     cooldown: Duration,
+    /// Who hears of a recovery whose resolver does not say
+    /// ([`Self::set_recovery_audience_policy`]).
+    recovery_audience_policy: OnceLock<Arc<dyn RecoveryAudiencePolicy>>,
 }
 
 impl AlarmService {
@@ -591,6 +598,17 @@ impl AlarmService {
             notification_service,
             job_queue,
             cooldown: Duration::minutes(5),
+            recovery_audience_policy: OnceLock::new(),
+        }
+    }
+
+    /// Register who decides the audience of a recovery notification when
+    /// whoever resolves the alarm does not: an operator in the console, a
+    /// sweep, a monitor (see [`RecoveryAudiencePolicy`]). The first
+    /// registration stays.
+    pub fn set_recovery_audience_policy(&self, policy: Arc<dyn RecoveryAudiencePolicy>) {
+        if self.recovery_audience_policy.set(policy).is_err() {
+            debug!("A recovery audience policy is already registered; keeping it");
         }
     }
 
@@ -1642,8 +1660,13 @@ impl AlarmService {
         alarm_type: AlarmType,
         condition: Option<AlarmCondition>,
     ) -> Result<Vec<i32>, AlarmError> {
-        self.close_firing_alarms(firing_alarms, alarm_type, condition, Recipients::ROUTED)
-            .await
+        self.close_firing_alarms(
+            firing_alarms,
+            alarm_type,
+            condition,
+            Recipients::AsItsRaiserSays,
+        )
+        .await
     }
 
     /// Close `firing_alarms` (those also matching `condition`), emitting
@@ -1714,7 +1737,12 @@ impl AlarmService {
         // A batch is usually one environment's alarms: its project and
         // environment are looked up once, not once per alarm.
         let mut scope_names = ScopeNames::default();
-        for alarm in &resolved {
+        // Asked once for the batch, so that settings are read once.
+        let decided = match recipients {
+            Recipients::AsItsRaiserSays => self.policy_audiences(&resolved).await,
+            Recipients::RoutedExcept(_) | Recipients::Nobody => Vec::new(),
+        };
+        for (index, alarm) in resolved.iter().enumerate() {
             let job = Job::AlarmResolved(AlarmResolvedJob {
                 alarm_id: alarm.id,
                 project_id: alarm.project_id,
@@ -1731,14 +1759,26 @@ impl AlarmService {
                 );
             }
 
-            if let Recipients::RoutedExcept(excluded_provider_kinds) = recipients {
-                self.send_recovery_notification(
-                    alarm,
-                    None,
-                    &mut scope_names,
-                    excluded_provider_kinds,
-                )
-                .await;
+            match recipients {
+                Recipients::RoutedExcept(excluded_provider_kinds) => {
+                    self.send_recovery_notification(
+                        alarm,
+                        None,
+                        &mut scope_names,
+                        excluded_provider_kinds,
+                    )
+                    .await;
+                }
+                Recipients::Nobody => {}
+                Recipients::AsItsRaiserSays => {
+                    self.send_recovery_as_decided(
+                        alarm,
+                        None,
+                        &mut scope_names,
+                        decided.get(index).and_then(Option::as_ref),
+                    )
+                    .await;
+                }
             }
         }
 
@@ -2441,11 +2481,63 @@ impl AlarmService {
     }
 
     /// Send recovery notification when an alarm resolves (failure is logged, not propagated),
-    /// routed at the alarm's own severity.
+    /// routed at the alarm's own severity, to whoever the alarm's raiser
+    /// says ([`RecoveryAudiencePolicy`]): the caller, an operator or a
+    /// sweep, does not know the settings the alarm was raised under.
     /// `detail`, when given, says why it resolved (an automatic recovery).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
-        self.send_recovery_notification(alarm, detail, &mut ScopeNames::default(), &[])
-            .await;
+        let decided = self.policy_audiences(&[alarm]).await;
+        self.send_recovery_as_decided(
+            alarm,
+            detail,
+            &mut ScopeNames::default(),
+            decided.first().and_then(Option::as_ref),
+        )
+        .await;
+    }
+
+    /// What the registered [`RecoveryAudiencePolicy`] says about the
+    /// recovery of each of `alarms`, in their order. Empty when none is
+    /// registered: nobody has a say.
+    async fn policy_audiences(&self, alarms: &[&alarms::Model]) -> Vec<Option<RecoveryAudience>> {
+        match self.recovery_audience_policy.get() {
+            Some(policy) if !alarms.is_empty() => policy.recovery_audiences(alarms).await,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Send `alarm`'s recovery notification to the `audience` its raiser
+    /// decided on, or to every provider the routes select when nobody has a
+    /// say over it (`None`).
+    async fn send_recovery_as_decided(
+        &self,
+        alarm: &alarms::Model,
+        detail: Option<&str>,
+        scope_names: &mut ScopeNames,
+        audience: Option<&RecoveryAudience>,
+    ) {
+        match audience {
+            None => {
+                self.send_recovery_notification(alarm, detail, scope_names, &[])
+                    .await;
+            }
+            Some(RecoveryAudience::RoutedExcept(excluded_provider_kinds)) => {
+                self.send_recovery_notification(
+                    alarm,
+                    detail,
+                    scope_names,
+                    excluded_provider_kinds,
+                )
+                .await;
+            }
+            Some(RecoveryAudience::Nobody) => {
+                debug!(
+                    alarm_id = alarm.id,
+                    "The settings the alarm was raised under keep its resolution off the \
+                     notification channels"
+                );
+            }
+        }
     }
 
     /// [`Self::send_resolved_notification`] for one alarm of a batch:
@@ -2542,6 +2634,38 @@ enum Recipients<'a> {
     RoutedExcept(&'a [&'a str]),
     /// Nobody.
     Nobody,
+    /// For a resolution whose caller does not say: whoever the registered
+    /// [`RecoveryAudiencePolicy`] names for the alarm, and the providers the
+    /// routes select for an alarm nobody has a say over.
+    AsItsRaiserSays,
+}
+
+/// Who is told that an alarm resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAudience {
+    /// The notification providers the routes select, without the kinds
+    /// named (a provider's type, such as `"email"` or `"slack"`).
+    RoutedExcept(Vec<&'static str>),
+    /// Nobody.
+    Nobody,
+}
+
+/// The answer of [`RecoveryAudiencePolicy::recovery_audiences`].
+pub type RecoveryAudiences<'a> =
+    Pin<Box<dyn Future<Output = Vec<Option<RecoveryAudience>>> + Send + 'a>>;
+
+/// Decides who hears that an alarm resolved when whoever resolves it does
+/// not say: an operator in the console, a sweep, a monitor. Whoever raises
+/// alarms under settings the operator can change registers one
+/// ([`AlarmService::set_recovery_audience_policy`]), so that such a
+/// resolution follows those settings as they are when the alarm closes,
+/// like the recoveries the raiser announces itself.
+pub trait RecoveryAudiencePolicy: Send + Sync {
+    /// The audience of the recovery of each of `alarms`, in their order.
+    /// `None` for an alarm this policy has no say over, which goes to every
+    /// provider the routes select. Asked once for a batch of alarms, so
+    /// that settings are read once.
+    fn recovery_audiences<'a>(&'a self, alarms: &'a [&'a alarms::Model]) -> RecoveryAudiences<'a>;
 }
 
 impl Recipients<'static> {

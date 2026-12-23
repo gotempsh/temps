@@ -1967,3 +1967,122 @@ async fn deleting_an_environment_closes_only_the_alarms_raised_here_for_it() {
     assert_eq!(outcome, DeploymentFailureAlarmOutcome::EnvironmentGone);
     assert_eq!(statuses().await, expected);
 }
+
+/// An operator resolving a failed-deployment alarm in the console
+/// (`AlarmService::resolve_alarm`) follows the notification preferences as
+/// they are when the alarm is resolved, like the recovery a successful
+/// deployment sends: a channel that is off is left out, and a minimum
+/// severity raised since, or a kind of failure turned off since, sends none.
+#[tokio::test]
+async fn resolving_a_failure_alarm_by_hand_follows_the_preferences_in_force() {
+    use sea_orm::{ColumnTrait, QueryFilter};
+
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, first) = failed_deployment_in(&db).await;
+    let preferences = NotificationPreferencesService::new(db.clone());
+    let notifications = Arc::new(RecordingNotifications::default());
+    let alarm_service = Arc::new(AlarmService::new(
+        db.clone(),
+        notifications.clone(),
+        Arc::new(RecordingQueue::default()),
+    ));
+    let listener = DeploymentFailureAlarms::new(
+        db.clone(),
+        alarm_service.clone(),
+        Arc::new(NotificationPreferencesService::new(db.clone())),
+    );
+
+    let slack_off = NotificationPreferences {
+        slack_enabled: false,
+        ..Default::default()
+    };
+    let scenarios = [
+        // Slack is off when the alarm fires and when it is resolved.
+        (
+            slack_off.clone(),
+            slack_off,
+            Some(vec!["slack".to_string()]),
+        ),
+        // Every channel on: the recovery goes where the routes say.
+        (
+            NotificationPreferences::default(),
+            NotificationPreferences::default(),
+            Some(Vec::new()),
+        ),
+        // The minimum severity was raised after the alarm fired.
+        (
+            NotificationPreferences::default(),
+            NotificationPreferences {
+                minimum_severity: "critical".to_string(),
+                ..Default::default()
+            },
+            None,
+        ),
+        // Deployment failures were turned off after the alarm fired.
+        (
+            NotificationPreferences::default(),
+            NotificationPreferences {
+                deployment_failures_enabled: false,
+                ..Default::default()
+            },
+            None,
+        ),
+    ];
+    for (index, (raised_under, resolved_under, recovery_leaves_out)) in
+        scenarios.into_iter().enumerate()
+    {
+        let failed = if index == 0 {
+            first.clone()
+        } else {
+            another_failed_deployment(&db, &environment, &format!("shop-failed-{index}")).await
+        };
+        preferences
+            .update_preferences(raised_under)
+            .await
+            .expect("preferences");
+        let outcome = listener
+            .on_deployment_failed(&failed_event_of(&failed, &environment))
+            .await
+            .expect("handled");
+        assert_eq!(
+            outcome,
+            DeploymentFailureAlarmOutcome::Raised,
+            "scenario {index}"
+        );
+        let alarm = alarms::Entity::find()
+            .filter(alarms::Column::DeploymentId.eq(failed.id))
+            .one(db.as_ref())
+            .await
+            .expect("alarm query")
+            .expect("the alarm row");
+        preferences
+            .update_preferences(resolved_under)
+            .await
+            .expect("preferences");
+        let sent_before = notifications.0.lock().expect("lock").len();
+
+        // What the console's Resolve button calls.
+        alarm_service
+            .resolve_alarm(alarm.id, Some(project.id))
+            .await
+            .expect("resolved");
+
+        let recoveries: Vec<(String, Vec<String>)> = notifications
+            .0
+            .lock()
+            .expect("lock")
+            .iter()
+            .zip(notifications.left_out())
+            .skip(sent_before)
+            .map(|(notification, left_out)| (notification.title.clone(), left_out))
+            .collect();
+        let expected: Vec<(String, Vec<String>)> = recovery_leaves_out
+            .into_iter()
+            .map(|left_out| (format!("Resolved: {}", alarm.title), left_out))
+            .collect();
+        assert_eq!(recoveries, expected, "scenario {index}");
+    }
+}
