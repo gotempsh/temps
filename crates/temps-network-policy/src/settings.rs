@@ -460,6 +460,17 @@ mod tests {
         .await;
         assert!(!enforced(production).await);
 
+        // Compose services always run as containers.
+        let preset = |preset: &'static str| {
+            run(format!(
+                "UPDATE projects SET preset = '{preset}' WHERE id = {shop}"
+            ))
+        };
+        preset("docker-compose").await;
+        assert!(enforced(production).await);
+        preset("nextjs").await;
+        assert!(!enforced(production).await);
+
         // Its containers still run: they are what counts until it deploys.
         let deployment = exec(
             c,
@@ -507,7 +518,8 @@ mod tests {
         assert!(enforced(production).await, "a VM that is gone");
 
         for (n, (backend, expected)) in [
-            ("NULL", true),
+            // Still being created: it may turn out to be a VM.
+            ("NULL", false),
             ("'docker'", true),
             ("'firecracker'", false),
             ("'microsandbox'", false),

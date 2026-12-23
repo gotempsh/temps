@@ -173,7 +173,7 @@ impl Enforcement {
         let noun = subject_noun(subject.kind);
         let (runs, fix) = match subject.kind {
             WorkloadKind::Sandbox => (
-                "does not run in a Docker container",
+                "is not recorded as running in a Docker container",
                 "Create it on the Docker backend to have them applied.",
             ),
             WorkloadKind::Deployment
@@ -531,7 +531,8 @@ pub(crate) struct PlacementInputs {
 /// workloads its deployments started (recorded before the container rows are,
 /// and by what each asked for when it started, whatever the environment says
 /// now), `next` from the setting its next deployment follows. That one only
-/// counts in the `enforce` workload mode, as in temps-deployments.
+/// counts in the `enforce` workload mode, as in temps-deployments, and never
+/// for a Compose project, whose services always run as containers.
 const ENVIRONMENT_MICRO_VM_SQL: &str = "\
     SELECT \
       EXISTS (SELECT 1 FROM workloads w \
@@ -540,15 +541,20 @@ const ENVIRONMENT_MICRO_VM_SQL: &str = "\
                 AND w.phase NOT IN ('succeeded', 'failed') \
                 AND w.spec->>'isolation' = 'micro_vm') AS running, \
       EXISTS (SELECT 1 FROM environments e \
+              JOIN projects p ON p.id = e.project_id \
               WHERE e.id = $1 AND e.workload_mode = 'enforce' \
-                AND e.workload_isolation = 'micro_vm') AS next";
+                AND e.workload_isolation = 'micro_vm' \
+                AND p.preset <> 'docker-compose') AS next";
 
-/// Whether a sandbox runs on another backend than Docker. An unset backend
-/// predates the column, when Docker was the only one.
+/// Whether a sandbox runs on another backend than Docker, or may: the backend
+/// is recorded only once the sandbox is created, so until then (and on a row
+/// that predates the column) it is unknown on the control plane. Workers run
+/// sandboxes in Docker only.
 const SANDBOX_OUTSIDE_DOCKER_SQL: &str = "\
     SELECT EXISTS (SELECT 1 FROM sandboxes \
                    WHERE id = $1 AND status <> 'destroyed' \
-                     AND backend IS NOT NULL AND backend <> 'docker') AS running, \
+                     AND (backend <> 'docker' \
+                          OR (backend IS NULL AND node_id IS NULL))) AS running, \
            FALSE AS next";
 
 #[derive(Debug, FromQueryResult)]
