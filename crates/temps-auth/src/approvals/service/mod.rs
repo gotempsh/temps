@@ -172,6 +172,14 @@ pub struct ApprovalRequestView {
     pub issued_credential: Option<IssuedCredential>,
 }
 
+/// What the account behind a request may do now.
+struct RequesterStanding {
+    /// The account's own role, whatever credential asked.
+    role: Role,
+    /// What the credential that asked allows, for the approved change.
+    rights: RequesterRights,
+}
+
 /// The credential a request was made with, as it is now. A deployment token
 /// has no account of its own and an API key may have been made for another
 /// account, but each records who created it: that person stands behind the
@@ -603,7 +611,11 @@ impl ApprovalService {
     /// second factor enrolled in Temps long enough ago and verified in this
     /// session; and a requester who may still ask for it. The approval itself
     /// is one compare-and-set from `pending`, so two approvers cannot both run
-    /// the request.
+    /// the request. It is also the last thing that happens before the request
+    /// runs, and it repeats what can end meanwhile: the credential that asked,
+    /// both accounts, their administrator role and the approver's session. So
+    /// whatever ended before the request was claimed stops it, and nothing
+    /// that waits stands between the claim and the run.
     ///
     /// The returned view carries the outcome: `executed`, or `failed` with
     /// the reason. A failed run is not an error of this call.
@@ -658,7 +670,12 @@ impl ApprovalService {
             body: body.into(),
         };
 
+        // Checked again right before the claim: team access and what a key
+        // grants are not part of its statement.
+        let standing = self.ensure_requester_still_permitted(&row).await?;
         // The approval: only one caller moves the request out of `pending`.
+        // A withdrawal does the same, so the two settle on the row: withdrawn
+        // first, there is nothing to claim; claimed first, it has begun.
         let now = Utc::now();
         let claimed = approval_requests::Entity::update_many()
             .col_expr(
@@ -673,31 +690,29 @@ impl ApprovalService {
             .filter(approval_requests::Column::Id.eq(request_id))
             .filter(approval_requests::Column::Status.eq(ApprovalStatus::Pending.as_str()))
             .filter(approval_requests::Column::ExpiresAt.gt(now))
-            // The credential that asked was checked above; checked again in
-            // this statement, a revocation committed since stops the claim.
+            // All of it was checked above; checked again in this statement,
+            // a revocation or demotion committed since stops the claim.
             .filter(credential_still_valid(&row, now))
             .filter(requester_still_exists(&row))
+            .filter(requester_still_administers(&row, &standing.role))
+            .filter(approver_still_verified(approver_id, session_id, now))
             .exec(self.db.as_ref())
             .await?;
         if claimed.rows_affected == 0 {
-            // Someone else decided it, it expired, or its credential or
-            // account went away, between the read and the write; say which.
+            // Someone else decided it, it expired, or what the claim repeats
+            // ended between the read and the write; say which.
             let current = self.pending_request(request_id).await?;
             self.ensure_not_requester(&current, approver_id).await?;
+            self.ensure_requester_still_permitted(&current).await?;
+            self.ensure_second_factor(request_id, approver_id, session_id)
+                .await?;
+            self.ensure_not_just_promoted(request_id, approver_id)
+                .await?;
             return Err(ApprovalError::NotPending {
                 request_id,
                 status: ApprovalStatus::Pending.as_str().to_string(),
             });
         }
-        // Checked again now that nobody else can decide the request, right
-        // before it runs: a role removed since the check above stops it.
-        let rights = match self.ensure_requester_still_permitted(&row).await {
-            Ok(rights) => rights,
-            Err(error) => {
-                self.withdraw_claimed(request_id, &error).await?;
-                return Err(error);
-            }
-        };
         tracing::info!(
             request_id,
             action = %row.action,
@@ -709,7 +724,7 @@ impl ApprovalService {
         let approved = ApprovedChange::new(request_id, row.action.clone())
             .with_precondition(row.precondition.clone())
             .with_requested_by(row.requested_by)
-            .with_requester_rights(rights);
+            .with_requester_rights(standing.rights);
         let mut outcome = match tokio::time::timeout(
             RUN_TIMEOUT,
             run_approved_request(router, &stored, approver.clone(), approved),
@@ -1135,12 +1150,15 @@ impl ApprovalService {
     async fn ensure_requester_still_permitted(
         &self,
         row: &approval_requests::Model,
-    ) -> Result<RequesterRights, ApprovalError> {
+    ) -> Result<RequesterStanding, ApprovalError> {
         let Some(user_id) = row.requested_by else {
             // No account to ask about; who may ask that way is decided when
             // the request is made. Nothing beyond the approved action is
             // theirs to do.
-            return Ok(RequesterRights::default());
+            return Ok(RequesterStanding {
+                role: Role::Custom,
+                rights: RequesterRights::default(),
+            });
         };
         let lost = || ApprovalError::RequesterLostPermission {
             request_id: row.id,
@@ -1166,12 +1184,16 @@ impl ApprovalService {
                 user_id,
             });
         }
+        let standing = RequesterStanding {
+            rights: now.rights(),
+            role,
+        };
         // An administrator is not restricted by team membership.
         let (Some(project_id), Some(checker)) = (row.project_id, self.project_access.get()) else {
-            return Ok(now.rights());
+            return Ok(standing);
         };
-        if role == Role::Admin {
-            return Ok(now.rights());
+        if standing.role == Role::Admin {
+            return Ok(standing);
         }
         let unavailable =
             |error: Box<dyn std::error::Error + Send + Sync>| ApprovalError::ProjectAccessCheck {
@@ -1191,7 +1213,7 @@ impl ApprovalService {
                 .map_err(unavailable)?,
         };
         if allowed {
-            Ok(now.rights())
+            Ok(standing)
         } else {
             Err(lost())
         }
@@ -1246,38 +1268,6 @@ impl ApprovalService {
                 eligible_at,
             });
         }
-        Ok(())
-    }
-
-    /// Withdraw a request that was claimed but has not run, because `reason`
-    /// says it may no longer.
-    async fn withdraw_claimed(
-        &self,
-        request_id: i32,
-        reason: &ApprovalError,
-    ) -> Result<(), ApprovalError> {
-        tracing::warn!(
-            request_id,
-            %reason,
-            "Approval request withdrawn before it ran"
-        );
-        approval_requests::Entity::update_many()
-            .col_expr(
-                approval_requests::Column::Status,
-                Expr::value(ApprovalStatus::Cancelled.as_str()),
-            )
-            .col_expr(
-                approval_requests::Column::FinishedAt,
-                Expr::value(Utc::now()),
-            )
-            .col_expr(
-                approval_requests::Column::Error,
-                Expr::value(format!("Withdrawn before it ran: {reason}")),
-            )
-            .filter(approval_requests::Column::Id.eq(request_id))
-            .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executing.as_str()))
-            .exec(self.db.as_ref())
-            .await?;
         Ok(())
     }
 
@@ -1673,6 +1663,62 @@ fn requester_still_exists(row: &approval_requests::Model) -> Condition {
         .and_where(users::Column::DeletedAt.is_null())
         .to_owned();
     Condition::all().add(Expr::exists(account))
+}
+
+/// The claim's condition that the account behind `row`, an administrator when
+/// it was checked, still is one. Always true for any other `role`: an account
+/// has no less than a user's, and an API key keeps the grant it was made with.
+fn requester_still_administers(row: &approval_requests::Model, role: &Role) -> Condition {
+    match (row.requested_by, role) {
+        (Some(user_id), Role::Admin) => Condition::all().add(is_administrator(user_id)),
+        _ => Condition::all(),
+    }
+}
+
+/// The claim's condition that the approver is still an administrator with a
+/// second factor, verified in a session that has not ended.
+fn approver_still_verified(
+    approver_id: i32,
+    session_id: i32,
+    now: chrono::DateTime<Utc>,
+) -> Condition {
+    use sea_orm::sea_query::Query;
+    let session = Query::select()
+        .expr(Expr::val(1))
+        .from(sessions::Entity)
+        .and_where(sessions::Column::Id.eq(session_id))
+        .and_where(sessions::Column::UserId.eq(approver_id))
+        .and_where(sessions::Column::MfaPending.eq(false))
+        .and_where(sessions::Column::ExpiresAt.gt(now))
+        .and_where(sessions::Column::StepUpExpiresAt.gt(now))
+        .to_owned();
+    let account = Query::select()
+        .expr(Expr::val(1))
+        .from(users::Entity)
+        .and_where(users::Column::Id.eq(approver_id))
+        .and_where(users::Column::DeletedAt.is_null())
+        .and_where(users::Column::MfaEnabled.eq(true))
+        .to_owned();
+    Condition::all()
+        .add(Expr::exists(session))
+        .add(Expr::exists(account))
+        .add(is_administrator(approver_id))
+}
+
+fn is_administrator(user_id: i32) -> sea_orm::sea_query::SimpleExpr {
+    Expr::exists(
+        sea_orm::sea_query::Query::select()
+            .expr(Expr::val(1))
+            .from(user_roles::Entity)
+            .inner_join(
+                roles::Entity,
+                Expr::col((roles::Entity, roles::Column::Id))
+                    .equals((user_roles::Entity, user_roles::Column::RoleId)),
+            )
+            .and_where(user_roles::Column::UserId.eq(user_id))
+            .and_where(roles::Column::Name.eq(RoleType::Admin.as_str()))
+            .to_owned(),
+    )
 }
 
 /// Requests asked with a credential of `kind` among `credential_ids`. The
