@@ -314,6 +314,13 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // Deployment orchestration (depends on deployer, screenshots, and
         // vulnerability scanner).
         || Box::new(DeploymentsPlugin::new()),
+        // Environments that follow an image in a registry (ADR-134). Depends
+        // on config, queue and audit, and follows DeploymentsPlugin because
+        // the jobs it queues are the ones that plugin consumes.
+        //
+        // Registered in EVERY profile: it reads registries and queues
+        // deployments, and touches no container on this host.
+        || Box::new(temps_image_automation::ImageAutomationPlugin::new()),
         // MCP server for AI tool integration (ADR-039). Depends on
         // ProjectsPlugin and DeploymentsPlugin (services registered above).
         // Routes are at root level (not under /api); assembled after plugin
@@ -556,6 +563,7 @@ mod tests {
         "ai_gateway",
         "analytics",
         "deployments",
+        "image-automation",
         "mcp-server",
         "sandbox",
         "service-access",

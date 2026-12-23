@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-image-automation"
+version.workspace = true
+edition.workspace = true
+description = "Pull-based image deployments: an environment follows an image in a registry and is redeployed, pinned to a digest, when the registry changes"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Internal crates
+temps-core = { path = "../temps-core" }
+temps-authz = { path = "../temps-authz" }
+temps-entities = { path = "../temps-entities" }
+temps-config = { path = "../temps-config" }
+
+# Web framework
+axum.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Error handling & logging
+thiserror.workspace = true
+tracing.workspace = true
+
+# Date/Time
+chrono.workspace = true
+
+# API Documentation
+utoipa.workspace = true
+
+# Data access
+sea-orm.workspace = true
+
+# Registry client: manifest digests and tag lists over HTTPS
+reqwest.workspace = true
+url.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+# Tag policies: version ranges and linear-time, size-limited patterns
+semver.workspace = true
+regex.workspace = true
+
+# Reconciler loop
+async-trait.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+wiremock.workspace = true
+tower.workspace = true
+temps-test-utils = { path = "../temps-test-utils" }
+
+[lints]
+workspace = true

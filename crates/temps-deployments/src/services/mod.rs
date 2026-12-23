@@ -27,6 +27,7 @@ pub mod egress_recording;
 pub mod failover_recovery_alarms;
 pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
 pub mod identical_builds;
+mod image_trigger_context;
 
 pub mod job_processor;
 pub use job_processor::*;
