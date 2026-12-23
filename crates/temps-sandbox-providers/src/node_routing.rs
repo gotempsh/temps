@@ -517,6 +517,10 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         self.owner_of(handle).await?.attach_pty(handle).await
     }
 
+    async fn attach_pty_sealed(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
+        self.owner_of(handle).await?.attach_pty_sealed(handle).await
+    }
+
     async fn take_snapshot(
         &self,
         handle: &SandboxHandle,
@@ -1615,6 +1619,24 @@ mod tests {
         assert!(r.cache.read().await.contains_key(&7));
         r.provider_for(7).await.err().expect("offline");
         assert!(r.cache.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_with_credentials_goes_to_the_owning_node_and_never_falls_back_to_plain() {
+        let router = router(&Arc::new(Mutex::new(Vec::new())));
+        // `Recorder` implements neither attach, so the trait's defaults answer:
+        // sealed for a worker refuses, sealed on this host attaches as usual.
+        for (node_id, says) in [
+            (Some(7), ["worker7", "cannot encrypt"]),
+            (None, ["local", "interactive terminals are not supported"]),
+        ] {
+            let Err(error) = router.attach_pty_sealed(&worker_handle(node_id)).await else {
+                panic!("attached on node {node_id:?}");
+            };
+            for part in says {
+                assert!(error.to_string().contains(part), "{node_id:?}: {error}");
+            }
+        }
     }
 
     #[tokio::test]

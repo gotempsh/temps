@@ -753,6 +753,9 @@ impl StatusPageDomainService {
         let row = domains::Entity::find_by_id(domain_id)
             .one(self.db.as_ref())
             .await?;
+        if row.as_ref().is_some_and(is_duplicate) {
+            return Err(StatusPageError::HostnameCertificateDuplicate { hostname });
+        }
         let open = self.has_open_order(Some(domain_id)).await?;
         let state = row
             .as_ref()
@@ -879,6 +882,9 @@ impl StatusPageDomainService {
             }
             None => None,
         };
+        if row.as_ref().is_some_and(is_duplicate) {
+            return Err(StatusPageError::HostnameCertificateDuplicate { hostname });
+        }
         let Some(domain_id) = row
             .as_ref()
             .filter(|r| holds_certificate(r, &hostname))
@@ -1166,7 +1172,7 @@ impl StatusPageDomainService {
             certificate_names.push(format!("*.{parent}"));
         }
         if domains::Entity::find()
-            .filter(domains::Column::Domain.is_in(certificate_names))
+            .filter(domains::live_named(certificate_names))
             .one(conn)
             .await?
             .is_some()
@@ -1230,13 +1236,20 @@ enum DnsTarget {
     Unknown,
 }
 
+/// Whether the row was set aside as a duplicate of another row of its name:
+/// nothing serves, orders or renews a certificate for it.
+fn is_duplicate(row: &domains::Model) -> bool {
+    row.superseded_at.is_some()
+}
+
 /// Whether the binding's own `domains` row holds a usable certificate for
 /// `hostname`, which is what proves ownership. Mirrors the serving condition
 /// of the route table and of [`load_verified_hosts`]. The row's `status` is
 /// deliberately not consulted: a pending renewal can retain `active` while
 /// the current certificate is still valid.
 fn holds_certificate(row: &domains::Model, hostname: &str) -> bool {
-    row.certificate.is_some()
+    !is_duplicate(row)
+        && row.certificate.is_some()
         && row.private_key.is_some()
         && row
             .expiration_time
@@ -1277,6 +1290,7 @@ fn domain_status(
 ) -> StatusPageDomainStatus {
     match row {
         None => StatusPageDomainStatus::Unverified,
+        Some(row) if is_duplicate(row) => StatusPageDomainStatus::Failed,
         Some(row) if holds_certificate(row, hostname) && open && row.status == "active" => {
             StatusPageDomainStatus::RenewalPending
         }
@@ -1299,6 +1313,7 @@ fn to_response(
 ) -> StatusPageDomainResponse {
     let method = VerificationMethod::from_stored(&binding.verification_method);
     let status = domain_status(row, &binding.hostname, open);
+    let duplicate = row.is_some_and(is_duplicate);
     let has_certificate = row.is_some_and(|r| holds_certificate(r, &binding.hostname));
     let mut dns_records = Vec::new();
     match target {
@@ -1325,10 +1340,12 @@ fn to_response(
     }
     // The TXT value belongs to the open (or last failed) order. Once the
     // certificate is current it is stale: a renewal issues a new value.
-    let order_relevant = !matches!(
-        status,
-        StatusPageDomainStatus::Active | StatusPageDomainStatus::Unverified
-    );
+    // A duplicate's order is never completed.
+    let order_relevant = !duplicate
+        && !matches!(
+            status,
+            StatusPageDomainStatus::Active | StatusPageDomainStatus::Unverified
+        );
     if method == VerificationMethod::Dns01 && order_relevant {
         if let Some(value) = row.and_then(|r| r.dns_challenge_value.clone()) {
             dns_records.push(DnsRecordInstruction {
@@ -1346,9 +1363,17 @@ fn to_response(
         status,
         serving: has_certificate && published,
         dns_records,
-        last_error: row
-            .filter(|_| status != StatusPageDomainStatus::Active)
-            .and_then(|r| r.last_error.clone()),
+        last_error: if duplicate {
+            Some(
+                StatusPageError::HostnameCertificateDuplicate {
+                    hostname: binding.hostname.clone(),
+                }
+                .to_string(),
+            )
+        } else {
+            row.filter(|_| status != StatusPageDomainStatus::Active)
+                .and_then(|r| r.last_error.clone())
+        },
         certificate_expires_at: row
             .filter(|_| has_certificate)
             .and_then(|r| r.expiration_time),
@@ -1388,6 +1413,7 @@ pub(crate) async fn load_verified_hosts<C: ConnectionTrait>(
               AND d.certificate IS NOT NULL
               AND d.private_key IS NOT NULL
               AND (d.expiration_time IS NULL OR d.expiration_time > now())
+              AND d.superseded_at IS NULL
               AND lower(d.domain) = spd.hostname
             "#
         );
@@ -1562,7 +1588,9 @@ pub(crate) mod test_support {
                 .update(self.db.as_ref())
                 .await
                 .map_err(|e| e.to_string())?;
+            // Linked to its row, as `DomainService` stores every copy.
             temps_entities::tls_acme_certificates::ActiveModel {
+                domain_id: Set(Some(domain_id)),
                 domain: Set(hostname.to_string()),
                 certificate: Set(certificate),
                 private_key: Set("encrypted-test-key".to_string()),

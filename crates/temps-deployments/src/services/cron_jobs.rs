@@ -212,6 +212,15 @@ pub fn run_name(cron_id: i32, due_at: DateTime<Utc>) -> String {
     format!("cron-{cron_id}-{}", due_at.timestamp())
 }
 
+/// Whether the run with this [`run_name`] was due after `due_at`.
+pub(crate) fn is_due_after(run_name: &str, due_at: DateTime<Utc>) -> bool {
+    run_name
+        .rsplit('-')
+        .next()
+        .and_then(|due| due.parse::<i64>().ok())
+        .is_some_and(|due| due > due_at.timestamp())
+}
+
 /// The import a run takes its variables from.
 pub fn deployment_container_import(
     project_id: i32,
@@ -678,6 +687,10 @@ mod tests {
         assert_eq!(spec.labels["sh.temps.service"], "cron-12");
         assert_eq!(spec.labels["sh.temps.environment"], "5");
         assert_eq!(run_name(12, at(0)), "cron-12-1700000000");
+        assert!(is_due_after(&run_name(12, at(1)), at(0)));
+        assert!(!is_due_after(&run_name(12, at(0)), at(0)));
+        assert!(!is_due_after(&run_name(12, at(0)), at(1)));
+        assert!(!is_due_after("something-else", at(0)));
     }
 
     /// The import resolves variables for the node of the container it reads
