@@ -3050,8 +3050,6 @@ async fn a_token_nobody_used_for_a_long_time_is_noted_in_the_list() {
     };
 
     assert_eq!(unused().await, [idle.id]);
-    // It is a note: the token works.
-    assert!(service.validate_token(&idle.token).await.is_ok());
 
     // Renaming moves `updated_at` and must not hide it.
     service
@@ -3093,7 +3091,7 @@ async fn a_token_nobody_used_for_a_long_time_is_noted_in_the_list() {
         .unwrap();
 
     // A new secret was not used yet by nobody's neglect.
-    service.rotate_token(project.id, idle.id).await.unwrap();
+    let rotated = service.rotate_token(project.id, idle.id).await.unwrap();
     assert!(unused().await.is_empty());
     DeploymentTokenEntity::update_many()
         .col_expr(
@@ -3116,6 +3114,13 @@ async fn a_token_nobody_used_for_a_long_time_is_noted_in_the_list() {
         unused_warning_days: None,
         ..CredentialLimits::default()
     });
+    assert!(unused().await.is_empty());
+
+    // It is a note: the token works all along, and using it is what ends
+    // the note.
+    limits.set(CredentialLimits::default());
+    assert_eq!(unused().await, [idle.id]);
+    assert!(service.validate_token(&rotated.token).await.is_ok());
     assert!(unused().await.is_empty());
 }
 
