@@ -414,12 +414,16 @@ export default function DnsProviderDetail() {
           description: result?.message,
         })
       }
-      refetch()
     },
     onError: (err: Error) => {
       toast.error('Connection test failed', {
         description: err.message,
       })
+    },
+    // A failed test stores the provider's last error too: load it either
+    // way, or the page keeps showing the state from before the test.
+    onSettled: () => {
+      void refetch()
     },
   })
 

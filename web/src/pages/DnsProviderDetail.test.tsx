@@ -143,3 +143,40 @@ test('verifying a zone whose write access stays unconfirmed does not announce ve
   await waitFor(() => expect(view.getAllByText(UNCONFIRMED).length).toBe(2))
   api.restore()
 })
+
+test('a connection test that fails reloads the provider, so its new last error shows', async () => {
+  let tested = false
+  const api = mockApi({
+    'GET /dns-providers/4': () =>
+      jsonResponse({
+        ...PROVIDER,
+        last_error: tested
+          ? 'Invalid credentials: the provider rejected the token'
+          : null,
+      }),
+    'GET /dns-providers/4/domains': () => jsonResponse([]),
+    'GET /dns-providers/4/zones': () => jsonResponse({ zones: [] }),
+    'POST /dns-providers/4/test': () => {
+      tested = true
+      return jsonResponse(
+        {
+          title: 'Invalid Credentials',
+          detail: 'Invalid credentials: the provider rejected the token',
+        },
+        400
+      )
+    },
+  })
+  const view = renderPage()
+  const providerFetches = () =>
+    api.calls.filter((c) => c.method === 'GET' && c.path === '/dns-providers/4')
+      .length
+
+  fireEvent.click(await view.findByRole('button', { name: /Test connection/ }))
+
+  expect(await view.findByText('Connection test failed')).toBeTruthy()
+  await waitFor(() => expect(providerFetches()).toBe(2))
+  expect(await view.findByText('Last error')).toBeTruthy()
+  expect(view.getByText('Active — error')).toBeTruthy()
+  api.restore()
+})
