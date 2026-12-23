@@ -243,8 +243,9 @@ async fn an_approved_password_reset_hands_the_password_to_the_approver_only() {
         .append_query_results([vec![target.clone()]])
         .append_query_results([vec![target.clone()]])
         .append_query_results([vec![target.clone()]])
-        // Sessions, ingress grants, and what the account had asked for.
-        .append_exec_results([wrote(), wrote(), wrote()]);
+        // Who was shown it, sessions, ingress grants, and what the account
+        // had asked for.
+        .append_exec_results([wrote(), wrote(), wrote(), wrote()]);
     let app = gated(db, SensitiveActionDecision::RequireApproval);
     let approved = ApprovedChange::new(41, "reset_user_password")
         .with_precondition(Some(super::owner_fingerprint(&target)));
@@ -273,6 +274,20 @@ async fn an_approved_password_reset_hands_the_password_to_the_approver_only() {
     }
     let statements = app.statements();
     assert!(!statements.contains(&password), "stored in plain text");
+    // Written with the password: nobody can hold one unrecorded.
+    let recorded = statements
+        .find(r#"INSERT INTO "user_password_recipients""#)
+        .unwrap_or_else(|| panic!("the approver is not recorded: {statements}"));
+    let password_set = statements
+        .find(r#"UPDATE "users""#)
+        .expect("a new password");
+    let sessions_ended = statements
+        .find(r#"DELETE FROM "sessions""#)
+        .expect("sessions end");
+    assert!(
+        password_set < recorded && recorded < sessions_ended,
+        "{statements}"
+    );
     // A reset assumes the account's credentials are in other hands, so what
     // it asked for is withdrawn with its sessions.
     assert!(

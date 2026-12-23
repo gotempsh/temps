@@ -409,6 +409,9 @@ a key it issued, and it cannot approve what they ask for. The owner choosing a
 new password does not lift this: whoever holds the temporary one can sign in
 and choose the new one too, and Temps cannot tell the two apart. Another
 approved reset lifts it, once somebody else approves that one.
+`user_password_recipients` records who was shown each account's password, in
+the transaction that writes the password: when two resets overlap, the record
+is of the password that stayed, not of the reset that was approved last.
 
 #### Protected environments
 

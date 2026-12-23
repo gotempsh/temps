@@ -3041,8 +3041,10 @@ mod tests {
             db.db.clone(),
             crate::mfa_guard::test_support::encryption(),
         );
-        let (updated, temporary_password) =
-            user_service.admin_reset_password(user.id).await.unwrap();
+        let (updated, temporary_password) = user_service
+            .admin_reset_password(user.id, None)
+            .await
+            .unwrap();
 
         assert!(updated.must_change_password);
         assert!(updated.password_reset_token.is_none());
@@ -3142,7 +3144,7 @@ mod tests {
             db.db.clone(),
             crate::mfa_guard::test_support::encryption(),
         )
-        .admin_reset_password(user.id)
+        .admin_reset_password(user.id, None)
         .await
         .unwrap();
 

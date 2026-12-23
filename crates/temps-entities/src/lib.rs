@@ -234,6 +234,7 @@ pub mod upstream_config;
 pub mod user_login_guards;
 pub mod user_mfa_enrollments;
 pub mod user_mfa_guards;
+pub mod user_password_recipients;
 pub mod user_roles;
 pub mod users;
 

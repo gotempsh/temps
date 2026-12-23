@@ -15150,7 +15150,7 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .try_get::<i64>("", "n")?)
 }
 
-/// ADR-136: second-person approvals add three tables and a trigger on
+/// ADR-136: second-person approvals add four tables and a trigger on
 /// `users`. Accounts that already have a second factor are backfilled with
 /// the latest time it can have been enabled; the trigger keeps the record
 /// for every later enable and disable; the settings table holds at most one
@@ -15287,7 +15287,8 @@ COMMIT;
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
             "SELECT count(*) AS n FROM information_schema.tables WHERE table_name IN \
-             ('approval_settings','approval_requests','user_mfa_enrollments')",
+             ('approval_settings','approval_requests','user_mfa_enrollments',\
+              'user_password_recipients')",
         ))
         .await?
         .expect("count");

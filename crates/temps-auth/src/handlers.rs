@@ -12,7 +12,7 @@ use crate::audit::{
 use crate::avatar::generate_avatar_data_url;
 use crate::context::AuthContext;
 use crate::permissions::Permission;
-use crate::user_service::{normalize_user_email, UserServiceError};
+use crate::user_service::{normalize_user_email, PasswordRecipient, UserServiceError};
 use crate::{permission_guard, HeldJson, HeldTarget, RequireAuth};
 use axum::extract::Path;
 use axum::http::header::SET_COOKIE;
@@ -2104,19 +2104,7 @@ async fn assign_role(
     };
 
     for role in removed_roles {
-        let removed_audit = RoleRemovedAudit {
-            context: audit_context.clone(),
-            target_user_id,
-            role,
-            username: user_to_update.name.clone(),
-        };
-        if let Err(e) = app_state
-            .audit_service
-            .create_audit_log(&removed_audit)
-            .await
-        {
-            error!("Failed to create audit log: {}", e);
-        }
+        audit_role_removed(&app_state, audit_context.clone(), &user_to_update, role).await;
     }
 
     let role_audit = RoleAssignedAudit {
@@ -2365,18 +2353,32 @@ async fn remove_role(
         user_agent: metadata.user_agent.as_str().to_string(),
     };
 
-    let role_audit = RoleRemovedAudit {
-        context: audit_context,
-        target_user_id: user_id,
-        role: role_type.to_string(),
-        username: user_to_update.name.clone(),
-    };
-
-    if let Err(e) = app_state.audit_service.create_audit_log(&role_audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+    audit_role_removed(
+        &app_state,
+        audit_context,
+        &user_to_update,
+        role_type.to_string(),
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn audit_role_removed(
+    app_state: &AuthState,
+    context: AuditContext,
+    user: &temps_entities::users::Model,
+    role: String,
+) {
+    let audit = RoleRemovedAudit {
+        context,
+        target_user_id: user.id,
+        role,
+        username: user.name.clone(),
+    };
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
 }
 
 /// Update current user's information
@@ -2739,7 +2741,11 @@ async fn reset_user_password(
     )
     .await?;
 
-    let (user, temporary_password) = app_state.user_service.admin_reset_password(user_id).await?;
+    let shown_to = PasswordRecipient::of_approved(approved.as_deref(), auth.user_id());
+    let (user, temporary_password) = app_state
+        .user_service
+        .admin_reset_password(user_id, shown_to)
+        .await?;
 
     info!(
         "Admin {} reset the password of user {}",

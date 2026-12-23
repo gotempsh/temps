@@ -22,13 +22,12 @@ use sha2::{Digest, Sha256};
 use temps_core::{
     ApprovalDetail, ApprovedChange, AuditContext, AuditLogger, ChangeApprovalError,
     ChangeApprovals, ChangeRequestTicket, ChangeRequesterKind, EncryptionService, IssuedCredential,
-    NewChangeRequest, ProjectAccessChecker, ReplayableRequest, SensitiveAction,
-    MAX_HELD_REQUEST_BYTES,
+    NewChangeRequest, ProjectAccessChecker, ReplayableRequest, MAX_HELD_REQUEST_BYTES,
 };
 use temps_entities::types::RoleType;
 use temps_entities::{
     api_keys, approval_requests, deployment_tokens, roles, sessions, user_mfa_enrollments,
-    user_roles, users,
+    user_password_recipients, user_roles, users,
 };
 
 use super::audit::{ApprovalGrantedAudit, ApprovalRejectedAudit};
@@ -1081,41 +1080,27 @@ impl ApprovalService {
         if behind.is_empty() {
             return Ok(());
         }
-        // Whoever approves a password reset is shown the new password. The
-        // latest reset of an account decides: it replaced every password
-        // before it. That the account has chosen another since proves
-        // nothing, as whoever held the temporary one could have been the one
-        // to choose it.
-        let resets = approval_requests::Entity::find()
-            .distinct_on([(
-                approval_requests::Entity,
-                approval_requests::Column::TargetUserId,
-            )])
+        // Whoever approves a password reset is shown the new password; the
+        // reset records them in the transaction that writes it, replacing
+        // whoever held the one before. That the account has chosen another
+        // since proves nothing, as whoever held the temporary one could have
+        // been the one to choose it.
+        let shown = user_password_recipients::Entity::find()
             .filter(
-                approval_requests::Column::Action.eq(SensitiveAction::ResetUserPassword {
-                    user_id: approver_id,
-                }
-                .as_str()),
-            )
-            .filter(
-                approval_requests::Column::TargetUserId
+                user_password_recipients::Column::UserId
                     .is_in(behind.iter().copied().chain([approver_id])),
             )
-            .filter(approval_requests::Column::Status.eq(ApprovalStatus::Executed.as_str()))
-            .order_by_asc(approval_requests::Column::TargetUserId)
-            .order_by_desc(approval_requests::Column::DecidedAt)
+            .order_by_asc(user_password_recipients::Column::UserId)
             .all(self.db.as_ref())
             .await?;
-        for reset in resets {
-            let (Some(owner), Some(holder)) = (reset.target_user_id, reset.decided_by) else {
-                continue;
-            };
+        for reset in shown {
+            let (owner, holder) = (reset.user_id, reset.recipient_id);
             if holder == approver_id && behind.contains(&owner) {
                 return Err(ApprovalError::ApproverHoldsRequesterPassword {
                     request_id,
                     user_id: approver_id,
                     requester_id: owner,
-                    reset_request_id: reset.id,
+                    reset_request_id: reset.approval_request_id,
                 });
             }
             if owner == approver_id && behind.contains(&holder) {
@@ -1123,7 +1108,7 @@ impl ApprovalService {
                     request_id,
                     user_id: approver_id,
                     requester_id: holder,
-                    reset_request_id: reset.id,
+                    reset_request_id: reset.approval_request_id,
                 });
             }
         }

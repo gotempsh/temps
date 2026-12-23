@@ -3,7 +3,7 @@
 
 //! Second-person approvals for sensitive changes (ADR-136).
 //!
-//! Three tables, all new, so no existing row changes meaning:
+//! Four tables, all new, so no existing row changes meaning:
 //!
 //! - `approval_settings` is the instance's one settings row (`id = 1`). No
 //!   row, or `enabled = false`, means approvals are off, which is how every
@@ -25,8 +25,12 @@
 //!   it still finds `user_mfa_enrollments` when a backup restore loads
 //!   `users` with an empty `search_path`, as `pg_dump` archives do, and in
 //!   the per-test schemas of `TestDatabase`.
+//! - `user_password_recipients` records who was last shown each account's
+//!   password by approving its reset; they and that account are not two
+//!   people. `approval_request_id` is not a foreign key, because the record
+//!   has to outlive the request.
 //!
-//! `down` drops all three and the trigger. Open requests are lost; nothing
+//! `down` drops all four and the trigger. Open requests are lost; nothing
 //! else references them.
 
 use sea_orm_migration::prelude::*;
@@ -106,6 +110,13 @@ INSERT INTO user_mfa_enrollments (user_id, enrolled_at)
     SELECT id, updated_at FROM users WHERE mfa_enabled
     ON CONFLICT (user_id) DO NOTHING;
 
+CREATE TABLE IF NOT EXISTS user_password_recipients (
+    user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id integer NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    approval_request_id integer NOT NULL,
+    received_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE OR REPLACE FUNCTION temps_track_mfa_enrollment() RETURNS trigger
     LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 BEGIN
@@ -139,6 +150,7 @@ CREATE TRIGGER users_track_mfa_enrollment
                 r#"
 DROP TRIGGER IF EXISTS users_track_mfa_enrollment ON users;
 DROP FUNCTION IF EXISTS temps_track_mfa_enrollment();
+DROP TABLE IF EXISTS user_password_recipients;
 DROP TABLE IF EXISTS user_mfa_enrollments;
 DROP TABLE IF EXISTS approval_requests;
 DROP TABLE IF EXISTS approval_settings;

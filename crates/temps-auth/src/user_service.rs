@@ -583,6 +583,56 @@ pub(crate) async fn revoke_sessions_except<C: sea_orm::ConnectionTrait>(
     })
 }
 
+/// The approver of a password reset, who is shown the new password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordRecipient {
+    pub user_id: i32,
+    pub approval_request_id: i32,
+}
+
+impl PasswordRecipient {
+    /// The approver, when the reset runs as an approved change: it then runs
+    /// as them (`caller_id`) and answers them the password.
+    pub fn of_approved(
+        approved: Option<&temps_core::ApprovedChange>,
+        caller_id: i32,
+    ) -> Option<Self> {
+        approved.map(|approved| Self {
+            user_id: caller_id,
+            approval_request_id: approved.request_id(),
+        })
+    }
+
+    /// Replace who holds the password of `account_id`. The caller has locked
+    /// the account's row, so the last password written and the last recipient
+    /// recorded are of the same reset.
+    async fn record<C: sea_orm::ConnectionTrait>(
+        self,
+        conn: &C,
+        account_id: i32,
+    ) -> Result<(), sea_orm::DbErr> {
+        use temps_entities::user_password_recipients as recipients;
+        recipients::Entity::insert(recipients::ActiveModel {
+            user_id: Set(account_id),
+            recipient_id: Set(self.user_id),
+            approval_request_id: Set(self.approval_request_id),
+            received_at: Set(Utc::now()),
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(recipients::Column::UserId)
+                .update_columns([
+                    recipients::Column::RecipientId,
+                    recipients::Column::ApprovalRequestId,
+                    recipients::Column::ReceivedAt,
+                ])
+                .to_owned(),
+        )
+        .exec_without_returning(conn)
+        .await?;
+        Ok(())
+    }
+}
+
 impl UserService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -1366,9 +1416,14 @@ impl UserService {
     /// any pending reset credential (email link or first-login change session)
     /// is cleared, so nothing issued before the reset keeps working. The
     /// password is never logged.
+    ///
+    /// `shown_to` is who approved the reset, if it needed an approval, and is
+    /// shown the password. It is recorded with the password itself: from then
+    /// on that person and this account cannot approve for each other.
     pub async fn admin_reset_password(
         &self,
         user_id: i32,
+        shown_to: Option<PasswordRecipient>,
     ) -> Result<(temps_entities::users::Model, String), UserServiceError> {
         let temporary_password = generate_temporary_password();
 
@@ -1401,6 +1456,9 @@ impl UserService {
         user_update.password_reset_expires = Set(None);
         user_update.updated_at = Set(Utc::now());
         let updated_user = user_update.update(&transaction).await?;
+        if let Some(recipient) = shown_to {
+            recipient.record(&transaction, user_id).await?;
+        }
 
         temps_entities::sessions::Entity::delete_many()
             .filter(temps_entities::sessions::Column::UserId.eq(user_id))
@@ -2716,7 +2774,7 @@ mod tests {
         );
         let service = UserService::new(db.clone(), crate::mfa_guard::test_support::encryption());
 
-        let result = service.admin_reset_password(7).await;
+        let result = service.admin_reset_password(7, None).await;
         assert!(matches!(
             result,
             Err(UserServiceError::PasswordResetOnDeletedUser { user_id: 7 })
