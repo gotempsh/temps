@@ -403,7 +403,7 @@ Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client
 | `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Body field trust_idp_email | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
-| `--unlink-users` | Accept that this change unlinks and signs out every linked user, who link again at their next sign-in | - | No |
+| `--unlink-users` | Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it | - | No |
 | `--no-unlink-users` | Set unlink_users to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |

@@ -100872,7 +100872,7 @@
             ]
           },
           "unlink_users": {
-            "description": "Accept that this change unlinks every user of the provider: they are\nsigned out and link again at their next sign-in. Without it, a change\nthat would do that while users are linked is refused (409) with their\nnumber in `linked_users`, and nothing is saved.",
+            "description": "Accept that this change unlinks every user of the provider: they are\nsigned out and link again at their next sign-in. Without it, a change\nthat would do that while users are linked is refused (409) with their\nnumber in `linked_users`, and nothing is saved. `held_admins` of them\nare administrators of a provider that confirms admin access, who link\nagain only once they or another administrator allow it. A change after\nwhich no administrator could sign in is refused in any case.",
             "type": [
               "boolean",
               "null"
