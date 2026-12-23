@@ -42,6 +42,7 @@ import {
   deleteNetworkPolicyRule,
   describePorts,
   describeSubject,
+  ENFORCEMENT_LIMITS,
   listNetworkPolicyRules,
   listNodeNetworkPolicyModes,
   networkPolicyKeys,
@@ -135,6 +136,9 @@ function NodeModesSummary() {
           ))}
         </ul>
       )}
+      {/* Whatever the default egress is: these qualify every rule and profile
+          an Enforce node applies, so they are stated here and only here. */}
+      <p className="text-sm text-muted-foreground">{ENFORCEMENT_LIMITS}</p>
     </section>
   )
 }

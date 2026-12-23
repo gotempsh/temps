@@ -121,8 +121,6 @@ describe('NetworkPolicyPage', () => {
 
     expect(html).toContain('Network policy')
     expect(html).toContain('Where it applies')
-    // The limits are stated once, with the default egress they qualify.
-    expect(html).not.toContain('15 seconds after it starts')
     expect(html).toContain('control-plane')
     expect(html).toContain('#7')
     expect(html).toContain('Delete rule #7')
@@ -135,6 +133,26 @@ describe('NetworkPolicyPage', () => {
     expect(html).not.toContain('data-page-container')
     client.clear()
   })
+
+  // Rules apply under either default, so the limits do not depend on it.
+  test.each(['open', 'restricted', null] as const)(
+    'states the enforcement limits once with the default egress %p',
+    (default_environment_egress) => {
+      const client = createClient()
+      client.setQueryData(networkPolicyKeys.nodes, nodes)
+      if (default_environment_egress) {
+        client.setQueryData(networkPolicyKeys.settings, {
+          default_environment_egress,
+          updated_at: '2026-01-01T00:00:00Z',
+          enforcement: null,
+        })
+      }
+      const html = render(client, 'admin')
+
+      expect(html.split('15 seconds after it starts')).toHaveLength(2)
+      client.clear()
+    }
+  )
 
   test('a non-admin sees the rules without add or delete controls', () => {
     const client = createClient()
