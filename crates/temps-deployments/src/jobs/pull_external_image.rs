@@ -20,7 +20,6 @@ use std::sync::Arc;
 use temps_core::DockerHandle;
 use temps_deployment_logs::{LogLevel, LogService};
 use tracing::{debug, error, info};
-use url::Url;
 
 /// Output from PullExternalImageJob
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +82,7 @@ pub struct PullExternalImageJob {
     log_id: Option<String>,
     /// Optional registry credentials for private registries.
     /// When set, passed as the X-Registry-Auth header to the Docker daemon.
-    registry_credentials: Option<DockerCredentials>,
+    pub(crate) registry_credentials: Option<DockerCredentials>,
 }
 
 impl std::fmt::Debug for PullExternalImageJob {
@@ -93,6 +92,18 @@ impl std::fmt::Debug for PullExternalImageJob {
             .field("image_ref", &self.image_ref)
             .field("external_image_id", &self.external_image_id)
             .finish()
+    }
+}
+
+/// A registry login in the form a worker's agent takes it.
+pub(crate) fn remote_pull_credentials(
+    credentials: temps_registry_logins::RegistryCredentials,
+) -> temps_deployer::remote::RemotePullCredentials {
+    temps_deployer::remote::RemotePullCredentials {
+        username: Some(credentials.username),
+        password: Some(credentials.password.expose().to_string()),
+        identity_token: None,
+        server_address: Some(credentials.server_address),
     }
 }
 
@@ -126,7 +137,7 @@ impl PullExternalImageJob {
     }
 
     /// Extract the explicit registry host from an image reference.
-    pub(crate) fn registry_from_image_ref(image_ref: &str) -> Option<String> {
+    fn registry_from_image_ref(image_ref: &str) -> Option<String> {
         let image_name = Self::image_name_without_tag(image_ref);
         let registry = image_name.split('/').next()?;
 
@@ -134,26 +145,6 @@ impl PullExternalImageJob {
             Some(registry.to_ascii_lowercase())
         } else {
             None
-        }
-    }
-
-    /// Normalize a configured registry URL to the host[:port] Docker uses.
-    pub(crate) fn registry_host_from_url(registry_url: &str) -> Option<String> {
-        let registry_url = registry_url.trim();
-        if registry_url.is_empty() {
-            return None;
-        }
-
-        let parsed = if registry_url.contains("://") {
-            Url::parse(registry_url).ok()?
-        } else {
-            Url::parse(&format!("https://{registry_url}")).ok()?
-        };
-
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        match parsed.port() {
-            Some(port) => Some(format!("{host}:{port}")),
-            None => Some(host),
         }
     }
 
@@ -566,23 +557,6 @@ mod tests {
         );
         assert_eq!(
             PullExternalImageJob::registry_from_image_ref("nginx:latest"),
-            None
-        );
-    }
-
-    #[test]
-    fn registry_host_from_url_rejects_invalid_urls_and_normalizes_hosts() {
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("https://REGISTRY.example.com/v2"),
-            Some("registry.example.com".to_string())
-        );
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("registry.example.com:5000"),
-            Some("registry.example.com:5000".to_string())
-        );
-        assert_eq!(PullExternalImageJob::registry_host_from_url(""), None);
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("https://"),
             None
         );
     }

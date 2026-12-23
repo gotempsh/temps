@@ -2564,6 +2564,103 @@ Delete a Temps-owned DNS record
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation (alias for --force) | - | No |
 
+## `registry-logins`
+
+Accounts used to pull private images from container registries
+
+**Subcommands:**
+
+- `list` (`ls`) - List registry logins
+- `show` - Show a registry login, without its password
+- `add` - Add a login for a registry, such as ghcr.io or docker.io, and try it
+- `update` - Change a registry login; what is not given stays as it is
+- `check` - Ask the registry whether it accepts a login
+- `remove` (`rm`) - Delete a registry login; running containers are not touched
+
+### `registry-logins list` (alias: `ls`)
+
+List registry logins
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number | - | No |
+| `--per-page <n>` | Logins per page (at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins show <id>`
+
+Show a registry login, without its password
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins add <registry>`
+
+Add a login for a registry, such as ghcr.io or docker.io, and try it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-u, --username <username>` | Username at the registry | - | Yes |
+| `--password <password>` | Password or access token (prefer --password-stdin) | - | No |
+| `-n, --name <name>` | Name to recognise it by (default: the registry) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs (default: every project) | - | No |
+| `--expires <date>` | When the password stops working, to be warned a week before | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins update <id>`
+
+Change a registry login; what is not given stays as it is
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-n, --name <name>` | New name | - | No |
+| `--registry <registry>` | Move it to another registry (needs the password again) | - | No |
+| `-u, --username <username>` | New username | - | No |
+| `--password <password>` | New password or access token (prefer --password-stdin) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs | - | No |
+| `--all-projects` | Every project may use it | - | No |
+| `--expires <date>` | When the password stops working, or "never" | - | No |
+| `--enable` | Use it again | - | No |
+| `--disable` | Keep it without using it | - | No |
+| `--expected-revision <revision>` | Refuse the change if the login is no longer at this revision (from show --json) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins check <id>`
+
+Ask the registry whether it accepts a login
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins remove <id>` (alias: `rm`)
+
+Delete a registry login; running containers are not touched
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Skip the confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `services` (alias: `svc`)
 
 Manage external services (databases, caches, storage)

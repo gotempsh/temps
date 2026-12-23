@@ -37,6 +37,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "registry logins decide which account pulls every private image; an administrator types the password and changes them directly",
+        &[
+            "check_registry_login",
+            "create_registry_login",
+            "delete_registry_login",
+            "update_registry_login",
+        ],
+    ),
+    (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
         &[
             "get_project_postgres_login", "preview_project_postgres_login",
