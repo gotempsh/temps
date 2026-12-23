@@ -36,6 +36,8 @@ use tracing::{debug, error, info, warn};
 use crate::jobs::builder_node::{image_builder_for_build, BuilderNodeResolver};
 use crate::jobs::ImageOutput;
 
+use super::node_image::{same_image_id, NodeImageCopy};
+
 /// Output from ScanVulnerabilitiesJob
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanVulnerabilitiesOutput {
@@ -260,7 +262,7 @@ impl NodeImageScanner {
     /// The node's agent cannot scan: bring the image here and scan it.
     async fn scan_copy_locally(&self, image_name: &str) -> Result<ScanResult, ScannerError> {
         let node_name = format!("node {}", self.node_id);
-        match super::node_image::copy_node_built_image(
+        let image_id = match super::node_image::copy_node_built_image(
             self.node.as_ref(),
             &node_name,
             self.local_builder.as_ref(),
@@ -269,7 +271,7 @@ impl NodeImageScanner {
         )
         .await
         {
-            Ok(_) => {}
+            Ok(NodeImageCopy::AlreadyPresent(id) | NodeImageCopy::Transferred(id)) => id,
             Err(error) => {
                 let reason = match &error {
                     WorkflowError::JobExecutionFailed(message) => message.clone(),
@@ -282,8 +284,19 @@ impl NodeImageScanner {
                     self.node_id
                 )));
             }
+        };
+        // As the node does when it scans the image itself: findings of another
+        // image are not this deployment's.
+        if let Some(expected) = self.expected_image_id.as_deref() {
+            if !same_image_id(&image_id, expected) {
+                return Err(ScannerError::Execution(format!(
+                    "Image '{image_name}' on build node {} is now {image_id}, not the {expected} \
+                     built for the deployment; not scanning it",
+                    self.node_id
+                )));
+            }
         }
-        self.local.scan_image(image_name).await
+        self.local.scan_image(&image_id).await
     }
 }
 
@@ -836,8 +849,26 @@ mod tests {
         );
         assert_eq!(
             *fixture.local_scanner.scanned.lock().unwrap(),
-            vec!["app:1".to_string()]
+            vec!["sha256:built".to_string()],
+            "by id: the tag can be moved once the copy was verified"
         );
+    }
+
+    /// The tag was moved on the node, so what was copied is not the image of
+    /// the deployment.
+    #[tokio::test]
+    async fn a_copy_of_another_image_is_not_scanned_for_the_deployment() {
+        let node = ScanningNode::new(FakeImageStore::holding("app:1", "sha256:later"), Ok(None));
+        let fixture = fixture(node);
+
+        let error = fixture
+            .scanner
+            .scan_image("app:1")
+            .await
+            .expect_err("another image");
+
+        assert!(error.to_string().contains("sha256:later"), "{error}");
+        assert!(fixture.local_scanner.scanned.lock().unwrap().is_empty());
     }
 
     /// The fallback cannot run (no copy to scan): the scan fails with a

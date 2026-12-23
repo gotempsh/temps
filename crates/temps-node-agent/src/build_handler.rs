@@ -1994,7 +1994,13 @@ mod tests {
                 if path.ends_with("/start") {
                     return StatusCode::NO_CONTENT.into_response();
                 }
-                axum::Json(serde_json::json!({"Id": "scan", "Warnings": [], "StatusCode": 0}))
+                // By its tag, another image is found by now.
+                let id = if path.contains("deadbeef") {
+                    "sha256:deadbeef"
+                } else {
+                    "sha256:later"
+                };
+                axum::Json(serde_json::json!({"Id": id, "Warnings": [], "StatusCode": 0}))
                     .into_response()
             }
         };
