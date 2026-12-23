@@ -187,16 +187,18 @@ image is meant to arrive.
 ### D11. A queued update does not undo a newer decision
 
 The job may wait in the queue while somebody rolls back, deploys something else,
-or pauses, repoints or removes the source. Each attempt has an id and remembers
+pauses the environment, or pauses, repoints or removes the source. Each attempt has an id and remembers
 the environment's newest deployment at the time. The consumer creates the
 deployment only if, under the environment lock every deployment takes, the
-source still has that attempt, is not paused, and nobody has deployed since. A
-failover recovery is not somebody's decision and does not count.
+source still has that attempt, is not paused, the environment's deployment is not
+paused, and nobody has deployed since. A failover recovery is not somebody's
+decision and does not count.
 
 For the same reason a scan does not start over other people's work: while
 another deployment of the environment is in progress, or its current one is
 paused, the image is *held* (`last_scan_status: held`, with the reason) and
-looked at again on the next scan. An earlier image of the same source is
+looked at again on the next scan. The same holds for an update that is sent again
+(D12). An earlier image of the same source is
 replaced, not waited for.
 
 ### D12. A lost job is sent again
@@ -221,7 +223,8 @@ the tag moved away and back; `redeploy: true` retries it.
 At most two scans per control-plane process talk to one registry host at a time,
 and one that answered `429` is not contacted again, by sources already claimed
 either, until its `Retry-After` (seconds or a date, at most one hour) has
-passed. Pull tokens are kept in memory until shortly before they expire, bound
+passed. A scan that is due in the meantime, because somebody asked for it for
+example, runs when the wait ends. Pull tokens are kept in memory until shortly before they expire, bound
 to the host, the repository and the credentials that obtained them.
 
 After five failed scans in a row a notification goes out once through the

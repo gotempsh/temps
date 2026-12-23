@@ -28,7 +28,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
 use super::deployment_generation::{
-    image_deployment_duplicate_key, DeploymentCreationOutcome, DeploymentDuplicateKey,
+    image_deployment_duplicate_key, newer_generation, DeploymentCreationOutcome,
+    DeploymentDuplicateKey,
 };
 
 #[derive(Debug)]
@@ -351,7 +352,7 @@ impl JobProcessorService {
         {
             let stale = super::image_trigger_context::stale_image_attempt(
                 &transaction,
-                environment_id,
+                &environment,
                 *source_id,
                 *attempt_id,
             )
@@ -478,42 +479,15 @@ impl JobProcessorService {
                 // a retry is already active or completed, it sorts first and
                 // remains an ordinary duplicate, preventing two workflows.
                 if duplicate_key.is_replayed() && existing.interrupted_by_restart() {
-                    let newer_generation = deployments::Entity::find()
-                        .filter(deployments::Column::ProjectId.eq(project_id))
-                        .filter(deployments::Column::EnvironmentId.eq(environment_id))
-                        // Active work, successful generations, and an
-                        // operator-paused healthy generation all supersede an
-                        // older command. Failed/cancelled/stopped attempts do
-                        // not prove that the newer requested state was applied.
-                        .filter(deployments::Column::State.is_in(vec![
-                            "pending",
-                            "running",
-                            "deploying",
-                            "built",
-                            "ready",
-                            "completed",
-                            "deployed",
-                            "paused",
-                        ]))
-                        .filter(
-                            Condition::any()
-                                .add(deployments::Column::CreatedAt.gt(existing.created_at))
-                                .add(
-                                    Condition::all()
-                                        .add(deployments::Column::CreatedAt.eq(existing.created_at))
-                                        .add(deployments::Column::Id.gt(existing.id)),
-                                ),
-                        )
-                        .order_by_desc(deployments::Column::CreatedAt)
-                        .order_by_desc(deployments::Column::Id)
-                        .one(&transaction)
-                        .await
-                        .map_err(|error| {
-                            creation_error(
-                                "check newer generations before replaying interrupted command",
-                                error,
-                            )
-                        })?;
+                    let newer_generation =
+                        newer_generation(&transaction, &existing, &duplicate_key)
+                            .await
+                            .map_err(|error| {
+                                creation_error(
+                                    "check newer generations before replaying interrupted command",
+                                    error,
+                                )
+                            })?;
                     if let Some(newer) = newer_generation {
                         let outcome = DeploymentCreationOutcome::Duplicate {
                             deployment_id: newer.id,
@@ -3559,6 +3533,34 @@ mod tests {
             deliver("update-3").await,
             DeploymentCreationOutcome::Duplicate { .. }
         ));
+
+        // A restart cut it short instead, and a failover recovered what ran
+        // before. The recovery is nobody's decision, so the update goes ahead.
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET state = 'failed', \
+                 cancelled_reason = '{CONTROL_PLANE_RESTART_FAILED_REASON}' WHERE id = {}",
+            created[0]
+        ))
+        .await
+        .expect("interrupt the update");
+        let mut later_recovery = generation_model(
+            project_id,
+            environment_id,
+            "later-recovery",
+            "completed",
+            "recovered",
+            Utc::now(),
+        );
+        later_recovery.context_vars =
+            Set(Some(serde_json::json!({"trigger": "failover_recovery"})));
+        later_recovery
+            .insert(db.as_ref())
+            .await
+            .expect("insert later recovery");
+        assert!(matches!(
+            deliver("update-4").await,
+            DeploymentCreationOutcome::Created { .. }
+        ));
     }
 
     /// ADR-140 D11: an update that waited in the queue does not undo what a
@@ -3619,6 +3621,45 @@ mod tests {
                 db.execute_unprepared(undo).await.expect("undo");
             }
         }
+
+        // The deployment the environment runs, paused since: starting the
+        // update would bring back what a person stopped. Pausing adds no
+        // deployment, so nothing newer gives it away.
+        let paused = generation_model(
+            project_id,
+            environment_id,
+            "paused",
+            "paused",
+            "running-before",
+            Utc::now(),
+        )
+        .insert(db.as_ref())
+        .await
+        .expect("insert paused deployment");
+        set_current_deployment(db.as_ref(), environment_id, paused.id).await;
+        db.execute_unprepared(&format!(
+            "UPDATE environment_image_sources SET attempt_baseline_deployment_id = {}",
+            paused.id
+        ))
+        .await
+        .expect("decide the attempt over the paused deployment");
+        let outcome = deliver_attempt(
+            db.as_ref(),
+            project_id,
+            environment_id,
+            source_id,
+            attempt_id,
+            "stale",
+        )
+        .await;
+        assert!(matches!(
+            &outcome,
+            DeploymentCreationOutcome::StaleAutomation { reason }
+                if reason.contains(&format!("deployment {} is paused", paused.id))
+        ));
+        db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE state = 'paused'")
+            .await
+            .expect("resume");
 
         // A rollback, still rolling out, and any other deployment.
         let rollback = generation_model(

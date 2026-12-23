@@ -532,6 +532,27 @@ RETURNING s.*
         Ok(())
     }
 
+    /// A claimed scan did not contact its registry, which asked callers to
+    /// wait. The claim moved the source a whole interval ahead; bring it back
+    /// to the end of that wait, so a scan somebody asked for is late rather
+    /// than lost.
+    pub(crate) async fn reschedule_deferred(
+        &self,
+        source: &sources::Model,
+        wait: Duration,
+    ) -> Result<(), ImageAutomationError> {
+        sources::Entity::update_many()
+            .col_expr(sources::Column::NextScanAt, seconds_from_now(wait))
+            .filter(sources::Column::Id.eq(source.id))
+            .filter(sources::Column::Generation.eq(source.generation))
+            .exec(self.db.as_ref())
+            .await
+            .map_err(ImageAutomationError::database(
+                "reschedule a scan its registry held back",
+            ))?;
+        Ok(())
+    }
+
     /// What the environment runs now and what a new deployment of it should
     /// run with. The project's saved image runtime wins; without one, the
     /// command and health-check path of the current deployment carry over, so

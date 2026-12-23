@@ -830,6 +830,26 @@ async fn a_lost_deployment_job_is_sent_again_as_the_same_attempt() {
     assert_eq!(jobs[0].image_automation, jobs[1].image_automation);
     assert_eq!(h.audit.entries().len(), 1, "one decision, audited once");
 
+    // Not over an environment a person paused after it was lost, though:
+    // pausing adds no deployment that would give the decision away.
+    insert_deployment(&h.db, 7201, ENVIRONMENT, "paused", "{}", "{}").await;
+    h.db.execute_unprepared(&format!(
+        "UPDATE environments SET current_deployment_id = 7201 WHERE id = {ENVIRONMENT}; \
+         UPDATE environment_image_sources SET attempt_baseline_deployment_id = 7201"
+    ))
+    .await
+    .unwrap();
+    h.db.execute_unprepared(ten_minutes_pass).await.unwrap();
+    let outcome = scan_again(&h).await;
+    assert!(
+        matches!(&outcome, ScanOutcome::Held { reason } if reason.contains("paused")),
+        "{outcome:?}"
+    );
+    assert_eq!(h.queue.image_jobs().len(), 2);
+    h.db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE id = 7201")
+        .await
+        .unwrap();
+
     // Once it is a deployment, no time passing sends it again.
     insert_attempt_deployment(&h.db, 7301, ENVIRONMENT, "completed", &jobs[1]).await;
     h.db.execute_unprepared(ten_minutes_pass).await.unwrap();
@@ -961,6 +981,94 @@ async fn sources_already_claimed_leave_a_rate_limited_registry_alone() {
 
     assert_eq!(h.registry.calls().len(), 1);
     assert_eq!(reload(&h.db, second.id).await.last_scan_status, None);
+}
+
+/// Somebody asked for the scan of a source that is read once a day.
+#[tokio::test]
+async fn a_scan_a_registry_held_back_runs_when_the_wait_ends_not_an_interval_later() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::new([Err(rate_limited(Some(600)))]),
+        RecordingQueue::new(),
+    );
+    let first = saved_source(&h.sources).await;
+    h.reconciler.scan(&first).await;
+    let mut daily = follow_tag("ghcr.io/org/api", "latest");
+    daily.interval_seconds = Some(86_400);
+    let second = h
+        .sources
+        .put(PROJECT, OTHER_ENVIRONMENT, daily, Some(USER))
+        .await
+        .unwrap()
+        .after;
+
+    assert_eq!(h.reconciler.tick().await.unwrap(), 1);
+
+    assert_eq!(h.registry.calls().len(), 1, "the registry was left alone");
+    let wait = reload(&h.db, second.id).await.next_scan_at - chrono::Utc::now();
+    assert!(
+        (540..=605).contains(&wait.num_seconds()),
+        "due when the ten minutes are over, not tomorrow: {wait}"
+    );
+}
+
+/// Never answers for `slow.example`; every other registry answers at once.
+struct OneRegistryHangs {
+    answered: tokio::sync::mpsc::Sender<String>,
+}
+
+#[async_trait::async_trait]
+impl ImageRegistry for OneRegistryHangs {
+    async fn resolve(
+        &self,
+        repository: &ImageRepository,
+        _access: &crate::registry::RegistryAccess,
+        _policy: &Policy,
+    ) -> Result<Option<ResolvedImage>, RegistryError> {
+        if repository.registry_host == "slow.example" {
+            std::future::pending::<()>().await;
+        }
+        let _ = self.answered.send(repository.name()).await;
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn sources_of_a_registry_that_hangs_do_not_hold_back_the_others() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    // Five due sources of the slow registry, claimed before a healthy one.
+    db.execute_unprepared(&format!(
+        "INSERT INTO environments(id, name, slug, subdomain, host, upstreams, project_id, \
+             created_at, updated_at) \
+         SELECT 7300 + n, 'Slow ' || n, 'slow-' || n, 'shop-slow-' || n, '', '[]', {PROJECT}, \
+             now(), now() FROM generate_series(1, 6) n; \
+         INSERT INTO environment_image_sources(project_id, environment_id, registry_host, \
+             repository, policy, tag, next_scan_at) \
+         SELECT {PROJECT}, 7300 + n, \
+             CASE WHEN n = 6 THEN 'healthy.example' ELSE 'slow.example' END, 'org/app', 'tag', \
+             'latest', now() - (10 - n) * interval '1 minute' FROM generate_series(1, 6) n"
+    ))
+    .await
+    .expect("seed sources");
+    let (answered, mut answers) = tokio::sync::mpsc::channel(8);
+    let reconciler = ImageReconciler::new(
+        Arc::new(ImageSourceService::new(db)),
+        Arc::new(OneRegistryHangs { answered }),
+        Arc::new(AnonymousAccess),
+        RecordingQueue::new(),
+        RecordingAudit::new(),
+        None,
+    );
+
+    let healthy = tokio::select! {
+        _ = reconciler.tick() => None,
+        name = answers.recv() => name,
+        _ = tokio::time::sleep(Duration::from_secs(10)) => None,
+    };
+
+    assert_eq!(healthy.as_deref(), Some("healthy.example/org/app"));
 }
 
 #[tokio::test]

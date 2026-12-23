@@ -24,6 +24,7 @@ use temps_core::{
     ImageSourcePausedAfterRollbackAudit, Job,
 };
 use temps_entities::environment_image_sources as sources;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::access::RegistryAccessSource;
@@ -95,6 +96,8 @@ pub struct ImageReconciler {
     /// only shown on the source.
     notifications: Option<Arc<dyn NotificationService>>,
     host_limits: HostLimits,
+    /// [`SCAN_CONCURRENCY`] slots shared by the scans of every host.
+    slots: Semaphore,
 }
 
 impl ImageReconciler {
@@ -114,6 +117,7 @@ impl ImageReconciler {
             audit,
             notifications,
             host_limits: HostLimits::default(),
+            slots: Semaphore::new(SCAN_CONCURRENCY),
         }
     }
 
@@ -141,7 +145,9 @@ impl ImageReconciler {
                 break;
             }
             futures::stream::iter(claimed)
-                .for_each_concurrent(SCAN_CONCURRENCY, |source| async move {
+                // `scan` bounds what runs. A batch is started whole so that a
+                // scan waiting for its registry's turn holds back no other.
+                .for_each_concurrent(None, |source| async move {
                     let outcome = self.scan(&source).await;
                     debug!(
                         source_id = source.id,
@@ -166,9 +172,14 @@ impl ImageReconciler {
         // Outside the deadline: waiting for a turn is not the scan's failure.
         // The turn ends with the registry read; deciding what it means needs
         // no turn.
-        let Some(turn) = self.host_limits.enter(&source.registry_host).await else {
-            return ScanOutcome::Deferred;
+        let turn = match self.host_limits.enter(&source.registry_host).await {
+            Ok(turn) => turn,
+            Err(wait) => return self.deferred(source, wait).await,
         };
+        // After the turn, never before: a scan waiting for a slow registry
+        // must not occupy a slot another registry's scan could use. The
+        // semaphore is never closed.
+        let _slot = self.slots.acquire().await.ok();
         let resolved =
             match tokio::time::timeout(SCAN_DEADLINE, self.resolve(source, &repository)).await {
                 Ok(Ok(resolved)) => resolved,
@@ -197,6 +208,15 @@ impl ImageReconciler {
             // refused. Shown on the source like any other failure.
             Err(error) => self.failed(source, error.to_string(), None).await,
         }
+    }
+
+    async fn deferred(&self, source: &sources::Model, wait: Duration) -> ScanOutcome {
+        if let Err(error) = self.sources.reschedule_deferred(source, wait).await {
+            // The claim's own schedule stands: the scan happens an interval
+            // later instead of when the wait ends.
+            warn!(source_id = source.id, %error, "Could not reschedule an image source its registry held back");
+        }
+        ScanOutcome::Deferred
     }
 
     async fn resolve(

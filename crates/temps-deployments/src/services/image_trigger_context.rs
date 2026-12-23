@@ -6,7 +6,7 @@
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use temps_entities::{deployments, environment_image_sources};
+use temps_entities::{deployments, environment_image_sources, environments};
 
 /// Why a queued image deployment exists, as stored in the deployment's
 /// `context_vars`. A failover names the deployment it recovers, an
@@ -46,8 +46,8 @@ pub(super) fn image_deployment_trigger_context(
 /// or `None` when it still applies (ADR-140 D11).
 ///
 /// A job can wait in the queue while a person rolls back, deploys something
-/// else, or pauses, repoints or removes the source. Deploying it then would
-/// undo what they did. Call with the environment row locked: every path that
+/// else, pauses the environment, or pauses, repoints or removes the source.
+/// Deploying it then would undo what they did. Call with the environment row locked: every path that
 /// creates a deployment holds that lock, so none can appear between this
 /// check and the insert.
 ///
@@ -56,12 +56,12 @@ pub(super) fn image_deployment_trigger_context(
 /// ahead.
 pub(super) async fn stale_image_attempt(
     transaction: &sea_orm::DatabaseTransaction,
-    environment_id: i32,
+    environment: &environments::Model,
     source_id: i32,
     attempt_id: uuid::Uuid,
 ) -> Result<Option<String>, DbErr> {
     let Some(source) = environment_image_sources::Entity::find_by_id(source_id)
-        .filter(environment_image_sources::Column::EnvironmentId.eq(environment_id))
+        .filter(environment_image_sources::Column::EnvironmentId.eq(environment.id))
         .lock_exclusive()
         .one(transaction)
         .await?
@@ -76,10 +76,25 @@ pub(super) async fn stale_image_attempt(
             "image source {source_id} was changed or found a newer image"
         )));
     }
+    // Pausing changes the running deployment and adds none, so it has to be
+    // looked at by itself. The source holds the image and sends it again once
+    // the environment is resumed.
+    if let Some(current_id) = environment.current_deployment_id {
+        let paused = deployments::Entity::find_by_id(current_id)
+            .filter(deployments::Column::EnvironmentId.eq(environment.id))
+            .filter(deployments::Column::State.eq("paused"))
+            .one(transaction)
+            .await?;
+        if paused.is_some() {
+            return Ok(Some(format!(
+                "the environment's deployment {current_id} is paused"
+            )));
+        }
+    }
     let deployed_since = deployments::Entity::find()
         .select_only()
         .column(deployments::Column::Id)
-        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+        .filter(deployments::Column::EnvironmentId.eq(environment.id))
         .filter(
             deployments::Column::Id.gt(source.attempt_baseline_deployment_id.unwrap_or_default()),
         )

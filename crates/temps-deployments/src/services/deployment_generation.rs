@@ -4,6 +4,8 @@
 //! What identifies a deployment request when it is delivered more than once,
 //! and what creating a deployment for it can come to.
 
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use temps_core::Job;
 use temps_entities::deployments;
 
@@ -100,4 +102,55 @@ pub(super) enum DeploymentCreationOutcome {
     StaleAutomation {
         reason: String,
     },
+}
+
+/// The newest deployment created after `interrupted` that settles what the
+/// environment runs, so that the interrupted command must not be replayed
+/// over it.
+///
+/// Active work, successful generations, and an operator-paused healthy
+/// generation all supersede an older command. Failed, cancelled and stopped
+/// attempts do not prove that the newer requested state was applied.
+///
+/// For an image source's attempt a failover recovery does not count either:
+/// it replaced a lost copy of what ran before, and nobody asked for it
+/// instead of the update. Counting it would leave the source sending the
+/// attempt again and again for nothing.
+pub(super) async fn newer_generation(
+    transaction: &sea_orm::DatabaseTransaction,
+    interrupted: &deployments::Model,
+    key: &DeploymentDuplicateKey,
+) -> Result<Option<deployments::Model>, DbErr> {
+    let mut query = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(interrupted.project_id))
+        .filter(deployments::Column::EnvironmentId.eq(interrupted.environment_id))
+        .filter(deployments::Column::State.is_in([
+            "pending",
+            "running",
+            "deploying",
+            "built",
+            "ready",
+            "completed",
+            "deployed",
+            "paused",
+        ]))
+        .filter(
+            Condition::any()
+                .add(deployments::Column::CreatedAt.gt(interrupted.created_at))
+                .add(
+                    Condition::all()
+                        .add(deployments::Column::CreatedAt.eq(interrupted.created_at))
+                        .add(deployments::Column::Id.gt(interrupted.id)),
+                ),
+        );
+    if matches!(key, DeploymentDuplicateKey::ImageAutomation { .. }) {
+        query = query.filter(Expr::cust(
+            "context_vars ->> 'trigger' IS DISTINCT FROM 'failover_recovery'",
+        ));
+    }
+    query
+        .order_by_desc(deployments::Column::CreatedAt)
+        .order_by_desc(deployments::Column::Id)
+        .one(transaction)
+        .await
 }

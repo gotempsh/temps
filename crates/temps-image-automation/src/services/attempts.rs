@@ -206,20 +206,9 @@ impl ImageSourceService {
             Self::store_attempt(connection, source, resolved, None).await?;
             return Ok(Decision::AlreadyRunning);
         }
-        if let Some(paused) = target.paused_deployment_id {
-            let reason = format!(
-                "The environment's deployment {paused} is paused. The image is deployed after it \
-                 is resumed"
-            );
-            return Self::hold(connection, source, resolved, reason).await;
-        }
-        if let Some(busy) =
-            Self::foreign_deployment_in_flight(connection, &source, environment).await?
+        if let Some(reason) =
+            Self::environment_busy(connection, &source, environment, &target).await?
         {
-            let reason = format!(
-                "Deployment {busy} of the environment is still in progress. The image is \
-                 deployed after it"
-            );
             return Self::hold(connection, source, resolved, reason).await;
         }
 
@@ -292,7 +281,14 @@ impl ImageSourceService {
         if !waited_long_enough {
             return unchanged(&source).await;
         }
+        // The same as for a new image: the environment may have been paused,
+        // or a failover started, after the attempt was lost.
         let target = Self::deployment_target(connection, source.project_id, environment).await?;
+        if let Some(reason) =
+            Self::environment_busy(connection, &source, environment, &target).await?
+        {
+            return Self::hold(connection, source, resolved, reason).await;
+        }
         let previous = source.clone();
         let baseline = source.attempt_baseline_deployment_id.unwrap_or_default();
         Self::store_attempt(connection, source, resolved, Some((attempt_id, baseline))).await?;
@@ -435,6 +431,29 @@ impl ImageSourceService {
                 deployment.state == "failed" && !deployment.interrupted_by_restart()
             })
             .map(|deployment| deployment.id))
+    }
+
+    /// Why no image may be deployed to the environment right now, whether it
+    /// is new or being sent again.
+    async fn environment_busy<C: ConnectionTrait>(
+        connection: &C,
+        source: &sources::Model,
+        environment: &environments::Model,
+        target: &DeploymentTarget,
+    ) -> Result<Option<String>, ImageAutomationError> {
+        if let Some(paused) = target.paused_deployment_id {
+            return Ok(Some(format!(
+                "The environment's deployment {paused} is paused. The image is deployed after it \
+                 is resumed"
+            )));
+        }
+        let in_flight = Self::foreign_deployment_in_flight(connection, source, environment).await?;
+        Ok(in_flight.map(|busy| {
+            format!(
+                "Deployment {busy} of the environment is still in progress. The image is \
+                 deployed after it"
+            )
+        }))
     }
 
     /// A deployment somebody else asked for that is still being rolled out.

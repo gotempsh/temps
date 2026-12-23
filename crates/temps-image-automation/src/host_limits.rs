@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Scans of one registry host in flight at once, in this process. Below the
-/// reconciler's own concurrency, so one slow registry never holds every slot.
+/// reconciler's own concurrency, and waited for before one of its slots is
+/// taken, so one slow registry never holds every slot.
 pub(crate) const SCANS_PER_HOST: usize = 2;
 
 /// Hosts remembered before those with nothing to remember are dropped.
@@ -32,10 +33,10 @@ pub(crate) struct HostLimits {
 }
 
 impl HostLimits {
-    /// Wait for a turn at `host`. `None` when the host asked callers to stay
-    /// away and that time has not passed, checked once the turn has come: the
+    /// Wait for a turn at `host`. `Err` with the time that is left when the
+    /// host asked callers to stay away, checked once the turn has come: the
     /// scan before this one may be the one that was told.
-    pub(crate) async fn enter(&self, host: &str) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn enter(&self, host: &str) -> Result<OwnedSemaphorePermit, Duration> {
         let permits = {
             let mut hosts = self.hosts();
             if hosts.len() >= PRUNE_ABOVE {
@@ -55,13 +56,17 @@ impl HostLimits {
                 .clone()
         };
         // The semaphore is never closed.
-        let permit = permits.acquire_owned().await.ok()?;
-        let waiting = self
+        let permit = permits.acquire_owned().await.map_err(|_| Duration::ZERO)?;
+        let left = self
             .hosts()
             .get(host)
             .and_then(|host| host.waiting_until)
-            .is_some_and(|until| until > Instant::now());
-        (!waiting).then_some(permit)
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero());
+        match left {
+            Some(left) => Err(left),
+            None => Ok(permit),
+        }
     }
 
     /// `host` asked callers to stay away for `wait`.
@@ -94,10 +99,10 @@ mod tests {
                 .is_err(),
             "the third scan of the host waits"
         );
-        assert!(limits.enter("docker.io").await.is_some());
+        assert!(limits.enter("docker.io").await.is_ok());
 
         drop(first);
-        assert!(limits.enter("ghcr.io").await.is_some());
+        assert!(limits.enter("ghcr.io").await.is_ok());
     }
 
     #[tokio::test]
@@ -106,11 +111,11 @@ mod tests {
         drop(limits.enter("ghcr.io").await);
         limits.defer("ghcr.io", Duration::from_millis(80));
 
-        assert!(limits.enter("ghcr.io").await.is_none());
-        assert!(limits.enter("docker.io").await.is_some());
+        assert!(limits.enter("ghcr.io").await.is_err());
+        assert!(limits.enter("docker.io").await.is_ok());
 
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(limits.enter("ghcr.io").await.is_some());
+        assert!(limits.enter("ghcr.io").await.is_ok());
     }
 
     #[tokio::test]
@@ -122,6 +127,6 @@ mod tests {
             drop(limits.enter(&format!("registry-{index}.example")).await);
         }
         assert!(limits.hosts().len() <= PRUNE_ABOVE);
-        assert!(limits.enter("limited.example").await.is_none());
+        assert!(limits.enter("limited.example").await.is_err());
     }
 }
