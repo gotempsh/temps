@@ -12,6 +12,7 @@ use axum::extract::{Extension, Path, State};
 use axum::http::{header, Request, StatusCode};
 use axum::Json;
 use chrono::Utc;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use temps_authz::permissions::Role;
 use temps_authz::{AuthContext, RequireAuth};
@@ -64,6 +65,8 @@ struct FakeProber {
     outcome: ProbeOutcome,
     seen: Mutex<Vec<(CheckSpec, Target, CheckRequest)>>,
     rename_during_probe: Mutex<Option<(Arc<sea_orm::DatabaseConnection>, i32)>>,
+    /// A save of (project, monitor) that lands mid-probe.
+    save_during_probe: Mutex<Option<(TargetMonitorService, i32, i32, UpdateTargetMonitorRequest)>>,
 }
 
 impl FakeProber {
@@ -72,6 +75,7 @@ impl FakeProber {
             outcome,
             seen: Mutex::new(Vec::new()),
             rename_during_probe: Mutex::new(None),
+            save_during_probe: Mutex::new(None),
         })
     }
 }
@@ -98,6 +102,13 @@ impl TargetProber for FakeProber {
             let mut active: status_monitors::ActiveModel = model.into();
             active.name = Set("renamed while probing".to_string());
             active.update(db.as_ref()).await.expect("rename");
+        }
+        let save = self.save_during_probe.lock().expect("save lock").take();
+        if let Some((service, project_id, monitor_id, request)) = save {
+            service
+                .update(project_id, monitor_id, request)
+                .await
+                .expect("save during the probe");
         }
         self.outcome.clone()
     }
@@ -205,6 +216,7 @@ fn http_request(target: &str) -> CreateTargetMonitorRequest {
         }),
         check_interval_seconds: Some(10),
         probe_from_nodes: false,
+        failure_threshold: None,
     }
 }
 
@@ -349,6 +361,7 @@ async fn invalid_and_non_public_targets_are_refused() {
         request: None,
         check_interval_seconds: None,
         probe_from_nodes: false,
+        failure_threshold: None,
     };
     assert!(matches!(
         checked.create(fx.project_id, tcp).await,
@@ -640,6 +653,112 @@ async fn a_check_of_settings_changed_mid_probe_is_discarded() {
         .await
         .expect("checks");
     assert!(checks.is_empty(), "the stale result was not written");
+}
+
+/// A probe checks the same thing whatever the failure threshold, so a result
+/// in flight while only the threshold is saved still counts; one of a target
+/// that was replaced meanwhile does not.
+#[tokio::test]
+async fn a_threshold_saved_mid_probe_keeps_the_result_and_a_new_target_does_not() {
+    let Some(fx) = fixture().await else { return };
+    let monitor = fx
+        .service()
+        .create(
+            fx.project_id,
+            CreateTargetMonitorRequest {
+                failure_threshold: Some(3),
+                ..http_request("https://api.example.test/")
+            },
+        )
+        .await
+        .expect("create");
+    let locations = serde_json::json!({ "kept": true });
+    status_monitors::Entity::update_many()
+        .col_expr(
+            status_monitors::Column::LocationResults,
+            Expr::value(locations.clone()),
+        )
+        .filter(status_monitors::Column::Id.eq(monitor.id))
+        .exec(fx.db.as_ref())
+        .await
+        .expect("last answers per location");
+    let load = || async {
+        status_monitors::Entity::find_by_id(monitor.id)
+            .one(fx.db.as_ref())
+            .await
+            .expect("load")
+            .expect("monitor")
+    };
+    let saved_statuses = || async {
+        status_checks::Entity::find()
+            .filter(status_checks::Column::MonitorId.eq(monitor.id))
+            .all(fx.db.as_ref())
+            .await
+            .expect("checks")
+            .into_iter()
+            .map(|check| check.status)
+            .collect::<Vec<_>>()
+    };
+    let prober = FakeProber::new(ProbeOutcome {
+        status: ProbeStatus::Operational,
+        response_time_ms: Some(5),
+        message: None,
+    });
+    let health = health_service(&fx, prober.clone()).await;
+
+    *prober.save_during_probe.lock().expect("save") = Some((
+        fx.service(),
+        fx.project_id,
+        monitor.id,
+        UpdateTargetMonitorRequest {
+            failure_threshold: Some(2),
+            ..Default::default()
+        },
+    ));
+    let before = load().await;
+    health.run_all_checks().await.expect("sweep");
+    let after = load().await;
+    assert_eq!(after.failure_threshold, Some(2));
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.location_results, Some(locations));
+    assert!(after.next_check_at.is_some(), "the claimed slot is kept");
+    assert_eq!(
+        saved_statuses().await,
+        ["operational"],
+        "the recovery in flight is recorded"
+    );
+
+    // Due again; this time the same save also replaces the target.
+    status_monitors::Entity::update_many()
+        .col_expr(
+            status_monitors::Column::NextCheckAt,
+            Expr::value(Option::<temps_core::UtcDateTime>::None),
+        )
+        .filter(status_monitors::Column::Id.eq(monitor.id))
+        .exec(fx.db.as_ref())
+        .await
+        .expect("due");
+    *prober.save_during_probe.lock().expect("save") = Some((
+        fx.service(),
+        fx.project_id,
+        monitor.id,
+        UpdateTargetMonitorRequest {
+            target: Some("https://api.example.test/v2".to_string()),
+            failure_threshold: Some(4),
+            ..Default::default()
+        },
+    ));
+    health.run_all_checks().await.expect("sweep");
+    assert_eq!(prober.seen.lock().expect("seen").len(), 2);
+    let after = load().await;
+    assert_eq!(after.failure_threshold, Some(4));
+    assert_eq!(after.location_results, None);
+    assert_eq!(after.next_check_at, None, "the new target is checked next");
+    assert_eq!(
+        saved_statuses().await,
+        ["operational"],
+        "the result of the old target is discarded"
+    );
 }
 
 #[tokio::test]
@@ -959,6 +1078,7 @@ async fn checked_from_nodes_the_majority_decides_and_every_answer_is_kept() {
             fx.project_id,
             CreateTargetMonitorRequest {
                 probe_from_nodes: true,
+                failure_threshold: None,
                 ..http_request("https://api.example.test/")
             },
         )
@@ -1056,6 +1176,7 @@ async fn one_failing_location_is_not_an_outage_and_others_are_not_asked() {
             fx.project_id,
             CreateTargetMonitorRequest {
                 probe_from_nodes: true,
+                failure_threshold: None,
                 ..http_request("https://api.example.test/a")
             },
         )
@@ -1319,4 +1440,109 @@ async fn interval_changes_are_recorded_for_past_coverage() {
         .map(|change| change.previous_interval_seconds)
         .collect();
     assert_eq!(recorded, vec![first, 600]);
+}
+
+#[tokio::test]
+async fn a_target_monitor_stores_its_failure_threshold_and_audits_it() {
+    let Some(fx) = fixture().await else { return };
+    let audit = Arc::new(RecordingAudit::default());
+    let state = fx.routes(audit.clone());
+    let service = fx.service();
+
+    let refused = service
+        .create(
+            fx.project_id,
+            CreateTargetMonitorRequest {
+                failure_threshold: Some(11),
+                ..http_request("https://api.example.test/")
+            },
+        )
+        .await
+        .expect_err("more than ten failed checks");
+    assert!(
+        matches!(refused, TargetMonitorError::Config { .. }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("got 11"), "{refused}");
+
+    let created = create_target_monitor(
+        auth(Role::Admin),
+        State(state.clone()),
+        metadata(),
+        Path(fx.project_id),
+        Json(CreateTargetMonitorRequest {
+            failure_threshold: Some(3),
+            ..http_request("https://api.example.test/")
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("admin creates"));
+    let response = axum::response::IntoResponse::into_response(created);
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let monitor: MonitorResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(monitor.failure_threshold, 3);
+
+    let invalid = update_target_monitor(
+        auth(Role::Admin),
+        State(state.clone()),
+        metadata(),
+        Path((fx.project_id, monitor.id)),
+        Json(UpdateTargetMonitorRequest {
+            failure_threshold: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let Err(problem) = invalid else {
+        panic!("a threshold of zero")
+    };
+    assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+
+    let reset = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                failure_threshold: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("back to the default");
+    assert_eq!(reset.failure_threshold, None, "NULL, not 1");
+    let four = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                failure_threshold: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("four");
+    assert_eq!(four.failure_threshold, Some(4));
+    let kept = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                name: Some("Payments".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rename");
+    assert_eq!(
+        kept.failure_threshold,
+        Some(4),
+        "a field left out keeps its value"
+    );
+
+    let entries = audit.entries.lock().expect("audit").clone();
+    assert_eq!(entries.len(), 1, "only the successful write is audited");
+    assert_eq!(entries[0].1["failure_threshold"], 3);
 }
