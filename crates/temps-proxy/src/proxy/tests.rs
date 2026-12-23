@@ -1088,6 +1088,14 @@ mod traffic_classification_tests {
     }
 
     #[test]
+    fn classifies_temps_reachability_checks_as_synthetic_system_traffic() {
+        assert_eq!(
+            LoadBalancer::traffic_classification("/", "Temps-Reachability/1.0"),
+            ("temps_monitor", true)
+        );
+    }
+
+    #[test]
     fn leaves_customer_requests_as_proxy_traffic() {
         assert_eq!(
             LoadBalancer::traffic_classification("/api/health", "Mozilla/5.0"),

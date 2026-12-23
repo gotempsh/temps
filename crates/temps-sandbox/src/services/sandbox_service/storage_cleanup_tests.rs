@@ -1698,6 +1698,7 @@ fn project_row(git_url: Option<&str>) -> projects::Model {
         instantiation_token: None,
         cloud_telemetry_attribute_allowlist: Vec::new(),
         allowed_capabilities: Vec::new(),
+        read_only_root_paths: None,
         identical_build_mode: Default::default(),
         identical_build_scope: Default::default(),
     }
