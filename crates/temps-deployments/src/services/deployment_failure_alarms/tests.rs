@@ -2132,3 +2132,5 @@ async fn resolving_a_failure_alarm_by_hand_follows_the_preferences_in_force() {
         assert_eq!(recoveries, expected, "scenario {index}");
     }
 }
+
+mod project_deleted;

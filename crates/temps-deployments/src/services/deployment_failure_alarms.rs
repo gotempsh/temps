@@ -32,7 +32,9 @@
 //! environment was deleted (a preview whose branch is gone) raises nothing,
 //! and deleting an environment closes the alarms raised here for it, without
 //! a recovery notification: nothing recovered, and no later deployment of
-//! that environment could close them.
+//! that environment could close them. Deleting a project deletes its
+//! environments' rows with it, which leaves the alarms open and naming
+//! neither: those are closed the same way once the project is gone.
 //!
 //! A failover recovery redeploy is left to [`super::FailoverRecoveryAlarms`],
 //! which raises its own critical alarm for it. A later successful deployment
@@ -59,7 +61,8 @@ use sea_orm::{
 };
 use temps_core::retry::RetryConfig;
 use temps_core::{
-    DeploymentFailedJob, DeploymentSucceededJob, EnvironmentDeletedJob, Job, JobQueue, QueueError,
+    DeploymentFailedJob, DeploymentSucceededJob, EnvironmentDeletedJob, Job, JobQueue,
+    ProjectDeletedJob, QueueError,
 };
 use temps_entities::{alarms, deployments, environments, projects};
 use temps_monitoring::alarm_service::{
@@ -150,6 +153,16 @@ pub enum DeploymentFailureAlarmError {
         #[source]
         source: AlarmError,
     },
+
+    #[error(
+        "Failed to close the failed-deployment alarms left without a project or an \
+         environment after project {project_id} was deleted: {source}"
+    )]
+    ResolveOrphaned {
+        project_id: i32,
+        #[source]
+        source: AlarmError,
+    },
 }
 
 impl DeploymentFailureAlarmError {
@@ -163,7 +176,8 @@ impl DeploymentFailureAlarmError {
             }
             Self::Fire { source, .. }
             | Self::Resolve { source, .. }
-            | Self::ResolveDeleted { source, .. } => {
+            | Self::ResolveDeleted { source, .. }
+            | Self::ResolveOrphaned { source, .. } => {
                 matches!(source, AlarmError::Database { .. })
             }
         }
@@ -574,6 +588,19 @@ impl DeploymentFailureAlarms {
             .await
     }
 
+    /// [`Self::on_project_deleted`], retrying transient failures.
+    pub async fn on_project_deleted_retrying(
+        &self,
+        event: &ProjectDeletedJob,
+    ) -> Result<usize, DeploymentFailureAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_project_deleted(event),
+                DeploymentFailureAlarmError::is_transient,
+            )
+            .await
+    }
+
     /// Handle one job from the queue, in the order the queue delivers them:
     /// a success is handled only after every failure queued before it has
     /// raised its alarm, so it closes that alarm, and so does the deletion
@@ -607,6 +634,11 @@ impl DeploymentFailureAlarms {
                         environment_id = event.environment_id,
                         "{e}"
                     );
+                }
+            }
+            Job::ProjectDeleted(event) => {
+                if let Err(e) = self.on_project_deleted_retrying(event).await {
+                    warn!(project_id = event.project_id, "{e}");
                 }
             }
             _ => {}
@@ -913,6 +945,76 @@ impl DeploymentFailureAlarms {
                 environment_id = event.environment_id,
                 closed,
                 "Environment deleted; closed its failed-deployment alarms"
+            );
+        }
+        Ok(closed)
+    }
+
+    /// The project `event` names was deleted: close the open alarms this
+    /// listener raised that are left naming neither a project nor an
+    /// environment. Returns how many it closed.
+    ///
+    /// Deleting a project announces each of its environments as deleted
+    /// before its rows are removed, while they still exist, so
+    /// [`Self::on_environment_deleted`] closes nothing then; and the delete
+    /// clears the project, environment and deployment of the project's
+    /// alarms instead of removing them. They would stay firing with no
+    /// project to list them under and no deployment that could close them.
+    /// This event is sent only after the delete committed, so whichever of
+    /// the two is handled first, and whether a failure raised its alarm
+    /// before or after the environments were announced, the alarms are
+    /// orphaned by the time this runs.
+    ///
+    /// Nothing is deleted, and nothing is matched by a value the event
+    /// carries: the alarms no longer name the project. An alarm is closed
+    /// only when this listener raised it (it records the kind of failure,
+    /// which no other alarm does) and it names no project and no
+    /// environment, which this listener's alarms always do until those rows
+    /// are deleted. So every alarm found belongs to a project that is gone,
+    /// this one or one whose event was missed; another project's alarms,
+    /// alarms of another type and a failover recovery's alarm are not read.
+    /// No recovery notification is sent, since nothing recovered;
+    /// `Job::AlarmResolved` still is.
+    pub async fn on_project_deleted(
+        &self,
+        event: &ProjectDeletedJob,
+    ) -> Result<usize, DeploymentFailureAlarmError> {
+        let resolve_error = |source| DeploymentFailureAlarmError::ResolveOrphaned {
+            project_id: event.project_id,
+            source,
+        };
+        let mut closed = 0;
+        let mut after_id = 0;
+        loop {
+            let open = alarms::Entity::find()
+                .filter(alarms::Column::ProjectId.is_null())
+                .filter(alarms::Column::EnvironmentId.is_null())
+                .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
+                .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
+                .filter(raised_by_failure_alarms())
+                .filter(alarms::Column::Id.gt(after_id))
+                .order_by_asc(alarms::Column::Id)
+                .limit(RESOLVE_BATCH)
+                .all(self.db.as_ref())
+                .await
+                .map_err(|source| resolve_error(AlarmError::from(source)))?;
+            let Some(last) = open.last() else { break };
+            after_id = last.id;
+            let last_batch = (open.len() as u64) < RESOLVE_BATCH;
+            closed += self
+                .alarm_service
+                .resolve_open_alarms_of_gone_environments_silent(open, AlarmType::DeploymentFailed)
+                .await
+                .map_err(resolve_error)?
+                .len();
+            if last_batch {
+                break;
+            }
+        }
+        if closed > 0 {
+            info!(
+                project_id = event.project_id,
+                closed, "Project deleted; closed the failed-deployment alarms it left behind"
             );
         }
         Ok(closed)
