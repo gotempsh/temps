@@ -78,11 +78,6 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
     let custom_domain_routes = super::custom_domains::configure_routes();
 
     Router::new()
-        .route(
-            "/projects/{id}/compose-security",
-            get(super::compose_security::get_compose_security)
-                .put(super::compose_security::update_compose_security),
-        )
         // Project CRUD routes
         .route("/projects/{id}", get(get_project))
         .route("/projects/by-slug/{slug}", get(get_project_by_slug))

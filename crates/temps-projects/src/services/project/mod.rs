@@ -79,7 +79,7 @@ mod templates;
 mod variables;
 mod webhooks;
 
-use super::{compose_security, data_purge, types};
+use super::{data_purge, types};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
 use git_settings::would_desync_git_url;
 pub use live_status::EnvironmentLiveStatus;
