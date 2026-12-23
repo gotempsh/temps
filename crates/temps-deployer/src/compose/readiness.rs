@@ -121,8 +121,8 @@ impl ComposeExecutor {
         format!(
             "\n\nService(s) {} failed with \"Operation not permitted\" despite Temps granting \
              every sandboxed Compose service {} by default — the capabilities official image \
-             entrypoints commonly need to fix ownership on a data/cache directory and drop from \
-             root to a service user. This means the image needs a capability outside that \
+             entrypoints commonly need to fix ownership on a data/cache directory, drop from root \
+             to a service user and stop it. This means the image needs a capability outside that \
              default set, or hit an unrelated permission problem (e.g. a read-only mount). If \
              the image genuinely needs broader permissions, use \"Disable sandbox\" for it in \
              {}, then redeploy.",

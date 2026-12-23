@@ -1170,7 +1170,6 @@ impl GarageService {
                 ..Default::default()
             }]),
             log_config: Some(crate::utils::default_service_log_config()),
-            security_opt: Some(vec!["no-new-privileges:true".to_string()]),
             pids_limit: Some(512),
             restart_policy: Some(bollard::models::RestartPolicy {
                 name: Some(bollard::models::RestartPolicyNameEnum::ALWAYS),
@@ -1179,6 +1178,10 @@ impl GarageService {
             ..Default::default()
         };
         limits.apply_to_host_config(&mut host_config);
+        temps_providers_core::utils::limit_service_privileges(
+            &config.docker_image,
+            &mut host_config,
+        );
 
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.clone()),
