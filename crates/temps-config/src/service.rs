@@ -118,7 +118,7 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 11] = [
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
     "preview_gateway",
@@ -129,6 +129,7 @@ const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
     "shield",
     "trusted_private_networks",
     "trusted_proxy_cidrs",
+    "serve_profile",
 ];
 
 /// Whether a write merged onto `base` would revert something stored in
@@ -7432,6 +7433,24 @@ mod tests {
                 .as_deref(),
             Some("control-plane")
         );
+    }
+
+    /// The save keeps the recorded profile whatever its merge base says, so a
+    /// console that starts meanwhile is no reason to refuse it.
+    #[test]
+    fn a_profile_recorded_during_a_settings_save_does_not_make_the_save_stale() {
+        let base = AppSettings {
+            serve_profile: Some("full".to_string()),
+            ..AppSettings::default()
+        };
+        let mut locked = AppSettings {
+            serve_profile: Some("control-plane".to_string()),
+            ..base.clone()
+        };
+        assert!(!merge_base_is_stale(&base, &locked));
+
+        locked.preview_domain = "changed.example.test".to_string();
+        assert!(merge_base_is_stale(&base, &locked));
     }
 
     #[tokio::test]
