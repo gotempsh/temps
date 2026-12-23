@@ -496,6 +496,27 @@ impl ExternalServiceManager {
         Ok(project_services_list)
     }
 
+    /// The projects an alarm about the service can be raised for: every
+    /// project it is linked to, whoever asks, in project id order, at most
+    /// `limit`. An alarm is raised for one of them, so whether it notifies
+    /// anyone is decided on all of them and not on the ones a caller may list.
+    pub async fn alarm_project_ids(
+        &self,
+        service_id_val: i32,
+        limit: u64,
+    ) -> Result<Vec<i32>, ExternalServiceError> {
+        Ok(project_services::Entity::find()
+            .select_only()
+            .column(project_services::Column::ProjectId)
+            .distinct()
+            .filter(project_services::Column::ServiceId.eq(service_id_val))
+            .order_by_asc(project_services::Column::ProjectId)
+            .limit(limit)
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await?)
+    }
+
     pub async fn list_service_projects_paginated(
         &self,
         service_id_val: i32,

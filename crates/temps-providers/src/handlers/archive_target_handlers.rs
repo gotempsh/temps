@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! "Test archive target" for a PostgreSQL service's continuous WAL archiving.
+//! "Test archive target" for a PostgreSQL service's continuous WAL archiving,
+//! and whether its archiving alarms would notify anyone.
 //!
 //! ```text
-//! POST /external-services/{id}/wal-archive/test   run WAL-G's write check (audited)
+//! POST /external-services/{id}/wal-archive/test            run WAL-G's write check (audited)
+//! GET  /external-services/{id}/wal-archive/alarm-coverage  whether the archiving alarms reach a destination
 //! ```
 //!
 //! WAL-G writes a small probe object to one fixed key in the service's own
@@ -20,7 +22,7 @@ use axum::{
     extract::{Extension, Path, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -244,17 +246,166 @@ async fn audited_response(
     Json(ArchiveTargetTestResponse::from(outcome))
 }
 
+/// How many of a database's linked projects the alarm coverage asks about.
+/// Linked to more, the rest are reported as not checked, never as covered.
+const MAX_ALARM_COVERAGE_PROJECTS: usize = 20;
+
+/// Severity of the seeded "WAL archiving failing" and "WAL backlog" rules.
+const WAL_ALARM_SEVERITY: &str = "critical";
+
+/// Whether a database's WAL archiving alarms would notify anyone.
+///
+/// The alarm is a critical metric alert raised for one of the projects the
+/// database is linked to, any of them, with no environment; linked to none,
+/// it carries no project. A route filtered to other projects or other kinds
+/// of notification does not deliver it, so the answer holds only when every
+/// project it can be raised for has a destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct WalAlarmCoverageResponse {
+    /// Whether the alarms reach a destination whichever linked project they
+    /// are raised for.
+    pub configured: bool,
+    /// When `configured` is false: true when the alarms may still reach a
+    /// destination (some linked project has one, or not every case could be
+    /// checked), false when they reach nobody.
+    pub uncertain: bool,
+    /// Whether the database is linked to a project. Linked to none, its
+    /// alarms carry no project, and only a route without a project filter
+    /// delivers them.
+    pub linked: bool,
+    /// Why the alarms may not be delivered, when `configured` is false.
+    pub reason: Option<String>,
+    /// Console path that fixes the gap, when `configured` is false.
+    pub setup_path: Option<String>,
+}
+
+impl WalAlarmCoverageResponse {
+    /// From the destinations counted for each project the alarm can be
+    /// raised for (one count for "no project" when `linked` is false). A
+    /// count of `None` could not be established, and `unchecked` says the
+    /// database is linked to more projects than were asked about: neither is
+    /// ever read as covered.
+    fn from_counts(linked: bool, counts: &[Option<usize>], unchecked: bool) -> Self {
+        let uncovered = counts.iter().filter(|count| **count == Some(0)).count();
+        let unknown = unchecked || counts.iter().any(Option::is_none);
+        let configured = uncovered == 0 && !unknown;
+        let nobody = !unknown && uncovered == counts.len();
+        let reason = if configured {
+            None
+        } else if uncovered == 0 {
+            Some(
+                "Could not check a notification destination for every project this database is linked to"
+                    .to_string(),
+            )
+        } else if nobody {
+            Some(format!(
+                "No enabled notification route sends {WAL_ALARM_SEVERITY} metric alerts to an enabled provider"
+            ))
+        } else {
+            Some(format!(
+                "No enabled notification route sends {WAL_ALARM_SEVERITY} metric alerts to an enabled provider for some of the projects this database is linked to"
+            ))
+        };
+        Self {
+            configured,
+            uncertain: !configured && !nobody,
+            linked,
+            reason,
+            setup_path: (!configured).then(|| "/settings/notifications?tab=routes".to_string()),
+        }
+    }
+}
+
+/// What a WAL archiving alarm raised for `project_id` carries.
+fn wal_alarm_scope(project_id: Option<i32>) -> temps_core::notifications::NotificationScope {
+    temps_core::notifications::NotificationScope {
+        project_id,
+        environment_id: None,
+        source: Some(temps_core::notifications::NotificationSource::MetricAlert),
+    }
+}
+
+#[utoipa::path(
+    tag = "External Services",
+    get,
+    path = "/external-services/{id}/wal-archive/alarm-coverage",
+    operation_id = "getWalAlarmCoverage",
+    params(("id" = i32, Path, description = "External service ID")),
+    responses(
+        (status = 200, description = "Whether the service's WAL archiving alarms would notify anyone", body = WalAlarmCoverageResponse),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
+        (status = 404, description = "Service not found", body = temps_core::problemdetails::ProblemDetails),
+        (status = 500, description = "Internal server error", body = temps_core::problemdetails::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_wal_alarm_coverage(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> Result<Json<WalAlarmCoverageResponse>, Problem> {
+    permission_guard!(auth, ExternalServicesRead);
+    crate::handlers::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state)
+        .await?;
+    // Every linked project, also the ones this caller cannot list: the alarm
+    // is raised for any of them. Only a yes or no about them is returned.
+    let mut project_ids = app_state
+        .external_service_manager
+        .alarm_project_ids(id, MAX_ALARM_COVERAGE_PROJECTS as u64 + 1)
+        .await
+        .map_err(|e| {
+            error!(service_id = id, error = %e, "Failed to load the linked projects of a service for its alarm coverage");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Failed to check alarm coverage")
+                .with_detail(format!(
+                    "Could not load the projects service {id} is linked to"
+                ))
+        })?;
+    let unchecked = project_ids.len() > MAX_ALARM_COVERAGE_PROJECTS;
+    project_ids.truncate(MAX_ALARM_COVERAGE_PROJECTS);
+    let linked = !project_ids.is_empty();
+    let raised_for: Vec<Option<i32>> = if linked {
+        project_ids.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    let mut counts = Vec::with_capacity(raised_for.len());
+    for project_id in raised_for {
+        let count = match app_state
+            .notification_service
+            .destination_count(WAL_ALARM_SEVERITY, &wal_alarm_scope(project_id))
+            .await
+        {
+            Ok(count) => count,
+            Err(e) => {
+                tracing::warn!(service_id = id, error = %e, "Could not count the destinations of a WAL archiving alarm");
+                None
+            }
+        };
+        counts.push(count);
+    }
+    Ok(Json(WalAlarmCoverageResponse::from_counts(
+        linked, &counts, unchecked,
+    )))
+}
+
 pub fn configure_routes() -> Router<Arc<AppState>> {
-    Router::new().route(
-        "/external-services/{id}/wal-archive/test",
-        post(test_wal_archive_target),
-    )
+    Router::new()
+        .route(
+            "/external-services/{id}/wal-archive/test",
+            post(test_wal_archive_target),
+        )
+        .route(
+            "/external-services/{id}/wal-archive/alarm-coverage",
+            get(get_wal_alarm_coverage),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(test_wal_archive_target),
-    components(schemas(ArchiveTargetTestResponse))
+    paths(test_wal_archive_target, get_wal_alarm_coverage),
+    components(schemas(ArchiveTargetTestResponse, WalAlarmCoverageResponse))
 )]
 pub struct ArchiveTargetApiDoc;
 
@@ -356,6 +507,24 @@ mod tests {
         project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
         local_workloads_enabled: bool,
     ) -> Arc<AppState> {
+        state_with_notifications(
+            db,
+            audit,
+            project_access_checker,
+            local_workloads_enabled,
+            Arc::new(crate::handlers::types::StaticNotificationService {
+                destinations: Some(0),
+            }),
+        )
+    }
+
+    fn state_with_notifications(
+        db: MockDatabase,
+        audit: RecordingAuditLogger,
+        project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+        local_workloads_enabled: bool,
+        notification_service: Arc<dyn temps_core::notifications::NotificationService>,
+    ) -> Arc<AppState> {
         let db = Arc::new(db.into_connection());
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
             "archive-target-handler-test",
@@ -390,10 +559,212 @@ mod tests {
             telemetry: Arc::new(temps_core::NoopTelemetryReporter),
             project_access_checker,
             application_network_reconciler: None,
-            notification_service: Arc::new(crate::handlers::types::StaticNotificationService {
-                destinations: Some(0),
-            }),
+            notification_service,
         })
+    }
+
+    /// Destinations per project an alarm is raised for; a project not listed
+    /// cannot be counted.
+    struct DestinationsByProject {
+        counts: std::collections::HashMap<Option<i32>, usize>,
+        asked: Mutex<Vec<temps_core::notifications::NotificationScope>>,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for DestinationsByProject {
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
+
+        async fn destination_count(
+            &self,
+            _severity: &str,
+            scope: &temps_core::notifications::NotificationScope,
+        ) -> Result<Option<usize>, temps_core::notifications::NotificationError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(*scope);
+            Ok(self.counts.get(&scope.project_id).copied())
+        }
+    }
+
+    /// The ownership check of an unlinked service's creator is not what is
+    /// under test: an administrator's read, then the linked projects.
+    fn owned_then_linked(service: &external_services::Model, project_ids: &[i32]) -> MockDatabase {
+        use sea_orm::IntoMockRow;
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([Vec::<project_services::Model>::new()])
+            .append_query_results([project_ids
+                .iter()
+                .map(|project_id| {
+                    std::collections::BTreeMap::from([(
+                        "project_id",
+                        sea_orm::Value::from(*project_id),
+                    )])
+                    .into_mock_row()
+                })
+                .collect::<Vec<_>>()])
+    }
+
+    async fn alarm_coverage(
+        project_ids: &[i32],
+        counts: &[(Option<i32>, usize)],
+    ) -> (StatusCode, serde_json::Value, Vec<Option<i32>>) {
+        let notifications = Arc::new(DestinationsByProject {
+            counts: counts.iter().copied().collect(),
+            asked: Mutex::new(Vec::new()),
+        });
+        let app = state_with_notifications(
+            owned_then_linked(&service("postgres"), project_ids),
+            RecordingAuditLogger::default(),
+            None,
+            true,
+            notifications.clone(),
+        );
+        let (status, body) = body_json(
+            get_wal_alarm_coverage(
+                RequireAuth(auth(temps_auth::Role::Admin)),
+                State(app),
+                Path(7),
+            )
+            .await,
+        )
+        .await;
+        let asked = notifications
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|scope| {
+                assert_eq!(scope.environment_id, None);
+                assert_eq!(
+                    scope.source,
+                    Some(temps_core::notifications::NotificationSource::MetricAlert)
+                );
+                scope.project_id
+            })
+            .collect();
+        (status, body, asked)
+    }
+
+    #[tokio::test]
+    async fn the_alarm_coverage_route_requires_authentication() {
+        let app = configure_routes().with_state(state(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            RecordingAuditLogger::default(),
+        ));
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/external-services/7/wal-archive/alarm-coverage")
+            .extension(metadata())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn alarm_coverage_needs_permission_to_read_services() {
+        let user = auth(temps_auth::Role::Admin).user.expect("a session user");
+        let key = AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![temps_auth::Permission::NotificationProvidersRead]),
+            "no services".to_string(),
+            1,
+        );
+        // No query results: any database access would be a 500.
+        let app = state(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            RecordingAuditLogger::default(),
+        );
+        let (status, body) =
+            body_json(get_wal_alarm_coverage(RequireAuth(key), State(app), Path(7)).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body["detail"].is_string(), "Problem Details body: {body}");
+    }
+
+    /// The alarm is raised for any linked project, so one linked project
+    /// without a destination is a warning however many others have one: the
+    /// newest links being covered does not make the oldest one covered.
+    #[tokio::test]
+    async fn alarm_coverage_asks_about_every_linked_project() {
+        let linked: Vec<i32> = (1..=21).rev().collect();
+        let covered: Vec<(Option<i32>, usize)> = (2..=20).map(|id| (Some(id), 1)).collect();
+        let mut some_uncovered = covered.clone();
+        some_uncovered.push((Some(1), 0));
+        let (status, body, asked) = alarm_coverage(&linked[1..], &some_uncovered).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(asked.len(), 20, "every linked project is asked about");
+        assert_eq!(body["configured"], false, "{body}");
+        assert_eq!(body["uncertain"], true, "{body}");
+        assert_eq!(body["linked"], true, "{body}");
+        assert_eq!(body["setup_path"], "/settings/notifications?tab=routes");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("some of the projects")),
+            "{body}"
+        );
+
+        let mut all_covered = covered.clone();
+        all_covered.push((Some(1), 2));
+        let (_, body, _) = alarm_coverage(&linked[1..], &all_covered).await;
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(body["uncertain"], false, "{body}");
+        assert!(
+            body["reason"].is_null() && body["setup_path"].is_null(),
+            "{body}"
+        );
+
+        // Linked to more projects than are asked about: never "covered".
+        all_covered.push((Some(21), 1));
+        let (_, body, asked) = alarm_coverage(&linked, &all_covered).await;
+        assert_eq!(asked.len(), MAX_ALARM_COVERAGE_PROJECTS);
+        assert_eq!(body["configured"], false, "{body}");
+        assert_eq!(body["uncertain"], true, "{body}");
+    }
+
+    #[tokio::test]
+    async fn alarm_coverage_of_an_unlinked_database_asks_about_no_project() {
+        let (status, body, asked) = alarm_coverage(&[], &[(None, 0)]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(asked, vec![None]);
+        assert_eq!(body["configured"], false, "{body}");
+        assert_eq!(body["uncertain"], false, "it reaches nobody: {body}");
+        assert_eq!(body["linked"], false, "{body}");
+
+        let (_, body, _) = alarm_coverage(&[], &[(None, 3)]).await;
+        assert_eq!(body["configured"], true, "{body}");
+
+        // A count that cannot be established is not a "yes".
+        let (_, body, _) = alarm_coverage(&[4], &[]).await;
+        assert_eq!(body["configured"], false, "{body}");
+        assert_eq!(body["uncertain"], true, "{body}");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("Could not check")),
+            "{body}"
+        );
     }
 
     /// The ownership check, then the service lookup of the check itself.
