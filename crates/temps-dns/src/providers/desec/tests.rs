@@ -727,9 +727,10 @@ async fn failed_renamed_record_create_keeps_the_old_record() {
 
 #[tokio::test]
 async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
+    // TXT values: the only type whose values share a name with others.
     let server = MockServer::start().await;
-    let source_path = "/domains/example.com/rrsets/old/A/";
-    let destination_path = "/domains/example.com/rrsets/new/A/";
+    let source_path = "/domains/example.com/rrsets/old/TXT/";
+    let destination_path = "/domains/example.com/rrsets/new/TXT/";
     Mock::given(method("GET"))
         .and(path("/domains/"))
         .and(query_param("owns_qname", "example.com"))
@@ -741,8 +742,8 @@ async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "domain": "example.com",
             "subname": "old",
-            "type": "A",
-            "records": ["192.0.2.1", "192.0.2.3"],
+            "type": "TXT",
+            "records": ["\"one\"", "\"three\""],
             "ttl": 300
         })))
         .mount(&server)
@@ -760,14 +761,14 @@ async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
         .respond_with(move |_request: &wiremock::Request| {
             let records =
                 if destination_read_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    vec!["192.0.2.9"]
+                    vec!["\"nine\""]
                 } else {
-                    vec!["192.0.2.9", "192.0.2.2"]
+                    vec!["\"nine\"", "\"two\""]
                 };
             ResponseTemplate::new(200).set_body_json(json!({
                 "domain": "example.com",
                 "subname": "new",
-                "type": "A",
+                "type": "TXT",
                 "records": records,
                 "ttl": 300
             }))
@@ -779,8 +780,8 @@ async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
         .and(path(destination_path))
         .and(body_json(json!({
             "subname": "new",
-            "type": "A",
-            "records": ["192.0.2.9", "192.0.2.2"],
+            "type": "TXT",
+            "records": ["\"nine\"", "\"two\""],
             "ttl": 300
         })))
         .respond_with(ResponseTemplate::new(200))
@@ -791,8 +792,8 @@ async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
         .and(path(destination_path))
         .and(body_json(json!({
             "subname": "new",
-            "type": "A",
-            "records": ["192.0.2.9"],
+            "type": "TXT",
+            "records": ["\"nine\""],
             "ttl": 300
         })))
         .respond_with(ResponseTemplate::new(200))
@@ -803,11 +804,11 @@ async fn failed_old_value_removal_rolls_back_only_the_new_destination_value() {
     let error = provider(&server)
         .update_record(
             "example.com",
-            &DeSecProvider::record_id("old", "A", "192.0.2.1"),
+            &DeSecProvider::record_id("old", "TXT", "\"one\""),
             DnsRecordRequest {
                 name: "new".into(),
-                content: DnsRecordContent::A {
-                    address: "192.0.2.2".into(),
+                content: DnsRecordContent::TXT {
+                    content: "two".into(),
                 },
                 ttl: None,
                 proxied: false,
@@ -1124,4 +1125,131 @@ async fn a_connection_that_was_never_made_keeps_its_transport_error_and_hides_th
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains(&credentials().api_token), "{text}");
     }
+}
+
+fn a_request(name: &str, address: &str) -> DnsRecordRequest {
+    DnsRecordRequest {
+        name: name.into(),
+        content: DnsRecordContent::A {
+            address: address.into(),
+        },
+        ttl: Some(300),
+        proxied: false,
+    }
+}
+
+fn zone_state(rrsets: &[(&str, &str, &[&str], u32)]) -> ZoneState {
+    std::sync::Arc::new(std::sync::Mutex::new(
+        rrsets
+            .iter()
+            .map(|(subname, record_type, records, ttl)| {
+                (
+                    (subname.to_string(), record_type.to_string()),
+                    (records.iter().map(|record| record.to_string()).collect(), *ttl),
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// Only TXT values of different owners share a name. An address or a CNAME
+/// that is already there is someone's routing: a create that added a second
+/// value next to it would split the name's traffic.
+#[tokio::test]
+async fn create_of_an_address_or_cname_next_to_another_value_is_a_conflict() {
+    for (request, record_type, held) in [
+        (a_request("app", "192.0.2.20"), "A", "192.0.2.10"),
+        (
+            DnsRecordRequest {
+                name: "app".into(),
+                content: DnsRecordContent::AAAA {
+                    address: "2001:db8::20".into(),
+                },
+                ttl: Some(300),
+                proxied: false,
+            },
+            "AAAA",
+            "2001:db8::10",
+        ),
+        (
+            DnsRecordRequest {
+                name: "app".into(),
+                content: DnsRecordContent::CNAME {
+                    target: "new.example.net".into(),
+                },
+                ttl: Some(300),
+                proxied: false,
+            },
+            "CNAME",
+            "old.example.net.",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let state = zone_state(&[("app", record_type, &[held], 3600)]);
+        let before = state.lock().unwrap().clone();
+        mount_stateful_zone(&server, "example.com", state.clone()).await;
+
+        let error = provider(&server)
+            .create_record("example.com", request)
+            .await
+            .expect_err("another value is already there");
+
+        assert!(
+            matches!(&error, DnsError::RecordConflict { name, record_type: conflict_type, reason, .. }
+                if name == "app" && conflict_type == record_type && reason.contains(held)),
+            "{error:?}"
+        );
+        assert_eq!(*state.lock().unwrap(), before);
+    }
+}
+
+/// The same when the other value arrives between the read and the create.
+#[tokio::test]
+async fn create_of_an_address_that_loses_the_race_to_another_value_is_a_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/domains/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![domain_json("example.com")]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/app/A/"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/domains/example.com/rrsets/app/A/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "domain": "example.com", "subname": "app", "type": "A",
+            "records": ["192.0.2.10"], "ttl": 3600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/domains/example.com/rrsets/"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"non_field_errors": [DESEC_RRSET_EXISTS]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for write in ["PUT", "PATCH", "DELETE"] {
+        Mock::given(method(write))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let error = provider(&server)
+        .create_record("example.com", a_request("app", "192.0.2.20"))
+        .await
+        .expect_err("another writer's address is there now");
+
+    assert!(
+        matches!(&error, DnsError::RecordConflict { reason, .. } if reason.contains("192.0.2.10")),
+        "{error:?}"
+    );
 }

@@ -810,10 +810,29 @@ impl DeSecProvider {
         }
     }
 
-    /// Adds one value to the (subname, type) RRset, keeping every value
-    /// already there. Adding a value the RRset already holds is a conflict,
-    /// never a silent success: the returned ID would let a later delete
-    /// remove a value temps did not create.
+    /// The values of an RRset as an error message shows them: the first few,
+    /// then how many more there are.
+    fn describe_values(records: &[String]) -> String {
+        const SHOWN: usize = 5;
+        let mut described = records
+            .iter()
+            .take(SHOWN)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if records.len() > SHOWN {
+            described.push_str(&format!(" and {} more", records.len() - SHOWN));
+        }
+        described
+    }
+
+    /// Adds one value to the (subname, type) RRset. A TXT value is added next
+    /// to the values already there, which belong to whoever published them.
+    /// Any other type is created only where the name has no value of that
+    /// type yet: a second address or target would split the name's traffic.
+    /// Adding a value the RRset already holds is a conflict, never a silent
+    /// success: the returned ID would let a later delete remove a value temps
+    /// did not create.
     async fn create_record_in_zone(
         &self,
         zone: &DeSecDomain,
@@ -840,14 +859,29 @@ impl DeSecProvider {
             reason: "deSEC already holds this exact value at this name and type, and a create never claims a value it did not add".to_string(),
         }
         };
+        // What stops this value from joining the ones the RRset holds.
+        let conflict_with = |records: &[String]| {
+            if holds_value(records) {
+                return Some(already_present());
+            }
+            (type_name != "TXT" && !records.is_empty()).then(|| DnsError::RecordConflict {
+                domain: zone.name.clone(),
+                name: Self::display_name(&subname),
+                record_type: type_name.clone(),
+                reason: format!(
+                    "deSEC already holds another value at this name and type ({}), and only TXT values share a name: a create never adds a second {type_name} value",
+                    Self::describe_values(records)
+                ),
+            })
+        };
         let _lock = self.lock_rrset(&zone.name, &subname, &type_name).await;
         let existing = self.get_rrset(&zone.name, &subname, &type_name).await?;
         let mut records = existing
             .as_ref()
             .map(|rrset| rrset.records.clone())
             .unwrap_or_default();
-        if holds_value(&records) {
-            return Err(already_present());
+        if let Some(conflict) = conflict_with(&records) {
+            return Err(conflict);
         }
         records.push(value.clone());
         let mut ttl = match existing.as_ref() {
@@ -872,8 +906,8 @@ impl DeSecProvider {
             };
             ttl = Self::kept_ttl(zone, &rrset);
             let mut merged_records = rrset.records;
-            if holds_value(&merged_records) {
-                return Err(already_present());
+            if let Some(conflict) = conflict_with(&merged_records) {
+                return Err(conflict);
             }
             merged_records.push(value);
             self.write_rrset(&zone.name, &subname, &type_name, &merged_records, ttl, true)
