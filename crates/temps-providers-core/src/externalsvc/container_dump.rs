@@ -16,7 +16,7 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use temps_docker_util::dump_script::DUMP_SIZE_MARKER;
 use temps_docker_util::helper_limits::killed_helper_hint;
 use temps_docker_util::RingBuffer;
@@ -184,22 +184,7 @@ pub async fn stream_container_dump(
         .await
         .map_err(docker_error("start"))?;
 
-    let mut received = 0_u64;
-    let mut stderr = RingBuffer::with_capacity(STDERR_TAIL_BYTES);
-    while let Some(frame) = output.next().await {
-        match frame.map_err(docker_error("read the output of"))? {
-            LogOutput::StdOut { message } => {
-                received += message.len() as u64;
-                if chunks.send(message).await.is_err() {
-                    return Err(ContainerDumpError::UploadStopped {
-                        container: name.to_string(),
-                    });
-                }
-            }
-            LogOutput::StdErr { message } => stderr.append(&message),
-            LogOutput::StdIn { .. } | LogOutput::Console { .. } => {}
-        }
-    }
+    let (received, stderr) = forward_output(name, &mut output, &chunks).await?;
 
     let mut exit = docker.wait_container(name, None::<WaitContainerOptions>);
     let exit_code = match tokio::time::timeout(EXIT_TIMEOUT, exit.next()).await {
@@ -217,6 +202,42 @@ pub async fn stream_container_dump(
     };
     guard.remove().await;
     completed_size(name, received, exit_code, &stderr.into_string_lossy())
+}
+
+/// Send what the container writes to stdout to `chunks` until its output
+/// ends; return how much that was, and the end of its stderr.
+async fn forward_output(
+    container: &str,
+    mut output: impl Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin,
+    chunks: &Sender<Bytes>,
+) -> Result<(u64, RingBuffer), ContainerDumpError> {
+    let upload_stopped = || ContainerDumpError::UploadStopped {
+        container: container.to_string(),
+    };
+    let mut received = 0_u64;
+    let mut stderr = RingBuffer::with_capacity(STDERR_TAIL_BYTES);
+    loop {
+        let frame = tokio::select! {
+            frame = output.next() => frame,
+            // A dump may be silent for hours, waiting for a lock.
+            () = chunks.closed() => return Err(upload_stopped()),
+        };
+        let Some(frame) = frame else {
+            return Ok((received, stderr));
+        };
+        match frame.map_err(|source| ContainerDumpError::Docker {
+            container: container.to_string(),
+            step: "read the output of",
+            source: Box::new(source),
+        })? {
+            LogOutput::StdOut { message } => {
+                received += message.len() as u64;
+                chunks.send(message).await.map_err(|_| upload_stopped())?;
+            }
+            LogOutput::StdErr { message } => stderr.append(&message),
+            LogOutput::StdIn { .. } | LogOutput::Console { .. } => {}
+        }
+    }
 }
 
 /// The size of a dump that succeeded and arrived whole, or why it did not.
@@ -248,13 +269,17 @@ fn completed_size(
     Ok(received)
 }
 
-/// Removes the dump container, in the background when dropped.
+/// Removes the dump container. It stays responsible until Docker confirmed,
+/// so dropping it while the request is in flight, or after it failed, tries
+/// once more in the background.
 struct ContainerGuard(Option<(Docker, String)>);
 
 impl ContainerGuard {
     async fn remove(mut self) {
-        if let Some((docker, name)) = self.0.take() {
-            remove_container(&docker, &name).await;
+        if let Some((docker, name)) = &self.0 {
+            if remove_container(docker, name).await {
+                self.0 = None;
+            }
         }
     }
 }
@@ -266,14 +291,17 @@ impl Drop for ContainerGuard {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { remove_container(&docker, &name).await });
+                runtime.spawn(async move {
+                    remove_container(&docker, &name).await;
+                });
             }
             Err(_) => warn!(container = %name, "dump container left behind: no runtime"),
         }
     }
 }
 
-async fn remove_container(docker: &Docker, name: &str) {
+/// Returns whether the container is gone.
+async fn remove_container(docker: &Docker, name: &str) -> bool {
     let options = RemoveContainerOptionsBuilder::new()
         .force(true)
         .v(true)
@@ -282,8 +310,11 @@ async fn remove_container(docker: &Docker, name: &str) {
         Ok(())
         | Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
-        }) => {}
-        Err(error) => warn!(container = %name, %error, "removing the dump container failed"),
+        }) => true,
+        Err(error) => {
+            warn!(container = %name, %error, "removing the dump container failed");
+            false
+        }
     }
 }
 
@@ -315,5 +346,85 @@ mod tests {
         }
         let killed = completed_size("dump-7", 42, 137, "").expect_err("killed");
         assert!(killed.to_string().contains("memory limit"), "{killed}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_dump_ends_as_soon_as_its_upload_did() {
+        let (chunks, received) = tokio::sync::mpsc::channel(1);
+        drop(received);
+        let silent = futures::stream::pending();
+
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            forward_output("dump-7", silent, &chunks),
+        )
+        .await
+        .expect("must not wait for the dump's next output");
+
+        assert!(matches!(
+            ended,
+            Err(ContainerDumpError::UploadStopped { container }) if container == "dump-7"
+        ));
+    }
+
+    /// The first removal is cancelled in flight or refused; either way the
+    /// container must not be left behind.
+    #[tokio::test]
+    async fn a_removal_that_did_not_finish_is_tried_again() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let wait = std::time::Duration::from_secs(10);
+        for hangs in [true, false] {
+            let removals = Arc::new(AtomicUsize::new(0));
+            let seen = removals.clone();
+            let app = axum::Router::new().fallback(move || {
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first && hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    if first {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind Docker stub");
+            let address = listener.local_addr().expect("stub address");
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("serve stub") });
+            let docker = Docker::connect_with_http(
+                &format!("http://{address}"),
+                30,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .expect("Docker client");
+
+            let guard = ContainerGuard(Some((docker, "dump-7".to_string())));
+            let removal = tokio::spawn(guard.remove());
+            tokio::time::timeout(wait, async {
+                while removals.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first removal");
+            if hangs {
+                removal.abort();
+            }
+            let _ = removal.await;
+
+            tokio::time::timeout(wait, async {
+                while removals.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the container must be removed by a second request");
+        }
     }
 }
