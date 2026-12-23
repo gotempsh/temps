@@ -2826,6 +2826,10 @@ impl WorkflowTask for MarkDeploymentCompleteJob {
         vec![]
     }
 
+    fn recorded_deployment_failure(&self) -> bool {
+        self.marked_deployment_failed()
+    }
+
     async fn execute(&self, context: WorkflowContext) -> Result<JobResult, WorkflowError> {
         self.log(format!(
             "Marking deployment {} as complete",

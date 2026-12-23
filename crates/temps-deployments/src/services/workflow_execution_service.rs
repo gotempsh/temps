@@ -809,6 +809,7 @@ impl WorkflowExecutionService {
         };
 
         info!("Built workflow with {} jobs", workflow.jobs.len());
+        let jobs = recorded_failure::tasks_of(&workflow);
 
         // Execute workflow
         let executor = WorkflowExecutor::new(Some(job_tracker));
@@ -991,6 +992,9 @@ impl WorkflowExecutionService {
                     }
                 }
 
+                // Skipped above as already ended: a failure a job recorded itself.
+                self.announce_job_recorded_failure(&jobs, deployment_id, &environment.name)
+                    .await;
                 Err(WorkflowExecutionError::WorkflowFailed(e))
             }
         }
@@ -1963,6 +1967,26 @@ impl WorkflowExecutionService {
         environment_name: String,
         cancelled_reason: Option<String>,
     ) {
+        let event_message = cancelled_reason.clone();
+        self.publish_deployment_failure(
+            updated_deployment,
+            environment_name,
+            cancelled_reason,
+            event_message,
+        )
+        .await;
+    }
+
+    /// [`Self::announce_deployment_failed`] with the message the event
+    /// carries given apart from the stored reason, which still classifies
+    /// the telemetry.
+    async fn publish_deployment_failure(
+        &self,
+        updated_deployment: &deployments::Model,
+        environment_name: String,
+        cancelled_reason: Option<String>,
+        event_message: Option<String>,
+    ) {
         // Best-effort labels used only for failure telemetry. Only a failure
         // looks the project up, so other status transitions do not pay for
         // an unrelated query.
@@ -1987,7 +2011,7 @@ impl WorkflowExecutionService {
             project_id: updated_deployment.project_id,
             environment_id: updated_deployment.environment_id,
             environment_name,
-            error_message: cancelled_reason.clone(),
+            error_message: event_message,
         });
         if let Err(e) = self.queue.send(event).await {
             error!("Failed to send DeploymentFailed event: {}", e);
@@ -5520,6 +5544,110 @@ pub(crate) mod tests {
             }
         }
         failed
+    }
+
+    /// The completion job of an ordinary deployment rejects it after the
+    /// route confirmation and records it failed itself. Both handlers of the
+    /// workflow's error then find a row that already ended; the workflow that
+    /// ran the job publishes `DeploymentFailed` for it, once.
+    #[tokio::test]
+    async fn a_deployment_its_completion_job_rejected_publishes_deployment_failed_once(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::ConnectionTrait;
+
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (project, environment, deployment) = create_test_data(&db).await?;
+        deployment_jobs::ActiveModel {
+            deployment_id: Set(deployment.id),
+            job_id: Set("mark_deployment_complete".to_string()),
+            job_type: Set("MarkDeploymentCompleteJob".to_string()),
+            name: Set("Mark Deployment Complete".to_string()),
+            description: Set(None),
+            status: Set(JobStatus::Pending),
+            log_id: Set(format!(
+                "deployment-{}-job-mark_deployment_complete",
+                deployment.id
+            )),
+            job_config: Set(Some(serde_json::json!({ "deployment_id": deployment.id }))),
+            dependencies: Set(None),
+            execution_order: Set(Some(0)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        // No route generation to compare the workers with: the gate after
+        // the route confirmation fails at once, and the job rejects the
+        // deployment.
+        db.execute_unprepared("DELETE FROM route_generation WHERE id = 1")
+            .await?;
+
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let mut events = queue.subscribe();
+        // The proxy's part: confirm the route reload the job asks for.
+        let mut reload_requests = queue.subscribe();
+        let confirmations = queue.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok(job) = reload_requests.recv().await {
+                if let temps_core::Job::ForceRouteReload(request) = job {
+                    let _ = confirmations
+                        .send(temps_core::Job::RouteTableUpdated(
+                            temps_core::RouteTableUpdatedJob {
+                                environment_id: request.environment_id,
+                                deployment_id: request.deployment_id,
+                                route_count: 0,
+                                request_id: request.request_id,
+                            },
+                        ))
+                        .await;
+                }
+            }
+        });
+        let service = service_publishing_to(db.clone(), queue.clone()).await?;
+        service.set_encryption_service(Arc::new(temps_core::EncryptionService::new(
+            TEST_MASTER_KEY,
+        )?));
+        let service = Arc::new(service);
+
+        // As the job processor runs it: both error handlers are on the path.
+        crate::services::job_processor::JobProcessorService::gate_check_then_run(
+            &db,
+            &service,
+            &None,
+            project.id,
+            &environment.name,
+            deployment.id,
+        )
+        .await?;
+        proxy.abort();
+
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("rejected deployment disappeared")?;
+        assert_eq!(persisted.state, "failed");
+        assert!(
+            persisted
+                .cancelled_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("propagation did not complete")),
+            "the completion job recorded the failure: {:?}",
+            persisted.cancelled_reason
+        );
+        let failed = failures_published(&mut events).await;
+        let [event] = failed.as_slice() else {
+            panic!("one DeploymentFailed: {failed:?}");
+        };
+        assert_eq!(event.deployment_id, deployment.id);
+        assert_eq!(event.project_id, project.id);
+        assert_eq!(event.environment_id, environment.id);
+        assert_eq!(event.environment_name, environment.name);
+        Ok(())
     }
 
     /// A deployment the operator cancelled while it was pending stays

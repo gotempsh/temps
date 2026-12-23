@@ -132,11 +132,12 @@ impl MarkDeploymentCompleteJob {
 
     /// Whether this job itself marked its deployment failed, rejecting it
     /// after a route confirmation or propagation that did not complete. The
-    /// job publishes nothing about it: the build pipeline announces the
-    /// failure of the workflow it runs in, and a promotion or rollback,
-    /// which runs the job on its own, asks here whether the failure is its
-    /// to announce. `false` when the deployment had already ended another
-    /// way (cancelled, superseded) and kept that state.
+    /// job publishes nothing about it: the build pipeline asks through
+    /// `WorkflowTask::recorded_deployment_failure` and announces the failure
+    /// of the workflow it ran, and a promotion or rollback, which runs the
+    /// job on its own, asks here whether the failure is its to announce.
+    /// `false` when the deployment had already ended another way
+    /// (cancelled, superseded) and kept that state.
     pub(crate) fn marked_deployment_failed(&self) -> bool {
         self.marked_failed.load(Ordering::SeqCst)
     }
