@@ -1810,6 +1810,9 @@ impl DatabaseCronConfigService {
 
         let mut checked = None;
         if let Some(check) = self.image_check.get() {
+            // Started before the first question, whose wait for the
+            // database is time the run did not start in either.
+            let checking = time::Instant::now();
             // A run that would not start anyway is not checked. Nothing is
             // stopped or created on this answer: once the image is checked
             // the question is asked again, in the cron's turn.
@@ -1817,7 +1820,6 @@ impl DatabaseCronConfigService {
             if let JobDispatch::Skip { reason, message } = before {
                 return self.record_skipped_job(cron, now, reason, message).await;
             }
-            let checking = time::Instant::now();
             let Some((target, image)) = self.checked_run(check.as_ref(), cron, due_at, now).await?
             else {
                 return Ok(());
@@ -1928,8 +1930,8 @@ impl DatabaseCronConfigService {
     }
 
     /// What the run of `cron` due at `due_at` does, given the runs of the
-    /// cron that are active. `checking` is when the check of the run's image
-    /// began, once it is over.
+    /// cron that are active. `checking` is when the dispatch of a run whose
+    /// image is checked began, once that check is over.
     async fn job_decision(
         &self,
         plane: &WorkloadPlane,
@@ -2001,7 +2003,7 @@ impl DatabaseCronConfigService {
     /// the cron's turn ([`Self::lock_job_decision`]), so the runs read here
     /// are every run there is until the new one is stored.
     ///
-    /// `checked` is the run whose image was checked, with when that check
+    /// `checked` is the run whose image was checked, with when its dispatch
     /// began. The check can take minutes: the cron is read again, another
     /// run may have started, and the time to start this one may have
     /// passed.
@@ -2220,18 +2222,61 @@ impl DatabaseCronConfigService {
     /// checked, or `None` if that run is no longer one of its runs: the cron
     /// was removed, or rescheduled away from the occurrence (recorded as
     /// skipped).
+    ///
+    /// A read that fails is tried again while the failure is one that
+    /// clears by itself. If the cron still cannot be read, the run is
+    /// recorded as failed before the error is returned.
     async fn cron_after_its_check(
         &self,
         claimed: &crons::Model,
         due_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<Option<crons::Model>, CronServiceError> {
-        let Some(current) = crons::Entity::find_by_id(claimed.id)
-            .filter(crons::Column::DeletedAt.is_null())
-            .filter(crons::Column::Mode.eq(crons::MODE_JOB))
-            .one(self.db.as_ref())
-            .await?
-        else {
+        let read = answer_write_retry()
+            .retry_if(
+                || {
+                    crons::Entity::find_by_id(claimed.id)
+                        .filter(crons::Column::DeletedAt.is_null())
+                        .filter(crons::Column::Mode.eq(crons::MODE_JOB))
+                        .one(self.db.as_ref())
+                },
+                is_transient_db_error,
+            )
+            .await;
+        let current = match read {
+            Ok(current) => current,
+            Err(unread) => {
+                // The occurrence is claimed and its image checked: without
+                // a record it would be missing from the cron's history.
+                error!(
+                    cron_id = claimed.id,
+                    project_id = claimed.project_id,
+                    due_at = %due_at.to_rfc3339(),
+                    "job cron run not started: its cron could not be read again after the \
+                     check on its image: {unread}"
+                );
+                if let Err(unrecorded) = self
+                    .record_job_outcome(
+                        claimed,
+                        now,
+                        cron_executions::STATE_FAILED,
+                        format!(
+                            "DatabaseError: the cron could not be read again after the check \
+                             on the run's image: {unread}"
+                        ),
+                    )
+                    .await
+                {
+                    error!(
+                        cron_id = claimed.id,
+                        due_at = %due_at.to_rfc3339(),
+                        "the run that was not started could not be recorded: {unrecorded}"
+                    );
+                }
+                return Err(unread.into());
+            }
+        };
+        let Some(current) = current else {
             info!(
                 cron_id = claimed.id,
                 "job cron was removed while its image was checked"
@@ -2368,9 +2413,12 @@ impl DatabaseCronConfigService {
         state: &'static str,
         message: String,
     ) -> Result<(), CronServiceError> {
-        Self::job_outcome(cron, now, state, message)
-            .insert(self.db.as_ref())
-            .await?;
+        let mut outcome = Self::job_outcome(cron, now, state, message);
+        // `now` is when the occurrence was claimed, and stays the start of
+        // its record. What decided that it would not run (the check on its
+        // image, above all) can end minutes later.
+        outcome.finished_at = Set(Some(now.max(Utc::now())));
+        outcome.insert(self.db.as_ref()).await?;
         Ok(())
     }
 

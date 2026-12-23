@@ -710,3 +710,164 @@ fn an_occurrence_is_superseded_only_by_a_schedule_that_no_longer_has_it() {
         );
     }
 }
+
+/// Lets every image run, as it is.
+struct Lets;
+
+#[async_trait]
+impl ImageCheck for Lets {
+    async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+        Ok(None)
+    }
+}
+
+/// The time a checked run took to be asked about counts from its first
+/// question, which can wait for the database like the one after the check.
+#[tokio::test]
+async fn a_wait_before_the_check_counts_towards_the_starting_deadline() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    service.set_image_check(Arc::new(Lets));
+    // A second to spare, which the first wait for the table of runs uses up.
+    let now = Utc::now();
+    let deadline = cron.starting_deadline_seconds.expect("a starting deadline");
+    let due = now - chrono::Duration::seconds(i64::from(deadline) - 1);
+    let busy = db.begin().await.expect("begun");
+    busy.execute_unprepared("LOCK TABLE workloads IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("locked");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        busy.commit().await.expect("released");
+    });
+
+    service
+        .dispatch_job(&cron, due, now)
+        .await
+        .expect("decided");
+
+    let active = plane.list_active(&owner).await.expect("active");
+    assert!(active.is_empty(), "started past its deadline: {active:?}");
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [missed] = history.as_slice() else {
+        panic!("the missed run is recorded once: {history:?}");
+    };
+    assert!(
+        missed
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("MissedStartingDeadline")),
+        "{missed:?}"
+    );
+}
+
+/// A run that did not start is recorded as claimed when it was, and as
+/// finished when that was known: after the check, not before it.
+#[tokio::test]
+async fn a_run_refused_after_a_slow_check_is_recorded_as_finished_after_it() {
+    struct RefusesLate;
+    #[async_trait]
+    impl ImageCheck for RefusesLate {
+        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(ImageCheckError::Refused {
+                reason: "not signed".to_string(),
+            })
+        }
+    }
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let service = cron_service(&db);
+    service.set_workload_plane(nodeless_plane(&db));
+    service.set_image_check(Arc::new(RefusesLate));
+    let claimed = Utc::now();
+
+    service
+        .dispatch_job(&cron, claimed, claimed)
+        .await
+        .expect("recorded");
+
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [refused] = history.as_slice() else {
+        panic!("the refused run is recorded once: {history:?}");
+    };
+    let finished = refused.finished_at.expect("finished");
+    assert!(
+        (refused.executed_at - claimed).abs() < chrono::Duration::milliseconds(1),
+        "claimed at {claimed}: {refused:?}"
+    );
+    assert!(
+        finished - refused.executed_at >= chrono::Duration::milliseconds(250),
+        "the check took 300ms: {refused:?}"
+    );
+}
+
+/// A run whose cron cannot be read after the check did not start, and its
+/// occurrence is already claimed: the failure is in the cron's history.
+#[tokio::test]
+async fn a_run_whose_cron_cannot_be_read_after_the_check_is_recorded_as_failed() {
+    /// Lets the image run, in a database whose `crons` table is gone when
+    /// the answer comes.
+    struct LosesTheCrons(Arc<DatabaseConnection>);
+    #[async_trait]
+    impl ImageCheck for LosesTheCrons {
+        async fn check(&self, _: &str, _: ImageUse) -> Result<Option<String>, ImageCheckError> {
+            self.0
+                .execute_unprepared("ALTER TABLE crons RENAME TO crons_away")
+                .await
+                .expect("hidden");
+            Ok(None)
+        }
+    }
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    let plane = nodeless_plane(&db);
+    let service = cron_service(&db);
+    service.set_workload_plane(plane.clone());
+    service.set_image_check(Arc::new(LosesTheCrons(db.clone())));
+    let due = Utc::now();
+
+    let error = service
+        .dispatch_job(&cron, due, due)
+        .await
+        .expect_err("the cron cannot be read");
+    db.execute_unprepared("ALTER TABLE crons_away RENAME TO crons")
+        .await
+        .expect("restored");
+
+    assert!(
+        matches!(error, CronServiceError::DatabaseError(_)),
+        "{error:?}"
+    );
+    assert!(plane.list_active(&owner).await.expect("active").is_empty());
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [failed] = history.as_slice() else {
+        panic!("the run that did not start is recorded once: {history:?}");
+    };
+    assert_eq!(
+        failed.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{failed:?}"
+    );
+    assert!(
+        failed
+            .error_message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("DatabaseError: the cron could not be read")),
+        "{failed:?}"
+    );
+}
