@@ -31,9 +31,9 @@ CI, push it to a registry, then deploy the prebuilt image". The last step is the
 one that still needs the inbound credential.
 
 What exists and is reused: the `DeployImageRequested` queue job with its
-duplicate detection, generation fence and deployment gate; the instance-wide
-`docker_registry` credential the pull path attaches when the image's host
-matches; `resolve_and_validate_domain` for pinned outbound calls; the
+duplicate detection, generation fence and deployment gate; the registry login
+the pull path attaches for the project and the registry an image names;
+`resolve_and_validate_domain` for pinned outbound calls; the
 `FOR UPDATE SKIP LOCKED` claim pattern of other reconcilers. What does not
 exist: a registry client that lists tags or reads a digest without pulling, a
 per-environment record of which image an environment should run, and anything
@@ -133,16 +133,18 @@ of a source that was repointed while it ran.
 
 ### D7. Credentials are the ones the pull path already has
 
-The poller authenticates with the instance-wide `docker_registry` setting when
-its host is the source's host, and anonymously otherwise: it can watch exactly
-what the platform can already pull. The hosts are compared the way the pull
-compares them, as `host[:port]` with no other spelling of a registry folded
-in. A setting written as `https://index.docker.io/v1/` is not used by the pull
-for a `docker.io/...` image, so the poller does not use it either; a scan that
-authenticated where the pull will not would report a private image as found
-and queue a deployment that cannot pull it. Per-project registry credentials
-are a later change that has to reach the poller, the control-plane pull and
-the worker pull together.
+The poller asks for a login the way the pull does, with the source's project
+and the image it follows: the project's own login for the registry the image
+names, else the login that serves every project, and anonymously otherwise. It
+can watch exactly what the platform can already pull for that project. Both go
+through the same lookup, so a registry has one spelling for the two of them. A
+scan that authenticated where the pull will not would report a private image as
+found and queue a deployment that cannot pull it, and one that borrowed another
+project's login would read a repository its project was never given.
+
+A login carries no certificate settings. Skipping verification and an extra
+certificate authority still come from the instance's `docker_registry` setting,
+for the registry that setting names, and never its password.
 
 ### D8. Who deployed
 
@@ -175,8 +177,7 @@ source at an image can deploy that image.
 
 ## Not in this change
 
-- Per-project registry credentials, and registries that need their own token
-  exchange (ECR).
+- Registries that need their own token exchange (ECR).
 - Signature and provenance verification.
 - A notification when a source keeps failing; the state is on the source.
 - Disabling the push path instance-wide.

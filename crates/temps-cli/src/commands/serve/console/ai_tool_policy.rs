@@ -21,6 +21,15 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "registry logins decide which account pulls every private image; an administrator types the password and changes them directly",
+        &[
+            "check_registry_login",
+            "create_registry_login",
+            "delete_registry_login",
+            "update_registry_login",
+        ],
+    ),
+    (
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
         &[
             "get_project_postgres_login", "preview_project_postgres_login",

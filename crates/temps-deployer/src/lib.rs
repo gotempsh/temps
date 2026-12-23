@@ -491,6 +491,14 @@ impl BuildRegistryCredentials {
         Some(Self(std::collections::BTreeMap::from([(key, login)])))
     }
 
+    /// Add the credentials for `other`'s registries. A registry both hold
+    /// keeps the credentials it has here.
+    pub fn merge(&mut self, other: Self) {
+        for (registry, login) in other.0 {
+            self.0.entry(registry).or_insert(login);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -978,6 +986,13 @@ pub struct DeployRequest {
     /// the same way) rather than running with anything extra.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_capabilities: Vec<temps_workload::ContainerCapability>,
+    /// The project's read-only root filesystem opt-in
+    /// (`projects.read_only_root_paths`). A worker from before this field
+    /// would ignore it, so a request that has it goes to a route such a
+    /// worker does not serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
     /// Internal `*.temps.local` names the control plane wrote into this
     /// container's variables in place of a linked service's container name.
     ///
@@ -2576,6 +2591,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 
@@ -2913,6 +2929,7 @@ CMD ["echo", "Hello from container"]
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            read_only_root: None,
             cluster_dns_hosts: Vec::new(),
         };
 

@@ -121,7 +121,7 @@ If the environment already runs exactly that image, nothing is deployed. `sync` 
 
 ## Private registries {{ anchor: true, id: 'private-registries' }}
 
-Scans authenticate with the registry configured under **Settings → Docker registry**, when the followed image is on that registry. Images on any other registry are read anonymously, which works for public images. For a private image on Docker Hub, the registry address has to be `docker.io`: that is the name the image is pulled by.
+Scans authenticate with the registry login the project pulls the image with: the project's own login for the image's registry, or else the login for every project. Logins are kept under **Settings → Docker registry**, or with `temps registry-logins`. An image on a registry the project has no login for is read anonymously, which works for public images.
 
 The registry must be served over HTTPS. A registry on a private network address is read only when that network is listed under **Settings → Security → Trusted private networks**.
 
@@ -130,10 +130,12 @@ The registry must be served over HTTPS. A registry on a private network address 
 An installation with no route to the internet can follow an image in a registry it does reach, such as a Harbor, GitLab, Artifactory or Nexus instance in the same network. Scans only ever contact the registry of the followed image and the token service that registry names.
 
 1. List the registry's network under **Settings → Security → Trusted private networks**.
-2. Configure the registry under **Settings → Docker registry**, with its CA certificate when it is signed by a private CA.
+2. When the image is private, add a login for the registry under **Settings → Docker registry**.
 3. Follow the image by its full name, for example `registry.internal.example/team/api`.
 
-A registry whose token service is on another host, as a self-managed GitLab's is, needs that host to be served over HTTPS inside a trusted network too. The CA certificate configured for the registry is also trusted for its token service.
+A registry signed by a private CA is read when the server Temps runs on trusts that CA, as the container engine that pulls the image has to. The platform's `docker_registry` setting can also name a CA certificate for its registry through the settings API.
+
+A registry whose token service is on another host, as a self-managed GitLab's is, needs that host to be served over HTTPS inside a trusted network too. A CA certificate set for the registry is also trusted for its token service.
 
 Pulling the image for the deployment authenticates the way every image deployment does; see [Pre-built images](/docs/docker-containers#pre-built-images).
 
@@ -163,7 +165,7 @@ The Image source section and `temps environments image-source show` report the l
 | Last scan | Meaning | What to do |
 |---|---|---|
 | No tag matches the policy | The registry was read, and no tag is in the range or matches the pattern | Check the range and the pattern against the tags that exist |
-| `refused access to repository` | The registry answered 401 or 403 | Configure the registry under **Settings → Docker registry**, or make the image public |
+| `refused access to repository` | The registry answered 401 or 403 | Add a login for the registry that this project may use, under **Settings → Docker registry**, or make the image public |
 | `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
 | `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan waits as long as the registry asked, whatever the interval is changed to. A longer interval avoids it |
 | `is not an allowed destination` | The registry is not served over HTTPS at a public address | Add its network under **Settings → Security → Trusted private networks** |

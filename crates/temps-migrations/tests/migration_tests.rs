@@ -15639,7 +15639,7 @@ async fn test_network_policy_settings_migration_keeps_existing_environments_open
 /// table and nothing else, and `up` creates it again.
 #[tokio::test]
 async fn test_environment_image_sources_is_created_checked_and_reverses() -> anyhow::Result<()> {
-    const MIGRATION: &str = "m20261224_000002_create_environment_image_sources";
+    const MIGRATION: &str = "m20261224_000012_create_environment_image_sources";
     if external_db_configured() {
         return Ok(());
     }

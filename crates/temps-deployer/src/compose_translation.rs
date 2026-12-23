@@ -719,6 +719,7 @@ impl<'a> Context<'a> {
                 .map(|value| self.scalar(name, "user", value))
                 .transpose()?,
             capabilities: Vec::new(),
+            read_only_root: None,
         };
 
         let environment = self.environment(name, definition)?;

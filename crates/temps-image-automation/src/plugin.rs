@@ -69,6 +69,7 @@ impl TempsPlugin for ImageAutomationPlugin {
                 context.require_service::<ImageSourceService>(),
                 Arc::new(HttpImageRegistry::new()),
                 Arc::new(InstanceRegistryAccess::new(
+                    context.require_service::<temps_registry_logins::RegistryLoginService>(),
                     context.require_service::<temps_config::ConfigService>(),
                 )),
                 context.require_service::<dyn JobQueue>(),

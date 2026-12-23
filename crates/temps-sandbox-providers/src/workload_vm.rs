@@ -2011,6 +2011,7 @@ mod tests {
             labels: BTreeMap::new(),
             security: SecurityProfile::Trusted,
             capabilities: Vec::new(),
+            read_only_root: None,
         }
     }
 

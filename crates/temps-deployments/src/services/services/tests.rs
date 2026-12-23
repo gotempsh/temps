@@ -916,6 +916,7 @@ pub(super) fn create_deployment_service_for_test_with(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -1006,6 +1007,7 @@ pub(crate) fn create_cleanup_service_for_test(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -1278,6 +1280,7 @@ pub(crate) async fn plane_with_micro_vm_replica(
         project_slug: Some("shop".into()),
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        read_only_root: None,
         cluster_dns_hosts: Vec::new(),
     };
     let spec = deployment_workload_spec(
@@ -4517,6 +4520,7 @@ fn create_deployment_service_for_rebuild(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -7594,6 +7598,82 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
         .await,
         RecordedEgress::NotServing
     );
+}
+
+/// A rollback or promotion that lands on a worker pulls with the login of the
+/// project it belongs to.
+#[tokio::test]
+async fn a_reused_registry_image_is_pulled_with_the_projects_login() {
+    use temps_registry_logins::{RegistryCredentialSource, RegistryCredentials};
+
+    struct OneLogin(i32);
+
+    #[async_trait::async_trait]
+    impl RegistryCredentialSource for OneLogin {
+        async fn credentials(&self, project_id: i32, image: &str) -> Option<RegistryCredentials> {
+            (project_id == self.0 && image == "registry.example.com/app:1").then(|| {
+                RegistryCredentials {
+                    login_id: 1,
+                    server_address: "registry.example.com".to_string(),
+                    username: "robot".to_string(),
+                    password: "s3cret-one".into(),
+                }
+            })
+        }
+
+        async fn credentials_for_builds(&self, _project_id: i32) -> Vec<RegistryCredentials> {
+            Vec::new()
+        }
+    }
+
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to prepare test database: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, _) = setup_test_data(&db).await.expect("test data");
+    let service = DeploymentService {
+        registry_logins: Arc::new(OneLogin(project.id)),
+        ..create_deployment_service_for_test(db.clone())
+    };
+    for (image, expected) in [
+        ("registry.example.com/app:1", Some("s3cret-one")),
+        ("nginx:1", None),
+    ] {
+        let builder = crate::jobs::DeployImageJobBuilder::new(
+            project.slug.clone(),
+            temps_core::docker_socket_grant::DeployCaller::Platform,
+        )
+        .job_id("deploy".to_string())
+        .build_job_id("build".to_string())
+        .target(crate::jobs::DeploymentTarget::Docker {
+            registry_url: "local".to_string(),
+            network: None,
+        })
+        .service_name(project.slug.clone());
+        let job = service
+            .configure_reuse_deploy_builder(
+                builder,
+                &project,
+                &environment,
+                image,
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .build(Arc::new(MockContainerDeployer::new()))
+            .expect("valid deploy job");
+        assert_eq!(
+            job.registry_credentials
+                .and_then(|login| login.password)
+                .as_deref(),
+            expected,
+            "{image}"
+        );
+    }
 }
 
 /// Set the stop timeout of `environment`, or of its project when

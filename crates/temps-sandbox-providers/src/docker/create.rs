@@ -1035,6 +1035,12 @@ mod tests {
     #[tokio::test]
     async fn an_image_that_cannot_be_inspected_after_its_pull_is_named() {
         let (fake, provider) = fake_provider().await;
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/images/",
+            404,
+            json!({ "message": "no such image" }),
+        );
 
         let error = provider
             .create_inner(config(7102, Some("none")))

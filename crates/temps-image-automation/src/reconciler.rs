@@ -181,7 +181,7 @@ impl ImageReconciler {
             source.semver_range.as_deref(),
             source.tag_pattern.as_deref(),
         )?;
-        let access = self.access.access_for(&source.registry_host).await;
+        let access = self.access.access_for(source.project_id, repository).await;
         Ok(self.registry.resolve(repository, &access, &policy).await?)
     }
 

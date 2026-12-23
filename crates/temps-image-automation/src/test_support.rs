@@ -253,7 +253,7 @@ pub(crate) struct AnonymousAccess;
 
 #[async_trait]
 impl RegistryAccessSource for AnonymousAccess {
-    async fn access_for(&self, _registry_host: &str) -> RegistryAccess {
+    async fn access_for(&self, _project_id: i32, _repository: &ImageRepository) -> RegistryAccess {
         RegistryAccess::default()
     }
 }
