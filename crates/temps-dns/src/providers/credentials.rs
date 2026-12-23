@@ -262,11 +262,8 @@ impl ProviderCredentials {
                     "api_token": mask_string(&c.api_token),
                 })
             }
-            ProviderCredentials::DeSec(c) => {
-                serde_json::json!({
-                    "type": "desec",
-                    "api_token": mask_string(&c.api_token),
-                })
+            ProviderCredentials::DeSec(_) => {
+                serde_json::json!({"type": "desec", "api_token": "***"})
             }
             ProviderCredentials::Gcp(c) => {
                 serde_json::json!({
@@ -358,7 +355,8 @@ mod tests {
 
         let masked = creds.masked();
         assert_eq!(masked["type"], "desec");
-        assert_eq!(masked["api_token"], "dese...mask");
+        // Nothing of the token: its first and last characters are secret too.
+        assert_eq!(masked["api_token"], "***");
     }
 
     #[test]
