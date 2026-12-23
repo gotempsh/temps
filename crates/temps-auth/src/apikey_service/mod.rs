@@ -27,7 +27,7 @@ use utoipa::ToSchema;
 mod caller;
 pub mod source;
 
-use caller::CallerBounds;
+use caller::{lock_target_and_caller, CallerBounds};
 pub use caller::{CallerCredential, KeyCaller};
 
 pub use source::MAX_ALLOWED_CIDRS;
@@ -874,14 +874,6 @@ impl ApiKeyService {
             },
         )?;
         let txn = self.db.begin().await?;
-        let caller = CallerBounds::load(&txn, caller_key_id).await?;
-        let allowed_cidrs = match &caller {
-            Some(caller) => caller.networks_for_issued(requested_cidrs)?,
-            None => requested_cidrs.flatten(),
-        };
-        if let (Some(caller), Some(expires_at)) = (&caller, request.expires_at) {
-            caller.check_expiry(expires_at)?;
-        }
         if created_by_user_id.is_some() {
             let owner = users::Entity::find_by_id(user_id)
                 .lock_shared()
@@ -918,6 +910,15 @@ impl ApiKeyService {
             true,
         )
         .await?;
+        // After the scope's rows: deleting an environment locks it, then its keys.
+        let caller = CallerBounds::lock(&txn, caller_key_id).await?;
+        let allowed_cidrs = match &caller {
+            Some(caller) => caller.networks_for_issued(requested_cidrs)?,
+            None => requested_cidrs.flatten(),
+        };
+        if let (Some(caller), Some(expires_at)) = (&caller, request.expires_at) {
+            caller.check_expiry(expires_at)?;
+        }
         // Check if name is unique for this user
         let existing_key = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
@@ -1088,16 +1089,13 @@ impl ApiKeyService {
         caller: KeyCaller,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
         let txn = self.db.begin().await?;
-        let api_key = ApiKeyEntity::find_by_id(api_key_id)
-            .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                ApiKeyServiceError::NotFound(format!(
-                    "API key {api_key_id} not found for user {user_id}"
-                ))
-            })?;
+        // The caller's own limits decide only how late an expiry may be.
+        let bounding_key_id = match request.expires_at {
+            Some(Some(_)) => caller.api_key_id(),
+            Some(None) | None => None,
+        };
+        let (api_key, bounds) =
+            lock_target_and_caller(&txn, user_id, api_key_id, bounding_key_id).await?;
 
         let name = request
             .name
@@ -1151,7 +1149,7 @@ impl ApiKeyService {
                 // Later than now: an API key extends nothing past its own
                 // expiry, and so never itself.
                 if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
-                    if let Some(bounds) = CallerBounds::load(&txn, caller.api_key_id()).await? {
+                    if let Some(bounds) = &bounds {
                         bounds.check_expiry(expires_at)?;
                     }
                 }
@@ -1632,14 +1630,8 @@ impl ApiKeyService {
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         // Locked, so the limits computed below hold for the row written.
         let txn = self.db.begin().await?;
-        let api_key = ApiKeyEntity::find_by_id(api_key_id)
-            .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or_else(|| {
-                ApiKeyServiceError::NotFound(format!("API key {} not found", api_key_id))
-            })?;
+        let (api_key, bounds) =
+            lock_target_and_caller(&txn, user_id, api_key_id, caller_key_id).await?;
 
         // An agent key keeps its bundle and gets a new tkv_ secret. Its
         // sessions run on the old secret's authority, so the hash change ends
@@ -1652,7 +1644,6 @@ impl ApiKeyService {
         };
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
-        let bounds = CallerBounds::load(&txn, caller_key_id).await?;
         let (allowed_cidrs, expires_at) = match &bounds {
             Some(bounds) => (
                 bounds.networks_for_rotated(api_key.allowed_cidrs.as_deref())?,
@@ -1784,8 +1775,9 @@ impl ApiKeyService {
     /// commits or fails together. The caller has checked that the issuer is
     /// an admin and that the bundle is live. Issued by an API key
     /// (`caller_key_id`), the agent key gets that key's networks and may not
-    /// outlive it. Returns the stored row and the secret, which is shown once
-    /// and never stored.
+    /// outlive it; that key's row stays locked until the transaction ends.
+    /// Returns the stored row and the secret, which is shown once and never
+    /// stored.
     pub async fn insert_agent_key<C: sea_orm::ConnectionTrait>(
         db: &C,
         issuer_user_id: i32,
@@ -1807,7 +1799,7 @@ impl ApiKeyService {
         if expires_at > latest {
             return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
         }
-        let allowed_cidrs = match CallerBounds::load(db, caller_key_id).await? {
+        let allowed_cidrs = match CallerBounds::lock(db, caller_key_id).await? {
             Some(caller) => {
                 caller.check_expiry(expires_at)?;
                 caller.networks_for_issued(None)?
@@ -1942,5 +1934,7 @@ pub fn cap_api_key_grant(
 
 #[cfg(test)]
 mod agent_key_tests;
+#[cfg(test)]
+mod caller_lock_tests;
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use temps_entities::users;
 use temps_test_utils::TestDatabase;
 
 /// An admin issuer and a vault bundle the key can be scoped to.
-async fn setup() -> (TestDatabase, ApiKeyService, users::Model, String) {
+pub(super) async fn setup() -> (TestDatabase, ApiKeyService, users::Model, String) {
     let db = TestDatabase::with_migrations().await.unwrap();
     let issuer = users::ActiveModel {
         email: Set(format!("agent_{}@example.com", uuid::Uuid::new_v4())),

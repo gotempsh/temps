@@ -16,7 +16,7 @@
 //! other sensitive action asks for.
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use temps_core::source_networks::AllowedSources;
 use temps_entities::api_keys;
 
@@ -120,29 +120,43 @@ pub(crate) struct CallerBounds {
 }
 
 impl CallerBounds {
-    /// The caller's current row; `None` when no API key is calling.
-    pub(crate) async fn load<C: sea_orm::ConnectionTrait>(
-        db: &C,
+    /// The caller's current row, locked until `txn` ends; `None` when no API
+    /// key is calling. Without the lock, limiting or revoking the caller
+    /// could commit between this read and the issued key's own commit, which
+    /// would then keep the limits the caller no longer has.
+    ///
+    /// Take every other lock the transaction needs on a project, an
+    /// environment or a vault first: deleting those locks them before the
+    /// keys they own. A transaction that also locks a key it changes uses
+    /// [`lock_target_and_caller`] instead.
+    pub(crate) async fn lock<C: sea_orm::ConnectionTrait>(
+        txn: &C,
         caller_key_id: Option<i32>,
     ) -> Result<Option<Self>, ApiKeyServiceError> {
         let Some(api_key_id) = caller_key_id else {
             return Ok(None);
         };
-        // Revoked since it authenticated: it issues nothing.
-        let key = api_keys::Entity::find_by_id(api_key_id)
-            .filter(api_keys::Column::IsActive.eq(true))
-            .one(db)
-            .await?
-            .ok_or_else(|| {
-                ApiKeyServiceError::Unauthorized(format!(
-                    "API key {api_key_id} is no longer active"
-                ))
-            })?;
-        Ok(Some(Self {
+        let row = api_keys::Entity::find_by_id(api_key_id)
+            .lock_shared()
+            .one(txn)
+            .await?;
+        Self::from_row(api_key_id, row.as_ref()).map(Some)
+    }
+
+    /// Refuses a caller deleted or revoked since it authenticated: it issues
+    /// nothing.
+    fn from_row(
+        api_key_id: i32,
+        row: Option<&api_keys::Model>,
+    ) -> Result<Self, ApiKeyServiceError> {
+        let key = row.filter(|key| key.is_active).ok_or_else(|| {
+            ApiKeyServiceError::Unauthorized(format!("API key {api_key_id} is no longer active"))
+        })?;
+        Ok(Self {
             api_key_id,
-            allowed_cidrs: key.allowed_cidrs,
+            allowed_cidrs: key.allowed_cidrs.clone(),
             expires_at: key.expires_at,
-        }))
+        })
     }
 
     fn networks_exceeded(&self) -> ApiKeyServiceError {
@@ -210,6 +224,36 @@ impl CallerBounds {
             (expiry, own) => expiry.or(own),
         }
     }
+}
+
+/// Locks `user_id`'s key `target_id` for a change, and the calling key for its
+/// limits, both until `txn` ends. Rows are locked in ascending id order, so
+/// two keys that change each other wait instead of deadlocking, and a key that
+/// changes itself is locked once.
+pub(crate) async fn lock_target_and_caller<C: sea_orm::ConnectionTrait>(
+    txn: &C,
+    user_id: i32,
+    target_id: i32,
+    caller_key_id: Option<i32>,
+) -> Result<(api_keys::Model, Option<CallerBounds>), ApiKeyServiceError> {
+    let caller_first = caller_key_id.filter(|id| *id < target_id);
+    let mut bounds = CallerBounds::lock(txn, caller_first).await?;
+    let target = api_keys::Entity::find_by_id(target_id)
+        .filter(api_keys::Column::UserId.eq(user_id))
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .ok_or_else(|| {
+            ApiKeyServiceError::NotFound(format!(
+                "API key {target_id} not found for user {user_id}"
+            ))
+        })?;
+    if caller_key_id == Some(target_id) {
+        bounds = Some(CallerBounds::from_row(target_id, Some(&target))?);
+    } else if caller_first.is_none() {
+        bounds = CallerBounds::lock(txn, caller_key_id).await?;
+    }
+    Ok((target, bounds))
 }
 
 #[cfg(test)]

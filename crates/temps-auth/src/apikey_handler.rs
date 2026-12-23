@@ -1020,9 +1020,16 @@ mod tests {
     }
 
     fn agent_key_state() -> Arc<ApiKeyState> {
+        agent_key_state_reading([agent_key_row()])
+    }
+
+    /// State whose database answers each read with the next of `rows`.
+    fn agent_key_state_reading(
+        rows: impl IntoIterator<Item = temps_entities::api_keys::Model>,
+    ) -> Arc<ApiKeyState> {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![agent_key_row()]])
+                .append_query_results(rows.into_iter().map(|row| vec![row]))
                 .into_connection(),
         );
         Arc::new(ApiKeyState {
@@ -1071,7 +1078,11 @@ mod tests {
     async fn moving_an_agent_key_s_expiry_takes_an_administrator() {
         let error = match update_api_key(
             RequireAuth(key_manager_auth()),
-            State(agent_key_state()),
+            // The calling key, then the agent key it asks to change.
+            State(agent_key_state_reading([
+                calling_key(None, 30),
+                agent_key_row(),
+            ])),
             Extension(request_metadata()),
             Path(123),
             Json(UpdateApiKeyRequest {
@@ -2270,10 +2281,15 @@ mod tests {
         for (target, stored_days) in [(7, 30), (12, 5)] {
             let mut stored = calling_key(None, stored_days);
             stored.id = target;
+            // Rows are locked in id order, and a key changing itself once.
+            let locked = if target == 7 {
+                vec![vec![stored]]
+            } else {
+                vec![vec![calling_key(None, 30)], vec![stored]]
+            };
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([vec![stored]])
-                    .append_query_results([vec![calling_key(None, 30)]])
+                    .append_query_results(locked)
                     .into_connection(),
             );
             let error = update_with(
@@ -2451,10 +2467,11 @@ mod tests {
         limited.expires_at = caller.expires_at;
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                // read for its role, locked, the caller, the update
-                .append_query_results([vec![harness_key_model(false)]])
+                // read for its role, the caller locked, then the key (rows
+                // are locked in id order), the update
                 .append_query_results([vec![harness_key_model(false)]])
                 .append_query_results([vec![caller]])
+                .append_query_results([vec![harness_key_model(false)]])
                 .append_query_results([vec![limited]])
                 .into_connection(),
         );
