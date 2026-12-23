@@ -23,12 +23,12 @@ use temps_analytics::ingest_keys::{
     stamp_retry_after_on_rate_limited, wildcard_ingest_cors, IngestBranch, IngestJson,
     KeyedIngestCors,
 };
-use temps_auth::{
+use temps_authz::{
     deny_deployment_token, permission_guard, project_access_guard, project_scope_guard, RequireAuth,
 };
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
-use temps_core::RequestMetadata;
+use temps_core::{RequestMetadata, UtcDateTime};
 use tracing::debug;
 use utoipa::{OpenApi, ToSchema};
 
@@ -122,7 +122,8 @@ pub struct UpdateSessionDurationResponse {
 pub struct SessionReplayInfoDto {
     pub id: String,
     pub visitor_id: i32,
-    pub created_at: Option<String>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub created_at: Option<UtcDateTime>,
     pub user_agent: Option<String>,
     pub viewport_width: Option<i32>,
     pub viewport_height: Option<i32>,
@@ -154,7 +155,8 @@ pub struct SessionReplayWithVisitorDto {
     pub id: i32,
     pub session_replay_id: String,
     pub visitor_id: i32,
-    pub created_at: Option<String>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub created_at: Option<UtcDateTime>,
     pub user_agent: Option<String>,
     pub viewport_width: Option<i32>,
     pub viewport_height: Option<i32>,
@@ -173,9 +175,11 @@ pub struct SessionReplayWithVisitorDto {
     // Visitor info merged
     pub visitor_uuid: String,
     pub visitor_project_id: i32,
-    pub visitor_environment_id: i32,
-    pub visitor_first_seen: String,
-    pub visitor_last_seen: String,
+    pub visitor_environment_id: Option<i32>,
+    #[schema(value_type = String, format = DateTime)]
+    pub visitor_first_seen: UtcDateTime,
+    #[schema(value_type = String, format = DateTime)]
+    pub visitor_last_seen: UtcDateTime,
     pub visitor_is_crawler: bool,
     pub visitor_crawler_name: Option<String>,
     pub visitor_custom_data: Option<serde_json::Value>,
@@ -262,7 +266,7 @@ impl From<SessionReplayInfo> for SessionReplayInfoDto {
         Self {
             id: info.session_replay_id,
             visitor_id: info.visitor_id,
-            created_at: info.created_at.map(|dt| dt.to_rfc3339()),
+            created_at: info.created_at,
             user_agent: info.user_agent,
             viewport_width: info.viewport_width,
             viewport_height: info.viewport_height,
@@ -340,7 +344,7 @@ impl From<SessionReplayWithVisitor> for SessionReplayWithVisitorDto {
             id: replay.id,
             session_replay_id: replay.session_replay_id,
             visitor_id: replay.visitor_id,
-            created_at: replay.created_at.map(|dt| dt.to_rfc3339()),
+            created_at: replay.created_at,
             user_agent: replay.user_agent,
             viewport_width: replay.viewport_width,
             viewport_height: replay.viewport_height,
@@ -360,8 +364,8 @@ impl From<SessionReplayWithVisitor> for SessionReplayWithVisitorDto {
             visitor_uuid: replay.visitor_uuid,
             visitor_project_id: replay.visitor_project_id,
             visitor_environment_id: replay.visitor_environment_id,
-            visitor_first_seen: replay.visitor_first_seen.to_string(),
-            visitor_last_seen: replay.visitor_last_seen.to_string(),
+            visitor_first_seen: replay.visitor_first_seen,
+            visitor_last_seen: replay.visitor_last_seen,
             visitor_is_crawler: replay.visitor_is_crawler,
             visitor_crawler_name: replay.visitor_crawler_name,
             visitor_custom_data: replay.visitor_custom_data,
@@ -453,7 +457,7 @@ pub async fn get_project_session_replays(
     debug!("Getting session replays for project: {}", query.project_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -515,7 +519,7 @@ pub async fn get_visitor_sessions(
     debug!("Getting session replays for visitor: {}", visitor_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -848,6 +852,17 @@ pub async fn init_session_replay(
         IngestBranch::HostResolved
     };
 
+    // ADR 109 D3: a replay needs an id stored on the device, which a
+    // cookieless project never has. Checked before the visitor check, so an
+    // outdated tracker is told why rather than to send a visitor id.
+    refuse_cookieless_replay(
+        &state,
+        keyed_scope.as_ref().map(|scope| scope.project_id),
+        &metadata.host,
+        &request.session_id,
+    )
+    .await?;
+
     // Only reject the request if the client sent neither a cookie nor a
     // fallback id, which means it's an SDK version too old to generate one
     // (or, on the Host-resolved branch, that no cookie is present at all —
@@ -964,6 +979,51 @@ pub async fn init_session_replay(
     }
 }
 
+/// ADR 109 D3: refuse replay data for a cookieless project, at init and on
+/// every batch, so a recorder started before the project switched stops
+/// being stored. The keyed path reads the mode through the shared cache; the
+/// Host path from the route table.
+async fn refuse_cookieless_replay(
+    state: &AppState,
+    keyed_project_id: Option<i32>,
+    host: &str,
+    session_id: &str,
+) -> Result<(), Problem> {
+    let cookieless = match keyed_project_id {
+        Some(project_id) => state
+            .cookieless_identity
+            .identity_mode(project_id)
+            .await
+            .map_err(|e| {
+                ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .title("Visitor identity unavailable")
+                    .detail(e.to_string())
+                    .build()
+            })?
+            .is_cookieless(),
+        None => state
+            .route_table
+            .get_route(host)
+            .and_then(|route| {
+                route
+                    .project
+                    .as_ref()
+                    .map(|project| project.analytics_identity_mode.is_cookieless())
+            })
+            .unwrap_or(false),
+    };
+    if cookieless {
+        return Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
+            .title("Session replay is off for cookieless projects")
+            .detail(format!(
+                "Session {session_id} was not recorded: the project on host {host} tracks \
+                 visitors without cookies, and a replay needs an id stored on the device."
+            ))
+            .build());
+    }
+    Ok(())
+}
+
 /// Add events to existing session replay
 #[utoipa::path(
     post,
@@ -976,6 +1036,7 @@ pub async fn init_session_replay(
     responses(
         (status = 200, description = "Events added successfully", body = AddEventsResponse),
         (status = 400, description = "Bad request", body = ErrorResponse),
+        (status = 403, description = "The project tracks visitors cookieless, so replay data is not stored", body = ErrorResponse),
         (status = 404, description = "Session not found", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     ),
@@ -1020,6 +1081,7 @@ pub async fn add_session_replay_events(
     // init_session_replay.  This binds the event-append operation to the
     // project that owns the originating host, preventing a cross-tenant
     // attacker from injecting rrweb events into another project's session.
+    let keyed_project_id = keyed_scope.as_ref().map(|scope| scope.project_id);
     let project_id = match keyed_scope {
         Some(scope) => scope.project_id,
         None => match state.route_table.get_route(&metadata.host) {
@@ -1043,6 +1105,14 @@ pub async fn add_session_replay_events(
             }
         },
     };
+
+    refuse_cookieless_replay(
+        &state,
+        keyed_project_id,
+        &metadata.host,
+        &request.session_id,
+    )
+    .await?;
 
     match state
         .session_replay_service
@@ -1148,7 +1218,7 @@ mod tests {
                 id: 123,
                 visitor_id: "visitor123".to_string(),
                 project_id: 1,
-                environment_id: 1,
+                environment_id: Some(1),
                 first_seen: chrono::Utc::now(),
                 last_seen: chrono::Utc::now(),
                 user_agent: Some("Mozilla/5.0".to_string()),
@@ -1161,6 +1231,60 @@ mod tests {
         let dto: SessionReplayInfoDto = session_info.into();
         assert_eq!(dto.id, "test-session");
         assert_eq!(dto.visitor_id, 123);
+    }
+
+    /// #2460: every timestamp in a replay is ISO 8601 with a `Z`, as
+    /// everywhere else in the API: not chrono's `... UTC` display form for
+    /// the visitor's times, and not `+00:00` for `created_at`.
+    #[test]
+    fn replay_timestamps_are_iso_8601_with_z() {
+        use chrono::TimeZone;
+        let at = |seconds: u32| {
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 13, 18, 34, seconds)
+                .single()
+                .expect("valid time")
+                + chrono::Duration::microseconds(484_080)
+        };
+        let replay = SessionReplayWithVisitor {
+            id: 1,
+            session_replay_id: "replay-1".to_string(),
+            visitor_id: 7,
+            created_at: Some(at(32)),
+            user_agent: None,
+            viewport_width: None,
+            viewport_height: None,
+            screen_width: None,
+            screen_height: None,
+            language: None,
+            timezone: None,
+            url: None,
+            duration: None,
+            browser: None,
+            browser_version: None,
+            operating_system: None,
+            operating_system_version: None,
+            device_type: None,
+            visitor_internal_id: 7,
+            visitor_user_agent: None,
+            visitor_uuid: "visitor-uuid".to_string(),
+            visitor_project_id: 1,
+            visitor_environment_id: None,
+            visitor_first_seen: at(30),
+            visitor_last_seen: at(34),
+            visitor_is_crawler: false,
+            visitor_crawler_name: None,
+            visitor_custom_data: None,
+            visitor_city: None,
+            visitor_country: None,
+            visitor_country_code: None,
+            visitor_region: None,
+        };
+        let json =
+            serde_json::to_value(SessionReplayWithVisitorDto::from(replay)).expect("serialize");
+        assert_eq!(json["created_at"], "2026-12-13T18:34:32.484080Z");
+        assert_eq!(json["visitor_first_seen"], "2026-12-13T18:34:30.484080Z");
+        assert_eq!(json["visitor_last_seen"], "2026-12-13T18:34:34.484080Z");
     }
 
     #[test]
@@ -1209,7 +1333,7 @@ mod tests {
     use base64::Engine;
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
     use temps_analytics::ingest_keys::{AnalyticsIngestKeyService, AnalyticsIngestRateLimiter};
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
     use tower::ServiceExt;
 
     /// A syntactically valid key that is guaranteed not to exist.
@@ -1229,6 +1353,11 @@ mod tests {
             source_type: Set(temps_entities::source_type::SourceType::Git),
             created_at: Set(chrono::Utc::now()),
             updated_at: Set(chrono::Utc::now()),
+            // Session replay needs a stored visitor id; a new project would
+            // otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db)
@@ -1250,9 +1379,7 @@ mod tests {
         temps_entities::visitor::ActiveModel {
             visitor_id: Set(visitor_id.to_string()),
             project_id: Set(project_id),
-            // `visitor.environment_id` is still `NOT NULL` with no FK; making
-            // it nullable is tracked separately (ADR-040 §4 follow-up).
-            environment_id: Set(0),
+            environment_id: Set(None),
             first_seen: Set(chrono::Utc::now()),
             last_seen: Set(chrono::Utc::now()),
             has_activity: Set(false),
@@ -1273,7 +1400,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -1289,6 +1416,15 @@ mod tests {
             project_access_checker: None,
             ingest_key_service: Arc::new(AnalyticsIngestKeyService::new(db.clone())),
             ingest_rate_limiter: Arc::new(AnalyticsIngestRateLimiter::new()),
+            cookieless_identity: Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                    .expect("valid test key"),
+                ),
+            )),
         })
     }
 
@@ -1455,6 +1591,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cookieless_project_records_no_replay() {
+        use sea_orm::ConnectionTrait;
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        insert_db_visitor(db.as_ref(), project.id, "client-generated-visitor").await;
+        db.execute_unprepared(&format!(
+            "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+            project.id
+        ))
+        .await
+        .expect("switch the project to cookieless");
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        let response = setup_public_app(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_temps/session-replay/init")
+                    .header("host", "app.not-deployed-by-temps.test")
+                    .header("content-type", "application/json")
+                    .header("x-temps-analytics-key", &key.public_key)
+                    .body(Body::from(init_payload("session-c").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(stored_sessions(db.as_ref()).await.is_empty());
+
+        test_db.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn keyed_session_replay_events_append_accepts_the_query_param_fallback() {
         let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -1517,6 +1699,76 @@ mod tests {
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["event_count"], 1);
+
+        test_db.cleanup().await;
+    }
+
+    /// A recorder started while the project was persistent stops being
+    /// stored once the project switches to cookieless (ADR 109 D3).
+    #[tokio::test]
+    async fn replay_batches_are_refused_after_a_switch_to_cookieless() {
+        use sea_orm::ConnectionTrait;
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        insert_db_visitor(db.as_ref(), project.id, "client-generated-visitor").await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        let send = |uri: String, body: serde_json::Value| {
+            let state = state.clone();
+            let key = key.public_key.clone();
+            async move {
+                setup_public_app(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("host", "app.not-deployed-by-temps.test")
+                            .header("content-type", "application/json")
+                            .header("x-temps-analytics-key", key)
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(
+            send(
+                "/_temps/session-replay/init".into(),
+                init_payload("session-s")
+            )
+            .await,
+            StatusCode::CREATED
+        );
+
+        db.execute_unprepared(&format!(
+            "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+            project.id
+        ))
+        .await
+        .expect("switch the project to cookieless");
+        state
+            .cookieless_identity
+            .forget_identity_mode(project.id)
+            .await;
+
+        let batch = serde_json::json!({ "sessionId": "session-s", "events": encoded_events() });
+        assert_eq!(
+            send("/_temps/session-replay/events".into(), batch).await,
+            StatusCode::FORBIDDEN
+        );
 
         test_db.cleanup().await;
     }
@@ -1822,6 +2074,10 @@ mod tests {
         assert_eq!(visitors.len(), 1);
         assert_eq!(visitors[0].visitor_id, "client-generated-visitor");
         assert_eq!(visitors[0].project_id, project.id);
+        assert_eq!(
+            visitors[0].environment_id, None,
+            "a route with no environment must store NULL, not a `0` sentinel"
+        );
         assert_eq!(sessions[0].visitor_id, visitors[0].id);
 
         test_db.cleanup().await;
@@ -2542,5 +2798,64 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         test_db.cleanup().await;
+    }
+    /// #2435: `per_page=0` is served and echoed as 1, `101` as 100.
+    #[tokio::test]
+    async fn the_project_replay_list_clamps_per_page() {
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let user = temps_entities::users::Model {
+                id: 1,
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let response = get_project_session_replays(
+                RequireAuth(temps_authz::AuthContext::new_session(
+                    user,
+                    temps_authz::Role::Admin,
+                )),
+                State(build_state(db)),
+                Query(GetProjectSessionReplaysQuery {
+                    project_id: 1,
+                    environment_id: None,
+                    page: None,
+                    per_page: Some(requested),
+                }),
+            )
+            .await
+            .expect("served")
+            .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["per_page"], served, "requested {requested}");
+        }
     }
 }

@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PageHeader } from '@/components/layout/PageContainer'
 import { ProjectResponse } from '@/api/client'
 import {
   listAlertsOptions,
+  listAnalyticsGoalsOptions,
   deleteAlertMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { analyticsSourceLabel } from '@/lib/alert-analytics'
 import type { OtelMetricAlertRuleResponse } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -76,37 +79,45 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
       statusRank(ruleStatus(a)) - statusRank(ruleStatus(b)) ||
       a.name.localeCompare(b.name)
   )
+  // Goal names for rules that alert on a goal's conversions.
+  const watchesGoals = alerts.some(
+    (rule) =>
+      rule.source.kind === 'analytics' && rule.source.series === 'conversions'
+  )
+  const goalsQuery = useQuery({
+    ...listAnalyticsGoalsOptions({
+      path: { project_id: project.id },
+      query: { page_size: 100 },
+    }),
+    enabled: watchesGoals,
+  })
+  const goalName = (id: number) =>
+    goalsQuery.data?.items.find((goal) => goal.id === id)?.name
 
   const goToNew = () => navigate('new')
 
   return (
     <div className="flex w-full flex-col gap-4">
-      {/* Header */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2">
-            <Bell className="size-5 text-muted-foreground" />
-            <h1 className="text-lg font-semibold tracking-tight">Alerts</h1>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            Threshold alerts on OpenTelemetry metrics for {project.name}.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 self-start">
-          <SuggestAlertsButton
-            projectId={project.id}
-            projectSlug={project.slug}
-            projectName={project.name}
-          />
-          <CreateActionButton
-            size="sm"
-            onClick={goToNew}
-            label="New alert"
-            icon={<Plus className="size-4" />}
-            className="gap-1.5"
-          />
-        </div>
-      </div>
+      <PageHeader
+        title="Metric alerts"
+        description={`Threshold alerts on metrics, log searches, website visitors and conversions for ${project.name}.`}
+        actions={
+          <>
+            <SuggestAlertsButton
+              projectId={project.id}
+              projectSlug={project.slug}
+              projectName={project.name}
+            />
+            <CreateActionButton
+              size="sm"
+              onClick={goToNew}
+              label="New alert"
+              icon={<Plus className="size-4" />}
+              className="gap-1.5"
+            />
+          </>
+        }
+      />
 
       {alertsQuery.isPending ? (
         <div className="flex flex-col gap-1">
@@ -146,7 +157,7 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
           <EmptyState
             icon={Bell}
             title="No alert rules yet"
-            description="Create an alert to get notified when a metric crosses a threshold. Alerts evaluate on a schedule and fire through your configured notification channels."
+            description="Create an alert to get notified when a metric, a log search, website visitors or conversions cross a threshold. Alerts evaluate on a schedule and fire through your configured notification channels."
             action={
               <Button size="sm" onClick={goToNew} className="gap-1.5">
                 <Plus className="size-4" />
@@ -161,6 +172,7 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
             <AlertRow
               key={rule.id}
               rule={rule}
+              subject={analyticsSourceLabel(rule.source, goalName)}
               onEdit={() => navigate(`${rule.id}/edit`)}
               onDelete={() => setPendingDelete(rule)}
             />
@@ -192,10 +204,12 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
 
 function AlertRow({
   rule,
+  subject,
   onEdit,
   onDelete,
 }: {
   rule: OtelMetricAlertRuleResponse
+  subject: string | null
   onEdit: () => void
   onDelete: () => void
 }) {
@@ -225,7 +239,7 @@ function AlertRow({
             )}
           </div>
           <span className="truncate font-mono text-xs text-muted-foreground">
-            {alertSummary(rule)}
+            {alertSummary(rule, subject)}
           </span>
         </div>
       </button>

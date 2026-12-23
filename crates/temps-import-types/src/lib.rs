@@ -29,7 +29,9 @@
 pub mod cost;
 pub mod error;
 pub mod importer;
+pub mod left_out;
 pub mod plan;
+pub mod slug;
 pub mod snapshot;
 pub mod validation;
 
@@ -49,6 +51,12 @@ pub use importer::{
     WorkloadImporter,
 };
 
+// What a plan leaves out
+pub use left_out::{
+    split_domain_routes, DomainRoute, ExcludedDomain, NotImportedWorkload, RouteTarget,
+    SiblingRoute, SiblingWorkload,
+};
+
 // Plan types
 pub use plan::{
     BuildConfiguration, DataImplication, DataImplicationSeverity, DeploymentStrategy, DomainAction,
@@ -57,6 +65,9 @@ pub use plan::{
     ResourceCounts, ResourceLimits, RiskLevel, ServiceAction, ServicePlan, StepResourceType,
     UnsupportedFeature,
 };
+
+// Slug helper shared by the importers
+pub use slug::sanitize_slug;
 
 // Snapshot types
 pub use snapshot::{

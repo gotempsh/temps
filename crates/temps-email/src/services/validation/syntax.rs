@@ -81,7 +81,7 @@ fn is_valid_local_part(local: &str) -> bool {
 
 /// Validate the domain part. We accept conventional DNS host names; an MX
 /// lookup later decides whether the domain actually accepts mail.
-fn is_valid_domain(domain: &str) -> bool {
+pub(super) fn is_valid_domain(domain: &str) -> bool {
     if domain.is_empty() || domain.len() > 253 {
         return false;
     }

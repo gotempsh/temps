@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 test('backup forms use the full dashboard content width', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1080 })
   await page.route('**/api/**', async (route) => {
-    const path = new URL(route.request().url()).pathname
-    let json: unknown = []
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    let json: unknown = emptyShellBody(url) ?? []
 
     if (path === '/api/user/me') {
       json = {
@@ -52,7 +54,7 @@ test('backup forms use the full dashboard content width', async ({ page }) => {
     ],
     [
       '/backups/s3-sources/new',
-      'S3 Configuration',
+      'S3 configuration',
       'xpath=ancestor::div[contains(@class, "rounded-lg") and contains(@class, "border")][1]',
     ],
   ] as const) {

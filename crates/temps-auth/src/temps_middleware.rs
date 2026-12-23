@@ -34,6 +34,7 @@ use crate::{
 /// request header block.
 const MAX_AUDIT_USER_AGENT_BYTES: usize = 512;
 use temps_core::CookieCrypto;
+use tracing::warn;
 
 /// Authentication middleware that implements TempsMiddleware
 pub struct AuthMiddleware {
@@ -114,44 +115,71 @@ impl AuthMiddleware {
         next: Next,
     ) -> Result<Response, StatusCode> {
         let mut user = None;
+        // Set only when the credential for this request was a session cookie
+        // read off the wire, which is the only credential a browser attaches
+        // on its own. It gates the same-origin check below; a bearer token
+        // and an `AuthContext` injected by an in-process caller are both
+        // unreachable from a hostile page, so neither is affected.
+        let mut cookie_session = false;
 
-        // Extract auth context - simplified to avoid Send issues
-        let auth_context = if let Some(auth_header) = req.headers().get("authorization") {
+        // Extract auth context. Each lookup answers valid, rejected or
+        // unavailable: a credential the database could not be asked about is
+        // not a wrong credential, and must not be answered with a 401 the
+        // client reads as "your key is revoked" (a 401 is not retryable).
+        let auth_header = req
+            .headers()
+            .get("authorization")
+            .cloned()
+            .or_else(|| anthropic_api_key_as_bearer(&req));
+        let auth_context = if let Some(auth_header) = auth_header {
             if let Ok(auth_str) = auth_header.to_str() {
                 if auth_str.starts_with("Bearer ") {
                     let token = auth_str.trim_start_matches("Bearer ");
 
                     // Try API key first (they have a specific format: tk_...)
-                    if token.starts_with("tk_") {
-                        if let Ok((api_user, role, permissions, key_name, key_id)) =
-                            self.api_key_service.validate_api_key(token).await
-                        {
-                            user = Some(api_user.clone());
-                            Some(crate::context::AuthContext::new_api_key(
-                                api_user,
-                                role,
-                                permissions,
-                                key_name,
-                                key_id,
-                            ))
-                        } else {
-                            None
+                    if token.starts_with("tk_")
+                        || token.starts_with("tkp_")
+                        || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
+                    {
+                        let lookup =
+                            bounded_lookup(self.api_key_service.validate_api_key_with_scope(token))
+                                .await;
+                        match classify_api_key_lookup(lookup) {
+                            CredentialLookup::Valid(validated) => {
+                                user = Some(validated.user.clone());
+                                Some(validated.into_auth_context())
+                            }
+                            CredentialLookup::Rejected => None,
+                            CredentialLookup::Unavailable(reason) => {
+                                return Ok(credential_check_unavailable(
+                                    CredentialKind::ApiKey,
+                                    &reason,
+                                ));
+                            }
                         }
                     } else if token.starts_with("dt_") {
                         // Try deployment token (they have a specific format: dt_...)
-                        if let Ok(validated) =
-                            self.deployment_token_service.validate_token(token).await
-                        {
-                            Some(crate::context::AuthContext::new_deployment_token(
-                                validated.project_id,
-                                validated.environment_id,
-                                validated.deployment_id,
-                                validated.token_id,
-                                validated.name,
-                                validated.permissions,
-                            ))
-                        } else {
-                            None
+                        let lookup =
+                            bounded_lookup(self.deployment_token_service.validate_token(token))
+                                .await;
+                        match classify_deployment_token_lookup(lookup) {
+                            CredentialLookup::Valid(validated) => {
+                                Some(crate::context::AuthContext::new_deployment_token(
+                                    validated.project_id,
+                                    validated.environment_id,
+                                    validated.deployment_id,
+                                    validated.token_id,
+                                    validated.name,
+                                    validated.permissions,
+                                ))
+                            }
+                            CredentialLookup::Rejected => None,
+                            CredentialLookup::Unavailable(reason) => {
+                                return Ok(credential_check_unavailable(
+                                    CredentialKind::DeploymentToken,
+                                    &reason,
+                                ));
+                            }
                         }
                     } else {
                         None
@@ -164,14 +192,78 @@ impl AuthMiddleware {
             }
         } else {
             // Try session cookie (only "session" cookie is used for user authentication)
-            if let Some(session_token) =
-                self.extract_user_session_from_cookies(req.headers(), &self.cookie_crypto)
-            {
-                if let Ok(verified) = self
-                    .auth_service
-                    .verify_session_details(&session_token)
-                    .await
-                {
+            // Whether this request's cookies carry `Secure` decides which
+            // cookie name may authenticate it. It comes from
+            // `RequestMetadata` (trusted server-side state, not a client
+            // header); with no metadata the strict choice is the safe one,
+            // so only the host-only name is read.
+            let secure_cookies = req
+                .extensions()
+                .get::<temps_core::RequestMetadata>()
+                .is_none_or(|metadata| metadata.is_secure);
+            let cookie_token = self.extract_user_session_from_cookies(
+                req.headers(),
+                secure_cookies,
+                &self.cookie_crypto,
+            );
+            // A plugin's page has an origin of its own, so its requests carry
+            // no cookie. Its address carries a ticket instead, which names
+            // the session the page was opened from and is accepted below
+            // that plugin only (see `plugin_page`).
+            //
+            // A valid ticket is the credential also when a cookie came
+            // along. Whether a browser sends the cookie with what a
+            // sandboxed page loads is the browser's call; the page must
+            // work, and be treated, the same either way.
+            let page_ticket = crate::plugin_page::ticket_in_path(req.uri().path()).and_then(
+                |(plugin, ticket)| {
+                    crate::plugin_page::session_of_ticket(
+                        &self.cookie_crypto,
+                        plugin,
+                        ticket,
+                        chrono::Utc::now(),
+                    )
+                    .map(|session_id| (plugin.to_string(), session_id))
+                },
+            );
+            // The session behind the request, and the plugin whose page
+            // ticket named it, when a ticket did.
+            let mut verified = None;
+            if let Some((plugin, session_id)) = page_ticket {
+                let lookup =
+                    bounded_lookup(self.auth_service.verify_session_by_id(session_id)).await;
+                match classify_session_lookup(lookup) {
+                    CredentialLookup::Valid(session) => verified = Some((session, Some(plugin))),
+                    // The session ended and the ticket with it. A cookie
+                    // that came along still speaks for itself.
+                    CredentialLookup::Rejected => {}
+                    CredentialLookup::Unavailable(reason) => {
+                        return Ok(credential_check_unavailable(
+                            CredentialKind::Session,
+                            &reason,
+                        ));
+                    }
+                }
+            }
+            if verified.is_none() {
+                if let Some(session_token) = &cookie_token {
+                    let lookup =
+                        bounded_lookup(self.auth_service.verify_session_details(session_token))
+                            .await;
+                    match classify_session_lookup(lookup) {
+                        CredentialLookup::Valid(session) => verified = Some((session, None)),
+                        CredentialLookup::Rejected => {}
+                        CredentialLookup::Unavailable(reason) => {
+                            return Ok(credential_check_unavailable(
+                                CredentialKind::Session,
+                                &reason,
+                            ));
+                        }
+                    }
+                }
+            }
+            match verified {
+                Some((verified, page_of)) => {
                     let session_user = verified.user;
                     // Resolved from the database on every request (never
                     // cached on the session), so a role removal applies to
@@ -183,17 +275,27 @@ impl AuthMiddleware {
                         .await
                         .unwrap_or(crate::permissions::Role::User);
                     user = Some(session_user.clone());
+                    match page_of {
+                        // The ticket authenticated this request, not the
+                        // cookie, so the same-origin check below, which
+                        // exists for the cookie, does not apply: a page with
+                        // an origin of its own is never same-origin, and a
+                        // ticket is not something a browser attaches on its
+                        // own.
+                        Some(plugin) => {
+                            req.extensions_mut()
+                                .insert(crate::plugin_page::PluginPageTicket { plugin });
+                        }
+                        None => cookie_session = true,
+                    }
 
                     Some(crate::context::AuthContext::new_persisted_session(
                         session_user,
                         user_role,
                         verified.session_id,
                     ))
-                } else {
-                    None
                 }
-            } else {
-                None
+                None => None,
             }
         };
 
@@ -207,6 +309,14 @@ impl AuthMiddleware {
         // anonymous: there is no implicit promotion to a Reader role for
         // unauthenticated callers. Issue an authenticated reader API key
         // if you want read-only programmatic access.
+        if let Some(auth) = &auth_context {
+            if let Err(problem) =
+                temps_authz::enforce_api_key_request(auth, req.method(), req.uri().path())
+            {
+                return Ok(problem.into_response());
+            }
+        }
+
         if let Some(user) = user {
             req.extensions_mut().insert(user);
         }
@@ -228,6 +338,35 @@ impl AuthMiddleware {
             })
             .unwrap_or_else(|| (None, "unknown".to_string()));
 
+        // The console's CSRF boundary, enforced once here rather than in each
+        // of the handlers that change state. `SameSite=Strict` keeps the
+        // session cookie off a *cross-site* request but not off a
+        // sibling-subdomain one, and a bodyless, `multipart/form-data` or
+        // plain-text request needs no preflight to ask for. So a request that
+        // authenticated with the session cookie must also prove it came from
+        // this origin before it reaches a handler.
+        if cookie_session
+            && temps_core::same_origin::is_state_changing_method(req.method())
+            && !temps_core::same_origin::request_is_same_origin(req.headers())
+        {
+            warn!(
+                method = %req.method(),
+                route = %route,
+                "Refused a cookie-authenticated request from another origin"
+            );
+            let response = cross_origin_rejection().into_response();
+            record_permission_denial_response(
+                self.permission_denial_recorder.as_ref(),
+                &response,
+                principal,
+                method,
+                route,
+                ip_address,
+                user_agent,
+            );
+            return Ok(response);
+        }
+
         // Run the next middleware/handler
         let response = next.run(req).await;
         record_permission_denial_response(
@@ -242,30 +381,212 @@ impl AuthMiddleware {
         Ok(response)
     }
 
-    /// Extract user session from "session" cookie only (for authentication)
+    /// The session token from the session cookie, host-only name first.
+    ///
+    /// Only this cookie authenticates a user. Preferring `__Host-session`
+    /// over the unprefixed name is what stops a sibling app's planted
+    /// parent-domain cookie standing in for the console's own; see
+    /// [`crate::auth_cookies`].
     fn extract_user_session_from_cookies(
         &self,
         headers: &axum::http::HeaderMap,
+        secure: bool,
         crypto: &temps_core::CookieCrypto,
     ) -> Option<String> {
-        use cookie::Cookie;
-
-        // Iterate through ALL cookie headers (there can be multiple)
-        for cookie_header in headers.get_all("cookie") {
-            if let Ok(cookie_str) = cookie_header.to_str() {
-                // Parse cookies and find the "session" cookie for user authentication
-                for cookie in Cookie::split_parse(cookie_str).filter_map(Result::ok) {
-                    if cookie.name() == "session" {
-                        // Decrypt the session ID - if it fails, treat as no valid session
-                        if let Ok(decrypted_session_id) = crypto.decrypt(cookie.value()) {
-                            return Some(decrypted_session_id);
-                        }
-                    }
-                }
-            }
-        }
-        None
+        crate::auth_cookies::read_sealed(headers, crate::auth_cookies::SESSION, secure, crypto)
     }
+}
+
+/// How long one credential lookup may take before the request is answered
+/// with a 503. The lookups are a few indexed reads that take milliseconds; a
+/// lookup still waiting after this long is queued on a database that cannot
+/// be reached, and holding the request for the pool's acquire timeout on
+/// every query (minutes in total) only delays the same answer.
+const CREDENTIAL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Seconds a client is asked to wait before retrying a credential check the
+/// server could not complete.
+const CREDENTIAL_CHECK_RETRY_AFTER_SECS: u64 = 5;
+
+/// Problem `type` of the 503 answered when a credential could not be checked.
+pub const CREDENTIAL_CHECK_UNAVAILABLE_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/credential-check-unavailable";
+
+/// The outcome of looking one credential up.
+#[derive(Debug)]
+enum CredentialLookup<T> {
+    /// The credential is valid.
+    Valid(T),
+    /// The credential is unknown, revoked, expired or otherwise refused: the
+    /// request is anonymous, and a protected route answers 401.
+    Rejected,
+    /// The lookup itself failed (the database could not be reached or timed
+    /// out): nothing is known about the credential.
+    Unavailable(String),
+}
+
+/// A lookup that timed out, as distinct from one that returned an error.
+#[derive(Debug)]
+struct LookupTimedOut;
+
+/// The AI gateway's Anthropic-native routes, with or without the `/api`
+/// prefix the outer router adds.
+const ANTHROPIC_KEY_ROUTES: [&str; 2] = ["/ai/v1/messages", "/ai/v1/messages/count_tokens"];
+
+/// Anthropic's SDKs and Claude Code send their API key as `x-api-key`, not
+/// as a bearer token. On the AI gateway's Anthropic-native routes only, and
+/// only when no `Authorization` header came, a Temps API key or deployment
+/// token sent that way is read as `Bearer <key>`. A browser never attaches
+/// this header on its own, so it adds no ambient credential.
+fn anthropic_api_key_as_bearer(req: &Request) -> Option<axum::http::HeaderValue> {
+    let path = req.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    if !ANTHROPIC_KEY_ROUTES.contains(&path) {
+        return None;
+    }
+    let key = req.headers().get("x-api-key")?.to_str().ok()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    axum::http::HeaderValue::from_str(&format!("Bearer {key}")).ok()
+}
+
+async fn bounded_lookup<T, E>(
+    lookup: impl Future<Output = Result<T, E>>,
+) -> Result<Result<T, E>, LookupTimedOut> {
+    tokio::time::timeout(CREDENTIAL_LOOKUP_TIMEOUT, lookup)
+        .await
+        .map_err(|_| LookupTimedOut)
+}
+
+fn timed_out_reason() -> String {
+    format!(
+        "the credential lookup did not finish within {}s",
+        CREDENTIAL_LOOKUP_TIMEOUT.as_secs()
+    )
+}
+
+fn classify_api_key_lookup<T>(
+    lookup: Result<Result<T, crate::apikey_service::ApiKeyServiceError>, LookupTimedOut>,
+) -> CredentialLookup<T> {
+    use crate::apikey_service::ApiKeyServiceError as E;
+    match lookup {
+        Ok(Ok(validated)) => CredentialLookup::Valid(validated),
+        Ok(Err(E::DatabaseError(error))) => CredentialLookup::Unavailable(error.to_string()),
+        // Unknown, inactive, expired or mis-scoped keys, and a key whose
+        // stored permissions cannot be read: the key itself is refused.
+        Ok(Err(
+            E::NotFound(_)
+            | E::ValidationError(_)
+            | E::Unauthorized(_)
+            | E::Conflict(_)
+            | E::InternalServerError(_)
+            | E::InvalidName { .. }
+            | E::ExpiryInPast { .. }
+            | E::PermissionsNeedCustomRole { .. }
+            | E::PermissionsImmutable { .. }
+            | E::ExpiryRequired { .. }
+            | E::OwnerNotFound { .. }
+            | E::OwnerInactive { .. }
+            | E::OwnerRequiresCustomRole { .. }
+            | E::OwnerPermissionExceeded { .. }
+            | E::AgentKeyIssuedFromVault { .. }
+            | E::AgentKeyExpiryTooLate { .. }
+            | E::AgentKeyLifetimeTooLong { .. }
+            | E::AgentKeyRevoked { .. }
+            | E::AgentKeyAdminOnly { .. },
+        )) => CredentialLookup::Rejected,
+        Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
+    }
+}
+
+fn classify_deployment_token_lookup<T>(
+    lookup: Result<
+        Result<T, crate::deployment_token_service::DeploymentTokenValidationError>,
+        LookupTimedOut,
+    >,
+) -> CredentialLookup<T> {
+    use crate::deployment_token_service::DeploymentTokenValidationError as E;
+    match lookup {
+        Ok(Ok(validated)) => CredentialLookup::Valid(validated),
+        Ok(Err(E::DatabaseError(error))) => CredentialLookup::Unavailable(error.to_string()),
+        Ok(Err(E::InvalidToken | E::TokenExpired | E::TokenInactive)) => CredentialLookup::Rejected,
+        Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
+    }
+}
+
+fn classify_session_lookup<T>(
+    lookup: Result<Result<T, crate::auth_service::AuthError>, LookupTimedOut>,
+) -> CredentialLookup<T> {
+    use crate::auth_service::AuthError as E;
+    match lookup {
+        Ok(Ok(verified)) => CredentialLookup::Valid(verified),
+        Ok(Err(E::DatabaseError { reason })) => CredentialLookup::Unavailable(reason),
+        Ok(Err(E::DatabaseConnectionError(reason))) => CredentialLookup::Unavailable(reason),
+        // Session verification only reads two rows; every other variant
+        // (not found, expired, deleted user) means the session is refused.
+        Ok(Err(_)) => CredentialLookup::Rejected,
+        Err(LookupTimedOut) => CredentialLookup::Unavailable(timed_out_reason()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CredentialKind {
+    ApiKey,
+    DeploymentToken,
+    Session,
+}
+
+impl CredentialKind {
+    fn label(self) -> &'static str {
+        match self {
+            CredentialKind::ApiKey => "API key",
+            CredentialKind::DeploymentToken => "deployment token",
+            CredentialKind::Session => "session",
+        }
+    }
+}
+
+/// The 503 for a credential the server could not check. The database
+/// error stays in the log; the client is told only that the check, not its
+/// credential, failed, and when to try again.
+fn credential_check_unavailable(kind: CredentialKind, reason: &str) -> Response {
+    tracing::error!(
+        credential = kind.label(),
+        reason = %reason,
+        "Could not check the request's credential: the database lookup failed; \
+         answering 503 instead of treating the request as unauthenticated"
+    );
+    temps_core::problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+        .with_type(CREDENTIAL_CHECK_UNAVAILABLE_PROBLEM_TYPE)
+        .with_title("Credential Check Unavailable")
+        .with_detail(format!(
+            "The server could not check this request's {} because its database is \
+             unavailable. The credential was not rejected; retry after {} seconds",
+            kind.label(),
+            CREDENTIAL_CHECK_RETRY_AFTER_SECS
+        ))
+        .with_retry_after(CREDENTIAL_CHECK_RETRY_AFTER_SECS)
+        .into_response()
+}
+
+/// The console's answer to a cookie-authenticated request from another
+/// origin. Says what to do instead, because a legitimate non-browser caller
+/// that trips this has a supported way through: a bearer token, which no
+/// browser attaches on its own.
+fn cross_origin_rejection() -> temps_core::problemdetails::Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+        .title("Cross-Origin Request Refused")
+        .detail(
+            "This request changes state, authenticated with the session cookie, and did not \
+             come from this origin. Browsers must call the API from the console itself; \
+             programmatic clients should authenticate with an API key or token instead.",
+        )
+        .permission_denial(
+            temps_core::problemdetails::PermissionDenialKind::CrossOriginRequest,
+            None,
+        )
+        .build()
 }
 
 fn record_permission_denial_response(
@@ -365,295 +686,4 @@ fn permission_denial_event(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use axum::extract::Extension;
-    use axum::http::StatusCode;
-    use axum::middleware::from_fn;
-    use axum::routing::get;
-    use axum::Router;
-    use chrono::Utc;
-    use temps_core::problemdetails::PermissionDenialKind;
-    use temps_core::{AuditLogger, AuditOperation};
-    use temps_entities::deployment_tokens::DeploymentTokenPermission;
-    use temps_entities::users;
-    use tower::ServiceExt;
-
-    use super::*;
-    use crate::permissions::{Permission, Role};
-
-    #[derive(Default)]
-    struct WorkflowRecordingLogger {
-        records: Mutex<Vec<serde_json::Value>>,
-    }
-
-    #[async_trait::async_trait]
-    impl AuditLogger for WorkflowRecordingLogger {
-        async fn create_audit_log(&self, operation: &dyn AuditOperation) -> anyhow::Result<()> {
-            self.records
-                .lock()
-                .map_err(|_| anyhow::anyhow!("workflow logger lock poisoned"))?
-                .push(serde_json::from_str(&operation.serialize()?)?);
-            Ok(())
-        }
-    }
-
-    fn test_user() -> users::Model {
-        let now = Utc::now();
-        users::Model {
-            id: 42,
-            name: "User-chosen name must not leak".to_string(),
-            email: "private@example.com".to_string(),
-            password_hash: None,
-            email_verified: true,
-            email_verification_token: None,
-            email_verification_expires: None,
-            password_reset_token: None,
-            password_reset_expires: None,
-            must_change_password: false,
-            deleted_at: None,
-            mfa_secret: None,
-            mfa_enabled: false,
-            mfa_recovery_codes: None,
-            oidc_subject: None,
-            oidc_provider_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    fn event_from(response: &Response) -> Option<PermissionDenialEvent> {
-        permission_denial_event(
-            response,
-            SafePrincipal::anonymous(),
-            "GET".to_string(),
-            "/projects/{project_id}".to_string(),
-            Some("203.0.113.5".to_string()),
-            "test-agent".to_string(),
-        )
-    }
-
-    #[test]
-    fn denial_user_agent_is_utf8_safely_byte_bounded() {
-        let oversized = format!("{}{}", "a".repeat(MAX_AUDIT_USER_AGENT_BYTES - 1), "éé");
-        let bounded = bounded_audit_user_agent(&oversized);
-
-        assert!(bounded.len() <= MAX_AUDIT_USER_AGENT_BYTES);
-        assert!(bounded.is_char_boundary(bounded.len()));
-        assert_eq!(bounded, "a".repeat(MAX_AUDIT_USER_AGENT_BYTES - 1));
-    }
-
-    #[test]
-    fn marked_guard_403_becomes_an_audit_event() {
-        let response = temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
-            .permission_denial(
-                PermissionDenialKind::InsufficientPermission,
-                Some("projects:write".to_string()),
-            )
-            .build()
-            .into_response();
-
-        let event = event_from(&response).expect("marked guard denial should be audited");
-        assert_eq!(event.denial_kind, "insufficient_permission");
-        assert_eq!(event.required_permission.as_deref(), Some("projects:write"));
-        assert_eq!(event.route, "/projects/{project_id}");
-    }
-
-    #[test]
-    fn delegated_auth_context_is_used_for_denial_attribution() {
-        let auth = crate::context::AuthContext::new_api_key(
-            test_user(),
-            Some(Role::User),
-            Some(vec![Permission::ProjectsRead]),
-            "delegated-plugin-key".to_string(),
-            99,
-        );
-        let mut request = Request::new(axum::body::Body::empty());
-        request.extensions_mut().insert(auth);
-
-        let principal = safe_principal_for_request(&request, None);
-        let response = temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
-            .permission_denial(
-                PermissionDenialKind::InsufficientPermission,
-                Some("projects:write".to_string()),
-            )
-            .build()
-            .into_response();
-        let event = permission_denial_event(
-            &response,
-            principal,
-            "POST".to_string(),
-            "/projects".to_string(),
-            None,
-            "plugin-channel".to_string(),
-        )
-        .expect("delegated permission denial should be audited");
-
-        assert_eq!(event.principal.user_id, Some(42));
-        assert_eq!(event.principal.source, AuthSourceKind::ApiKey);
-        assert_eq!(event.principal.credential_id, Some(99));
-    }
-
-    #[test]
-    fn authenticated_credential_takes_precedence_over_delegated_context() {
-        let mut delegated_user = test_user();
-        delegated_user.id = 7;
-        let delegated = crate::context::AuthContext::new_api_key(
-            delegated_user,
-            Some(Role::User),
-            Some(vec![Permission::ProjectsRead]),
-            "delegated-key".to_string(),
-            70,
-        );
-        let authenticated = crate::context::AuthContext::new_session(test_user(), Role::Admin);
-        let mut request = Request::new(axum::body::Body::empty());
-        request.extensions_mut().insert(delegated);
-
-        let principal = safe_principal_for_request(&request, Some(&authenticated));
-
-        assert_eq!(principal.user_id, Some(42));
-        assert_eq!(principal.source, AuthSourceKind::Session);
-        assert_eq!(principal.credential_id, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn guard_response_flows_through_middleware_recorder_to_audit_logger() {
-        async fn guarded_handler(
-            Extension(auth): Extension<crate::context::AuthContext>,
-        ) -> Result<StatusCode, temps_core::problemdetails::Problem> {
-            crate::permission_guard!(auth, ProjectsWrite);
-            Ok(StatusCode::OK)
-        }
-
-        let auth = crate::context::AuthContext::new_api_key(
-            test_user(),
-            Some(Role::User),
-            Some(vec![Permission::ProjectsRead]),
-            "workflow-key".to_string(),
-            99,
-        );
-        let principal = safe_principal(&auth);
-        let response = Router::new()
-            .route("/projects/{project_id}", get(guarded_handler))
-            .layer(Extension(auth))
-            .oneshot(
-                Request::builder()
-                    .uri("/projects/7")
-                    .body(axum::body::Body::empty())
-                    .expect("workflow request should build"),
-            )
-            .await
-            .expect("guarded router should respond");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        let logger = Arc::new(WorkflowRecordingLogger::default());
-        let recorder = PermissionDenialRecorder::new(logger.clone());
-        record_permission_denial_response(
-            recorder.as_ref(),
-            &response,
-            principal,
-            "GET".to_string(),
-            "/projects/{project_id}".to_string(),
-            Some("203.0.113.5".to_string()),
-            "workflow-agent".to_string(),
-        );
-
-        // Let the worker arm its aggregation window, then advance to its flush.
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(61)).await;
-        tokio::task::yield_now().await;
-
-        let records = logger.records.lock().expect("workflow logger lock");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["denial_kind"], "insufficient_permission");
-        assert_eq!(records[0]["required_permission"], "projects:write");
-        assert_eq!(records[0]["route"], "/projects/{project_id}");
-    }
-
-    #[test]
-    fn generic_business_403_is_ignored() {
-        let response = StatusCode::FORBIDDEN.into_response();
-        assert!(event_from(&response).is_none());
-    }
-
-    #[test]
-    fn marked_non_403_is_ignored() {
-        let response = temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_permission_denial(PermissionDenialKind::ProjectAccess, None)
-            .into_response();
-        assert!(event_from(&response).is_none());
-    }
-
-    #[test]
-    fn safe_principal_keeps_only_source_kind_and_opaque_ids() {
-        let api_key = crate::context::AuthContext::new_api_key(
-            test_user(),
-            Some(Role::User),
-            Some(vec![Permission::ProjectsRead]),
-            "user-chosen key name".to_string(),
-            99,
-        );
-        let principal = safe_principal(&api_key);
-        assert_eq!(principal.user_id, Some(42));
-        assert_eq!(principal.source, AuthSourceKind::ApiKey);
-        assert_eq!(principal.credential_id, Some(99));
-
-        let token = crate::context::AuthContext::new_deployment_token(
-            7,
-            None,
-            None,
-            123,
-            "user-chosen deployment token name".to_string(),
-            vec![DeploymentTokenPermission::AnalyticsRead],
-        );
-        let principal = safe_principal(&token);
-        assert_eq!(principal.user_id, None);
-        assert_eq!(principal.source, AuthSourceKind::DeploymentToken);
-        assert_eq!(principal.credential_id, Some(123));
-    }
-
-    #[test]
-    fn missing_matched_path_never_falls_back_to_raw_uri() {
-        let request = Request::builder()
-            .uri("/projects/secret-project?token=secret")
-            .body(axum::body::Body::empty())
-            .expect("test request should build");
-        assert_eq!(matched_route_template(&request), "unmatched");
-    }
-
-    #[tokio::test]
-    async fn matched_route_uses_axum_template_instead_of_concrete_uri() {
-        #[derive(Clone)]
-        struct CapturedRoute(String);
-
-        async fn capture_route(req: Request, next: Next) -> Response {
-            let route = matched_route_template(&req);
-            let mut response = next.run(req).await;
-            response.extensions_mut().insert(CapturedRoute(route));
-            response
-        }
-
-        let app = Router::new()
-            .route("/projects/{project_id}", get(|| async { "ok" }))
-            .layer(from_fn(capture_route));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/projects/secret-project?token=secret")
-                    .body(axum::body::Body::empty())
-                    .expect("test request should build"),
-            )
-            .await
-            .expect("test router should respond");
-
-        assert_eq!(
-            response
-                .extensions()
-                .get::<CapturedRoute>()
-                .expect("capture middleware should attach route")
-                .0,
-            "/projects/{project_id}"
-        );
-    }
-}
+mod tests;

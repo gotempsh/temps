@@ -85,7 +85,7 @@
 --             match(user_agent, '(?i)\\bGPTBot\\b'),                       'GPTBot',
 --             match(user_agent, '(?i)\\bOAI-SearchBot\\b'),                'OAI-SearchBot',
 --             match(user_agent, '(?i)\\bChatGPT-User\\b'),                 'ChatGPT-User',
---             match(user_agent, 'openai/'),                                'OpenAI',
+--             match(user_agent, '(?i)\\bopenai/'),                         'OpenAI',
 --             match(user_agent, '(?i)\\bClaudeBot\\b'),                    'ClaudeBot',
 --             match(user_agent, '(?i)\\bClaude-SearchBot\\b'),             'Claude-SearchBot',
 --             match(user_agent, '(?i)\\bClaude-User\\b'),                  'Claude-User',
@@ -133,7 +133,7 @@ UPDATE
         match(user_agent, '(?i)\\bGPTBot\\b'),                       'GPTBot',
         match(user_agent, '(?i)\\bOAI-SearchBot\\b'),                'OAI-SearchBot',
         match(user_agent, '(?i)\\bChatGPT-User\\b'),                 'ChatGPT-User',
-        match(user_agent, 'openai/'),                                'OpenAI',
+        match(user_agent, '(?i)\\bopenai/'),                         'OpenAI',
         match(user_agent, '(?i)\\bClaudeBot\\b'),                    'ClaudeBot',
         match(user_agent, '(?i)\\bClaude-SearchBot\\b'),             'Claude-SearchBot',
         match(user_agent, '(?i)\\bClaude-User\\b'),                  'Claude-User',
@@ -169,7 +169,7 @@ UPDATE
 WHERE timestamp >= now() - INTERVAL 7 DAY
   AND user_agent != ''
   AND multiMatchAny(user_agent, [
-        '(?i)\\bGPTBot\\b', '(?i)\\bOAI-SearchBot\\b', '(?i)\\bChatGPT-User\\b', 'openai/',
+        '(?i)\\bGPTBot\\b', '(?i)\\bOAI-SearchBot\\b', '(?i)\\bChatGPT-User\\b', '(?i)\\bopenai/',
         '(?i)\\bClaudeBot\\b', '(?i)\\bClaude-SearchBot\\b', '(?i)\\bClaude-User\\b', '(?i)\\banthropic-ai\\b',
         '(?i)\\bPerplexityBot\\b', '(?i)\\bPerplexity-User\\b',
         '(?i)\\bGoogleOther\\b', '(?i)\\bGooglebot\\b',
@@ -185,7 +185,7 @@ WHERE timestamp >= now() - INTERVAL 7 DAY
         match(user_agent, '(?i)\\bGPTBot\\b'),                       'GPTBot',
         match(user_agent, '(?i)\\bOAI-SearchBot\\b'),                'OAI-SearchBot',
         match(user_agent, '(?i)\\bChatGPT-User\\b'),                 'ChatGPT-User',
-        match(user_agent, 'openai/'),                                'OpenAI',
+        match(user_agent, '(?i)\\bopenai/'),                         'OpenAI',
         match(user_agent, '(?i)\\bClaudeBot\\b'),                    'ClaudeBot',
         match(user_agent, '(?i)\\bClaude-SearchBot\\b'),             'Claude-SearchBot',
         match(user_agent, '(?i)\\bClaude-User\\b'),                  'Claude-User',

@@ -3,10 +3,10 @@
 
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
-import { getProjectBySlug, listMetricLabelValues } from '../../api/sdk.gen.js'
+import { resolveAnalyticsProject } from '../analytics/project.js'
+import { listMetricLabelValues } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { header, list, newline, json as jsonOut, colors, info } from '../../ui/output.js'
+import { header, list, newline, json as jsonOut, colors } from '../../ui/output.js'
 
 interface LabelValuesOptions {
   project?: string
@@ -21,24 +21,14 @@ export async function metricsLabelValues(options: LabelValuesOptions): Promise<v
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-
-  const { data: projectData, error: projectError } = await getProjectBySlug({
-    client,
-    path: { slug: resolved.slug },
-  })
-  if (projectError || !projectData) {
-    throw new Error(`Project "${resolved.slug}" not found`)
-  }
+  // A slug or a numeric project ID (slug first: slugs may be numeric).
+  const project = await resolveAnalyticsProject(options.project)
 
   const values = await withSpinner('Fetching label values...', async () => {
     const { data, error } = await listMetricLabelValues({
       client,
       query: {
-        project_id: projectData.id,
+        project_id: project.id,
         metric_name: options.metricName,
         label_key: options.labelKey,
         start_time: options.startTime,
@@ -51,7 +41,7 @@ export async function metricsLabelValues(options: LabelValuesOptions): Promise<v
 
   if (options.json) {
     jsonOut({
-      project: resolved.slug,
+      project: project.slug,
       metric_name: options.metricName,
       label_key: options.labelKey,
       values,
@@ -59,7 +49,7 @@ export async function metricsLabelValues(options: LabelValuesOptions): Promise<v
     return
   }
 
-  header(`Label Values — ${options.labelKey} on ${options.metricName} (${resolved.slug})`)
+  header(`Label Values — ${options.labelKey} on ${options.metricName} (${project.slug})`)
   newline()
   if (values.length === 0) {
     console.log(colors.muted('  No values observed for this label in the window.'))

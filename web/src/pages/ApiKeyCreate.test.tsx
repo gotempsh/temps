@@ -3,8 +3,16 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
+import { MemoryRouter, useLocation } from 'react-router'
+import type { UserResponse } from '@/api/client'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import ApiKeyCreate from './ApiKeyCreate'
@@ -12,80 +20,426 @@ import ApiKeyCreate from './ApiKeyCreate'
 installBrowserWindow()
 afterEach(cleanup)
 
-const PERMISSIONS = {
+const CATALOGUE = {
   permissions: [
-    {
-      category: 'Projects',
-      name: 'projects:read',
-      description: 'Read projects',
-    },
-    {
-      category: 'Projects',
-      name: 'projects:write',
-      description: 'Change projects',
-    },
-    { category: 'Domains', name: 'domains:read', description: 'Read domains' },
+    { category: 'Projects', name: 'projects:read', description: 'Read' },
+    { category: 'Projects', name: 'projects:write', description: 'Change' },
+    { category: 'Domains', name: 'domains:read', description: 'Read' },
+    { category: 'Domains', name: 'domains:delete', description: 'Remove' },
+    { category: 'System', name: 'system:admin', description: 'Administer' },
   ],
-  roles: [],
+  roles: [
+    {
+      name: 'admin',
+      description: 'Full access',
+      permissions: [
+        'projects:read',
+        'projects:write',
+        'domains:read',
+        'domains:delete',
+        'system:admin',
+      ],
+    },
+    {
+      name: 'user',
+      description: 'Standard access',
+      permissions: [
+        'projects:read',
+        'projects:write',
+        'domains:read',
+        'domains:delete',
+      ],
+    },
+    {
+      name: 'reader',
+      description: 'Read only',
+      permissions: ['projects:read', 'domains:read'],
+    },
+  ],
 }
 
-function renderPage() {
+function Location() {
+  const location = useLocation()
+  return (
+    <output data-testid="location">
+      {location.pathname}
+      {location.search}
+      {location.hash}
+    </output>
+  )
+}
+
+function renderPage(role: string | undefined, entry: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/settings/keys/new']}>
-        <ApiKeyCreate />
-      </MemoryRouter>
+      <AuthContext.Provider
+        value={
+          role === undefined
+            ? undefined
+            : {
+                user: { id: 1, role } as unknown as UserResponse,
+                isLoading: false,
+                error: null,
+                logout: async () => {},
+                refetch: () => {},
+              }
+        }
+      >
+        <MemoryRouter initialEntries={[entry]}>
+          <ApiKeyCreate />
+          <Location />
+        </MemoryRouter>
+      </AuthContext.Provider>
     </QueryClientProvider>
   )
 }
 
-async function toPermissionsStep(view: ReturnType<typeof renderPage>) {
-  const name = view.container.querySelector<HTMLInputElement>('#name')
-  expect(name).not.toBeNull()
-  fireEvent.change(name!, { target: { value: 'ci-key' } })
-  fireEvent.click(view.getByRole('button', { name: 'Next: Permissions' }))
-  await view.findByText('Custom Permissions')
-  await view.findByLabelText('Select all Projects permissions')
+function mockCatalogue(onCreate?: (body: Record<string, unknown>) => void) {
+  return mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () =>
+      jsonResponse({
+        projects: [{ id: 7, name: 'App', slug: 'app' }],
+        total: 1,
+      }),
+    'GET /projects/7/environments': () =>
+      jsonResponse([{ id: 9, name: 'Preview' }]),
+    'POST /api-keys': async (request) => {
+      const body = (await request.json()) as Record<string, unknown>
+      onCreate?.(body)
+      return jsonResponse({
+        ...body,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
 }
 
-// A trigger that is a `div` is not focusable and puts `aria-expanded` on an
-// element that may not carry it; the select-all checkbox inside it was also a
-// control nested in another control.
-test('each permission category is a real button, beside its select-all checkbox', async () => {
-  const api = mockApi({
-    'GET /api-keys/permissions': () => jsonResponse(PERMISSIONS),
-  })
-  const view = renderPage()
-  await toPermissionsStep(view)
+type View = ReturnType<typeof renderPage>
 
-  const expanders = Array.from(
-    view.container.querySelectorAll('[aria-expanded]')
+const createButton = (view: View) =>
+  view.getByRole('button', { name: 'Create key' })
+
+/** The permission checkbox labelled `name` (its label holds the description too). */
+function permissionBox(view: View, name: string): HTMLElement | null {
+  const label = view.queryByText(name, { selector: 'span.font-mono' })
+  const id = label?.closest('label')?.getAttribute('for')
+  return id ? document.getElementById(id) : null
+}
+
+function isChecked(view: View, name: string) {
+  return permissionBox(view, name)?.getAttribute('data-state') === 'checked'
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50))
+
+test('a link prefills every field and never creates a key by itself', async () => {
+  let created = 0
+  const api = mockCatalogue(() => created++)
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&expires_in=30d&access=custom&permissions=projects:read,domains:read'
   )
-  expect(expanders.length).toBeGreaterThanOrEqual(2)
-  for (const expander of expanders) {
-    expect(expander.tagName).toBe('BUTTON')
-    expect(expander.querySelector('[role="checkbox"]')).toBeNull()
-  }
+  const name = (await view.findByLabelText('Name')) as HTMLInputElement
+  expect(name.value).toBe('ci-runner-1')
+  expect(view.getByRole('combobox', { name: 'Expires in' }).textContent).toBe(
+    '30 days'
+  )
+  expect(
+    view.getByRole('radio', { name: /^custom/ }).getAttribute('aria-checked')
+  ).toBe('true')
+  expect(view.getByTestId('permission-summary').textContent).toContain(
+    '2 of 5 selected'
+  )
+  expect(isChecked(view, 'projects:read')).toBe(true)
+  expect(isChecked(view, 'domains:read')).toBe(true)
+  // Read-only access from a link needs no confirmation, but still a click.
+  expect(view.queryByText('This link asks for high-risk access')).toBeNull()
 
-  const selectAll = view.getByLabelText('Select all Projects permissions')
-  expect(selectAll.closest('button[aria-expanded]')).toBeNull()
+  await settle()
+  expect(created).toBe(0)
+  expect(api.called('POST', '/api-keys')).toBe(false)
   api.restore()
 })
 
-test('the category button expands its permissions from the keyboard', async () => {
-  const api = mockApi({
-    'GET /api-keys/permissions': () => jsonResponse(PERMISSIONS),
-  })
-  const view = renderPage()
-  await toPermissionsStep(view)
+test('unknown permissions and permissions the user lacks are dropped and listed', async () => {
+  const api = mockCatalogue()
+  const view = renderPage(
+    'reader',
+    `/settings/keys/new?permissions=projects:read,projects:write,billing:${encodeURIComponent('<b>steal</b>')}`
+  )
+  const notice = await view.findByText('Part of this link was not applied')
+  const box = notice.closest('[role="status"]') as HTMLElement
+  // Rendered as text: the markup in the link is not turned into elements.
+  expect(box.textContent).toContain('billing:<b>steal</b>')
+  expect(box.querySelector('b')).toBeNull()
+  expect(box.textContent).toContain('projects:write')
+  // A reader can only pick what a reader holds.
+  expect(permissionBox(view, 'projects:write')).toBeNull()
+  expect(isChecked(view, 'projects:read')).toBe(true)
+  api.restore()
+})
 
-  const expander = view.getByRole('button', { name: /Projects/ })
-  expect(expander.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(expander)
-  expect(expander.getAttribute('aria-expanded')).toBe('true')
-  expect(await view.findByText('projects:read')).toBeTruthy()
+test('a link asking for admin access is named before Create can be used', async () => {
+  let submitted: Record<string, unknown> | undefined
+  const api = mockCatalogue((body) => (submitted = body))
+  const view = renderPage('admin', '/settings/keys/new?name=ci&access=full')
+  const banner = await view.findByText('This link asks for high-risk access')
+  const box = banner.closest('[role="alert"]') as HTMLElement
+  expect(box.textContent).toContain('admin')
+  expect(box.textContent).toContain('domains:delete')
+  expect(box.textContent).toContain('projects:write')
+
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  fireEvent.click(createButton(view))
+  await settle()
+  expect(submitted).toBeUndefined()
+
+  fireEvent.click(view.getByLabelText('I have reviewed this access'))
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  fireEvent.click(createButton(view))
+  await waitFor(() => expect(submitted?.role_type).toBe('admin'))
+  api.restore()
+})
+
+test('adding a write permission after confirming asks again', async () => {
+  const api = mockCatalogue()
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci&permissions=projects:write'
+  )
+  fireEvent.click(await view.findByLabelText('I have reviewed this access'))
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('false')
+  fireEvent.click(view.getByRole('button', { name: /^Domains/ }))
+  fireEvent.click(permissionBox(view, 'domains:delete')!)
+  expect(createButton(view).getAttribute('aria-disabled')).toBe('true')
+  api.restore()
+})
+
+test('creating clears the link from history and shows the key only on the page', async () => {
+  const api = mockCatalogue()
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&access=reader&expires_in=7d'
+  )
+  await view.findByLabelText('Name')
+  expect(view.getByTestId('location').textContent).toContain('?name=')
+  fireEvent.click(createButton(view))
+
+  const secret = (await view.findByLabelText(
+    'Your API key'
+  )) as HTMLInputElement
+  expect(secret.value).toBe('tk_example_secret')
+  expect(
+    view.getByText("You won't see this key again once you leave this page.")
+  ).toBeTruthy()
+  await waitFor(() =>
+    expect(view.getByTestId('location').textContent).toBe('/settings/keys/new')
+  )
+  expect(view.getByTestId('location').textContent).not.toContain(
+    'tk_example_secret'
+  )
+  // The key is still on screen after the query is gone.
+  expect((view.getByLabelText('Your API key') as HTMLInputElement).value).toBe(
+    'tk_example_secret'
+  )
+  api.restore()
+})
+
+for (const entry of [
+  `/settings/keys/new?name=x&permissions=${'projects:read,'.repeat(1000)}`,
+  '/settings/keys/new?name=%E0%A4%A&scope=%ZZ&access=%',
+]) {
+  test(`a malformed or oversized link opens the empty form: ${entry.slice(0, 50)}`, async () => {
+    const api = mockCatalogue()
+    const view = renderPage('admin', entry)
+    expect(
+      await view.findByText('Part of this link was not applied')
+    ).toBeTruthy()
+    expect(createButton(view)).toBeTruthy()
+    expect(view.getByTestId('permission-summary').textContent).toContain(
+      '0 of 5 selected'
+    )
+    api.restore()
+  })
+}
+
+test('a role above the user is not selectable, with the reason', async () => {
+  const api = mockCatalogue()
+  const view = renderPage('user', '/settings/keys/new')
+  const admin = await view.findByRole('radio', { name: /^admin/ })
+  expect(admin.getAttribute('aria-disabled')).toBe('true')
+  expect(admin.textContent).toContain('above your own role')
+  fireEvent.click(admin)
+  expect(admin.getAttribute('aria-checked')).toBe('false')
+  expect(view.getByTestId('permission-summary').textContent).toContain(
+    '1 above your role hidden'
+  )
+  api.restore()
+})
+
+test('Copy link copies the current configuration, without the empty name', async () => {
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => void copied.push(text) },
+    configurable: true,
+  })
+  const api = mockCatalogue()
+  const view = renderPage('admin', '/settings/keys/new?access=reader')
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Copy link' }))
+  })
+  await waitFor(() => expect(copied).toHaveLength(1))
+  expect(copied[0]).toEndWith(
+    '/settings/keys/new?expires_in=1y&scope=account&access=reader'
+  )
+  api.restore()
+})
+
+test('Copy link is disabled with the reason while a custom date is chosen', async () => {
+  const api = mockCatalogue()
+  const view = renderPage('admin', '/settings/keys/new?access=reader')
+  await view.findByLabelText('Name')
+  const copy = view.getByRole('button', { name: 'Copy link' })
+  expect(copy.hasAttribute('disabled')).toBe(false)
+
+  await act(async () => {
+    fireEvent.keyDown(view.getByRole('combobox', { name: 'Expires in' }), {
+      key: 'ArrowDown',
+    })
+  })
+  await act(async () => {
+    fireEvent.click(await view.findByRole('option', { name: 'Custom date' }))
+  })
+  // A link cannot carry the date, so it is not copied as another expiry.
+  expect(
+    view.getByRole('button', { name: 'Copy link' }).hasAttribute('disabled')
+  ).toBe(true)
+  expect(view.getByText('Links carry a preset expiry, not a date')).toBeTruthy()
+  api.restore()
+})
+
+for (const environmentId of [null, 9]) {
+  test(`creates a project key with environment ${environmentId} and returns to the setup that asked`, async () => {
+    let submitted: Record<string, unknown> | undefined
+    const api = mockCatalogue((body) => (submitted = body))
+    try {
+      const view = renderPage(
+        'admin',
+        '/settings/keys/new?name=ci-key&access=user&scope=project:7' +
+          (environmentId ? `&environment=${environmentId}` : '') +
+          '&returnTo=/setup/ai'
+      )
+      // `user` includes write and delete permissions, so the link is confirmed.
+      fireEvent.click(await view.findByLabelText('I have reviewed this access'))
+      fireEvent.click(createButton(view))
+      await waitFor(() => expect(submitted?.project_id).toBe(7))
+      expect(submitted?.environment_id).toBe(environmentId)
+      expect(submitted?.role_type).toBe('user')
+      expect(submitted?.permissions).toBeUndefined()
+      await view.findByLabelText('Your API key')
+      fireEvent.click(
+        view.getByRole('button', { name: 'Continue harness setup' })
+      )
+      expect(view.getByTestId('location').textContent).toBe('/setup/ai')
+    } finally {
+      api.restore()
+    }
+  })
+}
+
+test('the result shows what the server created, not later form edits', async () => {
+  let respond: (() => void) | undefined
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'GET /projects': () =>
+      jsonResponse({
+        projects: [{ id: 7, name: 'App', slug: 'app' }],
+        total: 1,
+      }),
+    'POST /api-keys': async (request) => {
+      const body = await request.json()
+      await new Promise<void>((resolve) => (respond = resolve))
+      return jsonResponse({
+        ...body,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+  })
+  try {
+    const view = renderPage('admin', '/settings/keys/new?name=ci&access=reader')
+    await view.findByLabelText('Name')
+    fireEvent.click(createButton(view))
+    await waitFor(() => expect(respond).toBeDefined())
+    fireEvent.change(view.getByLabelText('Name'), {
+      target: { value: 'renamed-while-pending' },
+    })
+    respond!()
+    await view.findByLabelText('Your API key')
+    expect(view.getByText('ci')).toBeTruthy()
+    expect(view.getByText('Account-wide')).toBeTruthy()
+    expect(view.queryByText('renamed-while-pending')).toBeNull()
+  } finally {
+    api.restore()
+  }
+})
+
+test('verifying a sensitive action retries the create once, without a second submit', async () => {
+  let creates = 0
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'POST /api-keys': async (request) => {
+      creates += 1
+      if (creates === 1) {
+        return jsonResponse(
+          {
+            title: 'Verification required',
+            status: 403,
+            detail: 'Verify this sensitive action',
+            error_code: 'STEP_UP_REQUIRED',
+          },
+          403
+        )
+      }
+      const body = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...body,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+    'POST /auth/step-up': () => jsonResponse({ verified: true }),
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&access=reader&expires_in=7d'
+  )
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  const code = await view.findByLabelText('TOTP or recovery code')
+  fireEvent.change(code, { target: { value: '123456' } })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Verify and continue' }))
+  })
+
+  expect(await view.findByLabelText('Your API key')).toBeTruthy()
+  await settle()
+  // The first attempt and the retry after verification; the dialog's submit
+  // does not reach the create form as a third.
+  expect(creates).toBe(2)
   api.restore()
 })

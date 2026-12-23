@@ -3,13 +3,16 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_entities::{deployments, error_events, error_groups};
 
+use super::group_workflow::count_event::clear_ignore_users_many;
+use super::group_workflow::{IgnoreConditions, StatusWrite};
 use super::types::{
     ErrorEventDomain, ErrorGroupDeploymentSummary, ErrorGroupDomain, ErrorTrackingError,
 };
@@ -247,12 +250,21 @@ impl ErrorCRUDService {
         sort_order: Option<String>,
         start_date: Option<DateTime<Utc>>,
         end_date: Option<DateTime<Utc>>,
+        refine: &super::types::GroupListRefinement,
     ) -> Result<(Vec<ErrorGroupDomain>, u64), ErrorTrackingError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
 
+        // A group merged into another one is not its own issue any more: it
+        // keeps its events and count so an unmerge is exact, but the list
+        // shows the surviving group (ADR 111, D1.2). A search for a group's
+        // exact short ID is the exception below: it finds that group even
+        // when it is merged, so "Fixes SHOP-12" and `errors unmerge
+        // --group-id SHOP-12` still reach it.
         let mut query =
             error_groups::Entity::find().filter(error_groups::Column::ProjectId.eq(project_id));
+        let mut visible =
+            sea_orm::Condition::any().add(error_groups::Column::MergedIntoGroupId.is_null());
 
         // Apply filters
         if let Some(status) = status_filter.as_deref() {
@@ -262,6 +274,54 @@ impl ErrorCRUDService {
         if let Some(env_id) = environment_id {
             query = query.filter(error_groups::Column::EnvironmentId.eq(env_id));
         }
+
+        if let Some(assignee) = refine.assignee {
+            query = query.filter(assignee.condition());
+        }
+        if let Some(issue_type) = refine.issue_type.as_deref() {
+            if !["error", "performance"].contains(&issue_type) {
+                return Err(ErrorTrackingError::Validation(format!(
+                    "issue type '{issue_type}' must be error or performance"
+                )));
+            }
+            query = query.filter(error_groups::Column::IssueType.eq(issue_type));
+        }
+        if let Some(search) = refine.search.as_deref().filter(|s| !s.trim().is_empty()) {
+            use sea_orm::sea_query::extension::postgres::PgExpr;
+            use sea_orm::sea_query::Expr;
+            if search.chars().count() > super::group_workflow::BULK_SEARCH_MAX_CHARS {
+                return Err(ErrorTrackingError::Validation(format!(
+                    "search is longer than {} characters",
+                    super::group_workflow::BULK_SEARCH_MAX_CHARS
+                )));
+            }
+            let pattern = super::group_workflow::like_pattern(search);
+            let mut any = sea_orm::Condition::any()
+                .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern));
+            // A short ID (`APP-12`) finds its group, and ranks it first:
+            // other groups whose text mentions the ID may be seen more
+            // recently, and a lookup reads only the first page.
+            if let Some((prefix, number)) = super::group_workflow::short_id::search_short_id(search)
+            {
+                let exact = || {
+                    Expr::cust_with_values(
+                        "COALESCE(short_id_number = $1 AND EXISTS (SELECT 1 FROM projects p \
+                         WHERE p.id = error_groups.project_id AND upper(p.slug) = $2), FALSE)",
+                        [
+                            sea_orm::Value::from(number),
+                            sea_orm::Value::from(prefix.clone()),
+                        ],
+                    )
+                };
+                any = any.add(exact());
+                visible = visible.add(exact());
+                query = query.order_by_desc(exact());
+            }
+            query = query.filter(any);
+        }
+        query = query.filter(visible);
 
         // Apply time-range filter: restrict to groups that have at least one event in the window.
         // The inner query is always time-bounded to keep hypertable lookups safe.
@@ -307,11 +367,11 @@ impl ErrorCRUDService {
         {
             let ids = self
                 .get_range_sorted_group_ids(
+                    query.clone(),
                     project_id,
                     start,
                     end,
                     environment_id,
-                    status_filter.as_deref(),
                     sort_order.as_deref(),
                     page,
                     page_size,
@@ -333,13 +393,25 @@ impl ErrorCRUDService {
                 rows
             }
         } else {
-            paginator.fetch_page(page.saturating_sub(1)).await?
+            paginator
+                .fetch_page(temps_core::config::page_index(page))
+                .await?
         };
 
+        let assignees: Vec<(i32, super::group_workflow::Assignee)> = groups
+            .iter()
+            .filter_map(|g| super::group_workflow::Assignee::of_group(g).map(|a| (g.id, a)))
+            .collect();
         let mut domain_groups: Vec<ErrorGroupDomain> = groups
             .into_iter()
             .map(|group| ErrorGroupDomain {
+                ignore: super::types::GroupIgnoreState::from_group(&group),
+                resolution: super::types::GroupResolutionState::from_group(&group),
+                issue_type: group.issue_type.clone(),
+                assignee: None,
                 id: group.id,
+                short_id_number: group.short_id_number,
+                short_id: None,
                 title: group.title,
                 error_type: group.error_type,
                 message_template: group.message_template,
@@ -348,6 +420,7 @@ impl ErrorCRUDService {
                 total_count: group.total_count,
                 status: group.status,
                 assigned_to: group.assigned_to,
+                merged_into_group_id: group.merged_into_group_id,
                 project_id: group.project_id,
                 environment_id: group.environment_id,
                 deployment_id: group.deployment_id,
@@ -359,6 +432,19 @@ impl ErrorCRUDService {
                 deployment: None,
             })
             .collect();
+
+        // Assignee names for the page, in at most two queries.
+        if !assignees.is_empty() {
+            let keys: Vec<super::group_workflow::Assignee> =
+                assignees.iter().map(|(_, a)| *a).collect();
+            let names =
+                super::group_workflow::assignee::load_assignees(self.db.as_ref(), &keys).await?;
+            let by_group: HashMap<i32, super::group_workflow::Assignee> =
+                assignees.into_iter().collect();
+            for group in &mut domain_groups {
+                group.assignee = by_group.get(&group.id).and_then(|a| names.get(a)).cloned();
+            }
+        }
 
         // Compute per-group windowed aggregates for the current page only.
         // Only runs when a date range was requested, never unbounded against error_events.
@@ -396,6 +482,13 @@ impl ErrorCRUDService {
             }
         }
 
+        super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain_groups)
+            .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
+            self.db.as_ref(),
+            &mut domain_groups,
+        )
+        .await?;
         Ok((domain_groups, total))
     }
 
@@ -478,65 +571,76 @@ impl ErrorCRUDService {
 
     /// Page error groups by the same time-bounded event count returned to the UI.
     /// This must run in SQL before pagination; sorting just the fetched page is incorrect.
+    ///
+    /// `filtered` is the list query with every filter applied (status,
+    /// environment, assignee, issue type, search, merged groups), so the page
+    /// holds only groups the list would show and matches its total.
     #[allow(clippy::too_many_arguments)]
     async fn get_range_sorted_group_ids(
         &self,
+        filtered: sea_orm::Select<error_groups::Entity>,
         project_id: i32,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         environment_id: Option<i32>,
-        status: Option<&str>,
         sort_order: Option<&str>,
         page: u64,
         page_size: u64,
     ) -> Result<Vec<i32>, ErrorTrackingError> {
+        use sea_orm::sea_query::{Alias, Expr, JoinType, Order, Query};
+        use sea_orm::{QuerySelect, QueryTrait};
+
         #[derive(FromQueryResult)]
         struct ErrorGroupIdRow {
             id: i32,
         }
 
-        let mut values: Vec<sea_orm::Value> = vec![project_id.into(), start.into(), end.into()];
-        let mut event_env = String::new();
-        let mut group_env = String::new();
+        let events = Alias::new("e");
+        let counts = Alias::new("range_counts");
+        let group_id = Alias::new("error_group_id");
+        let event_count = Alias::new("event_count");
+
+        let mut count_query = Query::select();
+        count_query
+            .column((events.clone(), group_id.clone()))
+            .expr_as(Expr::cust("COUNT(*)"), event_count.clone())
+            .from_as(Alias::new("error_events"), events.clone())
+            .and_where(Expr::col((events.clone(), Alias::new("project_id"))).eq(project_id))
+            .and_where(Expr::col((events.clone(), Alias::new("timestamp"))).gte(start))
+            .and_where(Expr::col((events.clone(), Alias::new("timestamp"))).lte(end))
+            .group_by_col((events.clone(), group_id.clone()));
         if let Some(env_id) = environment_id {
-            values.push(env_id.into());
-            let placeholder = values.len();
-            event_env = format!(" AND e.environment_id = ${placeholder}");
-            group_env = format!(" AND g.environment_id = ${placeholder}");
+            count_query
+                .and_where(Expr::col((events.clone(), Alias::new("environment_id"))).eq(env_id));
         }
-        let mut group_status = String::new();
-        if let Some(status) = status {
-            values.push(status.to_owned().into());
-            group_status = format!(" AND g.status = ${}", values.len());
-        }
-        values.push((page_size as i64).into());
-        let limit_placeholder = values.len();
-        let offset =
-            i64::try_from(page.saturating_sub(1).saturating_mul(page_size)).unwrap_or(i64::MAX);
-        values.push(offset.into());
-        let offset_placeholder = values.len();
-        let direction = if sort_order == Some("asc") {
-            "ASC"
+
+        let offset = page.saturating_sub(1).saturating_mul(page_size);
+        let order = if sort_order == Some("asc") {
+            Order::Asc
         } else {
-            "DESC"
+            Order::Desc
         };
-        let sql = format!(
-            "SELECT g.id FROM error_groups g \
-             JOIN (SELECT e.error_group_id, COUNT(*) AS event_count \
-                   FROM error_events e \
-                   WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp <= $3{event_env} \
-                   GROUP BY e.error_group_id) counts ON counts.error_group_id = g.id \
-             WHERE g.project_id = $1{group_env}{group_status} \
-             ORDER BY counts.event_count {direction}, g.id ASC \
-             LIMIT ${limit_placeholder} OFFSET ${offset_placeholder}"
-        );
-        let rows = ErrorGroupIdRow::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            sql,
-            values,
-        ))
-        .all(self.db.as_ref())
-        .await?;
+        let mut statement = filtered
+            .select_only()
+            .column(error_groups::Column::Id)
+            .into_query();
+        statement
+            .clear_order_by()
+            .join_subquery(
+                JoinType::InnerJoin,
+                count_query,
+                counts.clone(),
+                Expr::col((counts.clone(), group_id))
+                    .equals((error_groups::Entity, error_groups::Column::Id)),
+            )
+            .order_by((counts, event_count), order)
+            .order_by((error_groups::Entity, error_groups::Column::Id), Order::Asc)
+            .limit(page_size)
+            .offset(offset);
+
+        let rows = ErrorGroupIdRow::find_by_statement(DatabaseBackend::Postgres.build(&statement))
+            .all(self.db.as_ref())
+            .await?;
         Ok(rows.into_iter().map(|row| row.id).collect())
     }
 
@@ -635,8 +739,33 @@ impl ErrorCRUDService {
             None
         };
 
-        Ok(ErrorGroupDomain {
+        let mut resolution = super::types::GroupResolutionState::from_group(&group);
+        if let Some(state) = resolution.as_mut() {
+            if let Some(release_id) = state.after_release_id {
+                state.after_release = super::group_workflow::next_release::release_versions(
+                    self.db.as_ref(),
+                    &[release_id],
+                )
+                .await?
+                .remove(&release_id);
+            }
+        }
+
+        let assignee = match super::group_workflow::Assignee::of_group(&group) {
+            Some(key) => super::group_workflow::assignee::load_assignees(self.db.as_ref(), &[key])
+                .await?
+                .remove(&key),
+            None => None,
+        };
+
+        let mut domain = ErrorGroupDomain {
+            ignore: super::types::GroupIgnoreState::from_group(&group),
+            resolution,
+            issue_type: group.issue_type.clone(),
+            assignee,
             id: group.id,
+            short_id_number: group.short_id_number,
+            short_id: None,
             title: group.title,
             error_type: group.error_type,
             message_template: group.message_template,
@@ -645,6 +774,7 @@ impl ErrorCRUDService {
             total_count: group.total_count,
             status: group.status,
             assigned_to: group.assigned_to,
+            merged_into_group_id: group.merged_into_group_id,
             project_id: group.project_id,
             environment_id: group.environment_id,
             deployment_id: group.deployment_id,
@@ -654,41 +784,59 @@ impl ErrorCRUDService {
             events_in_range: None,
             affected_users: None,
             deployment,
-        })
+        };
+        super::group_workflow::short_id::attach_short_ids(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        Ok(domain)
     }
 
-    /// Update error group status
+    /// Update an error group's status, and its ignore conditions with it.
+    ///
+    /// Every status write sets the ignore conditions (ADR 111, D1.3): an
+    /// `ignored` write records `ignore`, any other write clears them, and the
+    /// users counted for an earlier ignore are forgotten.
     pub async fn update_error_group_status(
         &self,
         group_id: i32,
         project_id: i32,
         status: String,
-        assigned_to: Option<String>,
-    ) -> Result<(), ErrorTrackingError> {
-        let group = error_groups::Entity::find_by_id(group_id)
-            .filter(error_groups::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+        ignore: Option<IgnoreConditions>,
+        resolution: super::group_workflow::ReleaseResolution,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        let status = canonical_group_status(&status)?;
+        IgnoreConditions::check_for_status(ignore.as_ref(), status, Utc::now())?;
+        resolution.check_for_status(status)?;
+
+        resolution.prepare(self.db.as_ref(), project_id).await?;
+        let tx = self.db.begin().await?;
+        let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
+        let write = StatusWrite::new(status, ignore.unwrap_or_default())
+            .with_release(after_release.map(|r| r.id))
+            .with_fix_release(fix_release.clone());
+        let mut values: Vec<sea_orm::Value> = vec![group_id.into(), project_id.into()];
+        let set = write.set_clause(&mut values);
+        let updated = tx
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("UPDATE error_groups SET {set} WHERE id = $1 AND project_id = $2"),
+                values,
+            ))
             .await?
-            .ok_or(ErrorTrackingError::GroupNotFound)?;
-
-        let mut group: error_groups::ActiveModel = group.into();
-        group.status = Set(status);
-        match assigned_to {
-            Some(ref s) if s.is_empty() => {
-                // Empty string is the sentinel for "clear the assignment"
-                group.assigned_to = Set(None);
-            }
-            Some(assignee) => {
-                group.assigned_to = Set(Some(assignee));
-            }
-            None => {
-                // Field omitted — leave the existing value untouched
-            }
+            .rows_affected();
+        if updated == 0 {
+            return Err(ErrorTrackingError::GroupNotFound);
         }
-        group.updated_at = Set(Utc::now());
-
-        group.update(self.db.as_ref()).await?;
-        Ok(())
+        clear_ignore_users_many(&tx, &[group_id]).await?;
+        tx.commit().await?;
+        Ok(fix_release)
     }
 
     /// List error events for a specific group
@@ -732,7 +880,7 @@ impl ErrorCRUDService {
                 "Metadata filters exceed limits, or tag_key/tag_value are not paired".into(),
             ));
         }
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
 
         let mut query = error_events::Entity::find()
@@ -755,7 +903,9 @@ impl ErrorCRUDService {
         }
         let paginator = query.paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        let events = paginator.fetch_page(page - 1).await?;
+        let events = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         let domain_events = events.into_iter().map(Self::to_domain).collect();
 
@@ -779,6 +929,108 @@ impl ErrorCRUDService {
         Ok(Self::to_domain(event))
     }
 
+    /// The stored exception type and data of the group's newest event, for
+    /// checking whether a ProGuard mapping uploaded since changes the type.
+    pub async fn latest_event_type_and_data(
+        &self,
+        group_id: i32,
+        project_id: i32,
+    ) -> Result<Option<(String, serde_json::Value)>, ErrorTrackingError> {
+        let latest: Option<(String, Option<serde_json::Value>)> = error_events::Entity::find()
+            .select_only()
+            .column(error_events::Column::ExceptionType)
+            .column(error_events::Column::Data)
+            .filter(error_events::Column::ErrorGroupId.eq(group_id))
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .order_by_desc(error_events::Column::Timestamp)
+            .into_tuple()
+            .one(self.db.as_ref())
+            .await?;
+        Ok(latest.and_then(|(exception_type, data)| data.map(|data| (exception_type, data))))
+    }
+
+    /// Give the group the exception type `to` that a ProGuard mapping
+    /// uploaded after its crashes revealed for `from`, and the title that
+    /// goes with it (`Type: message`). Only a group still named `from` is
+    /// changed, so it happens once and never undoes a newer name. True when
+    /// the group changed.
+    pub async fn adopt_deobfuscated_type(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, ErrorTrackingError> {
+        Ok(rename_deobfuscated_group(self.db.as_ref(), project_id, group_id, from, to).await?)
+    }
+
+    /// The newest event of `project_id` stored in the last
+    /// [`SDK_EVENT_LOOKUP_DAYS`] days that an SDK reported with
+    /// `sdk_event_id` (32 hex digits, with or without dashes, any case),
+    /// through the `error_events_sdk_identity` index.
+    ///
+    /// The window is what keeps the lookup an index read: the index exists
+    /// only on chunks not yet compressed, and the compression policy leaves
+    /// the last seven days uncompressed. Without it, an ID that matches
+    /// nothing decompresses every compressed chunk of the project.
+    pub async fn find_event_by_sdk_id(
+        &self,
+        project_id: i32,
+        sdk_event_id: &str,
+    ) -> Result<ErrorEventDomain, ErrorTrackingError> {
+        let normalized = normalize_sdk_event_id(sdk_event_id).ok_or_else(|| {
+            ErrorTrackingError::Validation(format!(
+                "'{}' is not an SDK event ID: expected 32 hexadecimal digits",
+                sdk_event_id.chars().take(64).collect::<String>()
+            ))
+        })?;
+        // SDKs send the ID as they hold it; match the forms they use.
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &normalized[..8],
+            &normalized[8..12],
+            &normalized[12..16],
+            &normalized[16..20],
+            &normalized[20..]
+        );
+        let forms = vec![
+            normalized.clone(),
+            normalized.to_ascii_uppercase(),
+            dashed.clone(),
+            dashed.to_ascii_uppercase(),
+        ];
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id, timestamp FROM error_events \
+                 WHERE project_id = $1 AND (data #>> '{sentry,event_id}') = ANY($2) \
+                   AND timestamp >= NOW() - make_interval(days => $3) \
+                 ORDER BY timestamp DESC LIMIT 1",
+                [
+                    project_id.into(),
+                    forms.into(),
+                    SDK_EVENT_LOOKUP_DAYS.into(),
+                ],
+            ))
+            .await?
+            .ok_or(ErrorTrackingError::SdkEventNotFound {
+                project_id,
+                event_id: normalized,
+                searched_days: SDK_EVENT_LOOKUP_DAYS,
+            })?;
+        let id: i64 = row.try_get("", "id")?;
+        let timestamp: chrono::DateTime<chrono::Utc> = row.try_get("", "timestamp")?;
+        // The timestamp confines the row read to the chunk the index found.
+        let event = error_events::Entity::find_by_id(id)
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .filter(error_events::Column::Timestamp.eq(timestamp))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(ErrorTrackingError::EventNotFound)?;
+        Ok(Self::to_domain(event))
+    }
+
     /// Check if project has any error groups
     pub async fn has_error_groups(&self, project_id: i32) -> Result<bool, ErrorTrackingError> {
         let count = error_groups::Entity::find()
@@ -790,11 +1042,170 @@ impl ErrorCRUDService {
     }
 }
 
+/// How far back an SDK event ID is looked up: the events the compression
+/// policy leaves uncompressed, which the `error_events_sdk_identity` index
+/// covers.
+pub const SDK_EVENT_LOOKUP_DAYS: i32 = 7;
+
+/// `sdk_event_id` as 32 lowercase hex digits, or `None` when it is not an
+/// event ID (dashes are allowed, as in a UUID).
+pub fn normalize_sdk_event_id(sdk_event_id: &str) -> Option<String> {
+    let id: String = sdk_event_id
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+/// The statuses a group can hold. Anything else would drop the group out of every
+/// status filter and stats bucket.
+const ERROR_GROUP_STATUSES: [&str; 3] = ["unresolved", "resolved", "ignored"];
+
+pub(crate) fn validate_group_status(status: &str) -> Result<(), ErrorTrackingError> {
+    canonical_group_status(status).map(|_| ())
+}
+
+/// The known status equal to `status`, as a static string. `assigned` was a
+/// status until ADR 111 D1.6 made the assignee a separate field; a write that
+/// still sends it means "open", and lands as `unresolved`.
+pub(crate) fn canonical_group_status(status: &str) -> Result<&'static str, ErrorTrackingError> {
+    if status == "assigned" {
+        return Ok("unresolved");
+    }
+    ERROR_GROUP_STATUSES
+        .into_iter()
+        .find(|known| *known == status)
+        .ok_or_else(|| {
+            ErrorTrackingError::Validation(format!(
+                "unknown error group status '{status}'; expected one of {}",
+                ERROR_GROUP_STATUSES.join(", ")
+            ))
+        })
+}
+
+/// One group a ProGuard mapping renames: the obfuscated type `from` it
+/// still carries, and the type `to` the mapping revealed.
+pub(crate) struct DeobfuscatedRename {
+    pub group_id: i32,
+    pub from: String,
+    pub to: String,
+}
+
+/// Give group `group_id` the exception type `to` that a ProGuard mapping
+/// revealed for `from`, and the title that goes with it (`Type: message`).
+/// Only a group still named `from` changes, so a group renamed since, or
+/// one that took another type, is left alone. True when the group changed.
+pub(crate) async fn rename_deobfuscated_group<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    group_id: i32,
+    from: &str,
+    to: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    let rename = DeobfuscatedRename {
+        group_id,
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    Ok(rename_deobfuscated_groups(db, project_id, &[rename]).await? > 0)
+}
+
+/// [`rename_deobfuscated_group`] for many groups of one project, in one
+/// statement. A rename that changes nothing (same type, or an empty one) is
+/// skipped. The number of groups changed.
+pub(crate) async fn rename_deobfuscated_groups<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    renames: &[DeobfuscatedRename],
+) -> Result<usize, sea_orm::DbErr> {
+    let renames: Vec<&DeobfuscatedRename> = renames
+        .iter()
+        .filter(|rename| rename.from != rename.to && !rename.to.trim().is_empty())
+        .collect();
+    if renames.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<i32> = renames.iter().map(|rename| rename.group_id).collect();
+    let from_types: Vec<String> = renames.iter().map(|rename| rename.from.clone()).collect();
+    let to_types: Vec<String> = renames.iter().map(|rename| rename.to.clone()).collect();
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_groups g SET error_type = v.to_type, updated_at = NOW(), \
+               title = CASE WHEN left(g.title, char_length(v.from_type)) = v.from_type \
+                 THEN v.to_type || substr(g.title, char_length(v.from_type) + 1) \
+                 ELSE g.title END \
+             FROM unnest($2::int4[], $3::text[], $4::text[]) AS v(id, from_type, to_type) \
+             WHERE g.id = v.id AND g.project_id = $1 AND g.error_type = v.from_type \
+             RETURNING g.id, v.from_type, v.to_type",
+            [
+                project_id.into(),
+                ids.into(),
+                from_types.into(),
+                to_types.into(),
+            ],
+        ))
+        .await?;
+    for row in &rows {
+        let group_id: i32 = row.try_get("", "id")?;
+        let from: String = row.try_get("", "from_type")?;
+        let to: String = row.try_get("", "to_type")?;
+        tracing::info!(
+            project_id,
+            group_id,
+            from,
+            to,
+            "Error group renamed after its ProGuard mapping was uploaded"
+        );
+    }
+    Ok(rows.len())
+}
+
+#[cfg(test)]
+mod group_status_tests {
+    use super::*;
+
+    #[test]
+    fn every_known_status_is_accepted() {
+        for status in ERROR_GROUP_STATUSES {
+            assert!(validate_group_status(status).is_ok(), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_status_is_refused_by_name() {
+        for status in ["definitely-not-a-status", "", "RESOLVED", " resolved"] {
+            let err = validate_group_status(status).unwrap_err();
+            assert!(matches!(err, ErrorTrackingError::Validation(_)));
+            assert!(err.to_string().contains(&format!("'{status}'")), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_status_is_refused_before_any_query() {
+        // An empty mock fails on any query, so a pass proves nothing was read.
+        let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let result = ErrorCRUDService::new(Arc::new(db))
+            .update_error_group_status(
+                1,
+                1,
+                "definitely-not-a-status".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
+            .await;
+        assert!(matches!(result, Err(ErrorTrackingError::Validation(_))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temps_database::test_utils::TestDatabase;
+    use sea_orm::{ActiveModelTrait, Set};
     use temps_entities::{error_groups, projects};
+    use temps_test_utils::TestDatabase;
 
     /// Test: Manual error resolution workflow
     ///
@@ -805,12 +1216,6 @@ mod tests {
     /// 3. Ignore errors with "ignored" status
     /// 4. Proper error handling for non-existent groups
     /// 5. Project isolation - can't update groups from other projects
-    async fn setup_test_db() -> TestDatabase {
-        TestDatabase::with_migrations()
-            .await
-            .expect("Failed to create test database")
-    }
-
     async fn create_test_project(db: &Arc<DatabaseConnection>) -> i32 {
         use temps_entities::preset::Preset;
         use uuid::Uuid;
@@ -873,9 +1278,7 @@ mod tests {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping global errors database test: {error}");
                 return;
@@ -942,45 +1345,15 @@ mod tests {
     }
 
     #[test]
-    fn test_status_validation() {
-        // Valid statuses
-        let valid_statuses = vec!["unresolved", "resolved", "ignored", "assigned"];
-        for status in valid_statuses {
-            assert!(
-                status == "unresolved"
-                    || status == "resolved"
-                    || status == "ignored"
-                    || status == "assigned",
-                "Status {} should be valid",
-                status
-            );
-        }
-    }
-
-    #[test]
-    fn test_error_group_status_transitions() {
-        // Document valid status transitions
-        let transitions = vec![
-            ("unresolved", "resolved"), // Fix deployed
-            ("unresolved", "ignored"),  // Known/acceptable error
-            ("unresolved", "assigned"), // Assigned to developer
-            ("assigned", "resolved"),   // Developer fixed it
-            ("assigned", "unresolved"), // Unassign
-            ("ignored", "unresolved"),  // No longer acceptable
-            ("resolved", "unresolved"), // Regression (reopen)
-        ];
-
-        for (from, to) in transitions {
-            // Verify both states are valid
-            assert!(["unresolved", "resolved", "ignored", "assigned"].contains(&from));
-            assert!(["unresolved", "resolved", "ignored", "assigned"].contains(&to));
-        }
+    fn assigned_is_no_longer_a_status_and_lands_as_unresolved() {
+        assert_eq!(ERROR_GROUP_STATUSES, ["unresolved", "resolved", "ignored"]);
+        assert_eq!(canonical_group_status("assigned").ok(), Some("unresolved"));
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn test_update_error_group_status_to_resolved() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -989,7 +1362,13 @@ mod tests {
 
         // Update status to resolved
         let result = service
-            .update_error_group_status(group_id, project_id, "resolved".to_string(), None)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1006,41 +1385,37 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn test_update_error_group_with_assignment() {
-        let test_db = setup_test_db().await;
+    async fn a_legacy_assigned_status_write_keeps_the_group_open() {
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
         let project_id = create_test_project(&db).await;
-        let group_id = create_test_error_group(&db, project_id, "unresolved").await;
+        let group_id = create_test_error_group(&db, project_id, "resolved").await;
 
-        // Assign to developer
-        let result = service
+        service
             .update_error_group_status(
                 group_id,
                 project_id,
                 "assigned".to_string(),
-                Some("dev@example.com".to_string()),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
             )
-            .await;
+            .await
+            .expect("an old client's 'assigned' is accepted");
 
-        assert!(result.is_ok());
-
-        // Verify assignment
         let group = error_groups::Entity::find_by_id(group_id)
             .one(db.as_ref())
             .await
             .expect("Failed to fetch group")
             .expect("Group not found");
-
-        assert_eq!(group.status, "assigned");
-        assert_eq!(group.assigned_to, Some("dev@example.com".to_string()));
+        assert_eq!(group.status, "unresolved");
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn test_update_error_group_to_ignored() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1049,7 +1424,13 @@ mod tests {
 
         // Ignore error
         let result = service
-            .update_error_group_status(group_id, project_id, "ignored".to_string(), None)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "ignored".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1067,13 +1448,19 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_update_error_group_not_found() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db);
 
         // Try to update non-existent group
         let result = service
-            .update_error_group_status(99999, 1, "resolved".to_string(), None)
+            .update_error_group_status(
+                99999,
+                1,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1086,7 +1473,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_update_error_group_wrong_project() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1095,7 +1482,13 @@ mod tests {
 
         // Try to update from wrong project
         let result = service
-            .update_error_group_status(group_id, 99999, "resolved".to_string(), None)
+            .update_error_group_status(
+                group_id,
+                99999,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1108,7 +1501,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_list_error_groups_with_pagination() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1131,6 +1524,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .expect("Failed to list groups");
@@ -1142,7 +1536,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_list_error_groups_with_status_filter() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1165,6 +1559,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &Default::default(),
             )
             .await
             .expect("Failed to list groups");
@@ -1182,9 +1577,7 @@ mod tests {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping range sort database test: {error}");
                 return;
@@ -1238,6 +1631,7 @@ mod tests {
                         Some(direction.to_string()),
                         Some(start),
                         Some(end),
+                        &Default::default(),
                     )
                     .await
                     .expect("range-sorted group page");
@@ -1252,10 +1646,91 @@ mod tests {
         }
     }
 
+    /// The busiest groups in the range do not match the filters: the page
+    /// must still hold the matching group, not come back empty while the
+    /// total says there is one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_range_event_sort_pages_only_groups_matching_every_filter() {
+        use sea_orm::ConnectionTrait;
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping filtered range sort database test: {error}");
+                return;
+            }
+            Err(error) => panic!("Filtered range sort test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let service = ErrorCRUDService::new(db.clone());
+        let project_id = create_test_project(&db).await;
+        let busy = create_test_error_group(&db, project_id, "unresolved").await;
+        let quiet = create_test_error_group(&db, project_id, "unresolved").await;
+        let mut group: error_groups::ActiveModel = error_groups::Entity::find_by_id(quiet)
+            .one(db.as_ref())
+            .await
+            .expect("read group")
+            .expect("group exists")
+            .into();
+        group.issue_type = Set("performance".to_string());
+        group.title = Set("N+1 query in checkout".to_string());
+        group.update(db.as_ref()).await.expect("mark performance");
+
+        let start = Utc::now() - chrono::Duration::hours(1);
+        for (group_id, count) in [(busy, 5), (quiet, 1)] {
+            for index in 0..count {
+                db.execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO error_events (error_group_id, project_id, timestamp, fingerprint_hash, exception_type, source) VALUES ($1, $2, NOW(), $3, 'TypeError', 'test')",
+                    vec![group_id.into(), project_id.into(), format!("filtered-{group_id}-{index}").into()],
+                ))
+                .await
+                .expect("insert event");
+            }
+        }
+        let end = Utc::now() + chrono::Duration::seconds(1);
+
+        for refine in [
+            crate::services::types::GroupListRefinement {
+                issue_type: Some("performance".to_string()),
+                ..Default::default()
+            },
+            crate::services::types::GroupListRefinement {
+                search: Some("checkout".to_string()),
+                ..Default::default()
+            },
+        ] {
+            let (groups, total) = service
+                .list_error_groups(
+                    project_id,
+                    Some(1),
+                    Some(1),
+                    None,
+                    None,
+                    Some("events_in_range".to_string()),
+                    Some("desc".to_string()),
+                    Some(start),
+                    Some(end),
+                    &refine,
+                )
+                .await
+                .expect("filtered range-sorted page");
+            assert_eq!(total, 1, "{refine:?}");
+            assert_eq!(
+                groups.iter().map(|g| g.id).collect::<Vec<_>>(),
+                vec![quiet],
+                "{refine:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn test_get_error_group_by_id() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1274,7 +1749,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_has_error_groups() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorCRUDService::new(db.clone());
 
@@ -1351,7 +1826,7 @@ impl ErrorCRUDService {
         let total: i64 = count.try_get("", "total")?;
         values.push(page_size.into());
         let limit = values.len();
-        values.push(((page - 1) * page_size).into());
+        values.push(temps_core::config::page_offset(page, page_size).into());
         let offset = values.len();
         let sql = format!(
             r#"
@@ -1395,7 +1870,7 @@ fn global_error_filter(
     end: DateTime<Utc>,
 ) -> (String, Vec<sea_orm::Value>) {
     let mut values: Vec<sea_orm::Value> = vec![start.into(), end.into()];
-    let mut conditions = vec!["p.is_deleted = FALSE AND EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = g.id AND e.project_id = g.project_id AND e.timestamp >= $1 AND e.timestamp <= $2)".to_string()];
+    let mut conditions = vec!["p.is_deleted = FALSE AND g.merged_into_group_id IS NULL AND EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = g.id AND e.project_id = g.project_id AND e.timestamp >= $1 AND e.timestamp <= $2)".to_string()];
     if let Some(id) = project_id {
         values.push(id.into());
         conditions.push(format!("g.project_id = ${}", values.len()));

@@ -23,6 +23,10 @@ pub struct Model {
     pub allowed_origins: Option<Json>,
     pub last_used_at: Option<DBDateTime>,
     pub event_count: i64,
+    /// Another Sentry-compatible DSN this DSN's envelopes are forwarded to,
+    /// encrypted with `EncryptionService`; never returned in plaintext.
+    #[serde(skip_serializing)]
+    pub forward_dsn_encrypted: Option<String>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

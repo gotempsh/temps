@@ -120,16 +120,20 @@ projects unless you specifically want them — Temps doesn't yet ingest Sentry
 session replay or performance transactions, so that traffic would be
 uploaded (through the tunnel, using the visitor's bandwidth) and discarded
 server-side. Use Temps' own session replay and analytics SDKs for those
-instead (see the `add-session-recording` and `add-react-analytics` skills).
+instead (see the `add-session-recording` skill and the `temps` skill's [React analytics guide](https://github.com/gotempsh/temps/blob/main/skills/temps/references/observability/react-analytics.md)).
 
 ## Platform setup
 
 Every snippet below reads the DSN from an env var — do not hardcode it.
 
+The Sentry wizard edits the project, so its version is pinned instead of
+following `@latest`. It appears in the Next.js, SvelteKit and React Native
+commands below: change all three together, after trying the new version.
+
 ### Next.js
 
 ```bash
-npx @sentry/wizard@latest -i nextjs
+npx @sentry/wizard@9.1.0 -i nextjs
 ```
 
 Or manually:
@@ -202,7 +206,7 @@ app.mount('#app');
 ### Svelte / SvelteKit
 
 ```bash
-npx @sentry/wizard@latest -i sveltekit
+npx @sentry/wizard@9.1.0 -i sveltekit
 ```
 
 ```ts
@@ -286,7 +290,7 @@ Sentry.setupExpressErrorHandler(app);
 ### React Native
 
 ```bash
-npx @sentry/wizard@latest -s -i reactNative
+npx @sentry/wizard@9.1.0 -s -i reactNative
 ```
 
 ```ts

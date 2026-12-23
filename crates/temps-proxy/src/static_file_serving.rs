@@ -591,7 +591,13 @@ pub(crate) fn if_none_match_matches(value: &str, etag: &str) -> bool {
     value
         .split(',')
         .map(str::trim)
-        .any(|candidate| candidate == "*" || candidate == etag)
+        .any(|candidate| candidate == "*" || etags_match_weakly(candidate, etag))
+}
+
+/// `If-None-Match` compares tags weakly (RFC 9110 §13.1.2): the tag of a
+/// compressed response is the weak form of the file's own.
+pub(crate) fn etags_match_weakly(left: &str, right: &str) -> bool {
+    left.strip_prefix("W/").unwrap_or(left) == right.strip_prefix("W/").unwrap_or(right)
 }
 
 /// Read one bounded response chunk. An empty result marks EOF.

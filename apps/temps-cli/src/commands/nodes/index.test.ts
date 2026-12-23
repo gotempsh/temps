@@ -5,10 +5,14 @@ import { test, expect, describe } from 'bun:test'
 import {
   capabilityRemedy,
   describeCapability,
+  describeTransportCheck,
+  nodesWithoutMtls,
   describeConnection,
   describePairing,
   hubTargetFor,
+  indentCommand,
   joinCommand,
+  joinUrlFor,
   linksNeedingAttention,
   meshDoctorFindings,
   pendingPairings,
@@ -118,6 +122,10 @@ function makeMesh(overrides: Partial<WireguardMeshStatusResponse> = {}): Wiregua
     state: 'disabled',
     reason: null,
     cidr: null,
+    ca_rotation_required: false,
+    can_disable: false,
+    disable_blocker: null,
+    pool_cidr: '10.201.0.0/24',
     listen_port: 51820,
     control_plane: null,
     can_enable: true,
@@ -132,11 +140,57 @@ function makeMesh(overrides: Partial<WireguardMeshStatusResponse> = {}): Wiregua
   }
 }
 
+describe('indentCommand', () => {
+  test('indents every line of a multi-line server command and keeps its leading space', () => {
+    const command =
+      " (set -o pipefail; curl -fsSL https://temps.sh/install.sh | sudo -H bash -s -- v1.2.3) && \\\n" +
+      "printf '%s\\n' 'tpair1.x' | sudo -H /root/.temps/bin/temps join --pair - && \\\n" +
+      'sudo -H /root/.temps/bin/temps agent service install'
+    const lines = indentCommand(command, '    ').split('\n')
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toStartWith('     (set -o pipefail;')
+    expect(lines[1]).toStartWith("    printf '%s")
+    expect(lines[2]).toBe('    sudo -H /root/.temps/bin/temps agent service install')
+  })
+})
+
 describe('joinCommand', () => {
   test('points a node at the configured external URL', () => {
     expect(joinCommand(makeMesh(), true)).toBe(
       'temps join https://temps.example.com <join-token> --private-address <worker-public-ip>'
     )
+  })
+
+  test('joins over HTTPS when the CLI reached the same host over HTTPS', () => {
+    const mesh = makeMesh({ join_url: 'http://console.example.com' })
+    expect(joinCommand(mesh, true, 'https://console.example.com/api')).toBe(
+      'temps join https://console.example.com <join-token> --private-address <worker-public-ip>'
+    )
+    expect(
+      joinUrlFor('http://console.example.com:80/', 'https://console.example.com')
+    ).toBe('https://console.example.com')
+  })
+
+  test('takes the port HTTPS answered on, and keeps the configured path', () => {
+    // HTTP on :8080 behind HTTPS on 443: that port only speaks HTTP.
+    expect(
+      joinUrlFor('http://console.example.com:8080', 'https://console.example.com/api')
+    ).toBe('https://console.example.com')
+    // HTTPS on :8443 with an HTTP URL that names no port.
+    expect(
+      joinUrlFor('http://console.example.com/temps', 'https://console.example.com:8443/api')
+    ).toBe('https://console.example.com:8443/temps')
+  })
+
+  test('keeps the configured URL for another host or a plain HTTP API', () => {
+    expect(
+      joinUrlFor('http://console.example.com', 'https://other.example.com')
+    ).toBe('http://console.example.com')
+    expect(joinUrlFor('http://console.example.com', 'http://console.example.com')).toBe(
+      'http://console.example.com'
+    )
+    expect(joinUrlFor('not a url', 'https://console.example.com')).toBe('not a url')
+    expect(joinUrlFor('  ', 'https://console.example.com')).toBeNull()
   })
 
   test('uses a placeholder rather than a wrong URL when none is configured', () => {
@@ -335,5 +389,75 @@ describe('mesh links', () => {
       []
     )
     expect(findings.find((finding) => finding.label === 'Hub')?.status).toBe('info')
+  })
+})
+
+describe('nodes mesh disable', () => {
+  test('is registered with a confirmation bypass and JSON output', async () => {
+    const { createProgram } = await import('../../cli.js')
+    const program = await createProgram()
+    const mesh = program.commands
+      .find((command) => command.name() === 'nodes')
+      ?.commands.find((command) => command.name() === 'mesh')
+    const disable = mesh?.commands.find((command) => command.name() === 'disable')
+    expect(disable).toBeDefined()
+    expect(disable?.options.map((option) => option.long).sort()).toEqual(['--json', '--yes'])
+    expect(disable?.description()).toContain('Refused, with the reason')
+  })
+})
+
+describe('describeTransportCheck', () => {
+  test('a hardened check has nothing to say', () => {
+    expect(
+      describeTransportCheck({
+        configured: true,
+        reason: null,
+        setup_path: null,
+        setting: 'multi_node.require_mtls',
+        value: true,
+        hardened_value: true,
+      }),
+    ).toEqual({ status: 'hardened', detail: null })
+  })
+
+  test('an open check names its reason, its setting and the hardened value', () => {
+    expect(
+      describeTransportCheck({
+        configured: false,
+        reason: 'The shared join token is still accepted.',
+        setup_path: '/settings/nodes',
+        setting: 'multi_node.legacy_shared_token_enabled',
+        value: true,
+        hardened_value: false,
+      }),
+    ).toEqual({
+      status: 'open',
+      detail:
+        'The shared join token is still accepted. Setting: multi_node.legacy_shared_token_enabled = true (hardened: false).',
+    })
+  })
+})
+
+describe('nodesWithoutMtls', () => {
+  test('names only the nodes reached without mutual TLS', () => {
+    const check = {
+      configured: true,
+      reason: null,
+      setup_path: null,
+      setting: 'multi_node.require_mtls',
+      value: true,
+      hardened_value: true,
+    }
+    expect(
+      nodesWithoutMtls({
+        mtls: check,
+        shared_join_token: check,
+        has_shared_join_token: false,
+        nodes: [
+          { node_id: 1, name: 'worker-a', role: 'worker', status: 'active', mtls: true },
+          { node_id: 2, name: 'worker-b', role: 'worker', status: 'active', mtls: false },
+        ],
+      }),
+    ).toEqual(['worker-b'])
   })
 })

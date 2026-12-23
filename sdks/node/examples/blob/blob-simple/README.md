@@ -29,7 +29,7 @@ cp .env.example .env
 
 ```env
 TEMPS_API_URL=https://app.temps.kfs.es
-TEMPS_TOKEN=your-api-key-here
+TEMPS_API_TOKEN=your-api-key-here
 # Required when using API keys, optional for deployment tokens
 TEMPS_PROJECT_ID=1
 ```
@@ -101,7 +101,7 @@ Uploading binary blob to "example/binary-data.bin"...
 ```typescript
 import { blob } from '@temps-sdk/blob';
 
-// Uses TEMPS_API_URL and TEMPS_TOKEN from environment
+// Uses TEMPS_API_URL and TEMPS_API_TOKEN from environment
 const result = await blob.put('path/to/file.txt', 'Hello World');
 const content = await blob.download(result.url);
 await blob.del(result.url);

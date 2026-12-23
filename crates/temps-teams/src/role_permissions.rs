@@ -45,6 +45,8 @@ const VIEWER: &[Permission] = &[
     Permission::SessionMetricsRead,
     Permission::FunnelRead,
     Permission::DeploymentTokensRead,
+    Permission::EdgeRulesRead,
+    Permission::WorkflowsRead,
 ];
 
 /// `viewer` plus the ability to ship code and manage what shipping it
@@ -59,6 +61,18 @@ const DEPLOYER_ADDITIONS: &[Permission] = &[
     Permission::PipelinesWrite,
     Permission::PipelinesExecute,
     Permission::StacksWrite,
+    // Durable workflows (ADR-106): start, operate and signal runs.
+    Permission::WorkflowRunsCreate,
+    Permission::WorkflowRunsWrite,
+    Permission::WorkflowEventsCreate,
+    // Work inside the project's shared workspaces: edit their files, run
+    // commands, pause and resume them. Destroying a workspace someone else
+    // created stays with project admins (it needs `ProjectsWrite`).
+    Permission::SandboxesWrite,
+    Permission::SandboxesExec,
+    // Back up the project's own database on a shared server now. Choosing
+    // how often, restoring and downloading need `BackupsWrite` (admins).
+    Permission::DatabaseBackupsCreate,
 ];
 
 /// `deployer` plus full operational control of a project — every
@@ -98,12 +112,18 @@ const ADMIN_ADDITIONS: &[Permission] = &[
     Permission::KvDelete,
     Permission::StacksCreate,
     Permission::StacksDelete,
-    Permission::SandboxesWrite,
-    Permission::SandboxesExec,
     Permission::DeploymentTokensWrite,
     Permission::DeploymentTokensCreate,
     Permission::DeploymentTokensDelete,
     Permission::OtelWrite,
+    // Edge rules decide who reaches the project (ADR-089), like its domains
+    // and IP rules: project configuration, not something a deploy needs.
+    Permission::EdgeRulesWrite,
+    // Workflow settings, credentials, run deletion and reading decrypted
+    // payloads (ADR-106) are project administration.
+    Permission::WorkflowsWrite,
+    Permission::WorkflowRunsDelete,
+    Permission::WorkflowPayloadsRead,
 ];
 
 /// `admin` plus the one thing only an owner can do: delete the project.
@@ -181,6 +201,66 @@ mod tests {
     }
 
     #[test]
+    fn edge_rules_are_read_by_every_role_and_written_by_admins() {
+        for role in [
+            TeamRole::Viewer,
+            TeamRole::Deployer,
+            TeamRole::Admin,
+            TeamRole::Owner,
+        ] {
+            assert!(
+                as_set(role).contains(&Permission::EdgeRulesRead),
+                "{role:?}"
+            );
+        }
+        assert!(!as_set(TeamRole::Viewer).contains(&Permission::EdgeRulesWrite));
+        assert!(!as_set(TeamRole::Deployer).contains(&Permission::EdgeRulesWrite));
+        assert!(as_set(TeamRole::Admin).contains(&Permission::EdgeRulesWrite));
+        assert!(as_set(TeamRole::Owner).contains(&Permission::EdgeRulesWrite));
+    }
+
+    /// Shared workspaces: a viewer reads them, a deployer works in them, and
+    /// destroying one someone else created needs `ProjectsWrite`, which
+    /// only project admins and owners hold.
+    #[test]
+    fn sandbox_permissions_follow_the_shared_workspace_tiers() {
+        let viewer = as_set(TeamRole::Viewer);
+        let deployer = as_set(TeamRole::Deployer);
+        assert!(viewer.contains(&Permission::SandboxesRead));
+        assert!(!viewer.contains(&Permission::SandboxesWrite));
+        assert!(!viewer.contains(&Permission::SandboxesExec));
+        assert!(deployer.contains(&Permission::SandboxesWrite));
+        assert!(deployer.contains(&Permission::SandboxesExec));
+        assert!(!deployer.contains(&Permission::ProjectsWrite));
+        for role in [TeamRole::Admin, TeamRole::Owner] {
+            let perms = as_set(role);
+            assert!(perms.contains(&Permission::SandboxesWrite), "{role:?}");
+            assert!(perms.contains(&Permission::ProjectsWrite), "{role:?}");
+        }
+    }
+
+    /// Per-database backups: a viewer sees them, a deployer backs up now,
+    /// and only admins and owners schedule, restore and download.
+    #[test]
+    fn database_backup_permissions_follow_the_project_roles() {
+        let viewer = as_set(TeamRole::Viewer);
+        let deployer = as_set(TeamRole::Deployer);
+        assert!(viewer.contains(&Permission::BackupsRead));
+        assert!(!viewer.contains(&Permission::DatabaseBackupsCreate));
+        assert!(deployer.contains(&Permission::DatabaseBackupsCreate));
+        assert!(!deployer.contains(&Permission::BackupsWrite));
+        assert!(!deployer.contains(&Permission::BackupsCreate));
+        for role in [TeamRole::Admin, TeamRole::Owner] {
+            let perms = as_set(role);
+            assert!(
+                perms.contains(&Permission::DatabaseBackupsCreate),
+                "{role:?}"
+            );
+            assert!(perms.contains(&Permission::BackupsWrite), "{role:?}");
+        }
+    }
+
+    #[test]
     fn owner_includes_project_delete() {
         assert!(as_set(TeamRole::Owner).contains(&Permission::ProjectsDelete));
     }
@@ -221,6 +301,30 @@ mod tests {
                     "project role {role:?} must never hold instance-admin permission {s}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn workflow_permissions_follow_the_team_tiers() {
+        let viewer = as_set(TeamRole::Viewer);
+        let deployer = as_set(TeamRole::Deployer);
+        let admin = as_set(TeamRole::Admin);
+        assert!(viewer.contains(&Permission::WorkflowsRead));
+        assert!(!viewer.contains(&Permission::WorkflowRunsCreate));
+        for permission in [
+            Permission::WorkflowRunsCreate,
+            Permission::WorkflowRunsWrite,
+            Permission::WorkflowEventsCreate,
+        ] {
+            assert!(deployer.contains(&permission), "{permission}");
+        }
+        for permission in [
+            Permission::WorkflowsWrite,
+            Permission::WorkflowRunsDelete,
+            Permission::WorkflowPayloadsRead,
+        ] {
+            assert!(!deployer.contains(&permission), "{permission}");
+            assert!(admin.contains(&permission), "{permission}");
         }
     }
 }

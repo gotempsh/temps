@@ -15,6 +15,7 @@ import {
 import type { ClientOutcome, ProjectResponse } from '@/api/client'
 import { listClientOutcomesOptions } from '@/api/client/@tanstack/react-query.gen'
 import { readFailureServerDetail } from '@/lib/read-failure'
+import { IngestHealthBanner } from '@/components/error-tracking/IngestHealthBanner'
 
 /** Collection screen: approximate SDK discards, with units kept separate. */
 export default function ClientOutcomes({
@@ -74,6 +75,7 @@ export default function ClientOutcomes({
               ))}
             </SelectContent>
           </Select>
+          <IngestHealthBanner projectId={project.id} />
           <Callout tone="info" title="SDK-reported discards">
             Sampling and before-send filters can intentionally discard data.
             These totals describe SDK reports, not server rejections or stored

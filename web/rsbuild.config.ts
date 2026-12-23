@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import path from 'node:path'
-import { defineConfig } from '@rsbuild/core'
+import { defaultAllowedOrigins, defineConfig } from '@rsbuild/core'
 import { pluginReact } from '@rsbuild/plugin-react'
 
 const rsbuildOutputPath = process.env.RSBUILD_OUTPUT_PATH as string | undefined
@@ -42,6 +42,15 @@ export const isWebSocketUpgrade = (req: ProxyRequest) => {
   const value = Array.isArray(upgrade) ? upgrade[0] : upgrade
   return value?.toLowerCase() === 'websocket'
 }
+/**
+ * The MCP endpoint, mounted at the server root rather than under /api
+ * (`crates/temps-mcp-server`). A production console serves it on its own
+ * origin, and the Claude app extension the console builds defaults to that
+ * origin, so the dev server forwards it too. `/mcp-servers` is a console page
+ * and stays here.
+ */
+export const isMcpPath = (pathname: string) =>
+  pathname === '/mcp' || pathname.startsWith('/mcp/')
 export const isApiWebSocket = (pathname: string, req: ProxyRequest) =>
   isApiPath(pathname) && isWebSocketUpgrade(req)
 export const isApiHttpRequest = (pathname: string, req: ProxyRequest) =>
@@ -64,6 +73,62 @@ export const rewriteDevServerOrigin = (
     return targetOrigin + value.slice(devOrigin.length)
   }
   return undefined
+}
+
+/**
+ * A local Console listener has no router in front of it and compares Origin
+ * with Host, so it gets the browser's own Host. A remote instance routes by
+ * Host, and answers 404 for `localhost:3000`, so a socket to it carries the
+ * target's Host and, to match, the target's Origin.
+ */
+export const isLocalTarget = (target: string) => {
+  const { hostname } = new URL(target)
+  return (
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    /^127(\.\d+){3}$/.test(hostname)
+  )
+}
+
+/**
+ * How a socket reaches the Console: Host and Origin must name the same
+ * authority, whichever it is (see `isLocalTarget`). A foreign Origin is left
+ * alone, so a cross-site socket is still refused.
+ */
+export const consoleSocketProxy = (target: string) => {
+  const local = isLocalTarget(target)
+  return {
+    changeOrigin: !local,
+    on: {
+      proxyReqWs: (
+        proxyReq: { setHeader(name: string, value: string): unknown },
+        req: { headers: { origin?: string; host?: string } }
+      ) => {
+        if (local) return
+        const rewritten = rewriteDevServerOrigin(
+          req.headers.origin,
+          `http://${req.headers.host}`,
+          new URL(target).origin
+        )
+        if (rewritten) proxyReq.setHeader('origin', rewritten)
+      },
+    },
+  }
+}
+
+/**
+ * Which pages may call the dev server from another origin.
+ *
+ * The dev server would answer every preflight itself, for the local origins
+ * it allows. A plugin's page runs in a sandboxed frame whose origin is `null`
+ * and is none of them, so its calls to its own plugin were refused before they
+ * reached the API, which is what knows the page's ticket and answers that
+ * preflight. Preflights are passed on instead: the API answers the ones under
+ * `/api`, as it does behind the production binary.
+ */
+export const devServerCors = {
+  origin: defaultAllowedOrigins,
+  preflightContinue: true,
 }
 
 /** HTML shell for the console; carries `<html lang="en">`. */
@@ -100,6 +165,7 @@ export default defineConfig({
     template: htmlTemplatePath,
   },
   server: {
+    cors: devServerCors,
     // API WebSockets go to the Console listener, the remaining /api surface
     // to the API listener. Use the native http-proxy-middleware filter: its
     // WebSocket upgrade handler evaluates every configured proxy, so a broad
@@ -109,10 +175,8 @@ export default defineConfig({
       {
         pathFilter: isApiWebSocket,
         target: consoleTarget,
-        // Preserve the browser Host header so the Console listener's
-        // same-origin WebSocket guard sees the same authority as Origin.
-        changeOrigin: false,
         ws: true,
+        ...consoleSocketProxy(consoleTarget),
       },
       {
         // Ordinary API requests are HTTP-only. Registering this broad proxy as
@@ -141,6 +205,14 @@ export default defineConfig({
             }
           },
         },
+      },
+      {
+        // MCP clients authenticate with a bearer key, not the session cookie,
+        // so the Origin rewrite above does not apply; plain HTTP only.
+        pathFilter: (pathname: string) => isMcpPath(pathname),
+        target: apiTarget,
+        changeOrigin: true,
+        ws: false,
       },
     ],
     headers: {

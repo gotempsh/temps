@@ -56,6 +56,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   ArrowLeft,
@@ -86,11 +87,14 @@ export function RoleSelect({
   onChange,
   disabled,
   id,
+  roles = TEAM_ROLES,
 }: {
   value: TeamRole
   onChange: (role: TeamRole) => void
   disabled?: boolean
   id?: string
+  /** The roles offered; every role unless the caller may give fewer. */
+  roles?: readonly TeamRole[]
 }) {
   return (
     <Select
@@ -102,7 +106,7 @@ export function RoleSelect({
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        {TEAM_ROLES.map((role) => (
+        {roles.map((role) => (
           <SelectItem key={role} value={role}>
             <span className="capitalize">{role}</span>
             <span className="ml-2 text-xs text-muted-foreground">
@@ -490,29 +494,33 @@ export function TeamDetail() {
         </Button>
       </div>
 
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          {teamLoading ? (
-            <Skeleton className="h-9 w-64" />
+      <PageHeader
+        title={
+          teamLoading ? (
+            <>
+              <span className="sr-only">Loading team</span>
+              <span
+                aria-hidden="true"
+                className="inline-block h-8 w-64 animate-pulse rounded-md bg-muted align-middle"
+              />
+            </>
           ) : (
-            <h1 className="text-2xl font-semibold tracking-tight">
-              {team?.name ?? 'Team'}
-            </h1>
-          )}
-          <p className="mt-1 text-sm text-muted-foreground">
-            {team?.description || 'No description'}
-          </p>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => setEditOpen(true)}
-          disabled={!team}
-        >
-          <Pencil className="mr-2 h-4 w-4" />
-          Edit team
-        </Button>
-      </div>
+            (team?.name ?? 'Team')
+          )
+        }
+        description={team?.description || 'No description'}
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setEditOpen(true)}
+            disabled={!team}
+          >
+            <Pencil className="mr-2 h-4 w-4" />
+            Edit team
+          </Button>
+        }
+      />
 
       <Card>
         <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

@@ -4,14 +4,14 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::secret_string::SecretString;
-use temps_core::{
-    AuditLogger, DeploymentCanceller, DeploymentContainerCleaner, ProjectEnvVarsProvider,
-};
+use temps_core::{AuditLogger, ProjectEnvVarsProvider};
 use temps_entities::deployment_config::DeploymentConfig;
-use utoipa::ToSchema;
+use temps_shield::ShieldMode;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::services::env_var_service::EnvVarService;
 use crate::services::environment_service::EnvironmentService;
+use crate::services::environment_teardown::EnvironmentTeardownService;
 use crate::services::secret_service::SecretService;
 
 pub struct AppState {
@@ -19,8 +19,7 @@ pub struct AppState {
     pub env_var_service: Arc<EnvVarService>,
     pub secret_service: Arc<SecretService>,
     pub audit_service: Arc<dyn AuditLogger>,
-    pub deployment_service: Arc<dyn DeploymentCanceller>,
-    pub deployment_container_cleaner: Arc<dyn DeploymentContainerCleaner>,
+    pub environment_teardown: Arc<EnvironmentTeardownService>,
     /// Optional on-demand waker for starting/stopping containers during wake/sleep.
     /// Only available when the proxy's OnDemandManager is registered.
     pub on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
@@ -42,8 +41,7 @@ pub fn create_environment_app_state(
     env_var_service: Arc<EnvVarService>,
     secret_service: Arc<SecretService>,
     audit_service: Arc<dyn AuditLogger>,
-    deployment_service: Arc<dyn DeploymentCanceller>,
-    deployment_container_cleaner: Arc<dyn DeploymentContainerCleaner>,
+    environment_teardown: Arc<EnvironmentTeardownService>,
     on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
     integration_env_provider: Option<Arc<dyn ProjectEnvVarsProvider>>,
     telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
@@ -55,8 +53,7 @@ pub fn create_environment_app_state(
         env_var_service,
         secret_service,
         audit_service,
-        deployment_service,
-        deployment_container_cleaner,
+        environment_teardown,
         on_demand_waker,
         integration_env_provider,
         telemetry,
@@ -68,7 +65,10 @@ pub fn create_environment_app_state(
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct CreateEnvironmentVariableRequest {
     pub key: String,
-    pub value: String,
+    /// The value; an empty string is stored as one. Required unless
+    /// `generate` asks the server to make the value instead.
+    #[serde(default)]
+    pub value: Option<String>,
     pub environment_ids: Vec<i32>,
     /// Include this environment variable in preview environments (default: false)
     #[serde(default = "default_include_in_preview")]
@@ -80,6 +80,11 @@ pub struct CreateEnvironmentVariableRequest {
     /// one-way — secret vars cannot be demoted to regular vars.
     #[serde(default)]
     pub is_secret: bool,
+    /// Generate the value on the server instead of sending one. The value is
+    /// stored write-only and is never returned, so it is never in the
+    /// browser's form state or a request log.
+    #[serde(default)]
+    pub generate: Option<crate::services::generated_value::GenerateValueRequest>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -113,14 +118,71 @@ pub struct EnvironmentVariableResponse {
     /// in list responses. Always `None` for marked secrets. Only regular
     /// variables can be read through the audited per-variable reveal endpoint.
     pub value: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub environments: Vec<EnvironmentInfo>,
     /// Include this environment variable in preview environments
     pub include_in_preview: bool,
     /// Whether the stored value is write-only. Marked secrets always have
     /// `value: None` in API responses and cannot be revealed.
     pub is_secret: bool,
+    /// Set when this regular variable's value looks like a credential and
+    /// should probably be stored as a secret. Advice only: nothing is changed
+    /// automatically. Absent for secrets and once dismissed.
+    pub secret_suggestion: Option<SecretSuggestionResponse>,
+}
+
+/// Query of the bulk value reveal.
+#[derive(Deserialize, IntoParams)]
+pub struct EnvironmentVariableValuesQuery {
+    /// Only the variables of this environment, as the list filters them.
+    pub environment_id: Option<i32>,
+}
+
+/// Every regular variable of a project (or of one environment) with its
+/// plaintext, from one audited reveal.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct EnvironmentVariableValuesResponse {
+    /// Regular variables, in the list's order (by key, then ID).
+    pub variables: Vec<RevealedEnvironmentVariableResponse>,
+    /// Keys of the marked secrets in the same scope. Secrets are write-only:
+    /// they are named here so a copy or a comparison knows they exist, and
+    /// their values are never returned.
+    pub omitted_secret_keys: Vec<String>,
+}
+
+/// A regular environment variable with its plaintext value.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct RevealedEnvironmentVariableResponse {
+    pub id: i32,
+    pub key: String,
+    pub value: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub environments: Vec<EnvironmentInfo>,
+    /// Include this environment variable in preview environments
+    pub include_in_preview: bool,
+}
+
+/// Why a regular environment variable should probably be a secret.
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SecretSuggestionResponse {
+    pub reason: crate::services::secret_suggestion::SecretSuggestionReason,
+    /// One sentence for the operator, e.g. "DATABASE_URL contains a password
+    /// in its connection string".
+    pub message: String,
+}
+
+impl SecretSuggestionResponse {
+    pub fn for_variable(
+        reason: Option<crate::services::secret_suggestion::SecretSuggestionReason>,
+        key: &str,
+    ) -> Option<Self> {
+        reason.map(|reason| Self {
+            reason,
+            message: reason.message(key),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Clone)]
@@ -155,8 +217,8 @@ pub struct EnvironmentResponse {
     /// this via the rename-subdomain endpoint, not the full URL.
     pub subdomain: String,
     pub current_deployment_id: Option<i32>,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub branch: Option<String>,
     /// Indicates if this is a preview environment (auto-created per branch)
     /// For preview environments, 'branch' contains the feature branch name
@@ -175,25 +237,39 @@ pub struct EnvironmentResponse {
     /// explicitly enable/disable the challenge for this environment. Always
     /// serialized (NOT skipped) so the UI can distinguish `null` from `false`.
     pub attack_mode: Option<bool>,
+    /// This environment's Shield mode (ADR 066 D1). `null` inherits the
+    /// project's. Always serialized so the UI can tell `null` from a value.
+    #[schema(required = true, nullable = true)]
+    pub shield_mode: Option<ShieldMode>,
+    /// Paths Shield never challenges in this environment (ADR 066 D7):
+    /// `/api/*` exempts everything under `/api/`, any other entry one exact
+    /// path.
+    pub shield_exempt_paths: Vec<String>,
     /// Per-environment HTTP→HTTPS redirect override.
     /// `null` means inherit the proxy default (redirect only when the host has
     /// an active TLS certificate); `true` always redirects plain HTTP for this
     /// environment, `false` never does. Always serialized (NOT skipped) so the
     /// UI can distinguish `null` from `false`.
     pub force_https: Option<bool>,
-    /// Last proxied request timestamp (epoch millis) for on-demand environments.
+    /// Last proxied request time (ISO 8601, UTC) for on-demand environments.
     /// NULL when on-demand is disabled or no traffic has been received yet.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_activity_at: Option<i64>,
-    /// Estimated time (epoch millis) when the environment will go to sleep
+    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Estimated time (ISO 8601, UTC) when the environment will go to sleep
     /// based on last activity + idle timeout. NULL when sleeping or on-demand disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated_sleep_at: Option<i64>,
+    pub estimated_sleep_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set when the settings can't be honoured as written: anti-affinity is on, but
+    /// there are fewer eligible nodes than replicas, so some replicas will share a
+    /// node. Deploys still go ahead. Reported when reading one environment and when
+    /// saving its settings, not in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement_warning: Option<String>,
 }
 
 impl From<temps_entities::environments::Model> for EnvironmentResponse {
     fn from(env: temps_entities::environments::Model) -> Self {
-        let last_activity_at = env.last_activity_at.map(|t| t.timestamp_millis());
+        let last_activity_at = env.last_activity_at;
 
         // Compute estimated sleep time: last_activity + idle_timeout
         // Only when on-demand is enabled, env is awake, and we have activity data
@@ -203,7 +279,7 @@ impl From<temps_entities::environments::Model> for EnvironmentResponse {
                 .filter(|dc| dc.on_demand)
                 .and_then(|dc| {
                     env.last_activity_at.map(|last| {
-                        last.timestamp_millis() + (dc.idle_timeout_seconds as i64 * 1000)
+                        last + chrono::Duration::seconds(dc.idle_timeout_seconds as i64)
                     })
                 })
         } else {
@@ -218,17 +294,20 @@ impl From<temps_entities::environments::Model> for EnvironmentResponse {
             main_url: env.subdomain.clone(),
             subdomain: env.subdomain,
             current_deployment_id: env.current_deployment_id,
-            created_at: env.created_at.timestamp_millis(),
-            updated_at: env.updated_at.timestamp_millis(),
+            created_at: env.created_at,
+            updated_at: env.updated_at,
             branch: env.branch,
             is_preview: env.is_preview,
             deployment_config: env.deployment_config,
             protected: env.protected,
             sleeping: env.sleeping,
             attack_mode: env.attack_mode,
+            shield_mode: stored_shield_mode(env.shield_mode.as_deref()),
+            shield_exempt_paths: env.shield_exempt_paths.0,
             force_https: env.force_https,
             last_activity_at,
             estimated_sleep_at,
+            placement_warning: None,
         }
     }
 }
@@ -238,7 +317,7 @@ pub struct EnvironmentDomainResponse {
     pub id: i32,
     pub environment_id: i32,
     pub domain: String,
-    pub created_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
     /// Full URL for this domain (e.g., https://buildtolearndev-production.example.com)
     #[schema(example = "https://buildtolearndev-production.example.com")]
     pub url: String,
@@ -377,6 +456,36 @@ where
     }
 }
 
+fn deserialize_load_balancing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<temps_entities::deployment_config::LoadBalancingConfig>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
+fn deserialize_optional_branch<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
+fn deserialize_optional_optional_shield_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ShieldMode>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Same present-`null` contract as the helpers above: `null` makes the
+    // environment inherit the project's mode.
+    Option::<ShieldMode>::deserialize(deserializer).map(Some)
+}
+
+/// The mode an environment row stores, `None` when it inherits. The column
+/// has a CHECK constraint, so an unknown value only means a newer binary
+/// wrote it; it reads as inherit rather than failing the response.
+pub fn stored_shield_mode(value: Option<&str>) -> Option<ShieldMode> {
+    value.and_then(ShieldMode::parse)
+}
+
 fn deserialize_optional_optional_health<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<temps_core::repo_config::HealthCheckConfig>>, D::Error>
@@ -388,6 +497,13 @@ where
 
 #[derive(Serialize, Deserialize, Clone, ToSchema)]
 pub struct UpdateEnvironmentSettingsRequest {
+    /// Null restores project inheritance; an object replaces the routing policy.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_load_balancing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub load_balancing: Option<Option<temps_entities::deployment_config::LoadBalancingConfig>>,
     /// Deploy-time probe override. Null restores project inheritance; omitted leaves it unchanged.
     #[serde(
         default,
@@ -397,6 +513,17 @@ pub struct UpdateEnvironmentSettingsRequest {
     pub health: Option<Option<temps_core::repo_config::HealthCheckConfig>>,
     #[serde(default)]
     pub health_check_timeout_seconds: Option<i32>,
+    /// Override how long, in seconds (1-3600), this environment's containers
+    /// get to finish in-flight work after their stop signal (SIGTERM unless
+    /// the image sets `STOPSIGNAL`) before they are killed: the previous
+    /// deployment once a new one is live, and a deployment a user stops,
+    /// restarts, pauses or tears down. Idle sleep and cleanup of a deployment
+    /// that never went live keep 10 seconds; deleting the project removes its
+    /// containers without waiting. Absent leaves the current value
+    /// unchanged. Send JSON `null` to clear the override (inherit the project
+    /// value, else 10 seconds).
+    #[serde(default, deserialize_with = "deserialize_optional_optional_i32")]
+    pub stop_timeout_seconds: Option<Option<i32>>,
     /// Minimum (request) CPU in microcores. Send JSON `null` to clear (no request).
     /// Absent leaves the current value unchanged.
     #[serde(default, deserialize_with = "deserialize_optional_optional_i32")]
@@ -413,7 +540,13 @@ pub struct UpdateEnvironmentSettingsRequest {
     /// Absent leaves the current value unchanged.
     #[serde(default, deserialize_with = "deserialize_optional_optional_i32")]
     pub memory_limit: Option<Option<i32>>,
-    pub branch: Option<String>,
+    /// Absent preserves the tracked branch; null explicitly clears it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_branch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub branch: Option<Option<String>>,
     pub replicas: Option<i32>,
     /// Port exposed by the container (overrides project-level port for this environment)
     ///
@@ -435,6 +568,23 @@ pub struct UpdateEnvironmentSettingsRequest {
     /// Enable/disable session recording
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_recording_enabled: Option<bool>,
+    /// Allow or refuse running commands and opening a terminal in this
+    /// environment's containers (`.../containers/{container_id}/exec` and
+    /// `.../terminal`). Off by default. Changing it requires the
+    /// `containers:exec` permission as well as `environments:write`, and is
+    /// audit-logged. Absent leaves it unchanged.
+    // Presence is tracked apart from the value: `None` = absent, `Some(None)`
+    // = sent as JSON `null`, `Some(Some(b))` = set. The handler requires
+    // `containers:exec` whenever the field is present, `null` included, and
+    // the service then treats `null` as "leave it as it is". With a plain
+    // `Option<bool>` a `null` collapsed into "absent" and skipped the check.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_optional_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<bool>, example = true)]
+    pub container_exec_enabled: Option<Option<bool>>,
     /// Security configuration for this environment (overrides project-level settings)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<temps_entities::deployment_config::SecurityConfig>,
@@ -477,8 +627,31 @@ pub struct UpdateEnvironmentSettingsRequest {
     /// - absent → leave the current override unchanged
     /// - JSON `null` → clear the override (inherit the project-level setting)
     /// - `true`/`false` → override the project setting for this environment
+    ///
+    /// Kept for consoles that predate Shield modes: `true` sets the Shield
+    /// mode to `attack`, `false` leaves attack, `null` inherits both. When
+    /// `shield_mode` is also sent, `shield_mode` wins.
     #[serde(default, deserialize_with = "deserialize_optional_optional_bool")]
     pub attack_mode: Option<Option<bool>>,
+    /// This environment's Shield mode (ADR 066 D1), tri-state:
+    /// - absent → leave it unchanged
+    /// - JSON `null` → inherit the project's mode (and its attack mode)
+    /// - `off`, `log`, `selective` or `attack` → use this mode here
+    ///
+    /// `attack_mode` is written to match for one release, so older consoles
+    /// keep reading the right value.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_optional_shield_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<ShieldMode>)]
+    pub shield_mode: Option<Option<ShieldMode>>,
+    /// Paths Shield never challenges here (ADR 066 D7), replacing the stored
+    /// list: `/api/*` exempts everything under `/api/`, anything else one
+    /// exact path; at most 64. Omit to leave them unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shield_exempt_paths: Option<Vec<String>>,
     /// Per-environment HTTP→HTTPS redirect override (tri-state):
     /// - absent → leave the current override unchanged
     /// - JSON `null` → clear the override (inherit the proxy default, which
@@ -589,26 +762,34 @@ pub struct CreateProjectSecretRequest {
     pub compose_services: Vec<String>,
 }
 
-/// Request to update a project secret. The `value` field is optional — omit it
-/// to rotate only the environment scoping / preview flag without touching the
-/// ciphertext.
+/// Request to update a project secret. Every field is optional, and a field
+/// that is left out (or `null`) keeps its stored value: rotating only the
+/// `value` keeps the secret's environments, preview flag and compose services
+/// exactly as they are.
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct UpdateProjectSecretRequest {
     /// New plaintext value, <= 1 MiB. Omit to keep the existing value.
     #[serde(default)]
     pub value: Option<String>,
+    /// Replaces the environments the secret applies to. Omit to keep the
+    /// current environments. Bindings to deleted environments are always
+    /// kept, so an empty list applies the secret to every environment of the
+    /// project only when it has none; a secret still bound to a deleted
+    /// environment stays limited to it.
     #[serde(default)]
-    pub environment_ids: Vec<i32>,
-    #[serde(default = "default_include_in_preview")]
-    pub include_in_preview: bool,
-    /// Docker Compose services allowed to read this secret, by compose
-    /// service name. Empty (the default) delivers it to every service in the
-    /// stack, which is how secrets behaved before scoping existed.
+    pub environment_ids: Option<Vec<i32>>,
+    /// Whether preview environments receive the secret. Omit to keep the
+    /// current setting.
+    #[serde(default)]
+    pub include_in_preview: Option<bool>,
+    /// Replaces the Docker Compose services allowed to read this secret, by
+    /// compose service name. An empty list delivers it to every service in
+    /// the stack. Omit to keep the current services.
     ///
     /// Ignored by non-Compose presets: those deploy a single container, which
     /// always receives every secret in scope for its environment.
     #[serde(default)]
-    pub compose_services: Vec<String>,
+    pub compose_services: Option<Vec<String>>,
 }
 
 /// Project secret metadata. There is deliberately no `value` field — secret
@@ -620,8 +801,8 @@ pub struct ProjectSecretResponse {
     pub project_id: i32,
     pub key: String,
     pub include_in_preview: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub environments: Vec<ProjectSecretEnvironmentInfo>,
     /// Compose services this secret is restricted to. Empty means every
     /// service in the stack.
@@ -638,11 +819,65 @@ pub struct ProjectSecretEnvironmentInfo {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct GetProjectSecretsQuery {
     pub environment_id: Option<i32>,
+    /// Page number, starting at 1 (default 1).
+    pub page: Option<u64>,
+    /// Items per page (default 20, max 100).
+    pub page_size: Option<u64>,
 }
+
+impl GetProjectSecretsQuery {
+    pub fn page(&self) -> temps_core::PageQuery {
+        temps_core::PageQuery {
+            page: self.page,
+            page_size: self.page_size,
+        }
+    }
+}
+
+impl From<crate::services::SecretWithEnvironments> for ProjectSecretResponse {
+    fn from(secret: crate::services::SecretWithEnvironments) -> Self {
+        Self {
+            id: secret.id,
+            project_id: secret.project_id,
+            key: secret.key,
+            include_in_preview: secret.include_in_preview,
+            created_at: secret.created_at,
+            updated_at: secret.updated_at,
+            environments: secret
+                .environments
+                .into_iter()
+                .map(|env| ProjectSecretEnvironmentInfo {
+                    id: env.id,
+                    name: env.name,
+                    main_url: env.main_url,
+                })
+                .collect(),
+            compose_services: secret.compose_services,
+        }
+    }
+}
+
+temps_core::paginated_response!(
+    /// One page of a project's secrets (metadata only), newest first.
+    ProjectSecretList,
+    ProjectSecretResponse
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_balancing_distinguishes_inheritance_reset_and_override() {
+        let absent: UpdateEnvironmentSettingsRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.load_balancing, None);
+        let reset: UpdateEnvironmentSettingsRequest =
+            serde_json::from_str(r#"{"load_balancing":null}"#).unwrap();
+        assert_eq!(reset.load_balancing, Some(None));
+        let explicit: UpdateEnvironmentSettingsRequest =
+            serde_json::from_str(r#"{"load_balancing":{"strategy":"round_robin"}}"#).unwrap();
+        assert_eq!(explicit.load_balancing, Some(Some(Default::default())));
+    }
 
     #[test]
     fn env_var_preview_inclusion_requires_explicit_opt_in() {
@@ -671,6 +906,25 @@ mod tests {
 
         assert!(!omitted.include_in_preview);
         assert!(enabled.include_in_preview);
+    }
+
+    #[test]
+    fn project_secret_update_leaves_omitted_scope_fields_unset() {
+        let value_only: UpdateProjectSecretRequest =
+            serde_json::from_str(r#"{"value":"rotated"}"#).unwrap();
+        assert_eq!(value_only.value.as_deref(), Some("rotated"));
+        assert_eq!(value_only.environment_ids, None);
+        assert_eq!(value_only.include_in_preview, None);
+        assert_eq!(value_only.compose_services, None);
+
+        let explicit: UpdateProjectSecretRequest = serde_json::from_str(
+            r#"{"environment_ids":[],"include_in_preview":false,"compose_services":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.value, None);
+        assert_eq!(explicit.environment_ids, Some(vec![]));
+        assert_eq!(explicit.include_in_preview, Some(false));
+        assert_eq!(explicit.compose_services, Some(vec![]));
     }
 
     /// The four resource fields must distinguish three JSON states so the UI's
@@ -703,6 +957,30 @@ mod tests {
     /// can leave it unchanged (absent), clear it to inherit the project setting
     /// (JSON `null`), or override it (true/false). Each JSON state must map to a
     /// distinct value, mirroring the resource fields above.
+    /// `shield_mode` has the same tri-state shape: absent leaves it, `null`
+    /// inherits the project's, a name sets it, anything else is refused.
+    #[test]
+    fn shield_mode_distinguishes_absent_null_and_value() {
+        let absent: UpdateEnvironmentSettingsRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.shield_mode, None);
+        assert_eq!(absent.shield_exempt_paths, None);
+        let inherit: UpdateEnvironmentSettingsRequest =
+            serde_json::from_str(r#"{"shield_mode":null}"#).unwrap();
+        assert_eq!(inherit.shield_mode, Some(None));
+        let selective: UpdateEnvironmentSettingsRequest =
+            serde_json::from_str(r#"{"shield_mode":"selective","shield_exempt_paths":["/api/*"]}"#)
+                .unwrap();
+        assert_eq!(selective.shield_mode, Some(Some(ShieldMode::Selective)));
+        assert_eq!(
+            selective.shield_exempt_paths,
+            Some(vec!["/api/*".to_string()])
+        );
+        assert!(serde_json::from_str::<UpdateEnvironmentSettingsRequest>(
+            r#"{"shield_mode":"loud"}"#
+        )
+        .is_err());
+    }
+
     #[test]
     fn attack_mode_distinguishes_absent_null_and_value() {
         // Field absent → None (leave unchanged)

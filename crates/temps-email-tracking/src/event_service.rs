@@ -67,10 +67,13 @@ fn normalized_recipients(email: &emails::Model) -> HashSet<String> {
     .flatten()
     {
         if let Ok(addresses) = serde_json::from_value::<Vec<String>>(value.clone()) {
+            // A stored recipient may carry a display name
+            // (`Some One <someone@example.net>`); SES reports the bare
+            // address, so both sides compare by the bare address.
             recipients.extend(
                 addresses
-                    .into_iter()
-                    .map(|address| address.trim().to_lowercase()),
+                    .iter()
+                    .map(|address| temps_email::SuppressionService::normalize(address)),
             );
         }
     }
@@ -160,7 +163,7 @@ impl EmailEventService {
         let allowed_recipients = normalized_recipients(email);
         let mut unique_recipients = HashMap::new();
         for recipient in recipients {
-            let normalized = recipient.trim().to_lowercase();
+            let normalized = temps_email::SuppressionService::normalize(recipient);
             if !allowed_recipients.contains(&normalized) {
                 transaction.rollback().await?;
                 return Err(EmailTrackingError::RecipientMismatch {
@@ -274,7 +277,7 @@ impl EmailEventService {
         options: ListEmailEventsOptions,
     ) -> Result<(Vec<email_events::Model>, u64), EmailTrackingError> {
         let page = options.page.unwrap_or(1);
-        let page_size = std::cmp::min(options.page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(options.page_size);
 
         let mut query = email_events::Entity::find().order_by_desc(email_events::Column::CreatedAt);
 
@@ -288,7 +291,9 @@ impl EmailEventService {
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        let items = paginator.fetch_page(page - 1).await?;
+        let items = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         Ok((items, total))
     }
@@ -367,9 +372,34 @@ impl EmailEventService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: `page_size=0` reaches the paginator as one, not zero.
+    #[tokio::test]
+    async fn listing_events_with_a_zero_page_size_does_not_panic() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                Value::BigInt(Some(0)),
+            )])]])
+            .append_query_results([Vec::<temps_entities::email_events::Model>::new()])
+            .into_connection();
+        let service = EmailEventService::new(Arc::new(db));
+        let (items, total) = service
+            .list_events(ListEmailEventsOptions {
+                email_id: None,
+                event_type: None,
+                page: Some(0),
+                page_size: Some(0),
+            })
+            .await
+            .expect("a zero page and page size are served");
+        assert_eq!((items.len(), total), (0, 0));
+    }
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait};
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{email_domains, email_providers, suppressed_recipients};
+    use temps_test_utils::TestDatabase;
 
     const TEST_TOPIC_ARN: &str = "arn:aws:sns:us-east-1:123456789012:temps-ses";
 
@@ -739,6 +769,50 @@ mod tests {
         );
         assert_eq!(
             suppressed_recipients::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivery_to_a_recipient_stored_with_a_display_name_is_recorded() {
+        let Some(db) = setup_database().await else {
+            return;
+        };
+        let event_service = EmailEventService::new(db.db.clone());
+        let suppression_service = temps_email::SuppressionService::new(db.db.clone());
+        let domain_id = create_domain(db.db.as_ref(), "named-recipient").await;
+        create_email_with_recipients(
+            db.db.as_ref(),
+            "provider-message-named",
+            Some(domain_id),
+            &["Some One <someone@example.net>", "plain@example.net"],
+        )
+        .await;
+
+        // SES reports recipients by bare address, whatever the To header said.
+        let result = event_service
+            .process_sns_event(
+                &suppression_service,
+                TEST_TOPIC_ARN,
+                "sns-message-named",
+                "provider-message-named",
+                "delivered",
+                &[
+                    "someone@example.net".to_string(),
+                    "plain@example.net".to_string(),
+                ],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, SnsProcessingOutcome::Processed);
+        assert_eq!(
+            email_events::Entity::find()
                 .count(db.db.as_ref())
                 .await
                 .unwrap(),

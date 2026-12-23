@@ -70,6 +70,9 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, TransactionTrait,
     Value,
 };
+use serde::Serialize;
+use std::sync::LazyLock;
+use temps_database::{json_float, json_timestamp, JsonRowsInsert, JsonRowsInsertError};
 use tracing::{info, warn};
 
 use super::analytics::{
@@ -108,8 +111,8 @@ pub const READ_TIMEOUT_MS: u32 = 10_000;
 /// operators who need wider historical windows at it.
 pub const MAX_WINDOW_DAYS: i64 = 90;
 
-/// Column list of `log_lines_index`, in the order [`row_placeholders`] binds
-/// them. Kept as one constant so the INSERT and the binder cannot drift.
+/// Column list of `log_lines_index` written by the index, the keys of a
+/// serialized [`LineIndexRow`].
 const INSERT_COLUMNS: &str = "project_id, external_service_id, env, service, deploy_id, \
                               container_id, node_id, ts, level, stream, chunk_seq, line_index, \
                               trace_id, span_id, request_id, status_code, http_method, \
@@ -220,87 +223,163 @@ impl TimescaleLineIndex {
         lines: &[LogLine],
     ) -> Result<(), LogAggregatorError> {
         let slots = self.slots.load();
+        let insert = LINE_INDEX_INSERT.as_ref().map_err(|error| {
+            LogAggregatorError::Database(sea_orm::DbErr::Custom(format!(
+                "log line index INSERT could not be built: {error}"
+            )))
+        })?;
         for (batch_no, batch) in lines.chunks(INSERT_BATCH_ROWS).enumerate() {
             let base_index = first_index + (batch_no * INSERT_BATCH_ROWS) as u32;
-            let mut values: Vec<Value> = Vec::with_capacity(batch.len() * INSERT_COLUMN_COUNT);
-            let mut tuples: Vec<String> = Vec::with_capacity(batch.len());
-            for (offset, line) in batch.iter().enumerate() {
-                let line_index = base_index + offset as u32;
-                push_row(&mut values, seq, labels, line_index, line, &slots);
-                tuples.push(row_placeholders(values.len()));
-            }
-            let sql = format!(
-                "INSERT INTO log_lines_index ({INSERT_COLUMNS}) VALUES {} \
-                 ON CONFLICT (chunk_seq, line_index, ts) DO NOTHING",
-                tuples.join(", ")
-            );
-            conn.execute(Self::stmt(sql, values)).await?;
+            let rows: Vec<LineIndexRow<'_>> = batch
+                .iter()
+                .enumerate()
+                .map(|(offset, line)| {
+                    LineIndexRow::new(seq, labels, base_index + offset as u32, line, &slots)
+                })
+                .collect();
+            let statement = insert.statement(Vec::new(), &rows).map_err(|error| {
+                LogAggregatorError::Database(sea_orm::DbErr::Custom(format!(
+                    "could not encode lines of chunk {seq} for the index: {error}"
+                )))
+            })?;
+            conn.execute(statement).await?;
         }
         Ok(())
     }
 }
 
-/// Bind one row's 40 values in [`INSERT_COLUMNS`] order.
-fn push_row(
-    values: &mut Vec<Value>,
-    seq: i64,
-    labels: &ChunkLabels,
-    line_index: u32,
-    line: &LogLine,
-    slots: &FacetSlots,
-) {
-    let fields = line.fields.as_ref();
-    let wk = fields.map(well_known).unwrap_or_default();
-    let attrs = fields.map(residual_attrs).unwrap_or_else(default_attrs);
-    let slot_values = slot_values(fields, slots);
+/// The INSERT for [`INSERT_COLUMNS`]: one SQL text for every batch size, so
+/// each pooled connection prepares and caches it once (see
+/// [`JsonRowsInsert`]). A multi-row `VALUES` list was a new cached statement,
+/// with up to 40,000 parameters, for every chunk size.
+static LINE_INDEX_INSERT: LazyLock<Result<JsonRowsInsert, JsonRowsInsertError>> =
+    LazyLock::new(|| {
+        let columns: Vec<&str> = INSERT_COLUMNS.split(',').map(str::trim).collect();
+        JsonRowsInsert::new("log_lines_index", &[], &columns)
+            .map(|insert| insert.with_suffix("ON CONFLICT (chunk_seq, line_index, ts) DO NOTHING"))
+    });
 
-    values.push(labels.project_id.into());
-    values.push(labels.external_service_id.unwrap_or(0).into());
-    values.push(labels.env.clone().into());
-    values.push(labels.service.clone().into());
-    values.push(labels.deploy_id.unwrap_or(0).into());
-    values.push(labels.container_id.clone().into());
-    values.push(labels.node_id.unwrap_or(0).into());
-    values.push(line.ts.into());
-    values.push(i16::from(level_to_u8(line.level)).into());
-    values.push(
-        match line.stream {
-            LogStream::Stdout => 0i16,
-            LogStream::Stderr => 1i16,
+/// One `log_lines_index` row, serialized as an object keyed by the names in
+/// [`INSERT_COLUMNS`].
+struct LineIndexRow<'a> {
+    project_id: i32,
+    external_service_id: i32,
+    env: &'a str,
+    service: &'a str,
+    deploy_id: i32,
+    container_id: &'a str,
+    node_id: i32,
+    ts: String,
+    level: i16,
+    stream: i16,
+    chunk_seq: i64,
+    line_index: i32,
+    trace_id: &'a str,
+    span_id: &'a str,
+    request_id: &'a str,
+    status_code: i16,
+    http_method: &'a str,
+    http_route: &'a str,
+    duration_ms: serde_json::Value,
+    attrs: serde_json::Value,
+    facets: [Option<&'a str>; FACET_SLOTS],
+}
+
+/// The promoted facet columns, `facet_attr_1` to `facet_attr_20`.
+const FACET_COLUMNS: [&str; FACET_SLOTS] = [
+    "facet_attr_1",
+    "facet_attr_2",
+    "facet_attr_3",
+    "facet_attr_4",
+    "facet_attr_5",
+    "facet_attr_6",
+    "facet_attr_7",
+    "facet_attr_8",
+    "facet_attr_9",
+    "facet_attr_10",
+    "facet_attr_11",
+    "facet_attr_12",
+    "facet_attr_13",
+    "facet_attr_14",
+    "facet_attr_15",
+    "facet_attr_16",
+    "facet_attr_17",
+    "facet_attr_18",
+    "facet_attr_19",
+    "facet_attr_20",
+];
+
+impl<'a> LineIndexRow<'a> {
+    fn new(
+        seq: i64,
+        labels: &'a ChunkLabels,
+        line_index: u32,
+        line: &'a LogLine,
+        slots: &'a FacetSlots,
+    ) -> Self {
+        let fields = line.fields.as_ref();
+        let wk = fields.map(well_known).unwrap_or_default();
+        let attrs = fields.map(residual_attrs).unwrap_or_else(default_attrs);
+        Self {
+            project_id: labels.project_id,
+            external_service_id: labels.external_service_id.unwrap_or(0),
+            env: &labels.env,
+            service: &labels.service,
+            deploy_id: labels.deploy_id.unwrap_or(0),
+            container_id: &labels.container_id,
+            node_id: labels.node_id.unwrap_or(0),
+            ts: json_timestamp(&line.ts),
+            level: i16::from(level_to_u8(line.level)),
+            stream: match line.stream {
+                LogStream::Stdout => 0,
+                LogStream::Stderr => 1,
+            },
+            chunk_seq: seq,
+            line_index: line_index as i32,
+            trace_id: wk.trace_id.unwrap_or(""),
+            span_id: wk.span_id.unwrap_or(""),
+            request_id: wk.request_id.unwrap_or(""),
+            // INT2 column: a status above 32 767 is not an HTTP status, and
+            // saturating beats failing the whole chunk's insert over one bad line.
+            status_code: wk.status_code.unwrap_or(0).min(i16::MAX as u16) as i16,
+            http_method: wk.http_method.unwrap_or(""),
+            http_route: wk.http_route.unwrap_or(""),
+            duration_ms: json_float(f64::from(wk.duration_ms.unwrap_or(0.0))),
+            attrs,
+            facets: slot_values(fields, slots),
         }
-        .into(),
-    );
-    values.push(seq.into());
-    values.push((line_index as i32).into());
-    values.push(wk.trace_id.unwrap_or("").to_string().into());
-    values.push(wk.span_id.unwrap_or("").to_string().into());
-    values.push(wk.request_id.unwrap_or("").to_string().into());
-    // INT2 column: a status above 32 767 is not an HTTP status, and
-    // saturating beats failing the whole chunk's insert over one bad line.
-    values.push((wk.status_code.unwrap_or(0).min(i16::MAX as u16) as i16).into());
-    values.push(wk.http_method.unwrap_or("").to_string().into());
-    values.push(wk.http_route.unwrap_or("").to_string().into());
-    values.push(wk.duration_ms.unwrap_or(0.0).into());
-    values.push(attrs.into());
-    for slot in slot_values {
-        values.push(Value::String(slot.map(|s| Box::new(s.to_string()))));
     }
 }
 
-/// `($n, $n+1, …)` for one row, given the parameter count *after* the row's
-/// values were pushed.
-fn row_placeholders(end: usize) -> String {
-    let start = end - INSERT_COLUMN_COUNT;
-    let mut out = String::from("(");
-    for i in 0..INSERT_COLUMN_COUNT {
-        if i > 0 {
-            out.push_str(", ");
+impl Serialize for LineIndexRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(INSERT_COLUMN_COUNT))?;
+        map.serialize_entry("project_id", &self.project_id)?;
+        map.serialize_entry("external_service_id", &self.external_service_id)?;
+        map.serialize_entry("env", self.env)?;
+        map.serialize_entry("service", self.service)?;
+        map.serialize_entry("deploy_id", &self.deploy_id)?;
+        map.serialize_entry("container_id", self.container_id)?;
+        map.serialize_entry("node_id", &self.node_id)?;
+        map.serialize_entry("ts", &self.ts)?;
+        map.serialize_entry("level", &self.level)?;
+        map.serialize_entry("stream", &self.stream)?;
+        map.serialize_entry("chunk_seq", &self.chunk_seq)?;
+        map.serialize_entry("line_index", &self.line_index)?;
+        map.serialize_entry("trace_id", self.trace_id)?;
+        map.serialize_entry("span_id", self.span_id)?;
+        map.serialize_entry("request_id", self.request_id)?;
+        map.serialize_entry("status_code", &self.status_code)?;
+        map.serialize_entry("http_method", self.http_method)?;
+        map.serialize_entry("http_route", self.http_route)?;
+        map.serialize_entry("duration_ms", &self.duration_ms)?;
+        map.serialize_entry("attrs", &self.attrs)?;
+        for (column, value) in FACET_COLUMNS.iter().zip(&self.facets) {
+            map.serialize_entry(column, value)?;
         }
-        out.push('$');
-        out.push_str(&(start + i + 1).to_string());
+        map.end()
     }
-    out.push(')');
-    out
 }
 
 fn default_attrs() -> serde_json::Value {
@@ -681,6 +760,33 @@ impl LineIndexSink for TimescaleLineIndex {
         // `ON CONFLICT DO NOTHING` this makes `index_chunk` idempotent under
         // any interleaving of failure and retry.
         let txn = self.db.begin().await.map_err(db_err)?;
+        // Write only for a live chunk, and hold its manifest row against a
+        // tombstone until the rows are committed. Withdrawing, retiring or
+        // purging a chunk is an UPDATE of that row, which waits for this
+        // lock; each queues the chunk's forget with the tombstone, and the
+        // forget runs after it commits. So rows written here either commit
+        // before the tombstone, and that forget removes them, or this
+        // transaction sees the tombstone and writes nothing. Checking
+        // liveness before an unlocked insert would leave a window for a
+        // late write (a reindexer holding a manifest it read while the
+        // chunk was live) to land after the forget.
+        let live = txn
+            .query_one(Self::stmt(
+                "SELECT 1 AS live FROM log_chunks \
+                 WHERE seq = $1 AND deleted_at IS NULL FOR SHARE"
+                    .into(),
+                vec![seq.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        if live.is_none() {
+            let _ = txn.rollback().await;
+            info!(
+                seq,
+                "not indexing log chunk {seq}: it was withdrawn, compacted away or purged"
+            );
+            return Ok(IndexOutcome::Withdrawn);
+        }
         let mut first_index = 0u32;
         for segment in segments {
             if let Err(e) = self
@@ -1242,19 +1348,6 @@ mod tests {
         assert_eq!(v[5], None);
         assert_eq!(v[1], None);
     }
-
-    #[test]
-    fn row_placeholders_are_contiguous_and_one_based() {
-        assert!(row_placeholders(INSERT_COLUMN_COUNT).starts_with("($1, $2, $3,"));
-        let second = row_placeholders(INSERT_COLUMN_COUNT * 2);
-        assert!(second.starts_with(&format!("(${}", INSERT_COLUMN_COUNT + 1)));
-        assert!(second.ends_with(&format!("${})", INSERT_COLUMN_COUNT * 2)));
-        assert_eq!(
-            INSERT_COLUMNS.split(',').count(),
-            INSERT_COLUMN_COUNT,
-            "the column list and the placeholder count must agree"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1305,10 +1398,177 @@ mod live_tests {
         }
     }
 
+    /// A live manifest row under `seq`, as the seal or the compactor commits
+    /// before indexing: the index writes only for a live chunk.
+    async fn live_chunk(db: &Arc<DatabaseConnection>, seq: i64) -> uuid::Uuid {
+        let now = Utc::now();
+        let meta = crate::types::ChunkMeta {
+            id: uuid::Uuid::new_v4(),
+            project_id: 0,
+            external_service_id: None,
+            env: "prod".to_string(),
+            service: "api".to_string(),
+            container_id: "c-timescale-index".to_string(),
+            deploy_id: None,
+            node_id: None,
+            node_name: None,
+            started_at: now,
+            ended_at: now,
+            storage_key: format!("test/timescale-index/{seq}"),
+            line_count: 0,
+            compressed_size_bytes: 0,
+            has_errors: false,
+            line_offsets: vec![],
+            format_version: 2,
+            level_mask: 0,
+            level_counts: vec![],
+            footer_offset: None,
+            footer_len: None,
+            bloom_len: 0,
+        };
+        crate::store::manifest::ManifestRepo::new(db.clone())
+            .insert(&meta)
+            .await
+            .expect("insert manifest");
+        db.execute(TimescaleLineIndex::stmt(
+            "UPDATE log_chunks SET seq = $1 WHERE id = $2".into(),
+            vec![seq.into(), meta.id.into()],
+        ))
+        .await
+        .expect("pin the manifest's seq");
+        meta.id
+    }
+
+    async fn rows_of(db: &DatabaseConnection, seq: i64) -> i64 {
+        db.query_one(TimescaleLineIndex::stmt(
+            "SELECT count(*)::int8 AS n FROM log_lines_index WHERE chunk_seq = $1".into(),
+            vec![seq.into()],
+        ))
+        .await
+        .expect("count rows")
+        .expect("a count row")
+        .try_get::<i64>("", "n")
+        .expect("count")
+    }
+
+    /// The reindexer can read a chunk while it is live and write its rows
+    /// after the chunk was withdrawn and its rows forgotten. That late write
+    /// must not land: nothing is queued to remove its rows again, so the
+    /// withdrawn lines would stay in facets and histograms.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_index_write_for_a_withdrawn_chunk_writes_nothing() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker/DB not available, skipping test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let idx = TimescaleLineIndex::new(conn.clone());
+        let seq = 910_001i64;
+        let id = live_chunk(&conn, seq).await;
+        let lines = Arc::new(vec![line(Utc::now(), LogLevel::Info, None)]);
+
+        // Withdrawn and forgotten, as the compactor does it; then the
+        // reindexer's write from the manifest it read before.
+        let manifests = crate::store::manifest::ManifestRepo::new(conn.clone());
+        assert_eq!(manifests.withdraw(id).await.expect("withdraw"), Some(seq));
+        idx.forget_chunks(&[seq]).await.expect("forget");
+        let outcome = idx
+            .index_chunk(seq, &labels(0), &[lines])
+            .await
+            .expect("late index write");
+        assert_eq!(outcome, IndexOutcome::Withdrawn);
+        assert_eq!(rows_of(&conn, seq).await, 0, "no row outlives the forget");
+    }
+
+    /// A tombstone being committed while the index writes is waited for,
+    /// not read past: a plain liveness check would read the row as live
+    /// and insert after the forget.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_index_write_waits_for_a_tombstone_in_progress() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker/DB not available, skipping test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let idx = TimescaleLineIndex::new(conn.clone());
+        let seq = 910_002i64;
+        live_chunk(&conn, seq).await;
+        let lines = Arc::new(vec![line(Utc::now(), LogLevel::Info, None)]);
+
+        let tombstone = conn.begin().await.expect("begin");
+        tombstone
+            .execute(TimescaleLineIndex::stmt(
+                "UPDATE log_chunks SET deleted_at = now() WHERE seq = $1".into(),
+                vec![seq.into()],
+            ))
+            .await
+            .expect("tombstone");
+        let write = tokio::spawn({
+            let idx = idx.clone();
+            let lines = lines.clone();
+            async move { idx.index_chunk(seq, &labels(0), &[lines]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !write.is_finished(),
+            "the index write waits for the tombstone"
+        );
+        tombstone.commit().await.expect("commit tombstone");
+        let outcome = write.await.expect("join").expect("index write");
+        assert_eq!(outcome, IndexOutcome::Withdrawn);
+        assert_eq!(rows_of(&conn, seq).await, 0);
+
+        // A live chunk is still indexed.
+        let live = 910_003i64;
+        live_chunk(&conn, live).await;
+        assert_eq!(
+            idx.index_chunk(live, &labels(0), &[lines])
+                .await
+                .expect("index"),
+            IndexOutcome::Indexed
+        );
+        assert_eq!(rows_of(&conn, live).await, 1);
+    }
+
+    /// A serialized row carries every column of the INSERT exactly once, and
+    /// the SQL text does not depend on how many lines a chunk has.
+    #[test]
+    fn index_rows_carry_exactly_the_insert_columns() {
+        assert_eq!(INSERT_COLUMNS.split(',').count(), INSERT_COLUMN_COUNT);
+        let labels = labels(7);
+        let line = line(
+            Utc::now(),
+            LogLevel::Info,
+            Some(serde_json::json!({"region": "eu", "status": 200})),
+        );
+        let slots: FacetSlots = Default::default();
+        let row = serde_json::to_value(LineIndexRow::new(9, &labels, 3, &line, &slots)).unwrap();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = INSERT_COLUMNS.split(',').map(str::trim).collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(row["chunk_seq"], 9);
+        assert_eq!(row["line_index"], 3);
+
+        let insert = LINE_INDEX_INSERT.as_ref().expect("index insert builds");
+        assert!(insert
+            .sql()
+            .ends_with("ON CONFLICT (chunk_seq, line_index, ts) DO NOTHING"));
+        assert!(!insert.sql().contains("$2"), "{}", insert.sql());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn index_query_forget_round_trip() {
-        let db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(_) => {
                 println!("Docker/DB not available, skipping test");
@@ -1316,6 +1576,9 @@ mod live_tests {
             }
         };
         let idx = TimescaleLineIndex::new(db.connection_arc());
+        for seq in [900_001, 900_002, 900_003] {
+            live_chunk(&db.connection_arc(), seq).await;
+        }
         let project_id = 991_047;
         let labels = labels(project_id);
         // Relative to now, never a calendar date: `set_retention_days(14)`

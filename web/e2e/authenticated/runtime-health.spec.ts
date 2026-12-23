@@ -24,8 +24,11 @@ import { expect, test, uniqueSlug } from '../fixtures'
 
 const run = promisify(execFile)
 const registry = process.env.HEALTH_PROBE_E2E_REGISTRY
+// The health endpoint answers 503 while /www/health is missing. A 4xx would
+// count as healthy, so removing a static file could not fail the probe.
 const dockerfile = `FROM busybox:1.37.0 AS base
-RUN mkdir /www && chmod 777 /www && echo healthy > /www/health
+RUN mkdir -p /www/cgi-bin && chmod 777 /www && echo healthy > /www/health
+RUN printf '%s\\n' '#!/bin/sh' '[ -e /www/health ] || echo "Status: 503 Service Unavailable"' 'echo "Content-Type: text/plain"' 'echo' > /www/cgi-bin/health && chmod 755 /www/cgi-bin/health
 USER 65534:65534
 FROM base AS web
 EXPOSE 8080
@@ -169,7 +172,13 @@ test.describe('continuous runtime health', () => {
         ).data.items
 
       await configure(
-        { type: 'http', path: '/health', interval: 2, timeout: 2, retries: 2 },
+        {
+          type: 'http',
+          path: '/cgi-bin/health',
+          interval: 2,
+          timeout: 2,
+          retries: 2,
+        },
         8080
       )
       const web = await deploy(images[0])

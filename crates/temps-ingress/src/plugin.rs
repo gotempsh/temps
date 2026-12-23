@@ -26,12 +26,16 @@ use crate::reachability::access_service::AccessProviderService;
 use crate::reachability::address_handlers::{
     configure_routes as address_routes, AddressApiDoc, AddressAppState,
 };
+use crate::reachability::certificate_methods::{
+    certificate_method_routes, CertificateMethodsApiDoc, CertificateMethodsState,
+};
 use crate::reachability::gate_handlers::{
     configure_routes as gate_routes, GateApiDoc, GateConsoleState,
 };
 use crate::reachability::handlers::{
     configure_routes as reachability_routes, ReachabilityApiDoc, ReachabilityAppState,
 };
+use crate::reachability::transitions::{AlarmServiceRouteAlarms, ReachabilityTransitions};
 use crate::reachability::{
     EnvironmentAddressService, EnvironmentHostService, ReachabilityDeps, ReachabilityService,
     WaysIn,
@@ -82,7 +86,7 @@ impl TempsPlugin for IngressPlugin {
             // ADR 065 D9: saved Cloudflare Access tokens. The server
             // registers the key service, which refreshes their signing
             // keys, before plugins register theirs.
-            let access_http = reqwest::Client::builder()
+            let access_http = temps_core::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .map_err(|e| PluginError::PluginRegistrationFailed {
@@ -122,12 +126,38 @@ impl TempsPlugin for IngressPlugin {
             domains: context.require_service::<temps_domains::DomainService>(),
             config: context.require_service::<ConfigService>(),
             access: context.require_service::<AccessProviderService>(),
+            // Registered by the infrastructure plugin.
+            public_address: context
+                .require_service::<dyn temps_core::server_public_address::ServerPublicAddress>(),
         }));
         // Runs a restart left behind are reconciled now and every minute.
         reachability.clone().start_reconciler();
+        let notifications =
+            context.require_service::<dyn temps_core::notifications::NotificationService>();
+        // A route that breaks is an alarm of its own: the uptime monitor only
+        // says whether the app answers.
+        let route_alarms = Arc::new(AlarmServiceRouteAlarms::new(Arc::new(
+            temps_alarms::AlarmService::new(
+                context.require_service::<DatabaseConnection>(),
+                notifications.clone(),
+                context.require_service::<dyn temps_core::JobQueue>(),
+            ),
+        )));
+        let transitions = Arc::new(ReachabilityTransitions::new(
+            context.require_service::<DatabaseConnection>(),
+            route_alarms,
+        ));
+        // Nothing judges a deleted environment again: its alarm is closed
+        // when it is deleted.
+        transitions.clone().follow_deletions(
+            context
+                .require_service::<dyn temps_core::JobQueue>()
+                .subscribe(),
+        );
         let addresses = Arc::new(EnvironmentAddressService::new(
             reachability.clone(),
-            context.require_service::<dyn temps_core::notifications::NotificationService>(),
+            notifications,
+            transitions,
         ));
         context
             .require_service::<temps_core::environment_address::EnvironmentAddressSlot>()
@@ -145,6 +175,11 @@ impl TempsPlugin for IngressPlugin {
             audit_service: audit_service.clone(),
             sensitive_action_authorizer: context
                 .require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
+        });
+        // Judged per domain (ADR 058 D10): a tunnel on one domain never
+        // blocks a certificate for another.
+        let certificate_methods_state = Arc::new(CertificateMethodsState {
+            source: reachability.clone(),
         });
         let reachability_state = Arc::new(ReachabilityAppState {
             service: reachability,
@@ -172,6 +207,7 @@ impl TempsPlugin for IngressPlugin {
             configure_routes()
                 .with_state(state)
                 .merge(reachability_routes().with_state(reachability_state))
+                .merge(certificate_method_routes().with_state(certificate_methods_state))
                 .merge(gate_routes().with_state(gate_state))
                 .merge(access_routes().with_state(access_state))
                 .merge(address_routes().with_state(address_state)),
@@ -181,6 +217,7 @@ impl TempsPlugin for IngressPlugin {
     fn openapi_schema(&self) -> Option<OpenApi> {
         let mut doc = <IngressApiDoc as OpenApiTrait>::openapi();
         doc.merge(<ReachabilityApiDoc as OpenApiTrait>::openapi());
+        doc.merge(<CertificateMethodsApiDoc as OpenApiTrait>::openapi());
         doc.merge(<GateApiDoc as OpenApiTrait>::openapi());
         doc.merge(<AccessApiDoc as OpenApiTrait>::openapi());
         doc.merge(<AddressApiDoc as OpenApiTrait>::openapi());

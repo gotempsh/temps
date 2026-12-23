@@ -87,6 +87,9 @@ fn access_problem(error: AccessProviderError) -> Problem {
         AccessProviderError::InUse { .. } | AccessProviderError::NeededToUndo { .. } => {
             (StatusCode::CONFLICT, "Cloudflare Access Token In Use")
         }
+        AccessProviderError::Unreadable { .. } => {
+            (StatusCode::BAD_GATEWAY, "Cloudflare Access Not Readable")
+        }
         AccessProviderError::Encryption { .. } | AccessProviderError::Database { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Cloudflare Access Token Error",
@@ -122,9 +125,8 @@ impl AuditOperation for AccessProviderAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation: {e}"))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 

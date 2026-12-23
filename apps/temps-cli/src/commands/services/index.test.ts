@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
+import { Command } from 'commander'
 import {
   schemaToPromptParams,
   parseSetPairs,
@@ -15,7 +16,46 @@ import {
   isValidComparator,
   isValidSeverity,
   applyS3Flags,
+  buildEnvOverrides,
+  serviceEnvironmentEntries,
+  linkEnvAliases,
+  registerServicesCommands,
+  clusterDnsHint,
 } from './index.js'
+
+describe('services link --env-alias', () => {
+  test('each flag maps the name the app reads to the injected one', () => {
+    expect(linkEnvAliases(undefined)).toBeUndefined()
+    expect(linkEnvAliases([])).toBeUndefined()
+    expect(linkEnvAliases(['DATABASE_URL=POSTGRES_URL', ' REDIS = REDIS_URL '])).toEqual({
+      DATABASE_URL: 'POSTGRES_URL',
+      REDIS: 'REDIS_URL',
+    })
+  })
+
+  test('a malformed or repeated alias is refused before any request', () => {
+    for (const bad of ['DATABASE_URL', '=POSTGRES_URL', 'DATABASE_URL=', '']) {
+      expect(() => linkEnvAliases([bad])).toThrow('APP_NAME=INJECTED_NAME')
+    }
+    expect(() => linkEnvAliases(['A=B', 'A=C'])).toThrow('names A twice')
+  })
+})
+
+describe('serviceEnvironmentEntries', () => {
+  test('reads the name-to-value map the service environment endpoint returns', () => {
+    expect(
+      serviceEnvironmentEntries({ POSTGRES_PORT: '***', POSTGRES_HOST: '***', POSTGRES_PASSWORD: '***' }),
+    ).toEqual([
+      { name: 'POSTGRES_HOST', value: '***', sensitive: false },
+      { name: 'POSTGRES_PASSWORD', value: '***', sensitive: true },
+      { name: 'POSTGRES_PORT', value: '***', sensitive: false },
+    ])
+  })
+
+  test('an absent response is no variables', () => {
+    expect(serviceEnvironmentEntries(undefined)).toEqual([])
+  })
+})
 
 describe('schemaToPromptParams', () => {
   test('returns nothing for a schema with no properties', () => {
@@ -246,5 +286,147 @@ describe('applyS3Flags', () => {
   test('rejects unknown backends and non-S3 service types with context', () => {
     expect(() => applyS3Flags('s3', {}, { backend: 'minio' })).toThrow(/Unknown --backend "minio"/)
     expect(() => applyS3Flags('redis', {}, { bucket: ['a'] })).toThrow(/not "redis"/)
+  })
+})
+
+describe('buildEnvOverrides', () => {
+  test('returns undefined when no env flag is given, leaving stored overrides alone', () => {
+    expect(buildEnvOverrides({})).toBeUndefined()
+    expect(buildEnvOverrides({ env: [], unsetEnv: [] })).toBeUndefined()
+  })
+
+  test('sets values as strings and removes with null', () => {
+    expect(
+      buildEnvOverrides({
+        env: ['RUSTFS_OBS_USE_STDOUT=false', 'RUSTFS_OBS_ENDPOINT=http://collector:4318/a=b', 'RUSTFS_OBS_METER_INTERVAL=030'],
+        unsetEnv: ['RUSTFS_OBS_SAMPLE_RATIO'],
+      }),
+    ).toEqual({
+      RUSTFS_OBS_USE_STDOUT: 'false',
+      RUSTFS_OBS_ENDPOINT: 'http://collector:4318/a=b',
+      RUSTFS_OBS_METER_INTERVAL: '030',
+      RUSTFS_OBS_SAMPLE_RATIO: null,
+    })
+  })
+
+  test('--clear-env sends null and cannot be mixed with other env flags', () => {
+    expect(buildEnvOverrides({ clearEnv: true })).toBeNull()
+    expect(() => buildEnvOverrides({ clearEnv: true, env: ['A=1'] })).toThrow('--clear-env')
+  })
+
+  test('rejects malformed pairs and contradictory flags', () => {
+    expect(() => buildEnvOverrides({ env: ['NOVALUE'] })).toThrow('Invalid --env #1: expected KEY=VALUE')
+    expect(() => buildEnvOverrides({ env: ['A=1', '=x'] })).toThrow('Invalid --env #2: the key before "=" is empty')
+    expect(() => buildEnvOverrides({ env: ['A=1'], unsetEnv: ['A'] })).toThrow('both set')
+  })
+
+  test('never echoes a malformed argument, which may hold a secret', () => {
+    for (const env of [['API_TOKEN:private-value'], ['=private-value']]) {
+      let message = ''
+      try {
+        buildEnvOverrides({ env })
+      } catch (e) {
+        message = (e as Error).message
+      }
+      expect(message).toContain('Invalid --env #1')
+      expect(message).not.toContain('private-value')
+    }
+  })
+
+  test('treats prototype names as ordinary keys', () => {
+    // `constructor` would be found through the prototype of a plain object,
+    // and `__proto__` would replace the prototype instead of being a key.
+    expect(() => buildEnvOverrides({ unsetEnv: ['constructor'] })).not.toThrow()
+    const result = buildEnvOverrides({ env: ['__proto__=x'], unsetEnv: ['toString'] })
+    expect(Object.keys(result ?? {})).toEqual(['__proto__', 'toString'])
+    expect(JSON.parse(JSON.stringify(result))).toEqual(JSON.parse('{"__proto__":"x","toString":null}'))
+  })
+})
+
+describe('schemaToPromptParams with environment overrides', () => {
+  test('skips object-valued parameters such as env, including nullable unions', () => {
+    const params = schemaToPromptParams({
+      properties: {
+        env: { type: ['object', 'null'], example: { RUSTFS_OBS_USE_STDOUT: 'false' } },
+        port: { type: ['string', 'null'] },
+      },
+    })
+    expect(params.map((p) => p.name)).toEqual(['port'])
+    expect(params[0]?.param_type).toBe('string')
+  })
+})
+
+describe('services metrics range', () => {
+  // The server computes no histogram percentiles and refuses the parameter
+  // (#2075), so the CLI must not offer a flag that can only fail.
+  test('offers no --percentile flag', () => {
+    const program = new Command()
+    registerServicesCommands(program)
+    const range = program.commands
+      .find((c) => c.name() === 'services')
+      ?.commands.find((c) => c.name() === 'metrics')
+      ?.commands.find((c) => c.name() === 'range')
+    expect(range).toBeDefined()
+    const flags = range!.options.map((o) => o.long)
+    expect(flags).toContain('--metric')
+    expect(flags).not.toContain('--percentile')
+  })
+})
+
+describe('services show: cluster DNS', () => {
+  const base = {
+    service_id: 12,
+    service_name: 'orders-db',
+    node_id: 3,
+    node_name: 'worker-b',
+    container_name: 'postgres-orders-db',
+    cluster_dns_enabled: true,
+    cluster_dns_ready: false,
+    reason: null,
+    action: null,
+    checked_at: '2026-12-05T10:00:00Z',
+  } as const
+
+  test('a container created before cluster DNS prints the reason and how to fix it', () => {
+    const reason = 'Service orders-db on node worker-b was created before cluster DNS was enabled there'
+    const lines = clusterDnsHint({
+      ...base,
+      state: 'created_before_cluster_dns',
+      reason,
+      action: 'recreate_container',
+    })
+    expect(lines[0]).toBe(reason)
+    expect(lines[1]).toContain('recreate the container')
+    expect(lines[1]).toContain('keeps the old resolver')
+    expect(lines[1]).toContain('existing data volume')
+    // Also the fix for an imported container, which deleting the service
+    // only forgets: what deleting does is the server's reason to say.
+    expect(lines[1]).not.toContain('deleting the service')
+  })
+
+  test('a control-plane container prints the reason and the stop and start that fixes it', () => {
+    const lines = clusterDnsHint({
+      ...base,
+      node_id: null,
+      node_name: 'the control plane',
+      state: 'created_before_cluster_dns',
+      reason: 'on the control plane',
+      action: 'stop_and_start_service',
+    })
+    expect(lines[0]).toBe('on the control plane')
+    expect(lines[1]).toContain('stop and start the service to recreate the container (data is kept)')
+    expect(lines[1]).toContain('temps services stop --id 12, then temps services start --id 12')
+    expect(lines).toHaveLength(2)
+  })
+
+  test('a stale container with no action prints only the reason', () => {
+    expect(clusterDnsHint({ ...base, state: 'created_before_cluster_dns', reason: 'why' })).toEqual(['why'])
+  })
+
+  test('nothing is printed when there is nothing to fix', () => {
+    expect(clusterDnsHint(undefined)).toEqual([])
+    for (const state of ['ready', 'disabled', 'not_needed', 'unknown'] as const) {
+      expect(clusterDnsHint({ ...base, state })).toEqual([])
+    }
   })
 })

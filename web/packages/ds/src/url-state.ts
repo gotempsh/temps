@@ -168,7 +168,7 @@ export function useUrlBoundText(
   urlValue: string,
   commit: (value: string) => void,
   { settleMs = 1000 }: { settleMs?: number } = {}
-): [string, (value: string) => void] {
+): [string, (value: string) => void, (value: string) => void] {
   const [text, setText] = useState(urlValue)
   const { key } = useLocation()
   const inFlight = useRef<string[]>([])
@@ -226,7 +226,14 @@ export function useUrlBoundText(
     [commit]
   )
 
-  return [text, update]
+  // Replaces the draft without writing it: the URL is being set some other way
+  // ("clear all"), and a draft that matched it before would otherwise stay.
+  const reset = useCallback((value: string) => {
+    inFlight.current = []
+    setText(value)
+  }, [])
+
+  return [text, update, reset]
 }
 
 /**

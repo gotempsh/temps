@@ -22,24 +22,30 @@ import {
 } from '../../config/contexts.js'
 import { config, credentials } from '../../config/store.js'
 import { colors, icons } from '../../ui/output.js'
-import { promptConfirm } from '../../ui/prompts.js'
+import { promptConfirm, promptText } from '../../ui/prompts.js'
 import { isQuietMode, startSpinner } from '../../ui/spinner.js'
 import {
   BUNDLED_SKILL,
+  CLICKHOUSE_CONTAINER,
+  CLICKHOUSE_VOLUME,
   DB_CONTAINER,
   DB_VOLUME,
   DOCKER_NETWORK,
   LOCAL_ADMIN_EMAIL,
   LOCAL_CONTEXT,
   StartError,
+  clickhouseOf,
+  clickhousePortCandidates,
   consoleApiUrl,
   consolePortCandidates,
   dbPortCandidates,
   formatSeconds,
   generateAdminPassword,
   generateDbPassword,
+  hasClickHouse,
   localPaths,
   localUrls,
+  parseAdminEmail,
   parseChannel,
   parsePort,
   proxyPortCandidates,
@@ -55,6 +61,7 @@ import {
   destroySandboxes,
   dockerVersion,
   ensureBinary,
+  ensureClickHouse,
   ensureDatabase,
   findBundledSkill,
   installSkill,
@@ -69,21 +76,28 @@ import {
   sandboxContainers,
   serverHealthy,
   startServer,
+  stopClickHouse,
   stopDatabase,
   stopServers,
   waitForServer,
   withLock,
   writeState,
+  originWarning,
+  type OriginCheck,
   type RemovedWorkloads,
 } from './steps.js'
 
 interface StartOptions {
   channel?: string
   runtimeVersion?: string
+  allowUnsigned?: boolean
   skills?: string
   port?: string
+  email?: string
   makeDefault?: boolean
   json?: boolean
+  /** False with `--no-clickhouse`: a fresh install keeps logs, analytics and traces in its TimescaleDB. */
+  clickhouse?: boolean
 }
 
 interface StopOptions {
@@ -137,6 +151,24 @@ class Steps {
     const text = `${[...this.pending].join(', ')}…`
     if (this.spinner) this.spinner.text = text
     else this.spinner = startSpinner(text)
+  }
+}
+
+/** How the downloaded binary's origin was checked, for the progress line. */
+function originText(origin: OriginCheck | undefined): string {
+  switch (origin?.kind) {
+    case 'cosign':
+      return 'signature verified with cosign'
+    case 'gh':
+      return 'build provenance verified with gh'
+    case 'unsigned':
+      return colors.warning('UNSIGNED release, checksum only (--allow-unsigned)')
+    case 'unverified':
+      return colors.warning(
+        'checksum verified; origin NOT verified: install cosign or sign in to gh to check the signature',
+      )
+    default:
+      return 'checksum verified'
   }
 }
 
@@ -246,20 +278,52 @@ async function signInCli(
   return { minted, active: activate, previous }
 }
 
-async function freshState(options: StartOptions, target: string): Promise<LocalState> {
+/**
+ * Email for the administrator of a fresh install: `--email`, else asked in an
+ * interactive terminal, else `admin@localhost`. Agents and scripts pass
+ * `--email`; they get no prompt.
+ */
+async function adminEmailFor(options: StartOptions): Promise<string> {
+  if (options.email !== undefined) return parseAdminEmail(options.email)
+  if (options.json || isQuietMode() || !process.stdin.isTTY) return LOCAL_ADMIN_EMAIL
+  const answer = await promptText({
+    message: 'Email for your Temps admin account',
+    default: LOCAL_ADMIN_EMAIL,
+    validate: (value) => {
+      try {
+        parseAdminEmail(value)
+        return true
+      } catch (error) {
+        return error instanceof Error ? error.message.replace('--email', 'The email') : 'Enter an email address'
+      }
+    },
+  })
+  return parseAdminEmail(answer)
+}
+
+/** A fresh install's state, with ClickHouse unless `--no-clickhouse` asked for none. */
+export async function freshState(options: StartOptions, target: string, adminEmail: string): Promise<LocalState> {
   const preferred = options.port === undefined ? undefined : parsePort(options.port)
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
   const proxyPort = await pickPort(proxyPortCandidates(preferred, process.platform, isRoot), [], 'apps and console')
   const consolePort = await pickPort(consolePortCandidates(), [proxyPort], 'console API')
   const dbPort = await pickPort(dbPortCandidates(), [proxyPort, consolePort], 'database')
+  const clickhouse =
+    options.clickhouse === false
+      ? {}
+      : {
+          clickhousePort: await pickPort(clickhousePortCandidates(), [proxyPort, consolePort, dbPort], 'ClickHouse'),
+          clickhousePassword: generateDbPassword(),
+        }
   const version = options.runtimeVersion ?? (await resolveVersion(parseChannel(options.channel), target))
   return {
     version,
     dbPort,
     dbPassword: generateDbPassword(),
+    ...clickhouse,
     proxyPort,
     consolePort,
-    adminEmail: LOCAL_ADMIN_EMAIL,
+    adminEmail,
     adminPassword: generateAdminPassword(),
     setupComplete: false,
   }
@@ -277,6 +341,7 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
   const target = releaseTarget(process.platform, process.arch)
   parseChannel(options.channel)
   if (options.port !== undefined) parsePort(options.port)
+  if (options.email !== undefined) parseAdminEmail(options.email)
   const cwd = process.cwd()
   const scope: SkillsScope = resolveSkillsScope(options.skills, await readdir(cwd))
 
@@ -285,17 +350,27 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
 
     let state = await readState(paths)
     const running = Boolean(state && (await isLocalServer(state.pid, paths)) && (await serverHealthy(state.consolePort)))
+    if (state && options.email !== undefined && parseAdminEmail(options.email) !== state.adminEmail) {
+      console.error(
+        colors.warning(
+          `Temps is already set up here with the admin ${state.adminEmail}; --email only applies to a fresh install.`,
+        ),
+      )
+    }
 
     if (!state) {
-      if ((await containerState(DB_CONTAINER)) !== 'missing') {
-        throw new StartError(
-          'state',
-          'orphan_database',
-          `A ${DB_CONTAINER} container exists but ${paths.state} is missing, so its password is unknown. ` +
-            'Run `temps stop --delete-data` to remove it, then `temps start` again.',
-        )
+      for (const container of [DB_CONTAINER, CLICKHOUSE_CONTAINER]) {
+        if ((await containerState(container)) !== 'missing') {
+          throw new StartError(
+            'state',
+            container === DB_CONTAINER ? 'orphan_database' : 'orphan_clickhouse',
+            `A ${container} container exists but ${paths.state} is missing, so its password is unknown. ` +
+              'Run `temps stop --delete-data` to remove it, then `temps start` again.',
+          )
+        }
       }
-      state = await steps.time('Resolving version', () => freshState(options, target), (s) => `Using Temps ${s.version}`)
+      const adminEmail = await adminEmailFor(options)
+      state = await steps.time('Resolving version', () => freshState(options, target, adminEmail), (s) => `Using Temps ${s.version}`)
       await writeState(paths, state)
     } else if (options.runtimeVersion && options.runtimeVersion !== state.version) {
       if (running) {
@@ -308,15 +383,14 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
       state = { ...state, version: options.runtimeVersion }
       await writeState(paths, state)
     }
-
     const current = state
     const bundled = scope === 'none' ? null : findBundledSkill()
     const skillsBase = scope === 'global' ? homedir() : cwd
-    const [binary, , skills] = await Promise.all([
+    const [binary, , , skills] = await Promise.all([
       steps.time(
         'Downloading Temps',
-        () => ensureBinary(paths, current.version, target),
-        (b) => (b.downloaded ? `Downloaded Temps ${current.version} (${Math.round(b.bytes / 1048576)} MB)` : `Temps ${current.version} ready`),
+        () => ensureBinary(paths, current.version, target, options.allowUnsigned === true),
+        (b) => (b.downloaded ? `Downloaded Temps ${current.version} (${Math.round(b.bytes / 1048576)} MB, ${originText(b.origin)})` : `Temps ${current.version} ready`),
       ),
       running
         ? Promise.resolve(null)
@@ -324,6 +398,13 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
             'Starting the database',
             () => ensureDatabase(current),
             (db) => (db.created ? `Database created${db.pulled ? ' (image downloaded)' : ''}` : 'Database started'),
+          ),
+      !hasClickHouse(current)
+        ? Promise.resolve(null)
+        : steps.time(
+            'Starting ClickHouse',
+            () => ensureClickHouse(current),
+            (ch) => (ch.created ? `ClickHouse created${ch.pulled ? ' (image downloaded)' : ''}` : 'ClickHouse started'),
           ),
       bundled
         ? steps.time(
@@ -333,6 +414,9 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
           )
         : Promise.resolve(null),
     ])
+
+    const warning = originWarning(current.version, target, binary.origin, binary.sha256)
+    if (warning) console.error(colors.warning(warning))
 
     const setupRan = !current.setupComplete
     if (setupRan) {
@@ -376,31 +460,51 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
     const urls = localUrls(current.proxyPort)
     const elapsed = Date.now() - started
     if (options.json) {
-      console.log(
-        JSON.stringify(
-          {
-            status: 'running',
-            version: current.version,
-            console_url: urls.console,
-            api_url: consoleApiUrl(current.consolePort),
-            app_url_pattern: urls.app('<project>'),
-            context: LOCAL_CONTEXT,
-            context_active: cli.active,
-            api_key_created: cli.minted,
-            admin_email: current.adminEmail,
-            credentials_file: paths.state,
-            skill: skills ? { scope, name: BUNDLED_SKILL, directories: skills } : { scope, name: null, directories: [] },
-            elapsed_ms: elapsed,
-          },
-          null,
-          2,
-        ),
-      )
+      console.log(JSON.stringify(startResult({ state: current, paths, cli, binary, skills, scope, elapsed }), null, 2))
       return
     }
     printSummary({ state: current, paths, urls, cli, skills, scope, bundled: Boolean(bundled), elapsed, firstRun: setupRan })
   } finally {
     steps.stop()
+  }
+}
+
+/**
+ * What `--json` prints. Agents run it and their transcripts keep it, so it
+ * names the file that holds the admin password and never the password itself.
+ */
+export function startResult(input: {
+  state: LocalState
+  paths: LocalPaths
+  cli: { active: boolean; minted: boolean }
+  binary: { path: string; downloaded: boolean; sha256?: string | null; origin?: unknown }
+  skills: string[] | null
+  scope: SkillsScope
+  elapsed: number
+}) {
+  const { state, paths, cli, binary, skills, scope } = input
+  const urls = localUrls(state.proxyPort)
+  return {
+    status: 'running',
+    version: state.version,
+    console_url: urls.console,
+    api_url: consoleApiUrl(state.consolePort),
+    app_url_pattern: urls.app('<project>'),
+    context: LOCAL_CONTEXT,
+    context_active: cli.active,
+    api_key_created: cli.minted,
+    admin_email: state.adminEmail,
+    // Where request logs, analytics and traces are kept.
+    telemetry_store: clickhouseOf(state) ? 'clickhouse' : 'timescaledb',
+    credentials_file: paths.state,
+    binary: {
+      path: binary.path,
+      downloaded: binary.downloaded,
+      sha256: binary.sha256 ?? null,
+      origin: binary.origin ?? null,
+    },
+    skill: skills ? { scope, name: BUNDLED_SKILL, directories: skills } : { scope, name: null, directories: [] },
+    elapsed_ms: input.elapsed,
   }
 }
 
@@ -435,6 +539,7 @@ function printSummary(input: {
     row('Agents', `The Temps skill is not bundled in this build. Add it with \`bunx skills add gotempsh/temps --skill ${BUNDLED_SKILL}\``)
   }
   row('Apps', urls.app('<project>'))
+  row('Logs', `request logs, analytics and traces in ${clickhouseOf(state) ? 'ClickHouse' : 'TimescaleDB'}`)
   console.log()
   console.log(`  ${colors.bold('Next:')} cd into your app and run ${colors.bold('temps up')},`)
   console.log(`        or ask your agent: "Deploy this app to Temps"`)
@@ -464,7 +569,8 @@ async function stopLocked(options: StopOptions, paths: LocalPaths): Promise<void
   if (options.deleteData) {
     console.log(`This deletes your local Temps: the apps and services it runs (every container on the`)
     console.log(`${DOCKER_NETWORK} Docker network, and the volumes created for them), its sandboxes, the`)
-    console.log(`${DB_CONTAINER} container, the ${DB_VOLUME} volume and the data in ${paths.root},`)
+    console.log(`${DB_CONTAINER} and ${CLICKHOUSE_CONTAINER} containers, the ${DB_VOLUME} and`)
+    console.log(`${CLICKHOUSE_VOLUME} volumes and the data in ${paths.root},`)
     console.log('including the admin password.')
     if (!options.yes) {
       if (!process.stdin.isTTY) {
@@ -484,15 +590,21 @@ async function stopLocked(options: StopOptions, paths: LocalPaths): Promise<void
   const stoppedServer = await stopServers(paths, state?.pid)
   let workloads: RemovedWorkloads | null = null
   if (options.deleteData) workloads = await removeWorkloads()
-  let stoppedDb = false
-  try {
-    stoppedDb = await stopDatabase()
-  } catch (error) {
-    if (!options.deleteData) throw error
+  // A container that will not stop is deleted anyway by --delete-data.
+  const stopOrDelete = async (stop: () => Promise<boolean>): Promise<boolean> => {
+    try {
+      return await stop()
+    } catch (error) {
+      if (!options.deleteData) throw error
+      return false
+    }
   }
+  const stoppedDb = await stopOrDelete(stopDatabase)
+  const stoppedClickHouse = hasClickHouse(state) ? await stopOrDelete(() => stopClickHouse()) : false
   if (!options.deleteData && state?.pid !== undefined) await writeState(paths, { ...state, pid: undefined })
   console.log(stoppedServer ? `${colors.success('✔')} Temps stopped` : colors.muted('Temps was not running'))
   console.log(stoppedDb ? `${colors.success('✔')} Database stopped` : colors.muted('The database was not running'))
+  if (stoppedClickHouse) console.log(`${colors.success('✔')} ClickHouse stopped`)
 
   if (!options.deleteData) {
     console.log(colors.muted('Start it again with `temps start`. Your apps and data are kept.'))
@@ -544,10 +656,13 @@ export function registerStartCommands(program: Command): void {
     .description('Run Temps on this computer, sign in the CLI and add the Temps skill for your coding agent')
     .option('--channel <channel>', 'Release channel for a fresh install: stable, beta or nightly', 'beta')
     .option('--runtime-version <tag>', 'Run this exact Temps release')
+    .option('--allow-unsigned', 'Run a release that publishes no Sigstore signature (only releases from before signing), trusting its checksum alone')
     .option('--skills <scope>', 'Where to add the Temps agent skill: project, global or none (default: project inside a project, otherwise global)')
     .option('--port <port>', 'Port for your apps and the console on a fresh install (default: 8080 or the next free port)')
+    .option('--email <email>', 'Email for the admin account of a fresh install (asked in a terminal; default: admin@localhost)')
     .option('--make-default', 'Make "local" the default CLI context even if another one is active')
     .option('--json', 'Print the result as JSON, for scripts and agents')
+    .option('--no-clickhouse', 'Keep request logs, analytics and traces in the TimescaleDB database instead of a ClickHouse container (fresh install only)')
     .addHelpText(
       'after',
       '\nNeeds Docker (Docker Desktop, OrbStack or Colima). Everything listens on 127.0.0.1 only.\n' +
@@ -557,7 +672,7 @@ export function registerStartCommands(program: Command): void {
 
   program
     .command('stop')
-    .description('Stop the Temps server and database started by `temps start`')
+    .description('Stop the Temps server, database and ClickHouse started by `temps start`')
     .option('--delete-data', 'Also delete everything in your local Temps: its apps, services, sandboxes, database and admin password (asks first)')
     .option('-y, --yes', 'Do not ask before deleting data')
     .action(stopAction)

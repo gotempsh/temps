@@ -15,6 +15,7 @@ import {
   colors,
   error as errorOutput,
   keyValue,
+  list,
   formatRelativeTime,
 } from '../../ui/output.js'
 
@@ -121,8 +122,8 @@ async function walHealthAction(options: WalHealthOptions): Promise<void> {
   } else {
     header(`${icons.warning} Warnings (${health.warnings.length})`)
     for (const warning of health.warnings) {
-      const line = describeWarning(warning)
-      console.log(severityOf(warning) === 'critical' ? colors.error(`  ✗ ${line}`) : colors.warning(`  ! ${line}`))
+      const prefix = severityOf(warning) === 'critical' ? colors.error('✗') : colors.warning('!')
+      list([describeWarning(warning)], prefix)
     }
   }
 }

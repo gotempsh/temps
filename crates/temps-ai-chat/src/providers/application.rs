@@ -314,7 +314,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -356,6 +356,7 @@ mod tests {
                 temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode::Local,
             cloud_analytics_write_mode:
                 temps_entities::cloud_analytics_write_mode::CloudAnalyticsWriteMode::Local,
+            analytics_identity_mode: Default::default(),
             instantiation_token: None,
             cloud_telemetry_attribute_allowlist: Vec::new(),
             name: "Web".to_string(),
@@ -378,6 +379,7 @@ mod tests {
             git_url: None,
             git_provider_connection_id: None,
             attack_mode: false,
+            shield_mode: "log".to_string(),
             ai_alert_summaries_enabled: None,
             ai_api_traffic_summary_enabled: None,
             allow_alternate_sources: None,
@@ -404,6 +406,10 @@ mod tests {
             generic_webhook_token: None,
             cross_project_trace_sharing: true,
             serves_own_temps_api: false,
+            allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            identical_build_mode: Default::default(),
+            identical_build_scope: Default::default(),
         }
     }
 

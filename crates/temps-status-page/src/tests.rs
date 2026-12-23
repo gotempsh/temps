@@ -7,8 +7,8 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
 use std::sync::Arc;
 use temps_config::{ConfigService, ServerConfig};
 use temps_core::{Job, JobQueue, JobReceiver, QueueError};
-use temps_database::test_utils::TestDatabase;
 use temps_entities::{deployments, environments, projects, status_monitors};
+use temps_test_utils::TestDatabase;
 
 fn create_test_config_service(db: &Arc<DatabaseConnection>) -> Arc<ConfigService> {
     let config = ServerConfig::new(
@@ -57,6 +57,7 @@ mod unit_tests {
             severity: "critical".to_string(),
             environment_id: Some(1),
             monitor_id: Some(1),
+            ..Default::default()
         };
 
         assert_eq!(request.title, "Service Outage");
@@ -106,6 +107,7 @@ mod unit_tests {
             severity: "minor".to_string(),
             environment_id: Some(1),
             monitor_id: None,
+            ..Default::default()
         };
 
         let major = CreateIncidentRequest {
@@ -114,6 +116,7 @@ mod unit_tests {
             severity: "major".to_string(),
             environment_id: Some(1),
             monitor_id: None,
+            ..Default::default()
         };
 
         let critical = CreateIncidentRequest {
@@ -122,6 +125,7 @@ mod unit_tests {
             severity: "critical".to_string(),
             environment_id: Some(1),
             monitor_id: None,
+            ..Default::default()
         };
 
         assert_eq!(minor.severity, "minor");
@@ -475,6 +479,7 @@ mod integration_tests {
             severity: "major".to_string(),
             environment_id: Some(environment.id),
             monitor_id: None,
+            ..Default::default()
         };
 
         let incident = incident_service
@@ -510,6 +515,7 @@ mod integration_tests {
             severity: "minor".to_string(),
             environment_id: Some(environment.id),
             monitor_id: None,
+            ..Default::default()
         };
 
         let incident = incident_service
@@ -532,13 +538,28 @@ mod integration_tests {
         assert_eq!(updated.status, "resolved");
         assert!(updated.resolved_at.is_some());
 
-        // Get incident updates
-        let updates = incident_service
-            .get_incident_updates(incident.id)
+        // Get incident updates: initial + status update, newest first, a
+        // page at a time.
+        let (updates, total) = incident_service
+            .get_incident_updates(incident.id, temps_core::PageQuery::default())
             .await
             .unwrap();
-
-        assert!(updates.len() >= 2); // Initial + status update
+        assert!(total >= 2);
+        assert_eq!(updates.len() as u64, total);
+        assert!(updates[0].message.contains("scaling up"), "newest first");
+        let (first_page, paged_total) = incident_service
+            .get_incident_updates(
+                incident.id,
+                temps_core::PageQuery {
+                    page: Some(1),
+                    page_size: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged_total, total);
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].id, updates[0].id);
     }
 
     #[tokio::test]
@@ -570,6 +591,7 @@ mod integration_tests {
             severity: "invalid".to_string(),
             environment_id: Some(1),
             monitor_id: None,
+            ..Default::default()
         };
 
         let result = incident_service.create_incident(project.id, request).await;
@@ -1126,8 +1148,13 @@ mod integration_tests {
         }
 
         let job_queue: Arc<dyn JobQueue> = Arc::new(MockJobQueue);
-        let health_check_service = HealthCheckService::new(db.clone(), config_service, job_queue)
-            .expect("test HTTP client should build");
+        let health_check_service = HealthCheckService::new(
+            db.clone(),
+            config_service,
+            job_queue,
+            crate::services::health_check_service::test_target_checks(),
+        )
+        .expect("test HTTP client should build");
 
         // Initialize monitors for all environments
         health_check_service.initialize_monitors().await.unwrap();

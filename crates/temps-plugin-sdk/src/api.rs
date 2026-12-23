@@ -47,9 +47,10 @@
 //! conformance test is what makes that safe — it fails if a projected field
 //! stops existing in the spec.
 
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use temps_core::external_plugin::channel::{
+use temps_plugin_protocol::channel::{
     ActorToken, ApiCall, ApiCallResult, BinaryPayload, CallBody, HttpMethod, MultipartPart,
     PartContent, MAX_CALL_BODY_BYTES,
 };
@@ -182,12 +183,19 @@ pub struct DeployImage {
 pub trait ApiProjection {
     /// The OpenAPI component schema this projects.
     const SCHEMA: &'static str;
-    /// Fields read from that schema, and whether each must be present.
+    /// Fields read from that schema: the name, whether it must be present,
+    /// and the Rust type it decodes into (as written in the projection).
     ///
     /// A field marked required must be in the schema's `required` list — a
-    /// non-`Option` Rust field cannot decode a response that omits it.
-    const FIELDS: &'static [(&'static str, bool)];
+    /// non-`Option` Rust field cannot decode a response that omits it. The
+    /// type lets the conformance test check the wire format too: a timestamp
+    /// the platform sends as an ISO 8601 string cannot decode into an `i64`.
+    const FIELDS: &'static [ProjectedField];
 }
+
+/// One field a projection reads: `(name, required, rust type)`, the type as
+/// written in the projection (`Option<DateTime<Utc>>`).
+pub type ProjectedField = (&'static str, bool, &'static str);
 
 /// Define a projection and its conformance metadata from one field list, so
 /// the struct and the list it is checked against cannot drift.
@@ -212,8 +220,8 @@ macro_rules! projection {
 
         impl ApiProjection for $name {
             const SCHEMA: &'static str = $schema;
-            const FIELDS: &'static [(&'static str, bool)] =
-                &[$( (stringify!($field), $required), )*];
+            const FIELDS: &'static [ProjectedField] =
+                &[$( (stringify!($field), $required, stringify!($ty)), )*];
         }
     };
 }
@@ -230,8 +238,10 @@ projection! {
         repo_owner: Option<String>, required = false;
         git_url: Option<String>, required = false;
         main_branch: String, required = true;
-        last_deployment: Option<i64>, required = false;
-        created_at: i64, required = true;
+        /// When the project was last deployed (ISO 8601 on the wire).
+        last_deployment: Option<DateTime<Utc>>, required = false;
+        /// When the project was created (ISO 8601 on the wire).
+        created_at: DateTime<Utc>, required = true;
     }
 }
 
@@ -384,7 +394,7 @@ impl std::fmt::Debug for RuntimeCredentials {
 /// Every projection this SDK declares, as `(schema, fields)`.
 ///
 /// The conformance test walks this against the platform's OpenAPI components.
-pub const DECLARED_PROJECTIONS: &[(&str, &[(&str, bool)])] = &[
+pub const DECLARED_PROJECTIONS: &[(&str, &[ProjectedField])] = &[
     (ProjectRef::SCHEMA, ProjectRef::FIELDS),
     (EnvironmentRef::SCHEMA, EnvironmentRef::FIELDS),
     (StartedDeployment::SCHEMA, StartedDeployment::FIELDS),
@@ -406,6 +416,16 @@ pub const DECLARED_PROJECTIONS: &[(&str, &[(&str, bool)])] = &[
 pub struct PlatformApi {
     client: TempsClient,
     actor: ActorToken,
+}
+
+/// A query string from name and value pairs, or `None` when there are none.
+fn encode_query(query: &[(&str, &str)]) -> Option<String> {
+    let query = query
+        .iter()
+        .map(|(name, value)| format!("{}={}", urlencode(name), urlencode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    (!query.is_empty()).then_some(query)
 }
 
 impl PlatformApi {
@@ -432,6 +452,53 @@ impl PlatformApi {
         .await
     }
 
+    /// Read any platform endpoint this plugin was granted.
+    ///
+    /// `path` is the one in the API reference, without `/api`. The manifest
+    /// must request the permission the endpoint needs (see
+    /// [`PluginManifestBuilder::api_permission`](crate::manifest::PluginManifestBuilder::api_permission)),
+    /// an administrator must have granted it for the project, and the user
+    /// this plugin acts for must hold it too. A refusal says which of these is
+    /// missing: [`PluginSdkError::denial_reason`].
+    ///
+    /// ```rust,no_run
+    /// # use temps_plugin_sdk::prelude::*;
+    /// # async fn example(api: &PlatformApi) -> Result<(), PluginSdkError> {
+    /// #[derive(serde::Deserialize)]
+    /// struct Scan {
+    ///     id: i32,
+    ///     total_count: i32,
+    /// }
+    /// let scan: Scan = api.get("/deployments/90/vulnerability-scan", &[]).await?;
+    /// # let _ = (scan.id, scan.total_count);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get<Res: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Res, PluginSdkError> {
+        self.send(HttpMethod::Get, path.to_string(), encode_query(query), None)
+            .await
+    }
+
+    /// Read an endpoint that answers with text rather than JSON, such as a
+    /// text blob, under the same rules as [`PlatformApi::get`].
+    ///
+    /// The body is returned as the platform sent it. An endpoint whose answer
+    /// is not UTF-8 text cannot be read through a plugin.
+    pub async fn get_text(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<String, PluginSdkError> {
+        let result = self
+            .call(HttpMethod::Get, path.to_string(), encode_query(query), None)
+            .await?;
+        Ok(result.body.as_str().to_string())
+    }
+
     /// Issue a request and decode the response body.
     async fn send<Res: DeserializeOwned>(
         &self,
@@ -440,6 +507,23 @@ impl PlatformApi {
         query: Option<String>,
         body: Option<CallBody>,
     ) -> Result<Res, PluginSdkError> {
+        self.call(method, path, query, body)
+            .await?
+            .body
+            .decode()
+            .map_err(|e| PluginSdkError::Deserialization {
+                reason: e.to_string(),
+            })
+    }
+
+    /// Issue a request and return the successful answer as it came.
+    async fn call(
+        &self,
+        method: HttpMethod,
+        path: String,
+        query: Option<String>,
+        body: Option<CallBody>,
+    ) -> Result<ApiCallResult, PluginSdkError> {
         if let Some(body) = &body {
             // Checked here as well as on the platform so an oversized upload
             // fails before it is base64-encoded and pushed through a socket,
@@ -479,12 +563,7 @@ impl PlatformApi {
             });
         }
 
-        result
-            .body
-            .decode()
-            .map_err(|e| PluginSdkError::Deserialization {
-                reason: e.to_string(),
-            })
+        Ok(result)
     }
 
     /// Upload a static bundle (a `.tar.gz` of the built output) to a project.
@@ -693,6 +772,74 @@ define_api! {
 mod tests {
     use super::*;
 
+    /// An endpoint that answers with text, such as a text blob, is read as it
+    /// came; the JSON read of the same answer says it is not JSON.
+    #[tokio::test]
+    async fn a_text_answer_is_read_as_text() {
+        use futures::{SinkExt, StreamExt};
+        use temps_plugin_protocol::channel::{
+            ChannelMessage, ChannelResponse, JsonBody, PlatformCallRequest, PlatformCallResponse,
+        };
+        use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+        use tokio_tungstenite::WebSocketStream;
+
+        let (plugin_io, platform_io) = tokio::io::duplex(64 * 1024);
+        let plugin_ws = WebSocketStream::from_raw_socket(plugin_io, Role::Client, None).await;
+        let mut platform_ws =
+            WebSocketStream::from_raw_socket(platform_io, Role::Server, None).await;
+        let (client, _events) = TempsClient::from_ws(plugin_ws);
+        let platform = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let Some(Ok(Message::Text(text))) = platform_ws.next().await else {
+                    panic!("the plugin's request never arrived");
+                };
+                let Ok(ChannelMessage::Request(request)) = serde_json::from_str(&text) else {
+                    panic!("not a request: {text}");
+                };
+                let PlatformCallRequest::ApiCall(call) = request.call else {
+                    panic!("not an API call");
+                };
+                paths.push((call.path, call.query));
+                let response = ChannelMessage::Response(ChannelResponse::ok(
+                    request.id,
+                    PlatformCallResponse::ApiCall(ApiCallResult {
+                        status: 200,
+                        body: JsonBody::from_raw("line one\nline two"),
+                    }),
+                ));
+                let frame = serde_json::to_string(&response).unwrap();
+                platform_ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+            paths
+        });
+
+        let api = PlatformApi::new(client, ActorToken::new("signed-token"));
+        let text = api
+            .get_text("/blob/7/notes.txt", &[("download", "true")])
+            .await
+            .expect("a text answer is read");
+        assert_eq!(text, "line one\nline two");
+        let error = api
+            .get::<serde_json::Value>("/blob/7/notes.txt", &[])
+            .await
+            .expect_err("text is not JSON");
+        assert!(
+            matches!(error, PluginSdkError::Deserialization { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            platform.await.unwrap(),
+            vec![
+                (
+                    "/blob/7/notes.txt".to_string(),
+                    Some("download=true".to_string())
+                ),
+                ("/blob/7/notes.txt".to_string(), None),
+            ]
+        );
+    }
+
     /// The table must not contain duplicates: two entries for one endpoint
     /// means one of them is dead and nobody would notice.
     #[test]
@@ -796,13 +943,33 @@ mod tests {
         let full = r#"{
             "id": 7, "slug": "demo", "name": "Demo", "preset": "vite",
             "repo_name": null, "repo_owner": null, "directory": ".",
-            "main_branch": "main", "created_at": 0, "updated_at": 0,
+            "main_branch": "main", "created_at": "2026-11-25T11:39:26Z",
+            "updated_at": "2026-11-25T11:39:26Z",
+            "last_deployment": "2026-11-25T12:00:00.250Z",
             "attack_mode": false, "source_type": "static_files",
             "enable_preview_environments": false
         }"#;
         let project: ProjectRef = serde_json::from_str(full).unwrap();
         assert_eq!(project.id, 7);
         assert_eq!(project.preset.as_deref(), Some("vite"));
+        assert_eq!(project.created_at.to_rfc3339(), "2026-11-25T11:39:26+00:00");
+        assert_eq!(
+            project.last_deployment.map(|at| at.timestamp_millis()),
+            Some(1_795_608_000_250)
+        );
+    }
+
+    /// The platform sends timestamps as ISO 8601 strings; the epoch numbers
+    /// older servers sent are not accepted silently as something else.
+    #[test]
+    fn project_timestamps_decode_from_iso_8601_not_epoch_numbers() {
+        let at = |created_at: &str| {
+            serde_json::from_str::<ProjectRef>(&format!(
+                r#"{{"id":1,"name":"n","slug":"s","main_branch":"main","created_at":{created_at}}}"#
+            ))
+        };
+        assert!(at(r#""2026-11-25T11:39:26Z""#).is_ok());
+        assert!(at("1795665566").is_err());
     }
 
     /// A deployment that has not failed omits `cancelled_reason` entirely in

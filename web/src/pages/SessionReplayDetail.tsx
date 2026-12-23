@@ -18,6 +18,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import {
   Button,
   Detail,
@@ -230,7 +231,7 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
     setBreadcrumbs([
       { label: 'Visitors', href: '/visitors' },
       { label: visitorId || '', href: `/visitors/${visitorId}` },
-      { label: 'Session Replay' },
+      { label: 'Session replay' },
       { label: sessionId?.slice(0, 8) || '' },
     ])
   }, [setBreadcrumbs, visitorId, sessionId])
@@ -248,6 +249,22 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
     }),
     enabled: !!visitorId && !!sessionId,
   })
+  const visitor = Number(visitorId)
+  const session = Number(sessionId)
+  usePageSubject(
+    sessionData &&
+      Number.isSafeInteger(visitor) &&
+      visitor > 0 &&
+      Number.isSafeInteger(session) &&
+      session > 0
+      ? {
+          kind: 'session_replay',
+          project: { id: project.id, slug: project.slug, name: project.name },
+          visitorId: visitor,
+          sessionId: session,
+        }
+      : null
+  )
   const { data: eventsData } = useQuery({
     ...getSessionReplayEventsOptions({
       path: {
@@ -438,7 +455,7 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
             to={`/projects/${project.slug}/analytics/visitors/${visitorId}`}
           >
             <ArrowLeft className="mr-2 h-4 w-4" />
-            Back to Visitor
+            Back to visitor
           </Link>
         </Button>
       }
@@ -486,7 +503,7 @@ export function SessionReplayDetail({ project }: { project: ProjectResponse }) {
                         {visitorId.slice(0, 12)}
                       </div>
                       <div className="text-xs text-muted-foreground">
-                        View User
+                        View user
                       </div>
                     </div>
                     <ChevronRight className="h-4 w-4 flex-shrink-0 text-muted-foreground" />

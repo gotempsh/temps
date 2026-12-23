@@ -8,10 +8,14 @@ import {
   formatRetainedUntil,
   maskSecret,
   parseCleanupScheduleId,
+  previewFailureWarnings,
   resolveRestartConsent,
   validateCreateScheduleAutomation,
   type RetentionCleanupReport,
 } from './index.js'
+import { registerBackupsCommands } from './index.js'
+import { registerBackupsEndpoints } from './endpoints.js'
+import { runWithApi } from '../../lib/mock-api.js'
 
 describe('formatBytes', () => {
   test('scales through units with one decimal place', () => {
@@ -50,11 +54,20 @@ describe('validateCreateScheduleAutomation', () => {
     expect(result).toEqual({ ok: true, backupType: 'full', retentionDays: 30, s3SourceId: 1 })
   })
 
-  test('rejects a backup type outside full/incremental', () => {
-    // Sending an unsupported type to the API would just 400 with a less
-    // helpful message; catching it here keeps the fix a re-read away.
-    const result = validateCreateScheduleAutomation({ ...base, type: 'snapshot' })
-    expect(result).toEqual({ ok: false, error: 'Invalid backup type: snapshot. Supported: full, incremental' })
+  test('defaults the backup type to full when --type is left out', () => {
+    const result = validateCreateScheduleAutomation({ retention: '30', s3SourceId: '1' })
+    expect(result).toEqual({ ok: true, backupType: 'full', retentionDays: 30, s3SourceId: 1 })
+  })
+
+  test('rejects every backup type but full, incremental included', () => {
+    // Every scheduled run is a full backup and the server refuses any other
+    // type; catching it here names the flag to change.
+    for (const type of ['incremental', 'snapshot', 'scheduled', 'Full']) {
+      expect(validateCreateScheduleAutomation({ ...base, type })).toEqual({
+        ok: false,
+        error: `Invalid backup type: ${type}. Schedules take full backups only: omit --type or pass --type full`,
+      })
+    }
   })
 
   test('rejects a non-positive retention period', () => {
@@ -233,5 +246,174 @@ describe('resolveRestartConsent (#1415)', () => {
     })
     await resolveRestartConsent(d)
     expect(events).toContain('warn: This backup restarts the database.')
+  })
+})
+
+// --- Credential file/stdin sources (shared value-source helper) ---
+
+const CREDENTIAL_SENTINEL = 's3cr3t-test-value'
+
+async function credentialFile(contents: string): Promise<string> {
+  const { mkdtemp, writeFile, chmod } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const path = join(await mkdtemp(join(tmpdir(), 'temps-credential-')), 'credential.txt')
+  await writeFile(path, contents)
+  await chmod(path, 0o600)
+  return path
+}
+
+function credentialBody(run: { bodies: Array<{ request: string; body: unknown }> }, request: string): Record<string, unknown> {
+  const sent = run.bodies.find((b) => b.request === request)
+  expect(sent).toBeDefined()
+  return sent!.body as Record<string, unknown>
+}
+
+describe('backups sources create credential sources', () => {
+  test('--secret-key-stdin sends the piped secret access key exactly', async () => {
+    const run = await runWithApi(registerBackupsCommands,
+      ['backups', 'sources', 'create', '-n', 's3', '--bucket', 'b', '--region', 'us-east-1', '--access-key', 'AKIAEXAMPLE', '--secret-key-stdin', '-y'],
+      { 'POST /backups/s3-sources': (_url: URL, body: unknown) => ({ id: 1, name: 's3', bucket_name: 'b', region: 'us-east-1', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }) },
+      { stdin: CREDENTIAL_SENTINEL })
+    expect(run.error).toBeUndefined()
+    expect(credentialBody(run, 'POST /backups/s3-sources').secret_key).toBe(CREDENTIAL_SENTINEL)
+  })
+})
+
+describe('backups sources create from a managed store', () => {
+  const created = { id: 2, name: 'store', bucket_name: 'b', region: 'us-east-1', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }
+
+  test('--backing-service-id leaves the endpoint, keys and region to the server, without prompting', async () => {
+    const run = await runWithApi(registerBackupsCommands,
+      ['backups', 'sources', 'create', '-n', 'store', '--bucket', 'b', '--backing-service-id', '5', '--prefix', 'pg', '-y'],
+      { 'POST /backups/s3-sources': created },
+      { stdin: '' })
+    expect(run.error).toBeUndefined()
+    const body = credentialBody(run, 'POST /backups/s3-sources')
+    expect(body.backing_service_id).toBe(5)
+    for (const key of ['access_key_id', 'secret_key', 'region', 'endpoint']) expect(body[key]).toBeUndefined()
+  })
+
+  test('given keys still win over the backing service', async () => {
+    const run = await runWithApi(registerBackupsCommands,
+      ['backups', 'sources', 'create', '-n', 'store', '--bucket', 'b', '--backing-service-id', '5', '--access-key', 'AKIAEXAMPLE', '--secret-key-stdin', '-y'],
+      { 'POST /backups/s3-sources': created },
+      { stdin: CREDENTIAL_SENTINEL })
+    expect(run.error).toBeUndefined()
+    const body = credentialBody(run, 'POST /backups/s3-sources')
+    expect(body.access_key_id).toBe('AKIAEXAMPLE')
+    expect(body.secret_key).toBe(CREDENTIAL_SENTINEL)
+  })
+})
+
+describe('backups test-s3-source-connection', () => {
+  test('--service-id checks from the database service container', async () => {
+    const run = await runWithApi(registerBackupsEndpoints,
+      ['backups', 'test-s3-source-connection', '3', '--service-id', '7', '--json'],
+      { 'POST /backups/s3-sources/3/test': { success: true, checked_from: 'service_container' } })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['POST /backups/s3-sources/3/test?service_id=7'])
+  })
+})
+
+describe('previewFailureWarnings', () => {
+  const preview = (failures: RetentionCleanupReport['failures']): RetentionCleanupReport => ({
+    dry_run: true,
+    schedule_id: null,
+    expired: 0,
+    deleted: 0,
+    failed: failures.length,
+    failures,
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  })
+
+  test('names every schedule the preview skipped, with the reason', () => {
+    expect(
+      previewFailureWarnings(
+        preview([
+          {
+            backup_id: 'schedule:3',
+            reason:
+              "Backup schedule 'archive' (id 3) was skipped and its backups were kept: Validation error: retention_period 2147483647 days is outside the supported date range. Set a retention period between 1 and 3650 days",
+          },
+        ]),
+      ),
+    ).toEqual([
+      "schedule:3: Backup schedule 'archive' (id 3) was skipped and its backups were kept: Validation error: retention_period 2147483647 days is outside the supported date range. Set a retention period between 1 and 3650 days",
+    ])
+  })
+
+  test('is empty when every schedule was evaluated', () => {
+    expect(previewFailureWarnings(preview([]))).toEqual([])
+  })
+})
+
+describe('backups cleanup keeps the schedules a preview skipped', () => {
+  const skippedSchedule = {
+    backup_id: 'schedule:3',
+    reason: "Backup schedule 'archive' (id 3) was skipped and its backups were kept",
+  }
+  const cleanupRoute = (candidates: string[], deletion: Partial<RetentionCleanupReport>) =>
+    (url: URL): RetentionCleanupReport => {
+      if (url.searchParams.get('dry_run') === 'true') {
+        return {
+          dry_run: true,
+          schedule_id: null,
+          expired: candidates.length,
+          deleted: 0,
+          failed: 1,
+          failures: [skippedSchedule],
+          candidate_backup_ids: candidates,
+          candidate_backup_ids_truncated: false,
+        }
+      }
+      return {
+        dry_run: false,
+        schedule_id: null,
+        expired: candidates.length,
+        deleted: 0,
+        failed: 0,
+        failures: [],
+        candidate_backup_ids: candidates,
+        candidate_backup_ids_truncated: false,
+        ...deletion,
+      }
+    }
+
+  test('--json reports them after deleting', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--json', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute(['b-1'], { deleted: 1 }),
+    })
+    expect(run.error).toBeUndefined()
+    const report = JSON.parse(run.stdout) as RetentionCleanupReport
+    expect(report.dry_run).toBe(false)
+    expect(report.deleted).toBe(1)
+    expect(report.failed).toBe(1)
+    expect(report.failures).toEqual([skippedSchedule])
+  })
+
+  test('--json reports them when nothing has expired', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--json', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute([], {}),
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toHaveLength(1)
+    const report = JSON.parse(run.stdout) as RetentionCleanupReport
+    expect(report.dry_run).toBe(false)
+    expect(report.failures).toEqual([skippedSchedule])
+  })
+
+  test('text output names each one once', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute(['b-1'], {
+        failed: 1,
+        failures: [{ backup_id: 'b-1', reason: 'object storage refused the delete' }],
+      }),
+    })
+    expect(run.error).toBeUndefined()
+    const output = run.stdout + run.stderr
+    expect(output.split('schedule:3').length - 1).toBe(1)
+    expect(output).toContain('b-1: object storage refused the delete')
   })
 })

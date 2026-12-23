@@ -17,6 +17,14 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import { formatParameterValue } from '@/components/storage/edit-service-payload'
+import {
+  envPlaceholder,
+  isObjectSchemaProperty,
+  parseEnvText,
+} from '@/components/storage/env-overrides'
 import {
   Select,
   SelectContent,
@@ -28,6 +36,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { customAlphabet } from 'nanoid'
 import { ChevronDown, Eye, EyeOff, Loader2, Sparkles } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { type FieldErrors, useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -35,8 +44,8 @@ import * as z from 'zod'
 interface JsonSchemaProperty {
   type: string | string[]
   description?: string
-  default?: string | null
-  examples?: string[]
+  default?: unknown
+  examples?: unknown[]
   enum?: string[]
 }
 
@@ -58,9 +67,7 @@ interface FieldHint {
 
 interface JsonSchemaFormProps {
   schema: JsonSchema
-  onSubmit: (
-    values: Record<string, string | null | number>
-  ) => Promise<void> | void
+  onSubmit: (values: Record<string, SubmittedValue>) => Promise<void> | void
   onCancel?: () => void
   submitText?: string
   cancelText?: string
@@ -96,6 +103,36 @@ interface JsonSchemaFormProps {
    * even when their current override value is undefined/empty.
    */
   presetOwnedFields?: string[]
+  /**
+   * Every field goes into the collapsed advanced section, so the form asks for
+   * nothing up front and submits the schema defaults unless the user opens it.
+   * Requires `serviceType` (grouping); the groups keep their headings inside.
+   */
+  allFieldsAdvanced?: boolean
+  /** Rendered first inside the advanced section (e.g. placement controls). */
+  advancedContent?: ReactNode
+  /** The advanced section's title. */
+  advancedLabel?: string
+  /**
+   * Fields shown read-only with the reason they cannot be set (e.g. `env`
+   * on a PostgreSQL cluster), and left out of the submitted values.
+   */
+  unavailableFields?: Record<string, string>
+}
+
+/**
+ * A submitted value. An object-typed property (the `env` map, edited as
+ * `KEY=VALUE` lines) is submitted as an object of strings.
+ */
+export type SubmittedValue = string | null | number | Record<string, string>
+
+/** A placeholder from the schema: its first example, else its default. */
+function placeholderFor(property: JsonSchemaProperty): string | undefined {
+  return (
+    formatParameterValue(property.examples?.[0]) ||
+    formatParameterValue(property.default) ||
+    undefined
+  )
 }
 
 /** Acronyms that should stay uppercase when humanizing snake_case field names. */
@@ -195,7 +232,7 @@ const GROUP_LABELS: Record<FieldGroup, string> = {
   basic: 'Basic',
   connection: 'Connection',
   credentials: 'Credentials',
-  advanced: 'Advanced',
+  advanced: 'Other',
 }
 
 /** nanoid alphabet for passwords: letters + digits, no ambiguous chars. */
@@ -240,6 +277,10 @@ export function JsonSchemaForm({
   managedByTemps = false,
   fieldOverrides,
   presetOwnedFields,
+  allFieldsAdvanced = false,
+  advancedContent,
+  advancedLabel = 'Advanced configuration',
+  unavailableFields = {},
 }: JsonSchemaFormProps) {
   const ownedFields = useMemo(
     () => presetOwnedFields ?? Object.keys(fieldOverrides ?? {}),
@@ -262,10 +303,21 @@ export function JsonSchemaForm({
     [schema.properties, effectiveHiddenFields]
   )
 
+  // A stable key: callers may pass a new object on every render.
+  const unavailableKey = Object.keys(unavailableFields).sort().join('\n')
   const formSchema = useMemo(() => {
     const zodFields: Record<string, z.ZodTypeAny> = {}
+    const unavailable = new Set(
+      unavailableKey ? unavailableKey.split('\n') : []
+    )
 
     Object.entries(schema.properties).forEach(([key, prop]) => {
+      // Never submitted, so never validated: text typed before the field
+      // became unavailable (e.g. switching to a cluster) must not block.
+      if (unavailable.has(key)) {
+        zodFields[key] = z.string().optional()
+        return
+      }
       const isRequired = schema.required?.includes(key)
       const types = Array.isArray(prop.type) ? prop.type : [prop.type]
       const isNullable = types.includes('null')
@@ -273,7 +325,22 @@ export function JsonSchemaForm({
 
       let fieldSchema: z.ZodTypeAny
 
-      if (isString && isNullable) {
+      if (isObjectSchemaProperty(prop)) {
+        // Edited as KEY=VALUE lines; the server names any variable it refuses.
+        zodFields[key] = z
+          .string()
+          .optional()
+          .superRefine((text, ctx) => {
+            const parsed = parseEnvText(text ?? '')
+            if (!parsed.ok) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: parsed.error,
+              })
+            }
+          })
+        return
+      } else if (isString && isNullable) {
         fieldSchema = z.string().optional()
       } else if (isString) {
         fieldSchema = z.string()
@@ -292,7 +359,7 @@ export function JsonSchemaForm({
     })
 
     return z.object(zodFields)
-  }, [schema])
+  }, [schema, unavailableKey])
 
   type FormValues = z.infer<typeof formSchema>
 
@@ -302,8 +369,10 @@ export function JsonSchemaForm({
     Object.entries(schema.properties).forEach(([key, prop]) => {
       if (initialValues[key] !== undefined) {
         defaults[key] = initialValues[key] || ''
+      } else if (isObjectSchemaProperty(prop)) {
+        defaults[key] = ''
       } else if (prop.default !== undefined && prop.default !== null) {
-        defaults[key] = String(prop.default)
+        defaults[key] = formatParameterValue(prop.default)
       } else {
         defaults[key] = ''
       }
@@ -330,19 +399,27 @@ export function JsonSchemaForm({
   }
 
   const handleSubmit = async (values: FormValues) => {
-    const cleanedValues: Record<string, string | null | number> = {}
+    const cleanedValues: Record<string, SubmittedValue> = {}
 
     Object.entries(values).forEach(([key, value]) => {
       if (hiddenFields.includes(key)) return
       // Skip override-controlled fields — they'll be merged in below.
       if (ownedFields.includes(key)) return
+      // A field that cannot be set is never sent.
+      if (unavailableFields[key] !== undefined) return
 
       const prop = schema.properties[key]
       const types = Array.isArray(prop.type) ? prop.type : [prop.type]
       const isNullable = types.includes('null')
       const isInteger = types.includes('integer')
 
-      if (value === '' && isNullable) {
+      if (isObjectSchemaProperty(prop)) {
+        // Nothing typed: leave it out, so the server applies its default.
+        const parsed = parseEnvText((value as string | undefined) ?? '')
+        if (parsed.ok && Object.keys(parsed.overrides).length > 0) {
+          cleanedValues[key] = { ...parsed.overrides }
+        }
+      } else if (value === '' && isNullable) {
         cleanedValues[key] = null
       } else if (isInteger && value !== '') {
         const numValue = Number(value)
@@ -392,6 +469,19 @@ export function JsonSchemaForm({
       return
     }
 
+    // A field the user cannot see does not explain the refusal: open the
+    // collapsed section that holds it.
+    const collapsedFailures = fieldNames.filter(
+      (name) =>
+        allFieldsAdvanced ||
+        resolveGroup(name, serviceType, managedByTemps) === 'advanced'
+    )
+    if (collapsedFailures.length > 0 && !advancedOpen) {
+      // The fields mount when the section opens; validate them again once
+      // they have, so their messages show.
+      flushSync(() => setAdvancedOpen(true))
+      void form.trigger(collapsedFailures as (keyof FormValues)[])
+    }
     toast.error('Check the highlighted fields before creating this service')
   }
 
@@ -465,10 +555,7 @@ export function JsonSchemaForm({
                   placeholder={
                     isGeneratable
                       ? 'Leave empty to auto-generate'
-                      : property.examples?.[0] ||
-                        (property.default
-                          ? String(property.default)
-                          : undefined)
+                      : placeholderFor(property)
                   }
                 />
                 <button
@@ -501,6 +588,58 @@ export function JsonSchemaForm({
     )
   }
 
+  // An object-typed property (the container `env` map) as KEY=VALUE lines,
+  // or read-only with the reason when it cannot be set on this service.
+  const renderMapField = (fieldName: string, property: JsonSchemaProperty) => {
+    const unavailable = unavailableFields[fieldName]
+    if (unavailable !== undefined) {
+      return (
+        <div key={fieldName} className="space-y-2">
+          <Label htmlFor={`${fieldName}-unavailable`}>
+            {humanizeLabel(fieldName)}
+          </Label>
+          <Textarea
+            id={`${fieldName}-unavailable`}
+            value=""
+            readOnly
+            disabled
+            rows={2}
+            className="font-mono text-xs"
+            placeholder={envPlaceholder(property)}
+          />
+          <p className="text-sm text-muted-foreground">{unavailable}</p>
+        </div>
+      )
+    }
+    return (
+      <FormField
+        key={fieldName}
+        control={form.control}
+        name={fieldName as keyof FormValues}
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{humanizeLabel(fieldName)}</FormLabel>
+            <FormControl>
+              <Textarea
+                {...field}
+                value={(field.value as string) || ''}
+                rows={3}
+                spellCheck={false}
+                className="font-mono text-xs"
+                placeholder={envPlaceholder(property)}
+              />
+            </FormControl>
+            <FormDescription>
+              One KEY=VALUE per line.
+              {property.description ? ` ${property.description}` : ''}
+            </FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+    )
+  }
+
   const renderField = (fieldName: string, property: JsonSchemaProperty) => {
     const isRequired = schema.required?.includes(fieldName) ?? false
     const hasChoices = property.enum && property.enum.length > 0
@@ -509,6 +648,10 @@ export function JsonSchemaForm({
 
     if (isSecretField(fieldName)) {
       return renderPasswordField(fieldName, property, isRequired)
+    }
+
+    if (isObjectSchemaProperty(property)) {
+      return renderMapField(fieldName, property)
     }
 
     return (
@@ -527,14 +670,16 @@ export function JsonSchemaForm({
                 <Select
                   onValueChange={field.onChange}
                   value={
-                    (field.value as string) || property.default || undefined
+                    (field.value as string) ||
+                    formatParameterValue(property.default) ||
+                    undefined
                   }
                 >
                   <SelectTrigger>
                     <SelectValue
                       placeholder={
-                        property.default
-                          ? `Default: ${property.default}`
+                        formatParameterValue(property.default)
+                          ? `Default: ${formatParameterValue(property.default)}`
                           : `Select ${humanizeLabel(fieldName).toLowerCase()}`
                       }
                     />
@@ -554,10 +699,7 @@ export function JsonSchemaForm({
                   value={(field.value as string) || ''}
                   type="text"
                   autoComplete="off"
-                  placeholder={
-                    property.examples?.[0] ||
-                    (property.default ? String(property.default) : undefined)
-                  }
+                  placeholder={placeholderFor(property)}
                 />
               ) : (
                 <Input
@@ -565,10 +707,7 @@ export function JsonSchemaForm({
                   value={(field.value as string) || ''}
                   type={isInteger ? 'number' : 'text'}
                   autoComplete="off"
-                  placeholder={
-                    property.examples?.[0] ||
-                    (property.default ? String(property.default) : undefined)
-                  }
+                  placeholder={placeholderFor(property)}
                 />
               )}
             </FormControl>
@@ -626,8 +765,20 @@ export function JsonSchemaForm({
   })
 
   const useGrouping = !!serviceType
-  const hasAdvanced = grouped.advanced.length > 0
   const nonAdvancedGroups: FieldGroup[] = ['basic', 'connection', 'credentials']
+  // Groups shown up front, and those inside the collapsed section.
+  const upfrontGroups = allFieldsAdvanced ? [] : nonAdvancedGroups
+  const collapsedGroups: FieldGroup[] = allFieldsAdvanced
+    ? [...nonAdvancedGroups, 'advanced']
+    : ['advanced']
+  const collapsedFieldCount = collapsedGroups.reduce(
+    (count, group) => count + grouped[group].length,
+    0
+  )
+  const hasAdvanced = collapsedFieldCount > 0 || !!advancedContent
+  const visibleCollapsedGroups = collapsedGroups.filter(
+    (group) => grouped[group].length > 0
+  )
 
   return (
     <Form {...form}>
@@ -637,14 +788,14 @@ export function JsonSchemaForm({
       >
         {useGrouping ? (
           <>
-            {nonAdvancedGroups.map((group) => {
+            {upfrontGroups.map((group) => {
               const names = grouped[group]
               if (names.length === 0) return null
               return (
                 <section key={group} className="space-y-4">
                   {/* Only show the group header when there are multiple visible groups */}
-                  {nonAdvancedGroups.filter((g) => grouped[g].length > 0)
-                    .length > 1 && (
+                  {upfrontGroups.filter((g) => grouped[g].length > 0).length >
+                    1 && (
                     <h3 className="text-sm font-medium text-muted-foreground">
                       {GROUP_LABELS[group]}
                     </h3>
@@ -662,11 +813,13 @@ export function JsonSchemaForm({
                     className="flex w-full items-center justify-between rounded-md border bg-muted/30 px-4 py-3 text-sm font-medium hover:bg-muted/50 transition-colors"
                   >
                     <span className="flex items-center gap-2">
-                      Advanced configuration
-                      <span className="text-xs font-normal text-muted-foreground">
-                        {grouped.advanced.length} field
-                        {grouped.advanced.length === 1 ? '' : 's'}
-                      </span>
+                      {advancedLabel}
+                      {collapsedFieldCount > 0 && !advancedContent && (
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {collapsedFieldCount} field
+                          {collapsedFieldCount === 1 ? '' : 's'}
+                        </span>
+                      )}
                     </span>
                     <ChevronDown
                       className={`h-4 w-4 transition-transform ${
@@ -677,7 +830,19 @@ export function JsonSchemaForm({
                 </CollapsibleTrigger>
                 <CollapsibleContent className="pt-4">
                   <div className="space-y-6 border-l-2 border-muted pl-4">
-                    {renderFieldList(grouped.advanced)}
+                    {advancedContent}
+                    {visibleCollapsedGroups.map((group) => (
+                      <section key={group} className="space-y-4">
+                        {visibleCollapsedGroups.length > 1 && (
+                          <h3 className="text-sm font-medium text-muted-foreground">
+                            {GROUP_LABELS[group]}
+                          </h3>
+                        )}
+                        <div className="space-y-6">
+                          {renderFieldList(grouped[group])}
+                        </div>
+                      </section>
+                    ))}
                   </div>
                 </CollapsibleContent>
               </Collapsible>

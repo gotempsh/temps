@@ -153,6 +153,23 @@ pub fn clone_repo_with_progress(
     clone_repo_inner(url, target_dir, branch, true, Some(progress))
 }
 
+/// Clone `branch` instead of the remote's default one. A name libgit2 cannot
+/// take (it contains a NUL byte) is refused here.
+fn set_clone_branch(
+    builder: &mut RepoBuilder<'_>,
+    url: &str,
+    branch: &str,
+) -> Result<(), GitOpsError> {
+    builder
+        .branch(branch)
+        .map(|_| ())
+        .map_err(|e| GitOpsError::InvalidRef {
+            url: temps_core::url_validation::redact_url_password(url),
+            ref_name: branch.chars().take(200).collect(),
+            reason: e.message().to_string(),
+        })
+}
+
 fn clone_repo_inner(
     url: &str,
     target_dir: &Path,
@@ -163,6 +180,7 @@ fn clone_repo_inner(
     let mut builder = RepoBuilder::new();
 
     let mut fetch_opts = FetchOptions::new();
+    fetch_opts.follow_redirects(git2::RemoteRedirect::None);
 
     if let Some(progress) = progress {
         let mut callbacks = RemoteCallbacks::new();
@@ -171,7 +189,7 @@ fn clone_repo_inner(
     }
 
     if let Some(branch) = branch {
-        builder.branch(branch);
+        set_clone_branch(&mut builder, url, branch)?;
         if shallow {
             fetch_opts.depth(1);
         }
@@ -282,10 +300,11 @@ fn clone_repo_with_credentials_inner(
     }
 
     let mut fetch_opts = FetchOptions::new();
+    fetch_opts.follow_redirects(git2::RemoteRedirect::None);
     fetch_opts.remote_callbacks(callbacks);
 
     if let Some(branch) = branch {
-        builder.branch(branch);
+        set_clone_branch(&mut builder, url, branch)?;
         fetch_opts.depth(1);
     }
 
@@ -396,22 +415,35 @@ fn is_missing_remote_ref(fetch_error: &str) -> bool {
 }
 
 /// Resolve `git rev-parse --verify <rev>` in `target`.
-async fn rev_parse(target: &Path, rev: &str) -> Result<String, String> {
+async fn rev_parse(
+    target: &Path,
+    rev: &str,
+    credentials: Option<(&str, &str)>,
+) -> Result<String, String> {
     let mut command = git_command();
     command
         .arg("-C")
         .arg(target)
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(rev);
+    // Resolution can trigger a promisor fetch in a partial clone.
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    apply_git_http_credentials(&mut command, credentials);
     run_git_stdout(command, &format!("resolve {rev}")).await
+}
+
+/// Full SHA-1 object IDs are immutable targets; SHA-shaped branch names must
+/// be requested explicitly through refs/heads/.
+fn is_full_commit_id(reference: &str) -> bool {
+    reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Check out a branch, a tag or a commit of `url` into `target`, fetching as
 /// little history as the remote allows.
 ///
-/// A plain name is tried as a branch first, then as a tag, then (when it is
-/// 7 to 40 hexadecimal characters) as a commit, so a branch always wins over
-/// a tag or abbreviated id of the same spelling. `refs/heads/x` and
+/// Full 40-character hexadecimal IDs select an immutable commit. Other plain
+/// names are tried as a branch first, then as a tag, then (when they are 4 to
+/// 39 hexadecimal characters) as an abbreviated commit ID. `refs/heads/x` and
 /// `refs/tags/x` pin the kind; any other `refs/...` is fetched as given and
 /// checked out detached.
 ///
@@ -452,6 +484,7 @@ pub async fn clone_ref(
         detail,
     };
 
+    let clone_url = super::clone_redirect::resolve_same_server_redirects(url, credentials).await;
     let mut init = git_command();
     init.args(["init", "--quiet", "--"]).arg(target);
     run_git(init, "initialize shallow checkout")
@@ -461,7 +494,7 @@ pub async fn clone_ref(
     remote
         .arg("-C")
         .arg(target)
-        .args(["remote", "add", "origin", url]);
+        .args(["remote", "add", "origin", clone_url.as_str()]);
     run_git(remote, "configure shallow checkout remote")
         .await
         .map_err(|e| clone_failed(url, e))?;
@@ -472,6 +505,8 @@ pub async fn clone_ref(
         (Some(ClonedRefKind::Tag), name)
     } else if reference.starts_with("refs/") {
         (Some(ClonedRefKind::Other), reference)
+    } else if is_full_commit_id(reference) {
+        (Some(ClonedRefKind::Commit), reference)
     } else {
         (None, reference)
     };
@@ -483,7 +518,7 @@ pub async fn clone_ref(
         let refspec = format!("+refs/heads/{name}:{remote_branch}");
         match fetch_refspecs(target, credentials, true, &[refspec]).await {
             Ok(()) => {
-                let sha = rev_parse(target, &format!("{remote_branch}^{{commit}}"))
+                let sha = rev_parse(target, &format!("{remote_branch}^{{commit}}"), credentials)
                     .await
                     .map_err(|e| clone_failed(url, e))?;
                 let mut checkout = git_command();
@@ -509,7 +544,7 @@ pub async fn clone_ref(
         let refspec = format!("+{local_tag}:{local_tag}");
         match fetch_refspecs(target, credentials, true, &[refspec]).await {
             Ok(()) => {
-                let sha = rev_parse(target, &format!("{local_tag}^{{commit}}"))
+                let sha = rev_parse(target, &format!("{local_tag}^{{commit}}"), credentials)
                     .await
                     .map_err(|e| clone_failed(url, e))?;
                 let mut checkout = git_command();
@@ -531,7 +566,7 @@ pub async fn clone_ref(
         let refspec = format!("+{name}:refs/temps/fetched");
         match fetch_refspecs(target, credentials, true, &[refspec]).await {
             Ok(()) => {
-                let sha = rev_parse(target, "refs/temps/fetched^{commit}")
+                let sha = rev_parse(target, "refs/temps/fetched^{commit}", credentials)
                     .await
                     .map_err(|e| clone_failed(url, e))?;
                 let mut checkout = git_command();
@@ -550,8 +585,11 @@ pub async fn clone_ref(
     }
 
     let is_commit_like =
-        (7..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit());
-    if resolved.is_none() && pinned.is_none() && is_commit_like {
+        (4..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit());
+    if resolved.is_none()
+        && pinned.is_none_or(|kind| kind == ClonedRefKind::Commit)
+        && is_commit_like
+    {
         // A full id can be requested directly, which keeps the fetch shallow.
         // Anything else (an abbreviated id, or a server that will not serve
         // unadvertised objects) needs every advertised ref to find the commit.
@@ -569,7 +607,7 @@ pub async fn clone_ref(
                 .await
                 .map_err(|e| clone_failed(url, e))?;
         }
-        match rev_parse(target, &format!("{name}^{{commit}}")).await {
+        match rev_parse(target, &format!("{name}^{{commit}}"), credentials).await {
             Ok(sha) if !sha.is_empty() => {
                 let mut checkout = git_command();
                 checkout
@@ -592,7 +630,12 @@ pub async fn clone_ref(
         ));
     };
 
-    let head = rev_parse(target, "HEAD")
+    let expected = if is_full_commit_id(reference) {
+        reference.to_ascii_lowercase()
+    } else {
+        expected
+    };
+    let head = rev_parse(target, "HEAD", credentials)
         .await
         .map_err(|e| clone_failed(url, e))?;
     if head != expected {
@@ -764,6 +807,9 @@ pub async fn sparse_clone_repo(
     credentials: Option<(&str, &str)>,
 ) -> Result<Repository, GitOpsError> {
     let subdirectory = validate_sparse_subdirectory(subdirectory)?;
+    if let Some(reference) = checkout_ref {
+        validate_clone_ref(url, reference)?;
+    }
     let redacted_url = temps_core::url_validation::redact_url_password(url);
     let target = target_dir.display().to_string();
 
@@ -773,6 +819,7 @@ pub async fn sparse_clone_repo(
         reason,
     };
 
+    let clone_url = super::clone_redirect::resolve_same_server_redirects(url, credentials).await;
     let mut clone = git_command();
     clone
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -783,7 +830,7 @@ pub async fn sparse_clone_repo(
         clone.arg("--filter=blob:none");
     }
     apply_git_http_credentials(&mut clone, credentials);
-    clone.arg("--").arg(url).arg(target_dir);
+    clone.arg("--").arg(&clone_url).arg(target_dir);
 
     run_git(clone, &format!("clone {redacted_url} into {target}"))
         .await
@@ -804,28 +851,76 @@ pub async fn sparse_clone_repo(
         .await
         .map_err(fail)?;
 
+    let reference = checkout_ref.unwrap_or("HEAD");
+    let mut expected = None;
+    let branch = reference.strip_prefix("refs/heads/");
+    if (!reference.starts_with("refs/") && reference != "HEAD" && !is_full_commit_id(reference))
+        || branch.is_some()
+    {
+        for prefix in ["refs/heads/", "refs/remotes/origin/", "refs/tags/"] {
+            if branch.is_some() && prefix == "refs/tags/" {
+                continue;
+            }
+            let name = branch.unwrap_or(reference);
+            if let Ok(sha) = rev_parse(
+                target_dir,
+                &format!("{prefix}{name}^{{commit}}"),
+                credentials,
+            )
+            .await
+            {
+                expected = Some(sha);
+                break;
+            }
+        }
+    }
+    let expected = match expected {
+        Some(sha) => sha,
+        None => rev_parse(target_dir, &format!("{reference}^{{commit}}"), credentials)
+            .await
+            .map_err(fail)?,
+    };
+    if is_full_commit_id(reference) && !expected.eq_ignore_ascii_case(reference) {
+        return Err(fail(format!(
+            "ref {reference} resolved to {expected} instead of the requested commit"
+        )));
+    }
+    // Only pass a resolved commit to checkout: a ref matching a tracked path
+    // must fail resolution rather than succeed as a path checkout.
     let mut checkout = git_command();
     checkout
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(target_dir)
-        .arg("checkout");
-    if let Some(reference) = checkout_ref.filter(|value| !value.is_empty()) {
-        checkout.arg(reference);
-    }
+        .args(["checkout", "--detach", &expected]);
     apply_git_http_credentials(&mut checkout, credentials);
-    run_git(
-        checkout,
-        &format!("checkout {}", checkout_ref.unwrap_or("HEAD")),
-    )
-    .await
-    .map_err(fail)?;
+    run_git(checkout, &format!("checkout {reference}"))
+        .await
+        .map_err(fail)?;
+    let actual = rev_parse(target_dir, "HEAD", credentials)
+        .await
+        .map_err(fail)?;
+    if actual != expected
+        || (is_full_commit_id(reference) && !actual.eq_ignore_ascii_case(reference))
+    {
+        return Err(fail(format!(
+            "checkout of {reference} produced {actual}, expected {expected}"
+        )));
+    }
 
     Repository::open(target_dir).map_err(|e| fail(e.message().to_string()))
 }
 
 fn git_command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
+    restrict_git_transports(&mut command);
+    // Redirects within the clone URL's own server were resolved beforehand.
+    command.args(["-c", "http.followRedirects=false"]);
+    // Unit tests use local repositories and a loopback git daemon as offline
+    // fixtures. This exception is absent from production builds; ext and
+    // other helpers remain denied.
+    #[cfg(test)]
+    command.env("GIT_ALLOW_PROTOCOL", "https:http:file:git");
     command.kill_on_drop(true);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -834,6 +929,12 @@ fn git_command() -> tokio::process::Command {
         command.process_group(0);
     }
     command
+}
+
+/// Apply independently of user/system Git config, including URL rewrites and
+/// redirects. Git's child transport processes inherit this allowlist.
+fn restrict_git_transports(command: &mut tokio::process::Command) {
+    command.env("GIT_ALLOW_PROTOCOL", "https:http");
 }
 
 fn apply_git_http_credentials(
@@ -975,14 +1076,33 @@ pub fn checkout_ref(repo: &Repository, ref_name: &str) -> Result<(), GitOpsError
         });
     }
 
-    // Try to resolve as a commit SHA first (full or abbreviated)
-    let object = repo
-        .revparse_single(ref_name)
-        .map_err(|e| GitOpsError::CheckoutFailed {
-            ref_name: ref_name.to_string(),
-            repo_path: repo_path.clone(),
-            reason: e.message().to_string(),
-        })?;
+    // Match clone_ref's branch-before-tag policy, including remote-only
+    // branches in a full clone. Qualified refs retain their exact meaning.
+    let resolve = || {
+        if is_full_commit_id(ref_name) {
+            return repo.find_object(git2::Oid::from_str(ref_name)?, None);
+        }
+        let branch = ref_name.strip_prefix("refs/heads/");
+        if (!ref_name.starts_with("refs/") && ref_name != "HEAD") || branch.is_some() {
+            for prefix in ["refs/heads/", "refs/remotes/origin/", "refs/tags/"] {
+                if branch.is_some() && prefix == "refs/tags/" {
+                    continue;
+                }
+                let name = branch.unwrap_or(ref_name);
+                match repo.revparse_single(&format!("{prefix}{name}")) {
+                    Ok(object) => return Ok(object),
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        repo.revparse_single(ref_name)
+    };
+    let object = resolve().map_err(|e| GitOpsError::CheckoutFailed {
+        ref_name: ref_name.to_string(),
+        repo_path: repo_path.clone(),
+        reason: e.message().to_string(),
+    })?;
 
     let commit = object
         .peel_to_commit()
@@ -1016,6 +1136,176 @@ mod tests {
     use super::*;
     use git2::Signature;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn production_transport_policy_refuses_local_and_ext_clones() {
+        for url in [
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "ext::false",
+            "git://127.0.0.1/repository",
+        ] {
+            let target = TempDir::new().unwrap();
+            let mut command = git_command();
+            // Exercise the production policy rather than the fixture exception.
+            restrict_git_transports(&mut command);
+            let output = command
+                .arg("clone")
+                .arg(url)
+                .arg(target.path().join("checkout"))
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("not allowed"), "{url}: {stderr}");
+            assert!(!target.path().join("checkout/.git").exists());
+        }
+    }
+
+    /// GitLab redirects a clone URL without `.git`; a repository cloned from
+    /// one must not fail because `git` follows no redirects.
+    #[tokio::test]
+    async fn cli_clones_follow_redirects_within_the_same_server() {
+        let mut server = mockito::Server::new_async().await;
+        let _redirect = server
+            .mock("GET", "/acme/app/info/refs?service=git-upload-pack")
+            .with_status(301)
+            .with_header(
+                "location",
+                "/acme/app.git/info/refs?service=git-upload-pack",
+            )
+            .expect_at_least(2)
+            .create_async()
+            .await;
+        // Once for the lookup of the redirect and once by `git` itself, for
+        // each of the two clones. The answer is not a repository.
+        let refs = server
+            .mock("GET", "/acme/app.git/info/refs?service=git-upload-pack")
+            .with_status(200)
+            .expect_at_least(4)
+            .create_async()
+            .await;
+        let url = format!("{}/acme/app", server.url());
+        let target = TempDir::new().unwrap();
+
+        assert!(
+            clone_ref(&url, &target.path().join("ref"), None, "refs/heads/main")
+                .await
+                .is_err()
+        );
+        assert!(sparse_clone_repo(
+            &url,
+            &target.path().join("sparse"),
+            "src",
+            Some("refs/heads/main"),
+            None
+        )
+        .await
+        .is_err());
+        refs.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cli_clone_does_not_follow_http_redirects() {
+        let mut origin = mockito::Server::new_async().await;
+        let mut internal = mockito::Server::new_async().await;
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(404)
+            .create_async()
+            .await;
+        let redirect = origin
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!("{}/repository.git/info/refs", internal.url()),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let target = TempDir::new().unwrap();
+        let mut command = git_command();
+        assert!(!command
+            .arg("clone")
+            .arg(format!("{}/repository.git", origin.url()))
+            .arg(target.path().join("cli"))
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success());
+        redirect.assert_async().await;
+        forbidden.assert_async().await;
+    }
+
+    #[test]
+    fn a_branch_name_with_a_nul_byte_is_refused_before_cloning() {
+        let target = TempDir::new().unwrap();
+        let url = "https://user:secret@git.example.test/repository.git";
+        let checkout = target.path().join("checkout");
+        let clones = [
+            clone_repo(url, &checkout, Some("main\0evil")),
+            clone_repo_with_credentials(url, &checkout, "example", "unused", Some("main\0evil")),
+        ];
+        for clone in clones {
+            let Err(error) = clone else {
+                panic!("a NUL byte is not a branch name");
+            };
+            assert!(
+                matches!(&error, GitOpsError::InvalidRef { ref_name, .. } if ref_name == "main\0evil"),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        assert!(!checkout.exists());
+    }
+
+    #[test]
+    fn libgit2_clones_refuse_cross_host_redirects() {
+        let mut origin = mockito::Server::new();
+        let mut internal = mockito::Server::new();
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(403)
+            .create();
+        let redirect = origin
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!(
+                    "{}/repository.git/info/refs",
+                    internal.url().replace("127.0.0.1", "localhost")
+                ),
+            )
+            .expect(2)
+            .create();
+        let target = TempDir::new().unwrap();
+        let Err(error) = clone_repo(
+            &format!("{}/repository.git", origin.url()),
+            &target.path().join("checkout"),
+            None,
+        ) else {
+            panic!("redirect must fail");
+        };
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        let Err(error) = clone_repo_with_credentials(
+            &format!("{}/repository.git", origin.url()),
+            &target.path().join("authenticated"),
+            "example",
+            "unused",
+            None,
+        ) else {
+            panic!("authenticated redirect must fail");
+        };
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        redirect.assert();
+        forbidden.assert();
+    }
 
     /// Create a local test repo with a commit, useful for testing checkout_ref
     /// without network access.
@@ -1147,6 +1437,129 @@ mod tests {
 
         // Verify file.txt doesn't exist (first commit had no files)
         assert!(!temp_dir.path().join("file.txt").exists());
+    }
+
+    #[test]
+    fn checkout_ref_prefers_hex_branch_over_same_named_tag() {
+        let (dir, repo) = create_test_repo();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap();
+        let first = tip.parent(0).unwrap();
+        repo.branch("deadbee", &first, false).unwrap();
+        repo.tag_lightweight("deadbee", tip.as_object(), false)
+            .unwrap();
+
+        checkout_ref(&repo, "deadbee").unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(first.id()));
+        assert!(!dir.path().join("file.txt").exists());
+
+        checkout_ref(&repo, "refs/tags/deadbee").unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(tip.id()));
+        assert!(dir.path().join("file.txt").exists());
+    }
+
+    #[test]
+    fn checkout_ref_resolves_remote_branch_before_same_named_tag() {
+        let (_dir, repo) = create_test_repo();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap();
+        let first = tip.parent(0).unwrap();
+        repo.reference("refs/remotes/origin/deadbee", first.id(), false, "fixture")
+            .unwrap();
+        repo.tag_lightweight("deadbee", tip.as_object(), false)
+            .unwrap();
+
+        for reference in ["deadbee", "refs/heads/deadbee"] {
+            checkout_ref(&repo, reference).unwrap();
+            assert_eq!(repo.head().unwrap().target(), Some(first.id()));
+        }
+    }
+
+    #[test]
+    fn checkout_full_sha_wins_over_sha_named_branch() {
+        let (_dir, repo) = create_test_repo();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap();
+        let first = tip.parent(0).unwrap();
+        let sha = first.id().to_string();
+        repo.branch(&sha, &tip, false).unwrap();
+        checkout_ref(&repo, &sha).unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(first.id()));
+    }
+
+    #[tokio::test]
+    async fn clone_full_sha_wins_over_sha_named_branch_including_sparse() {
+        let Some(origin) = origin_fixture() else {
+            return;
+        };
+        let repo = Repository::open(origin.url.strip_prefix("file://").unwrap()).unwrap();
+        let tip = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch(&origin.commits[0], &tip, false).unwrap();
+        let (target, cloned) = checkout(&origin, &origin.commits[0]).await;
+        assert_eq!(cloned.commit_sha, origin.commits[0]);
+        assert_eq!(file(&target, "file.txt").as_deref(), Some("one"));
+        let target = TempDir::new().unwrap();
+        let sparse = sparse_clone_repo(
+            &origin.url,
+            target.path(),
+            "subdir",
+            Some(&origin.commits[0]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sparse.head().unwrap().target().unwrap().to_string(),
+            origin.commits[0]
+        );
+        // A SHA-shaped branch is still available through its qualified name.
+        let (_, branch) = checkout(&origin, &format!("refs/heads/{}", origin.commits[0])).await;
+        assert_eq!(branch.commit_sha, origin.commits[2]);
+        let absent_sha = "1111111111111111111111111111111111111111";
+        repo.branch(absent_sha, &tip, false).unwrap();
+        let target = TempDir::new().unwrap();
+        assert!(
+            sparse_clone_repo(&origin.url, target.path(), "subdir", Some(absent_sha), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_revision_resolution_authenticates_lazy_fetch() {
+        let mut server = mockito::Server::new_async().await;
+        let auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("example:fixture-token")
+        );
+        let request = server
+            .mock("GET", "/info/refs?service=git-upload-pack")
+            .match_header("authorization", auth.as_str())
+            .with_status(503)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let (dir, repo) = create_test_repo();
+        repo.remote("origin", &server.url()).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_i64("core.repositoryformatversion", 1).unwrap();
+        config.set_str("extensions.partialClone", "origin").unwrap();
+        config.set_bool("remote.origin.promisor", true).unwrap();
+        config
+            .set_str("remote.origin.partialclonefilter", "blob:none")
+            .unwrap();
+        // Resolving a missing commit causes Git to fetch from the promisor.
+        // Even a failed fetch must carry authentication and never expose it.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            rev_parse(
+                dir.path(),
+                "2222222222222222222222222222222222222222^{commit}",
+                Some(("example", "fixture-token")),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err();
+        assert!(!error.contains("fixture-token"));
+        request.assert_async().await;
     }
 
     #[test]
@@ -1462,7 +1875,7 @@ mod tests {
             .head_detached()
             .unwrap());
 
-        for length in [7, 12] {
+        for length in [4, 6, 7, 12] {
             let short = &origin.commits[1][..length];
             let (target, cloned) = checkout(&origin, short).await;
             assert_eq!(cloned.kind, ClonedRefKind::Commit, "{short}");
@@ -1665,6 +2078,37 @@ mod tests {
         assert_eq!(sparse_checkout_pattern("apps/web?"), r"/apps/web\?/");
         assert_eq!(sparse_checkout_pattern("apps/*"), r"/apps/\*/");
         assert_eq!(sparse_checkout_pattern(r"apps/web]"), r"/apps/web\]/");
+    }
+
+    #[tokio::test]
+    async fn sparse_clone_resolves_remote_branch_before_tag_and_rejects_missing_ref() {
+        let Some(origin) = origin_fixture() else {
+            return;
+        };
+        for (reference, expected) in [
+            ("dual", origin.commits[2].as_str()),
+            ("refs/tags/dual", origin.commits[0].as_str()),
+            ("refs/heads/feature", origin.feature_commit.as_str()),
+            (&origin.feature_commit[..10], origin.feature_commit.as_str()),
+        ] {
+            let target = TempDir::new().unwrap();
+            let repo =
+                sparse_clone_repo(&origin.url, target.path(), "subdir", Some(reference), None)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                repo.head().unwrap().target().unwrap().to_string(),
+                expected,
+                "{reference}"
+            );
+        }
+        // A path in the repository must not turn a missing ref into a successful path checkout.
+        let target = TempDir::new().unwrap();
+        assert!(
+            sparse_clone_repo(&origin.url, target.path(), "subdir", Some("file.txt"), None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

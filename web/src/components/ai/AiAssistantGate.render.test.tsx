@@ -12,6 +12,7 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { client } from '@/api/client/client.gen'
+import { restoreApiClient } from '@/test/api-client'
 import { installBrowserWindow } from '@/test/dom'
 import { AiAssistantGate } from './AiAssistantGate'
 
@@ -21,7 +22,7 @@ const originalConfig = client.getConfig()
 
 afterEach(() => {
   cleanup()
-  client.setConfig(originalConfig)
+  restoreApiClient(originalConfig)
 })
 
 const activeKey = {
@@ -104,7 +105,7 @@ test('opens the assistant when a local provider key is active', async () => {
   renderGate()
 
   await screen.findByText('assistant chat')
-  expect(screen.queryByText('Get things running on Temps by chat')).toBeNull()
+  expect(screen.queryByText('Connect an AI provider')).toBeNull()
 })
 
 test('opens the assistant when managed AI is available', async () => {
@@ -115,7 +116,7 @@ test('opens the assistant when managed AI is available', async () => {
   renderGate()
 
   await screen.findByText('assistant chat')
-  expect(screen.queryByText('Get things running on Temps by chat')).toBeNull()
+  expect(screen.queryByText('Connect an AI provider')).toBeNull()
 })
 
 test('a linked but unentitled instance onboards instead of opening the chat', async () => {
@@ -128,7 +129,7 @@ test('a linked but unentitled instance onboards instead of opening the chat', as
   })
   renderGate()
 
-  await screen.findByText('Get things running on Temps by chat')
+  await screen.findByText('Connect an AI provider')
   expect(screen.queryByText('assistant chat')).toBeNull()
   expect(
     screen
@@ -171,7 +172,7 @@ test('a failed capability check explains itself and recovers on retry', async ()
   available = true
   fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
   await waitFor(() =>
-    expect(screen.getByText('Get things running on Temps by chat')).toBeTruthy()
+    expect(screen.getByText('Connect an AI provider')).toBeTruthy()
   )
   expect(screen.queryByText('assistant chat')).toBeNull()
 })

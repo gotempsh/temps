@@ -14,14 +14,19 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use rustls::crypto::CryptoProvider;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use std::fs;
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+mod completion;
+mod console_access;
+mod eager_dns;
+mod generated_hostname;
+use eager_dns::issuance_contact;
+use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopback_zone};
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
-use temps_core::{url_validation::validate_ipv4, AppSettings, EncryptionService};
+use temps_config::AppSettings;
+use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
     AzureCredentials, CloudflareCredentials, DigitalOceanCredentials, GcpCredentials,
     ProviderCredentials, Route53Credentials,
@@ -84,7 +89,7 @@ pub enum TlsMode {
 pub struct SetupCommand {
     /// Database connection URL. Prefer TEMPS_DATABASE_URL (or TEMPS_DATABASE_URL_FILE / the systemd credential temps_database_url): the flag form puts the password in the process command line
     #[arg(long, env = "TEMPS_DATABASE_URL", hide_env_values = true)]
-    pub database_url: String,
+    pub database_url: Option<String>,
 
     /// Data directory for storing configuration and runtime files
     #[arg(long, env = "TEMPS_DATA_DIR")]
@@ -93,6 +98,11 @@ pub struct SetupCommand {
     /// Admin user email address (required unless --auto is used)
     #[arg(long)]
     pub admin_email: Option<String>,
+
+    /// Default admin and ACME contact for this run. Overrides a saved ACME contact.
+    /// --admin-email and --letsencrypt-email override their respective defaults.
+    #[arg(long)]
+    pub email: Option<String>,
 
     /// Admin user display name (default: "Admin")
     #[arg(long, default_value = "Admin")]
@@ -255,8 +265,25 @@ pub struct SetupCommand {
     /// and (like the sslip.io domain default above) skip SSL/DNS-provider
     /// setup even if --wildcard-domain is explicitly given. Zero prompts
     /// required. Use this for unattended/scripted installs.
-    #[arg(long, default_value = "false")]
+    #[arg(long, visible_alias = "yes", default_value = "false")]
     pub auto: bool,
+
+    /// Restart Docker at the end of setup if that is what applies its new
+    /// address pool. Every container on this host stops; those without a
+    /// restart policy stay stopped until started again.
+    /// Without it, Docker is restarted only when it has no containers, or
+    /// after a yes on the terminal
+    #[arg(long, conflicts_with = "skip_docker_address_pools")]
+    pub restart_docker: bool,
+
+    /// Leave Docker's daemon.json alone. By default setup adds an address
+    /// pool (10.204.0.0/14 in /24 networks) when Docker runs on its built-in
+    /// pools, which run out after about 31 networks
+    #[arg(long)]
+    pub skip_docker_address_pools: bool,
+
+    #[command(flatten)]
+    pub console_access: console_access::ConsoleAccessArgs,
 }
 
 fn generate_secure_password() -> String {
@@ -330,10 +357,10 @@ async fn ensure_system_user(db: &sea_orm::DatabaseConnection) -> anyhow::Result<
     Ok(())
 }
 
-/// Result type indicating whether the user was created or password was reset
+/// Only a newly created administrator has a credential to return.
 pub enum AdminUserResult {
     Created(users::Model, String),
-    PasswordReset(users::Model, String),
+    Existing(users::Model),
 }
 
 async fn create_admin_user(
@@ -344,18 +371,6 @@ async fn create_admin_user(
 ) -> anyhow::Result<AdminUserResult> {
     let email_lower = email.to_lowercase();
 
-    // Use provided password or generate a secure one
-    let password = provided_password
-        .map(|p| p.to_string())
-        .unwrap_or_else(generate_secure_password);
-
-    // Hash password with Argon2
-    let argon2 = Argon2::default();
-    let password_hash = argon2
-        .hash_password(password.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Password hashing failed: {}", e))?
-        .to_string();
-
     // Check if user exists
     let existing_user = users::Entity::find()
         .filter(users::Column::Email.eq(&email_lower))
@@ -363,12 +378,6 @@ async fn create_admin_user(
         .await?;
 
     if let Some(existing) = existing_user {
-        // User exists - reset password
-        let mut user_update: users::ActiveModel = existing.into();
-        user_update.password_hash = Set(Some(password_hash));
-        user_update.updated_at = Set(chrono::Utc::now());
-        let updated_user = user_update.update(conn).await?;
-
         // Ensure user has admin role
         let admin_role = roles::Entity::find()
             .filter(roles::Column::Name.eq("admin"))
@@ -384,26 +393,28 @@ async fn create_admin_user(
 
         // Check if user already has admin role
         let has_admin_role = user_roles::Entity::find()
-            .filter(user_roles::Column::UserId.eq(updated_user.id))
+            .filter(user_roles::Column::UserId.eq(existing.id))
             .filter(user_roles::Column::RoleId.eq(admin_role.id))
             .one(conn)
             .await?;
 
         if has_admin_role.is_none() {
-            // Assign admin role
-            let user_role = user_roles::ActiveModel {
-                user_id: Set(updated_user.id),
-                role_id: Set(admin_role.id),
-                created_at: Set(chrono::Utc::now()),
-                updated_at: Set(chrono::Utc::now()),
-                ..Default::default()
-            };
-            user_role.insert(conn).await?;
+            anyhow::bail!("Setup found existing user {} without the admin role. Supply the existing administrator's email.", existing.id);
         }
-
-        debug!("Reset password for admin user: {}", email_lower);
-        return Ok(AdminUserResult::PasswordReset(updated_user, password));
+        return Ok(AdminUserResult::Existing(existing));
     }
+
+    // Use provided password or generate a secure one
+    let password = provided_password
+        .map(|p| p.to_string())
+        .unwrap_or_else(generate_secure_password);
+
+    // Hash password with Argon2
+    let argon2 = Argon2::default();
+    let password_hash = argon2
+        .hash_password(password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("Password hashing failed: {}", e))?
+        .to_string();
 
     // Create new user
     let new_user = users::ActiveModel {
@@ -424,12 +435,14 @@ async fn create_admin_user(
         ..Default::default()
     };
 
-    let user = new_user.insert(conn).await?;
+    use sea_orm::TransactionTrait;
+    let txn = conn.begin().await?;
+    let user = new_user.insert(&txn).await?;
 
     // Get admin role
     let admin_role = roles::Entity::find()
         .filter(roles::Column::Name.eq("admin"))
-        .one(conn)
+        .one(&txn)
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -448,7 +461,8 @@ async fn create_admin_user(
         ..Default::default()
     };
 
-    user_role.insert(conn).await?;
+    user_role.insert(&txn).await?;
+    txn.commit().await?;
 
     debug!("Created admin user: {}", email_lower);
     Ok(AdminUserResult::Created(user, password))
@@ -502,7 +516,6 @@ async fn create_dns_provider(
 
 /// Result of git provider creation
 pub struct GitProviderCreationResult {
-    #[allow(dead_code)] // Provider is available for future use (e.g., repository sync)
     pub provider: git_providers::Model,
     pub connection: git_provider_connections::Model,
 }
@@ -613,16 +626,26 @@ async fn create_git_provider(
 }
 
 async fn verify_cloudflare_token(token: &str) -> anyhow::Result<bool> {
-    let provider = CloudflareDnsProvider::new(token.to_string());
+    let provider = CloudflareDnsProvider::new(token.to_string())?;
     match provider.test_api_access().await {
         Ok(true) => Ok(true),
-        Ok(false) => Err(anyhow::anyhow!(
-            "Cloudflare API token is invalid or does not have required permissions.\n\
-             Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
-             Create one at: https://dash.cloudflare.com/profile/api-tokens"
-        )),
+        Ok(false) => Err(anyhow::anyhow!(cloudflare_token_rejected_message())),
         Err(e) => Err(anyhow::anyhow!("Failed to verify Cloudflare token: {}", e)),
     }
+}
+
+/// What setup says when Cloudflare rejects the DNS token: the permission it
+/// needs, the template link, and that the link's zone scope must be
+/// narrowed (it opens with every zone selected).
+fn cloudflare_token_rejected_message() -> String {
+    format!(
+        "Cloudflare API token is invalid or does not have required permissions.\n\
+         Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
+         Create one with the permissions already filled in: {}\n\
+         Before creating it, set Zone Resources to your domain's zone only: \
+         the link starts with all zones selected.",
+        temps_ingress::reachability::plan::cloudflare_dns_token_url()
+    )
 }
 
 /// GitHub user info returned from the API
@@ -737,7 +760,7 @@ fn github_identity_from_response(
 }
 
 async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let probe_response = client
         .get("https://api.github.com/rate_limit")
         .header("Authorization", format!("Bearer {}", token))
@@ -791,32 +814,37 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    // Try multiple services
-    let services = vec![
-        ("https://api.ipify.org?format=json", "ip"),
-        ("https://ipinfo.io/json", "ip"),
-        ("https://api.myip.com", "ip"),
-    ];
+    #[derive(serde::Deserialize)]
+    struct EchoResponse {
+        ip: std::net::IpAddr,
+    }
 
-    for (url, field) in services {
-        match client.get(url).send().await {
-            Ok(response) => {
-                if let Ok(json) = response.json::<serde_json::Value>().await {
-                    if let Some(ip) = json.get(field).and_then(|v| v.as_str()) {
-                        // Validate it looks like an IP address
-                        if ip.parse::<std::net::IpAddr>().is_ok() {
-                            return Ok(ip.to_string());
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                debug!("Failed to get IP from {}: {}", url, e);
+    // A proxy or private
+    // exit address is not an origin for the installer to publish in DNS.
+    for url in [
+        "https://api.ipify.org?format=json",
+        "https://ipinfo.io/json",
+        "https://api.myip.com",
+    ] {
+        let response = match client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Ok(response) => response,
+            Err(error) => {
+                debug!(%url, %error, "Public IP lookup failed");
                 continue;
+            }
+        };
+        if let Ok(echo) = response.json::<EchoResponse>().await {
+            if is_public_setup_origin(echo.ip) {
+                return Ok(echo.ip.to_string());
             }
         }
     }
@@ -824,6 +852,14 @@ async fn detect_public_ip() -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
         "Unable to auto-detect public IP. Please provide --server-ip manually."
     ))
+}
+
+fn is_public_setup_origin(address: std::net::IpAddr) -> bool {
+    let public = match address {
+        std::net::IpAddr::V4(ip) => validate_ipv4(&ip),
+        std::net::IpAddr::V6(ip) => temps_core::url_validation::validate_ipv6(&ip),
+    };
+    public.is_ok() && temps_core::known_proxies::known_proxy(address).is_none()
 }
 
 /// Detect the primary private/LAN IP address as a fallback when public IP detection fails.
@@ -867,7 +903,6 @@ fn print_warning(message: &str) {
     println!("{} {}", "⚠️ ".bright_yellow(), message.bright_yellow());
 }
 
-#[allow(dead_code)]
 fn print_error(message: &str) {
     println!("{} {}", "❌".bright_red(), message.bright_red());
 }
@@ -941,7 +976,7 @@ async fn download_geolite2_database(data_dir: &Path) -> anyhow::Result<()> {
     println!();
 
     // Create HTTP client
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(GEOLITE2_DOWNLOAD_URL)
         .send()
@@ -1090,7 +1125,7 @@ fn show_geolite2_missing_warning(data_dir: &Path) {
     println!(
         "   {} {}",
         "📍".bright_yellow(),
-        "GeoLite2-City.mmdb is required to run the application".bright_white()
+        "GeoLite2-City.mmdb is needed for geolocation".bright_white()
     );
     println!(
         "{}",
@@ -1131,7 +1166,7 @@ fn show_geolite2_missing_warning(data_dir: &Path) {
     );
     println!();
     println!(
-        "   {} Setup can continue, but {} will fail without this file.",
+        "   {} Setup can continue; {} runs without geolocation until this file is provided.",
         "ℹ️ ".bright_blue(),
         "temps serve".bright_cyan()
     );
@@ -1280,6 +1315,8 @@ async fn import_external_certificate(
 ) -> anyhow::Result<domains::Model> {
     use chrono::Utc;
 
+    let domain = crate::commands::domain::storable_domain_name(domain)?;
+    let domain = domain.as_str();
     let is_wildcard = domain.starts_with("*.");
 
     // Encrypt the private key
@@ -1288,10 +1325,7 @@ async fn import_external_certificate(
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
+    let existing = domains::find_live(db, domain).await?;
 
     if let Some(existing_domain) = existing {
         // Update existing domain
@@ -1301,12 +1335,16 @@ async fn import_external_certificate(
         domain_update.expiration_time = Set(Some(expiration_time));
         domain_update.status = Set("active".to_string());
         domain_update.last_renewed = Set(Some(Utc::now()));
-        domain_update.last_error = Set(None);
-        domain_update.last_error_type = Set(None);
+        // An imported certificate ends any failed ACME or on-demand streak.
+        domain_update.clear_certificate_failure();
         domain_update.verification_method = Set("manual".to_string());
         domain_update.updated_at = Set(Utc::now());
 
-        let updated = domain_update.update(db).await?;
+        // An order placed before this import is never finalized over it.
+        let txn = db.begin().await?;
+        let updated = domain_update.update(&txn).await?;
+        temps_entities::acme_orders::supersede_pending(&txn, updated.id).await?;
+        txn.commit().await?;
         Ok(updated)
     } else {
         // Create new domain
@@ -1488,8 +1526,8 @@ fn configure_on_demand_tls(
     tls_mode: TlsMode,
 ) {
     let zone = preview_domain.trim();
-    let sslip_ip_is_public =
-        sslip_ipv4_from_zone(zone).is_none_or(|address| validate_ipv4(&address).is_ok());
+    let sslip_ip_is_public = embedded_ipv4_from_zone(zone, "sslip.io")
+        .is_none_or(|address| validate_ipv4(&address).is_ok());
     let can_issue = tls_mode == TlsMode::Auto
         && !zone.is_empty()
         && !is_loopback_zone(zone)
@@ -1505,83 +1543,12 @@ fn extract_preview_domain(wildcard_domain: &str) -> String {
     wildcard_domain.trim_start_matches("*.").to_string()
 }
 
-/// True if `zone` is a loopback zone (`127.0.0.1.sslip.io`, `localhost`, …) —
-/// local mode, where Let's Encrypt cannot reach the box for the HTTP-01
-/// challenge, so on-demand TLS would never fire. This is the only condition
-/// that gates ADR-018 §6 on-demand-TLS auto-enablement; any other (non-empty,
-/// non-loopback) base domain qualifies, regardless of whether it is sslip.io.
-/// Build the wildcard-DNS base domain for `ip`, using the **dashed** spelling.
-///
-/// Wildcard-DNS services (sslip.io and friends) locate the target address by
-/// scanning the hostname for four numeric components joined by a *single*
-/// separator style, taking the leftmost match — and that match is not anchored
-/// to the base domain. With a dotted base, any generated label ending in a
-/// number donates it to the front of the IP and the name resolves elsewhere:
-///
-/// ```text
-/// observability-starter-1.127.0.0.1.sslip.io  ->  1.127.0.0
-/// pr-42.127.0.0.1.sslip.io                    ->  42.127.0.0
-/// ```
-///
-/// Deployment slugs are `{project}-{n}` and preview environments are
-/// `pr-{number}`, so on a dotted base that is *every* generated hostname. The
-/// dashed spelling makes the separator styles disagree (`1.127-0-0` mixes a dot
-/// and dashes, so it is rejected) and the real `127-0-0-1` wins.
-///
-/// The published installer emits the same dashed form and passes it via
-/// `--wildcard-domain`; this covers `temps setup --auto` generating its own.
-///
-/// Note: IPv4 only. sslip.io spells IPv6 with dashes for `:` and this does not
-/// handle that — pre-existing, and `--wildcard-domain` remains the escape hatch.
-fn sslip_domain_for(ip: &str) -> anyhow::Result<String> {
-    let address = ip.parse::<Ipv4Addr>().map_err(|error| {
-        anyhow::anyhow!(
-            "Cannot generate a sslip.io domain from server IP '{ip}': {error}. \
-             Automatic domains currently require IPv4; provide --server-ip with a valid IPv4 \
-             address or use an explicit --wildcard-domain."
-        )
-    })?;
-    Ok(format!(
-        "{}.sslip.io",
-        address.to_string().replace('.', "-")
-    ))
-}
-
-fn sslip_ipv4_from_zone(zone: &str) -> Option<Ipv4Addr> {
-    let encoded = zone
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-        .strip_suffix(".sslip.io")?
-        .to_string();
-
-    encoded
-        .parse()
-        .ok()
-        .or_else(|| encoded.replace('-', ".").parse().ok())
-}
-
-fn is_loopback_zone(zone: &str) -> bool {
-    let z = zone.trim().trim_end_matches('.').to_ascii_lowercase();
-    z == "localhost"
-        || z.ends_with(".localhost")
-        || z.starts_with("127.0.0.1")
-        || z.contains("127-0-0-1")
-        // `localho.st` is a real public DNS name that resolves to 127.0.0.1 --
-        // used throughout this codebase as the local/loopback dev domain
-        // (see doctor.rs's "default - configure a real domain for
-        // production" warning and the proxy's SameSite-safe cookie tests)
-        // specifically so browsers treat it as a normal internet host. It is
-        // still loopback for ACME purposes: Let's Encrypt's HTTP-01/on-demand
-        // validators cannot reach a box whose public DNS answer is its own
-        // loopback address, so issuance can never succeed and on-demand TLS
-        // must stay off here exactly as it does for `localhost`/`127.0.0.1`.
-        || z == "localho.st"
-        || z.ends_with(".localho.st")
-}
-
 impl SetupCommand {
     fn resolve_installation_inputs(&mut self) -> anyhow::Result<()> {
+        if let Some(email) = &self.email {
+            self.admin_email.get_or_insert_with(|| email.clone());
+            self.letsencrypt_email.get_or_insert_with(|| email.clone());
+        }
         if let Some(path) = &self.admin_password_file {
             let password = fs::read_to_string(path).map_err(|error| {
                 anyhow::anyhow!(
@@ -1687,7 +1654,42 @@ impl SetupCommand {
         Ok(())
     }
 
-    pub fn execute(mut self) -> anyhow::Result<()> {
+    pub fn execute(self) -> anyhow::Result<()> {
+        self.console_access.validate()?;
+        let console_access = console_access::ConsoleAccessStep {
+            args: self.console_access.clone(),
+            database_url: self.database_url.clone(),
+            interactive: !self.non_interactive
+                && !self.auto
+                && !matches!(self.output_format, OutputFormat::Json)
+                && super::docker_pools::stdin_is_terminal(),
+            json_output: matches!(self.output_format, OutputFormat::Json),
+        };
+        let pools = DockerPoolsStep {
+            skip: self.skip_docker_address_pools,
+            restart_requested: self.restart_docker,
+            interactive: !self.non_interactive
+                && !self.auto
+                && !matches!(self.output_format, OutputFormat::Json),
+            json_output: matches!(self.output_format, OutputFormat::Json),
+        };
+        let completion = self.provision()?;
+        // Before Docker may restart, which can take the database with it.
+        let access = console_access.run();
+        // Reported last, and also when the list was not saved: the generated
+        // password is shown nowhere else.
+        completion.report(access.as_ref().err())?;
+        pools.run();
+        access
+    }
+
+    fn provision(mut self) -> anyhow::Result<completion::Completion> {
+        // Setup provisions the database it is given, never a discovered one.
+        let database_url = crate::database_url_source::resolve_database_url(
+            self.database_url.as_deref(),
+            crate::database_url_source::UrlDiscovery::ThisProcess,
+        )?
+        .into_url();
         self.resolve_installation_inputs()?;
         print_header();
 
@@ -1774,7 +1776,7 @@ impl SetupCommand {
         print_section("Database Setup");
         print_substep("Checking database connectivity...");
 
-        let db = match rt.block_on(temps_database::establish_connection(&self.database_url)) {
+        let db = match rt.block_on(temps_schema::establish_connection(&database_url)) {
             Ok(db) => {
                 print_substep(&format!("{} Database reachable", "✓".bright_green()));
                 print_substep("Running migrations...");
@@ -1879,16 +1881,17 @@ impl SetupCommand {
                     }
                 }
             };
-            let sslip_domain = sslip_domain_for(&ip)?;
+            let suffix = "sslip.io";
+            let sslip_domain = generated_domain_for(&ip, suffix)?;
             print_success(&format!(
-                "No --wildcard-domain given — defaulting to sslip.io: {}",
+                "No --wildcard-domain given — using the generated domain {}",
                 format!("*.{sslip_domain}").bright_cyan()
             ));
-            print_warning(
-                "The generated hostname uses the third-party sslip.io DNS service and is \
-                 intended for quick-start use. Configure your own wildcard domain for production.",
-            );
-            if sslip_ipv4_from_zone(&sslip_domain)
+            print_warning(&format!(
+                "The generated hostname uses the {suffix} DNS service and is \
+                 intended for quick-start use. Configure your own wildcard domain for production."
+            ));
+            if embedded_ipv4_from_zone(&sslip_domain, suffix)
                 .is_some_and(|address| validate_ipv4(&address).is_err())
             {
                 print_warning(
@@ -1900,11 +1903,13 @@ impl SetupCommand {
             println!();
         }
 
-        let wildcard_domain = self.wildcard_domain.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
-            )
-        })?;
+        let wildcard_domain = temps_domains::normalize_domain_name(
+            self.wildcard_domain.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
+                )
+            })?,
+        );
 
         // Initialize roles (admin, user)
         print_section("Initializing Roles");
@@ -1917,7 +1922,7 @@ impl SetupCommand {
         // resources (e.g., GitHub App installations) that reference user_id=0
         rt.block_on(ensure_system_user(db.as_ref()))?;
 
-        // Create admin user (or reset password if user exists)
+        // Create the bootstrap administrator on the first run.
         print_section("Admin User Setup");
         let (user, password) = match rt.block_on(create_admin_user(
             db.as_ref(),
@@ -1929,9 +1934,9 @@ impl SetupCommand {
                 print_success("Admin user created");
                 (user, password)
             }
-            AdminUserResult::PasswordReset(user, password) => {
-                print_success("Admin user password reset");
-                (user, password)
+            AdminUserResult::Existing(user) => {
+                print_success("Existing administrator retained");
+                (user, String::new())
             }
         };
 
@@ -2226,7 +2231,7 @@ impl SetupCommand {
 
                 let cf_provider = CloudflareDnsProvider::new(cloudflare_token_for_dns.clone().ok_or_else(|| {
                     anyhow::anyhow!("DNS A record creation requires Cloudflare provider. Use --skip-dns-records to skip.")
-                })?);
+                })?)?;
 
                 print_section("DNS A Record Setup");
                 let wildcard_record_name = if subdomain_prefix.is_empty() {
@@ -2293,14 +2298,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // Check if SSL provisioning is skipped
@@ -2353,7 +2358,7 @@ impl SetupCommand {
 
                 let cf_provider = CloudflareDnsProvider::new(cloudflare_token_for_dns.clone().ok_or_else(|| {
                     anyhow::anyhow!("DNS A record creation requires Cloudflare provider. Use --skip-dns-records to skip.")
-                })?);
+                })?)?;
 
                 print_section("DNS A Record Setup");
                 let wildcard_record_name = if subdomain_prefix.is_empty() {
@@ -2420,14 +2425,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         // SSL Certificate Provisioning
@@ -2440,13 +2445,13 @@ impl SetupCommand {
         println!();
 
         // Initialize TLS crypto provider (required by rustls)
-        let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+        temps_core::tls_provider::install_default();
 
         // Step 1: Verify Cloudflare zone and detect server IP
         print_step(1, 8, "Verifying Cloudflare zone and detecting server IP");
         let cf_provider = CloudflareDnsProvider::new(cloudflare_token_for_dns.clone().ok_or_else(|| {
                     anyhow::anyhow!("DNS A record creation requires Cloudflare provider. Use --skip-dns-records to skip.")
-                })?);
+                })?)?;
 
         // Extract base domain from wildcard (e.g., "*.app.example.com" -> "example.com")
         let base_domain = wildcard_domain
@@ -2549,7 +2554,6 @@ impl SetupCommand {
 
         // Set Let's Encrypt environment based on --letsencrypt-staging flag
         if self.letsencrypt_staging {
-            std::env::set_var("LETSENCRYPT_MODE", "staging");
             print_substep(&format!(
                 "{} Using Let's Encrypt staging environment",
                 "ℹ".bright_blue()
@@ -2563,7 +2567,15 @@ impl SetupCommand {
                 encryption_service_arc.clone(),
             ));
         let cert_provider: std::sync::Arc<dyn temps_domains::tls::CertificateProvider> =
-            std::sync::Arc::new(LetsEncryptProvider::new(repository.clone()));
+            std::sync::Arc::new(
+                LetsEncryptProvider::new(repository.clone()).with_environment(
+                    if self.letsencrypt_staging {
+                        "staging"
+                    } else {
+                        "production"
+                    },
+                ),
+            );
         let domain_service = DomainService::new(
             db.clone(),
             cert_provider,
@@ -2591,13 +2603,8 @@ impl SetupCommand {
                         "{} Domain already exists, using existing record",
                         "ℹ".bright_blue()
                     ));
-                    rt.block_on(async {
-                        domains::Entity::find()
-                            .filter(domains::Column::Domain.eq(&wildcard_domain))
-                            .one(db.as_ref())
-                            .await
-                    })?
-                    .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
+                    rt.block_on(domains::find_live(db.as_ref(), &wildcard_domain))?
+                        .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
                 } else {
                     println!();
                     return Err(anyhow::anyhow!("Failed to create domain: {}", e));
@@ -2606,11 +2613,11 @@ impl SetupCommand {
         };
         println!();
 
-        // Check if domain already has a valid certificate. "active_renewal_failed"
-        // still has a usable cert (only its last renewal failed), so it counts too.
-        if temps_entities::domains::CERT_SERVING_STATUSES.contains(&domain.status.as_str())
-            && domain.certificate.is_some()
-        {
+        let Some(acme_email) = issuance_contact(
+            DomainService::can_reuse_serving_certificate(&domain),
+            self.letsencrypt_email.as_deref(),
+        )?
+        else {
             println!(
                 "   {} Domain '{}' already has a valid certificate!",
                 "🎉".bright_green(),
@@ -2637,21 +2644,21 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
-        }
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
+        };
 
         // Step 4: Request DNS-01 challenge from Let's Encrypt
         print_step(4, 8, "Requesting Let's Encrypt DNS-01 challenge");
         print_spinner_step("Contacting Let's Encrypt ACME server");
         let challenge_data =
-            rt.block_on(domain_service.request_challenge(&wildcard_domain, &admin_email))?;
+            rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email))?;
         print_spinner_done();
 
         if challenge_data.status == "completed" {
@@ -2680,14 +2687,14 @@ impl SetupCommand {
             }
             println!();
 
-            return finish_setup(
-                &user,
-                &password,
-                &wildcard_domain,
-                self.non_interactive,
-                self.admin_password.is_some(),
-                &self.output_format,
-            );
+            return Ok(completion::Completion {
+                user,
+                password,
+                wildcard_domain,
+                non_interactive: self.non_interactive,
+                password_was_provided: self.admin_password.is_some(),
+                output_format: self.output_format,
+            });
         }
 
         print_substep(&format!(
@@ -2859,8 +2866,7 @@ impl SetupCommand {
                 }
 
                 // Request a new challenge (this creates a new ACME order)
-                match rt.block_on(domain_service.request_challenge(&wildcard_domain, &admin_email))
-                {
+                match rt.block_on(domain_service.request_challenge(&wildcard_domain, acme_email)) {
                     Ok(new_challenge) => {
                         if new_challenge.status == "completed" {
                             // Certificate was issued immediately (unlikely but possible)
@@ -2959,7 +2965,7 @@ impl SetupCommand {
                 "Requesting certificate issuance (attempt {}/{})",
                 attempt, max_retries
             ));
-            match rt.block_on(domain_service.complete_challenge(&wildcard_domain, &admin_email)) {
+            match rt.block_on(domain_service.complete_challenge(&wildcard_domain, acme_email)) {
                 Ok(completed_domain) => {
                     print_spinner_done();
                     // Success means a cert is being served. "active_renewal_failed" also
@@ -3128,156 +3134,219 @@ impl SetupCommand {
         }
         println!();
 
-        finish_setup(
-            &user,
-            &password,
-            &wildcard_domain,
-            self.non_interactive,
-            self.admin_password.is_some(),
-            &self.output_format,
-        )
+        Ok(completion::Completion {
+            user,
+            password,
+            wildcard_domain,
+            non_interactive: self.non_interactive,
+            password_was_provided: self.admin_password.is_some(),
+            output_format: self.output_format,
+        })
     }
 }
 
-/// JSON output structure for automation
-#[derive(serde::Serialize)]
-struct SetupResult {
-    success: bool,
-    admin_email: String,
-    admin_password: Option<String>,
-    wildcard_domain: String,
-    message: String,
+/// Docker's address pool, configured once setup succeeded (the server is
+/// not running yet, so a restart interrupts none of its work). Every sandbox
+/// and workspace gets a Docker network of its own, and Docker's built-in
+/// pools run out after about 31.
+struct DockerPoolsStep {
+    skip: bool,
+    restart_requested: bool,
+    interactive: bool,
+    /// Keep stdout for the JSON result.
+    json_output: bool,
 }
 
-fn finish_setup(
-    user: &users::Model,
-    password: &str,
-    wildcard_domain: &str,
-    non_interactive: bool,
-    password_was_provided: bool,
-    output_format: &OutputFormat,
-) -> anyhow::Result<()> {
-    // JSON output for automation
-    if matches!(output_format, OutputFormat::Json) {
-        let result = SetupResult {
-            success: true,
-            admin_email: user.email.clone(),
-            admin_password: if password.is_empty() {
-                None
-            } else {
-                Some(password.to_string())
-            },
-            wildcard_domain: wildcard_domain.to_string(),
-            message: "Setup completed successfully".to_string(),
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result)
-                .unwrap_or_else(|_| r#"{"success":true}"#.to_string())
-        );
-        return Ok(());
-    }
+impl DockerPoolsStep {
+    /// Never fails setup: Temps works on the built-in pools, with fewer
+    /// networks, and `temps doctor` reports it.
+    fn run(&self) {
+        use super::docker_pools::{self, EnsureOptions, Ensured};
 
-    // Text output (default)
-    print_section("Setup Complete!");
-
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!("{}", "   🎉 Temps is ready to use!".bright_white().bold());
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    println!(
-        "{} {}",
-        "Wildcard Domain:".bright_white().bold(),
-        wildcard_domain.bright_cyan()
-    );
-
-    // Only show password and prompt if password was auto-generated (not user-provided)
-    // and we're not in non-interactive mode
-    let show_password_prompt = !password.is_empty() && !password_was_provided;
-
-    if show_password_prompt {
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
-        println!(
-            "{} {}",
-            "Admin Password:".bright_white().bold(),
-            password.bright_yellow().bold()
-        );
-        println!();
-        println!(
-            "{}",
-            "⚠️  IMPORTANT: Save this password now!"
-                .bright_yellow()
-                .bold()
-        );
-        println!(
-            "{}",
-            "This is the only time it will be displayed.".bright_white()
-        );
-        println!();
-
-        if !non_interactive {
-            loop {
-                if ask_confirmation("Have you saved the password? (y/n):")? {
-                    break;
-                }
-                println!();
-                println!(
-                    "{} {}",
-                    "Password:".bright_white().bold(),
-                    password.bright_yellow().bold()
-                );
-                println!();
-            }
+        if self.skip || !cfg!(target_os = "linux") {
+            return;
         }
-    } else if !password.is_empty() {
-        // Password was provided by user, just show email
-        println!(
-            "{} {}",
-            "Admin Email:".bright_white().bold(),
-            user.email.bright_cyan()
-        );
+        let interactive = self.interactive && docker_pools::stdin_is_terminal();
+        let options = EnsureOptions {
+            restart_requested: self.restart_requested,
+            restart_unasked_when_empty: true,
+            interactive,
+        };
+        let ask = || docker_pools::ask(docker_pools::RESTART_QUESTION);
+        let outcome = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime.block_on(docker_pools::ensure(options, &ask)),
+            Err(error) => Ok(Ensured::Skipped(format!(
+                "could not start the async runtime: {error}"
+            ))),
+        };
+        let line = match outcome {
+            Ok(ensured) => ensured.describe(),
+            Err(error) => format!(
+                "Warning: {error}. Docker keeps its current address pools; `temps doctor \
+                 docker-pools` checks them again."
+            ),
+        };
+        if self.json_output {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
     }
-
-    println!();
-    println!("{}", "Next steps:".bright_white().bold());
-    println!();
-    println!("   {} Start the server:", "1.".bright_cyan());
-    println!(
-        "      {} TEMPS_DATABASE_URL=<URL> temps serve",
-        "$".bright_cyan()
-    );
-    println!();
-    println!(
-        "   {} Access the admin panel at http://localhost:3000",
-        "2.".bright_cyan()
-    );
-    println!();
-    println!(
-        "{}",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-    );
-    println!();
-
-    debug!("Setup completed successfully");
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
+        let message = cloudflare_token_rejected_message();
+        assert!(message.contains("Zone:DNS:Edit"), "{message}");
+        assert!(
+            message.contains(&temps_ingress::reachability::plan::cloudflare_dns_token_url()),
+            "{message}"
+        );
+        assert!(
+            message.contains("set Zone Resources to your domain's zone only"),
+            "{message}"
+        );
+    }
     use clap::Parser;
+
+    #[tokio::test]
+    async fn setup_rerun_preserves_admin_password() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let encryption = EncryptionService::new_from_password("test");
+        UserService::new(test_db.db.clone(), std::sync::Arc::new(encryption))
+            .initialize_roles()
+            .await
+            .unwrap();
+        let email = "admin@example.com";
+        use sea_orm::ConnectionTrait;
+        db.execute_unprepared(
+            "ALTER TABLE user_roles ADD CONSTRAINT reject_test_assignment CHECK (FALSE) NOT VALID",
+        )
+        .await
+        .unwrap();
+        assert!(create_admin_user(db, email, "Admin", None).await.is_err());
+        assert!(users::Entity::find()
+            .filter(users::Column::Email.eq(email))
+            .one(db)
+            .await
+            .unwrap()
+            .is_none());
+        db.execute_unprepared("ALTER TABLE user_roles DROP CONSTRAINT reject_test_assignment")
+            .await
+            .unwrap();
+        let AdminUserResult::Created(first, _) =
+            create_admin_user(db, email, "Admin", None).await.unwrap()
+        else {
+            panic!("expected a fresh administrator")
+        };
+        for supplied in [None, Some("different-password")] {
+            let AdminUserResult::Existing(existing) =
+                create_admin_user(db, email, "Admin", supplied)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected the original administrator")
+            };
+            assert_eq!(existing.password_hash, first.password_hash);
+            assert_eq!(existing.updated_at, first.updated_at);
+        }
+    }
+
+    /// Importing a certificate over a domain whose ACME or on-demand attempts
+    /// failed leaves no trace of that failure: the console would otherwise
+    /// show a stale cause next to a working certificate, and the next
+    /// on-demand failure would start high on the backoff ladder.
+    #[tokio::test]
+    async fn importing_a_certificate_clears_the_previous_failure() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let now = chrono::Utc::now();
+        domains::ActiveModel {
+            domain: Set("imported.example.com".to_string()),
+            status: Set("on_demand_failed".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            last_error: Set(Some("connection refused".to_string())),
+            last_error_type: Set(Some("challenge_mismatch".to_string())),
+            failure_cause: Set(Some("unreachable".to_string())),
+            on_demand_backoff_until: Set(Some(now + chrono::Duration::hours(4))),
+            on_demand_failure_streak: Set(4),
+            on_demand_last_failure_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("failed domain inserted");
+        let ordered = temps_entities::domains::find_live(db, "imported.example.com")
+            .await
+            .expect("lookup")
+            .expect("the domain");
+        temps_entities::acme_orders::ActiveModel {
+            order_url: Set("https://ca.example.test/order/1".to_string()),
+            domain_id: Set(ordered.id),
+            email: Set("ops@example.com".to_string()),
+            status: Set("pending".to_string()),
+            identifiers: Set(serde_json::json!([])),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("order inserted");
+        let encryption = EncryptionService::new(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect("test key");
+
+        let imported = import_external_certificate(
+            db,
+            &encryption,
+            "imported.example.com",
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+            now + chrono::Duration::days(90),
+        )
+        .await
+        .expect("import succeeds");
+
+        assert_eq!(imported.status, "active");
+        assert_eq!(imported.verification_method, "manual");
+        assert_eq!(imported.last_error, None);
+        assert_eq!(imported.last_error_type, None);
+        assert_eq!(imported.failure_cause, None);
+        assert_eq!(imported.on_demand_backoff_until, None);
+        assert_eq!(imported.on_demand_failure_streak, 0);
+        assert_eq!(imported.on_demand_last_failure_at, None);
+        // The order placed before it can no longer be finalized over it.
+        let order = temps_entities::acme_orders::Entity::find()
+            .one(db)
+            .await
+            .expect("lookup")
+            .expect("the order stays");
+        assert_eq!(order.status, temps_entities::acme_orders::STATUS_INVALID);
+    }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {
         let mut args = vec!["temps", "setup", "--database-url", "postgres://example"];
@@ -3287,6 +3356,101 @@ mod tests {
             panic!("expected setup command");
         };
         command
+    }
+
+    #[test]
+    fn console_access_flags_repeat_or_take_commas() {
+        let command = parse_setup(&[
+            "--console-allowed-ip",
+            "203.0.113.0/24,10.0.0.0/8",
+            "--console-allowed-ip",
+            "192.0.2.1",
+            "--console-allowed-host",
+            "console.example.com",
+        ]);
+        assert_eq!(
+            command.console_access.console_allowed_ip,
+            ["203.0.113.0/24", "10.0.0.0/8", "192.0.2.1"]
+        );
+        assert!(command.console_access.validate().is_ok());
+        assert!(
+            parse_setup(&["--console-allowed-host", "https://console.example.com"])
+                .console_access
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn public_detection_rejects_private_and_reserved_echo_results() {
+        for address in [
+            "127.0.0.1",
+            "192.168.1.1",
+            "203.0.113.10",
+            "2001:db8::1",
+            "::1",
+        ] {
+            assert!(
+                !is_public_setup_origin(address.parse().unwrap()),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn eager_dns_uses_the_resolved_contact_and_explains_a_missing_one() {
+        let mut cmd = parse_setup(&[
+            "--email",
+            "certs@example.com",
+            "--admin-email",
+            "admin@example.com",
+        ]);
+        cmd.resolve_installation_inputs().unwrap();
+        cmd.resolve_acme_contact("admin@example.com", Some("old@example.com"))
+            .unwrap();
+        assert_eq!(
+            issuance_contact(false, cmd.letsencrypt_email.as_deref()).unwrap(),
+            Some("certs@example.com")
+        );
+        let mut unset = parse_setup(&[]);
+        unset.resolve_acme_contact("admin@localhost", None).unwrap();
+        assert!(issuance_contact(false, unset.letsencrypt_email.as_deref())
+            .unwrap_err()
+            .to_string()
+            .contains("--letsencrypt-email"));
+    }
+
+    #[test]
+    fn unattended_email_flags_override_saved_contacts() {
+        let mut setup = parse_setup(&["--yes", "--email", "owner@example.com"]);
+        assert!(setup.auto);
+        setup.resolve_installation_inputs().unwrap();
+        setup.apply_auto_defaults();
+        assert!(setup.non_interactive);
+        let admin = setup.admin_email.clone().unwrap();
+        setup
+            .resolve_acme_contact(&admin, Some("previous@example.com"))
+            .unwrap();
+        assert_eq!(admin, "owner@example.com");
+        assert_eq!(
+            setup.letsencrypt_email.as_deref(),
+            Some("owner@example.com")
+        );
+
+        let mut separate = parse_setup(&[
+            "--email",
+            "owner@example.com",
+            "--admin-email",
+            "admin@example.com",
+            "--letsencrypt-email",
+            "certs@example.com",
+        ]);
+        separate.resolve_installation_inputs().unwrap();
+        assert_eq!(separate.admin_email.as_deref(), Some("admin@example.com"));
+        assert_eq!(
+            separate.letsencrypt_email.as_deref(),
+            Some("certs@example.com")
+        );
     }
 
     #[test]
@@ -3372,6 +3536,21 @@ mod tests {
         assert!(matches!(limited, GitHubTokenVerificationError::RateLimited));
     }
 
+    #[test]
+    fn generated_domain_validates_the_dns_suffix() {
+        let address = "203.0.113.10";
+        assert_eq!(
+            generated_domain_for(address, "example.com").unwrap(),
+            "203-0-113-10.example.com"
+        );
+        for suffix in ["", "https://example.com", "*.example.com", "a..example.com"] {
+            assert!(generated_domain_for(address, suffix).is_err());
+        }
+        let mut settings = AppSettings::default();
+        configure_on_demand_tls(&mut settings, "192-168-1-1.sslip.io", TlsMode::Auto);
+        assert!(!settings.on_demand_tls.enabled);
+    }
+
     /// Pins the dashed spelling. Reverting this to the dotted form still
     /// compiles and passes every other check, while silently making every
     /// generated app hostname on a quick-start install resolve to a third
@@ -3379,22 +3558,23 @@ mod tests {
     #[test]
     fn sslip_domain_uses_the_dashed_ip_spelling() {
         assert_eq!(
-            sslip_domain_for("127.0.0.1").expect("IPv4 should produce a domain"),
+            generated_domain_for("127.0.0.1", "sslip.io").expect("IPv4 should produce a domain"),
             "127-0-0-1.sslip.io"
         );
         assert_eq!(
-            sslip_domain_for("203.0.113.42").expect("IPv4 should produce a domain"),
+            generated_domain_for("203.0.113.42", "sslip.io").expect("IPv4 should produce a domain"),
             "203-0-113-42.sslip.io"
         );
         // The generated base must stay loopback-detectable, or `temps setup`
         // would advertise on-demand TLS for a zone Let's Encrypt can't reach.
         assert!(is_loopback_zone(
-            &sslip_domain_for("127.0.0.1").expect("IPv4 should produce a domain")
+            &generated_domain_for("127.0.0.1", "sslip.io").expect("IPv4 should produce a domain")
         ));
         assert!(!is_loopback_zone(
-            &sslip_domain_for("203.0.113.42").expect("IPv4 should produce a domain")
+            &generated_domain_for("203.0.113.42", "sslip.io")
+                .expect("IPv4 should produce a domain")
         ));
-        assert!(sslip_domain_for("2001:db8::1")
+        assert!(generated_domain_for("2001:db8::1", "sslip.io")
             .expect_err("IPv6 should require an explicit wildcard domain")
             .to_string()
             .contains("currently require IPv4"));

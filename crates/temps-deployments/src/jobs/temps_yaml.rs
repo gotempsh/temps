@@ -9,7 +9,7 @@
 //! alert rules) do not care where the tree came from.
 
 use std::path::{Path, PathBuf};
-use temps_core::TempsConfig;
+use temps_core::{TempsConfig, UnknownConfigKey};
 use thiserror::Error;
 
 use super::build_image::read_confined_control_file;
@@ -40,6 +40,9 @@ pub enum TempsYamlLookup {
     Found {
         path: PathBuf,
         config: Box<TempsConfig>,
+        /// Top-level keys no setting reads, so what they hold is ignored
+        /// (`crons:` for `cron:`). Reported, never an error.
+        unknown_keys: Vec<UnknownConfigKey>,
     },
 }
 
@@ -74,6 +77,7 @@ pub fn read_temps_yaml(
     Ok(TempsYamlLookup::Found {
         path,
         config: Box::new(config),
+        unknown_keys: TempsConfig::unknown_top_level_keys(&contents),
     })
 }
 
@@ -107,6 +111,7 @@ pub(crate) mod test_support {
             git_url: None,
             git_provider_connection_id: None,
             attack_mode: false,
+            shield_mode: "log".to_string(),
             ai_alert_summaries_enabled: None,
             ai_api_traffic_summary_enabled: None,
             allow_alternate_sources: None,
@@ -142,9 +147,14 @@ pub(crate) mod test_support {
                 temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode::Local,
             cloud_analytics_write_mode:
                 temps_entities::cloud_analytics_write_mode::CloudAnalyticsWriteMode::Local,
+            analytics_identity_mode: Default::default(),
             cloud_telemetry_attribute_allowlist: Vec::new(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            identical_build_mode: Default::default(),
+            identical_build_scope: Default::default(),
         }
     }
 }

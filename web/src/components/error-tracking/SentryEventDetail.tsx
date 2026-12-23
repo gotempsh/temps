@@ -14,7 +14,11 @@ import {
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
-import { sentryExceptions, sentryPairs } from '@/lib/sentry-utils'
+import {
+  sentryEventTitle,
+  sentryExceptions,
+  sentryPairs,
+} from '@/lib/sentry-utils'
 import { sentryTimestampToMillis } from '@/lib/sentry-timestamp'
 import { cn } from '@/lib/utils'
 import { SentryEvent, SentryException } from '@/types/sentry'
@@ -23,12 +27,17 @@ import { CheckCircle, Copy } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { StackTrace } from './StackTrace'
+import { IpLink } from '@/components/data-display/IpLink'
 
 interface SentryEventDetailProps {
   event: SentryEvent
   showRawData?: boolean
   defaultDetailedStackTrace?: boolean
   showHeader?: boolean
+  /** Links symbolication problems to the page that fixes them. */
+  projectSlug?: string
+  /** The group a fix link brings the user back to. */
+  groupId?: number
 }
 
 export function SentryEventDetail({
@@ -36,6 +45,8 @@ export function SentryEventDetail({
   showRawData = true,
   defaultDetailedStackTrace = false,
   showHeader = true,
+  projectSlug,
+  groupId,
 }: SentryEventDetailProps) {
   const [showDetailedStackTrace, setShowDetailedStackTrace] = useState(
     defaultDetailedStackTrace
@@ -111,6 +122,7 @@ export function SentryEventDetail({
         original_filename: frame.original_filename,
         original_lineno: frame.original_lineno,
         original_colno: frame.original_colno,
+        symbolication_error: frame.symbolication_error,
       })) || []
     )
   }
@@ -125,9 +137,7 @@ export function SentryEventDetail({
               {sentryData.level}
             </Badge>
             <h2 className="text-2xl font-semibold">
-              {mainException?.value ||
-                sentryData.logentry?.formatted ||
-                'Event'}
+              {sentryEventTitle(event, mainException)}
             </h2>
           </div>
           <div className="flex items-center gap-4 text-sm text-muted-foreground">
@@ -155,7 +165,7 @@ export function SentryEventDetail({
           {sentryData.logentry && exceptions.length === 0 && (
             <Card>
               <CardHeader>
-                <CardTitle>Log Message</CardTitle>
+                <CardTitle>Log message</CardTitle>
               </CardHeader>
               <CardContent>
                 <p className="font-mono text-sm bg-muted p-3 rounded">
@@ -190,6 +200,8 @@ export function SentryEventDetail({
                         variant="ghost"
                         size="sm"
                         className="shrink-0"
+                        aria-label="Copy exception"
+                        title="Copy exception"
                         onClick={() =>
                           copyToClipboard(
                             `${exception.type || 'Error'}: ${exception.value}`,
@@ -209,7 +221,7 @@ export function SentryEventDetail({
                     {/* Exception Value */}
                     <div className="mb-4">
                       <div className="text-sm text-muted-foreground mb-1">
-                        Error Message
+                        Error message
                       </div>
                       <div className="font-mono text-sm bg-muted p-3 rounded">
                         {exception.value}
@@ -445,6 +457,8 @@ export function SentryEventDetail({
                           <Button
                             variant="ghost"
                             size="sm"
+                            aria-label="Copy stack trace"
+                            title="Copy stack trace"
                             onClick={() =>
                               copyToClipboard(
                                 JSON.stringify(stackFrames, null, 2),
@@ -466,6 +480,8 @@ export function SentryEventDetail({
                         <StackTrace
                           frames={stackFrames}
                           detailed={showDetailedStackTrace}
+                          projectSlug={projectSlug}
+                          groupId={groupId}
                         />
                       </ScrollArea>
                     </CardContent>
@@ -652,7 +668,7 @@ export function SentryEventDetail({
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between">
-                  <CardTitle>Raw Event Data</CardTitle>
+                  <CardTitle>Raw event data</CardTitle>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -739,7 +755,7 @@ export function SentryEventDetail({
               {sentryData.type && (
                 <div className="text-sm">
                   <div className="text-muted-foreground text-xs">
-                    Event Type
+                    Event type
                   </div>
                   <Badge variant="outline">{sentryData.type}</Badge>
                 </div>
@@ -871,7 +887,7 @@ export function SentryEventDetail({
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-sm font-medium">
-                  Operating System
+                  Operating system
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-2">
@@ -973,7 +989,7 @@ export function SentryEventDetail({
                 {contexts.response.status_code && (
                   <div className="text-sm">
                     <div className="text-muted-foreground text-xs">
-                      Status Code
+                      Status code
                     </div>
                     <Badge
                       variant={
@@ -1022,10 +1038,10 @@ export function SentryEventDetail({
                 {sentryData.user.ip_address && (
                   <div className="text-sm">
                     <div className="text-muted-foreground text-xs">
-                      IP Address
+                      IP address
                     </div>
                     <div className="font-mono">
-                      {sentryData.user.ip_address}
+                      <IpLink ip={sentryData.user.ip_address} />
                     </div>
                   </div>
                 )}
@@ -1047,7 +1063,7 @@ export function SentryEventDetail({
                     {contexts.otel.resource['service.name'] && (
                       <div className="text-sm">
                         <div className="text-muted-foreground text-xs">
-                          Service Name
+                          Service name
                         </div>
                         <div className="font-mono">
                           {contexts.otel.resource['service.name']}
@@ -1057,7 +1073,7 @@ export function SentryEventDetail({
                     {contexts.otel.resource['service.version'] && (
                       <div className="text-sm">
                         <div className="text-muted-foreground text-xs">
-                          Service Version
+                          Service version
                         </div>
                         <div className="font-mono">
                           {contexts.otel.resource['service.version']}
@@ -1103,7 +1119,7 @@ export function SentryEventDetail({
                 {contexts.trace.parent_span_id && (
                   <div className="text-sm">
                     <div className="text-muted-foreground text-xs">
-                      Parent Span ID
+                      Parent span ID
                     </div>
                     <div className="font-mono text-xs">
                       {contexts.trace.parent_span_id}
@@ -1213,7 +1229,7 @@ export function SentryEventDetail({
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-sm font-medium">
-                  Extra Data
+                  Extra data
                 </CardTitle>
                 <CardDescription>
                   Additional metadata ({Object.keys(sentryData.extra).length}{' '}
@@ -1260,7 +1276,7 @@ export function SentryEventDetail({
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="text-sm font-medium">
-                    Additional Context
+                    Additional context
                   </CardTitle>
                 </CardHeader>
                 <CardContent>

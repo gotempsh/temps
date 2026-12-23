@@ -8,6 +8,7 @@ Apps deployed on Temps receive `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTL
 
 - [Endpoints](#endpoints)
 - [Standard OTLP exporter config](#standard-otlp-exporter-config)
+- [The headers variable is a list](#the-headers-variable-is-a-list)
 - [Required: exclude the health-check path](#required-exclude-the-health-check-path)
 - [Production baseline](#production-baseline)
 - [Quickstart: instrument any language](#quickstart-instrument-any-language)
@@ -47,6 +48,12 @@ OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<tk_token>,X-Temps-Project-Id=
 `dt_` deployment tokens don't need the project-id header. `si_` integration tokens are for infrastructure metrics ingestion; do not use them for application traces or logs.
 
 **Always set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` explicitly.** Several official SDKs (Node, Python, Java, .NET) default their generic OTLP exporter to gRPC — Temps only accepts OTLP/HTTP with a protobuf body, so a gRPC export will silently fail to connect rather than fall back.
+
+## The headers variable is a list
+
+`OTEL_EXPORTER_OTLP_HEADERS` is a comma-separated list of `key=value` pairs with URL-encoded values, not a single header. On a Temps deployment it holds `Authorization=Bearer%20<dt_token>` **and** a project-slug routing header. Splitting off only the `Authorization=Bearer%20` prefix leaves `,X-Temps-…=…` glued to the token, and the ingest rejects it with 401 "Invalid or expired deployment token" — a failure of the hand-built request, not of the token or the app.
+
+So never rebuild an OTLP request from this variable with `curl` or `sed` to test delivery, and never print it, even partly: it is a live credential. Test the real exporter instead: deploy, send a request to the app, and query `traces query-summaries --project-id <id>`. When spans still do not arrive, set `OTEL_LOG_LEVEL=debug` on the project temporarily and read the exporter's own errors from the app's runtime logs.
 
 ## Required: exclude the health-check path
 
@@ -160,37 +167,24 @@ Or set `NODE_OPTIONS="--require @opentelemetry/auto-instrumentations-node/regist
 
 For a Temps deployment, replace this zero-code preload with the configurable `tracing.cjs` bootstrap above so the `.temps.yaml` health path is excluded.
 
-For Next.js specifically, use the built-in `instrumentation.ts` hook instead:
+For Next.js, register the SDK from the built-in `instrumentation.ts` hook on the Node.js runtime only. The full recipe, including the health-path filter, is in [javascript-typescript.md](../../howtos/javascript-typescript.md#nextjs). `@vercel/otel` is a supported alternative that reads the same `OTEL_EXPORTER_OTLP_*` variables, but its `instrumentationConfig.fetch.ignoreUrls` controls outbound fetches only and does not suppress the incoming health request; use one setup, not both.
 
-```bash
-npm install --ignore-scripts --save-exact @vercel/otel@<reviewed-version>
-```
+**Critical gotcha when the app also uses Sentry**: every Sentry JavaScript SDK from v8 on (`@sentry/node`, `@sentry/nextjs`, `@sentry/bun`, and the other server SDKs) registers its own global OpenTelemetry `TracerProvider` and `ContextManager` inside `Sentry.init()`, even when `tracesSampleRate` is 0. If `Sentry.init()` runs first, which it normally does, the app's own provider is never installed: spans go to Sentry's provider and **traces silently stop reaching Temps with no error anywhere**. The project's auto-generated deployment token can then show "Last used: Never". Tell Sentry to leave the tracer provider to the app. The option depends on the installed major version; read `node_modules/@sentry/<sdk>/package.json` when unsure:
 
-```ts
-// instrumentation.ts (project root)
-import { registerOTel } from '@vercel/otel';
-
-export function register() {
-  registerOTel({ serviceName: 'your-app' });
-}
-```
-
-`@vercel/otel` reads the same `OTEL_EXPORTER_OTLP_*` env vars — no Temps-specific config needed.
-
-`instrumentationConfig.fetch.ignoreUrls` controls outbound fetch instrumentation; it does not prove the incoming Next.js health request is suppressed. Use the wrapper/version's supported incoming-span filter or a custom processor/bootstrap and verify behavior in Temps. Do not mark the integration complete merely because `/healthz` appears in an outbound ignore list.
-
-**Critical gotcha if the app also uses `@sentry/nextjs`**: Sentry's Next.js SDK registers its own global `TracerProvider`/`ContextManager` by default. If `Sentry.init()` runs before `registerOTel()` — which it normally does, since Sentry's config files load ahead of `instrumentation.ts`'s `register()` — every span becomes non-recording and **traces silently stop reaching Temps with no error anywhere**. Fix by passing `skipOpenTelemetrySetup: true` to `Sentry.init()` in `sentry.server.config.ts` (and `sentry.edge.config.ts` if used) so `@vercel/otel` remains the sole tracer provider:
+- **Sentry 11**: `enableOpenTelemetrySetup: false` (the repository's tested recipes use this).
+- **Sentry 8 to 10**: `skipOpenTelemetrySetup: true`. Adding it on 11 fails TypeScript's excess-property check.
 
 ```ts
-// sentry.server.config.ts
+// instrumentation.node.ts, sentry.server.config.ts, or wherever Sentry.init runs
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
-  skipOpenTelemetrySetup: true, // let @vercel/otel own tracing — see gotcha above
-  tracesSampleRate: 1.0,
+  enableOpenTelemetrySetup: false, // Sentry 11; on 8 to 10: skipOpenTelemetrySetup: true
 });
 ```
 
-This is a real, previously-hit bug, not a hypothetical: a Temps example app went through several iterations before landing on this fix (`observability-starter` in `temps-examples`, commits fixing "let @vercel/otel own tracing so traces reach Temps"). If error tracking and traces are both being wired up on the same Next.js app, apply this from the start.
+On Sentry 8 to 10, `skipOpenTelemetrySetup` also skips Sentry's `SentryContextManager`, which Sentry uses to keep each request's isolation scope separate: without it, overlapping requests can attach one user's `Sentry.setUser` data to another request's error. Register it as the app's OpenTelemetry context manager, for example `new NodeSDK({ contextManager: new Sentry.SentryContextManager(), ... })`, and run `Sentry.init()` before the SDK starts.
+
+This is a real, previously-hit bug, not a hypothetical: a Temps example app went through several iterations before landing on this fix (`observability-starter` in `temps-examples`, commits fixing "let @vercel/otel own tracing so traces reach Temps"), and agents reproduce it whenever they wire errors and traces into the same app. Apply it from the start.
 
 ### Python
 
@@ -388,5 +382,7 @@ This bit the AI trace-summarization feature (see `crates/temps-otel/src/handlers
 ## Gotchas
 
 - **401s**: check token prefix matches what the endpoint expects and the header is well-formed (`Bearer <token>`, not just the raw token).
+  A 401 from a request you built by hand from `OTEL_EXPORTER_OTLP_HEADERS` usually means the header list was split wrongly; see [The headers variable is a list](#the-headers-variable-is-a-list).
+- **No spans and no 401s at all**: nothing is exporting. Check that the SDK is initialized on the server runtime, that Sentry was told to leave the tracer provider alone (see the Sentry gotcha above), and that the exporter is the protobuf one.
 - **429s under load testing**: expected past 1000 req/60s per token — use multiple tokens or reduce export frequency (batch spans) rather than treating it as a bug.
 - **Spans not appearing**: confirm `Content-Type: application/x-protobuf` — Temps does not accept OTLP/JSON on these endpoints.

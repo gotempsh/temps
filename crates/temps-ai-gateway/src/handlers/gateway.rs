@@ -12,19 +12,91 @@ use axum::{
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Instant;
-use temps_auth::permission_guard;
-use temps_auth::RequireAuth;
+use temps_authz::permission_guard;
+use temps_authz::RequireAuth;
 use temps_core::problemdetails::Problem;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use utoipa::OpenApi;
 
 use super::sse_usage::{SseUsage, UsageKind};
 use crate::error::AiGatewayError;
 use crate::handlers::types::AiGatewayAppState;
+use crate::services::budget_reservation::BudgetReservation;
 use crate::services::gateway_service::{ByokOverride, CredentialType};
 use crate::services::usage_service::AiRequestContext;
 use crate::services::UsageService;
 use crate::types::*;
+
+/// How long a stream whose caller disconnected is read for its token counts.
+const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Attempts at writing a reply's usage row, and the wait before the first
+/// retry (doubled for each next one). A short outage of the database is
+/// ridden out; a longer one is logged and its spend kept in the ledger.
+const USAGE_WRITE_ATTEMPTS: u32 = 4;
+const USAGE_WRITE_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+pub(crate) use crate::services::usage_replay::UsageEntry;
+use crate::services::usage_replay::UsageRecord;
+
+/// Write a reply's usage row and settle its budget hold at what it cost.
+///
+/// The reply is already paid for, so its spend must count even when the row
+/// cannot be written: the write is retried with backoff, and if every attempt
+/// fails the row is kept and written once the database is back (see
+/// [`crate::services::usage_replay`]). Until then its cost counts against the
+/// project's budget and the project's paid requests are refused, so the
+/// project cannot spend past its budget while its rows are missing.
+pub(crate) async fn record_usage(
+    usage_service: &UsageService,
+    reservation: Option<BudgetReservation>,
+    entry: UsageEntry,
+) {
+    let record = UsageRecord::now(entry);
+    let retry = temps_core::retry::RetryConfig::new(USAGE_WRITE_ATTEMPTS)
+        .with_base_delay(USAGE_WRITE_FIRST_RETRY)
+        .with_max_delay(USAGE_WRITE_FIRST_RETRY * 8);
+    let attempts = std::sync::atomic::AtomicU32::new(0);
+    let written = retry
+        .retry(|| {
+            // An attempt that failed may still have committed the row.
+            let retried = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+            usage_service.write_record(&record, retried)
+        })
+        .await;
+    match written {
+        Ok(cost) => settle(reservation, cost),
+        Err(write_error) => {
+            let entry = &record.entry;
+            let cost = usage_service
+                .request_cost_microcents(
+                    &entry.provider,
+                    &entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.cache,
+                )
+                .await;
+            error!(
+                project_id = ?entry.ai_context.project_id,
+                token_id = ?entry.ai_context.token_id,
+                user_id = ?entry.user_id,
+                request_id = ?entry.ai_context.request_id,
+                provider = entry.provider,
+                model = entry.model,
+                input_tokens = entry.input_tokens,
+                output_tokens = entry.output_tokens,
+                cost_microcents = cost,
+                attempts = USAGE_WRITE_ATTEMPTS,
+                error = %write_error,
+                "Could not record AI usage; keeping it to write once the database is back, \
+                 and pausing the project's paid requests until then"
+            );
+            let spend = reservation.map(|reservation| reservation.keep_unrecorded(cost));
+            usage_service.keep_unwritten(record, cost, spend);
+        }
+    }
+}
 
 /// Extract BYOK overrides from request headers.
 pub(crate) fn extract_byok(headers: &HeaderMap) -> ByokOverride {
@@ -95,7 +167,7 @@ pub(crate) fn credential_type_str(ct: CredentialType) -> &'static str {
 }
 
 pub(crate) fn reject_deployment_token_base_url(
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     byok: &ByokOverride,
 ) -> Option<AiGatewayError> {
     if auth.is_deployment_token() && byok.base_url.is_some() {
@@ -131,6 +203,14 @@ fn extract_line(line: &str, kind: UsageKind) -> Option<(i64, i64)> {
 /// Wraps an upstream SSE byte stream to transparently intercept usage data
 /// from the final chunks, then logs it after the stream ends. Only usage fields
 /// and bounded JSON structure are retained, even for very large output events.
+///
+/// `reservation` is the budget held for the request, settled once its usage is
+/// logged. A caller with a budget that disconnects early does not end the
+/// upstream stream: token counts come last, so ending it would leave a request
+/// the operator is billed for unaccounted.
+///
+/// A stream that ends before the upstream finished it (the caller went away
+/// and nothing drained it) is recorded with status 499, never as a success.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_stream_with_usage_tracking(
     inner: std::pin::Pin<
@@ -144,6 +224,42 @@ pub(crate) fn wrap_stream_with_usage_tracking(
     is_byok: bool,
     ai_context: AiRequestContext,
     usage_kind: UsageKind,
+    reservation: Option<BudgetReservation>,
+) -> std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>> {
+    wrap_stream_with_usage_estimate(
+        inner,
+        usage_service,
+        user_id,
+        provider,
+        model,
+        start,
+        is_byok,
+        ai_context,
+        usage_kind,
+        reservation,
+        None,
+    )
+}
+
+/// [`wrap_stream_with_usage_tracking`] for a provider that bills the prompt
+/// once it accepted the request: a stream cut short before it reported any
+/// usage is recorded with `prompt_estimate` input tokens, the size of the
+/// request's own prompt, rather than as free.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wrap_stream_with_usage_estimate(
+    inner: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>,
+    >,
+    usage_service: Arc<UsageService>,
+    user_id: Option<i32>,
+    provider: String,
+    model: String,
+    start: Instant,
+    is_byok: bool,
+    ai_context: AiRequestContext,
+    usage_kind: UsageKind,
+    reservation: Option<BudgetReservation>,
+    prompt_estimate: Option<i64>,
 ) -> std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>> {
     use tokio_stream::StreamExt;
 
@@ -155,6 +271,12 @@ pub(crate) fn wrap_stream_with_usage_tracking(
     let ct = completion_tokens.clone();
     let cr = cache_read_tokens.clone();
     let cw = cache_write_tokens.clone();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed_final = failed.clone();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_final = finished.clone();
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_final = completed.clone();
     let mapped = async_stream::stream! {
         let mut inner = inner;
         let mut parser = SseUsage::new(usage_kind);
@@ -167,6 +289,12 @@ pub(crate) fn wrap_stream_with_usage_tracking(
                     cw.store(cache.cache_write_tokens, std::sync::atomic::Ordering::Relaxed);
                 });
             }
+            if result.is_err() || parser.errored() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if parser.completed() {
+                completed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             yield result;
         }
         // Providers normally terminate SSE lines with LF. Retain accounting
@@ -178,6 +306,13 @@ pub(crate) fn wrap_stream_with_usage_tracking(
             cr.store(cache.cached_tokens, std::sync::atomic::Ordering::Relaxed);
             cw.store(cache.cache_write_tokens, std::sync::atomic::Ordering::Relaxed);
         }
+        if parser.errored() {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if parser.completed() {
+            completed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
     };
 
     // When the stream ends, log usage
@@ -188,43 +323,72 @@ pub(crate) fn wrap_stream_with_usage_tracking(
 
     let with_cleanup = StreamWithCleanup {
         inner: Box::pin(mapped),
+        drain_on_drop: reservation.is_some().then(|| DrainedRequest {
+            project_id: ai_context.project_id,
+            request_id: ai_context.request_id.clone(),
+            model: model.clone(),
+        }),
         on_drop: Some(Box::new(move || {
-            let input = pt_final.load(std::sync::atomic::Ordering::Relaxed);
+            let mut input = pt_final.load(std::sync::atomic::Ordering::Relaxed);
             let output = ct_final.load(std::sync::atomic::Ordering::Relaxed);
+            let finished = finished_final.load(std::sync::atomic::Ordering::Relaxed);
             let cache = PromptTokensDetails {
                 cached_tokens: cr_final.load(std::sync::atomic::Ordering::Relaxed),
                 cache_write_tokens: cw_final.load(std::sync::atomic::Ordering::Relaxed),
             };
             let latency_ms = start.elapsed().as_millis() as i32;
 
-            if input > 0 || output > 0 {
-                tokio::spawn(async move {
-                    if let Err(e) = usage_service
-                        .log_usage_with_context(
-                            user_id,
-                            &provider,
-                            &model,
-                            input,
-                            output,
-                            latency_ms,
-                            0,
-                            200,
-                            true, // streaming
-                            is_byok,
-                            cache,
-                            &ai_context,
-                        )
-                        .await
-                    {
-                        error!(error = %e, "Failed to log streaming AI usage");
-                    }
-                });
+            let completed = completed_final.load(std::sync::atomic::Ordering::Relaxed);
+            // Judged by the stream's own events, not by how the transport
+            // ended: a reply that sent its end event was served, even if the
+            // caller stopped reading right after it (the console chat does);
+            // one that ended without it was cut short upstream.
+            let status = if failed_final.load(std::sync::atomic::Ordering::Relaxed) {
+                502
+            } else if completed {
+                200
+            } else if !finished {
+                // The caller closed the stream before the reply ended.
+                499
             } else {
+                502
+            };
+            if !completed && input == 0 && output == 0 {
+                if let Some(estimate) = prompt_estimate {
+                    // The upstream accepted the request, so its prompt is
+                    // billed even though no usage arrived to say so.
+                    input = estimate;
+                }
+            }
+            if input == 0 && output == 0 {
+                // Logged all the same, as usage unknown: zero tokens. Only a
+                // stream cut short is charged an estimate, of its prompt alone
+                // (above): that much was billed, whatever came after.
                 debug!(
                     model = model,
-                    "Streaming request completed without usage data"
+                    status, "Streaming request completed without usage data"
                 );
             }
+            tokio::spawn(async move {
+                record_usage(
+                    &usage_service,
+                    reservation,
+                    UsageEntry {
+                        user_id,
+                        provider,
+                        model,
+                        input_tokens: input,
+                        output_tokens: output,
+                        latency_ms,
+                        status,
+                        is_streaming: true,
+                        is_byok,
+                        cache,
+                        ai_context,
+                    },
+                )
+                .await;
+            });
         })),
     };
 
@@ -236,6 +400,15 @@ struct StreamWithCleanup {
     inner:
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>>,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
+    /// Set to read the rest of `inner` in the background before cleaning up.
+    drain_on_drop: Option<DrainedRequest>,
+}
+
+/// The request whose stream is read after its caller disconnected, for logs.
+struct DrainedRequest {
+    project_id: Option<i32>,
+    request_id: Option<String>,
+    model: String,
 }
 
 impl tokio_stream::Stream for StreamWithCleanup {
@@ -259,8 +432,35 @@ impl tokio_stream::Stream for StreamWithCleanup {
 impl Drop for StreamWithCleanup {
     fn drop(&mut self) {
         // Also fire cleanup on early drop (client disconnect)
-        if let Some(f) = self.on_drop.take() {
-            f();
+        let Some(cleanup) = self.on_drop.take() else {
+            return;
+        };
+        match (
+            tokio::runtime::Handle::try_current(),
+            self.drain_on_drop.take(),
+        ) {
+            (Ok(runtime), Some(request)) => {
+                use tokio_stream::StreamExt;
+                let mut inner = std::mem::replace(&mut self.inner, Box::pin(tokio_stream::empty()));
+                // Bounded in time here, and in number by the budget: the
+                // request's reservation is held until this ends.
+                runtime.spawn(async move {
+                    let drained = tokio::time::timeout(MAX_DRAIN, async {
+                        while inner.next().await.is_some() {}
+                    });
+                    if drained.await.is_err() {
+                        warn!(
+                            project_id = ?request.project_id,
+                            request_id = ?request.request_id,
+                            model = request.model,
+                            seconds = MAX_DRAIN.as_secs(),
+                            "AI stream of a disconnected caller did not end; its usage is unknown"
+                        );
+                    }
+                    cleanup();
+                });
+            }
+            _ => cleanup(),
         }
     }
 }
@@ -314,17 +514,33 @@ pub fn configure_gateway_routes() -> Router<Arc<AiGatewayAppState>> {
 // ============================================================================
 
 pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
+    let (status, headers, body) = error_parts(error);
+    (status, headers, Json(body))
+}
+
+/// The status, headers and OpenAI-shaped body a gateway error is answered
+/// with. Endpoints that speak another provider's API reshape the body.
+pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, OpenAiErrorResponse) {
     let retry_after = match &error {
         AiGatewayError::RateLimited {
             retry_after_secs, ..
         }
         | AiGatewayError::BudgetExceeded {
             retry_after_secs, ..
+        }
+        | AiGatewayError::BudgetHeld {
+            retry_after_secs, ..
+        }
+        | AiGatewayError::UsageUnrecorded {
+            retry_after_secs, ..
+        }
+        | AiGatewayError::LimitsUnavailable {
+            retry_after_secs, ..
         } => Some(*retry_after_secs),
         _ => None,
     };
     let (status, body) = match &error {
-        AiGatewayError::RateLimited { .. } => (
+        AiGatewayError::RateLimited { .. } | AiGatewayError::BudgetHeld { .. } => (
             StatusCode::TOO_MANY_REQUESTS,
             OpenAiErrorResponse::rate_limit(error.to_string()),
         ),
@@ -334,6 +550,18 @@ pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
                 error.to_string(),
                 "insufficient_quota",
                 Some("budget_exceeded"),
+            ),
+        ),
+        AiGatewayError::UsageUnrecorded { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            OpenAiErrorResponse::new(error.to_string(), "server_error", Some("usage_unrecorded")),
+        ),
+        AiGatewayError::LimitsUnavailable { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            OpenAiErrorResponse::new(
+                error.to_string(),
+                "server_error",
+                Some("limits_unavailable"),
             ),
         ),
         AiGatewayError::ProjectNotFound { .. } => (
@@ -380,14 +608,41 @@ pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
             OpenAiErrorResponse::invalid_request(message, "invalid_request"),
         ),
         AiGatewayError::UpstreamError {
-            status, message, ..
+            model,
+            status,
+            message,
         } => {
-            let http_status = StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let http_status = StatusCode::from_u16(crate::error::upstream_failure_status(*status))
+                .unwrap_or(StatusCode::BAD_GATEWAY);
             (
                 http_status,
-                OpenAiErrorResponse::server_error(message, "upstream_error"),
+                OpenAiErrorResponse::server_error(
+                    crate::error::upstream_failure_message(model, *status, message),
+                    "upstream_error",
+                ),
             )
         }
+        AiGatewayError::UpstreamTimeout { .. } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            OpenAiErrorResponse::server_error(
+                "The AI provider did not respond in time",
+                "upstream_timeout",
+            ),
+        ),
+        AiGatewayError::HttpClient(_) => (
+            StatusCode::BAD_GATEWAY,
+            OpenAiErrorResponse::server_error(
+                "The AI provider could not be reached",
+                "upstream_unreachable",
+            ),
+        ),
+        AiGatewayError::UpstreamMalformedResponse { provider, .. } => (
+            StatusCode::BAD_GATEWAY,
+            OpenAiErrorResponse::server_error(
+                format!("Provider '{provider}' returned a response Temps could not read"),
+                "upstream_malformed_response",
+            ),
+        ),
         // Covers both a caller-supplied X-Provider-Base-URL and a configured
         // key's base URL that is (no longer) allowed, e.g. a hostname that
         // now resolves to an untrusted private address.
@@ -425,7 +680,102 @@ pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
     if let Some(secs) = retry_after {
         headers.insert(axum::http::header::RETRY_AFTER, secs.into());
     }
-    (status, headers, Json(body))
+    (status, headers, body)
+}
+
+/// The response for a failed provider call. A key the caller sent is theirs to fix,
+/// so its refusal passes through as they'd expect from the provider, rather than as
+/// a gateway failure pointing at settings that weren't used.
+pub(crate) fn provider_error_to_response(
+    error: AiGatewayError,
+    byok: &ByokOverride,
+) -> axum::response::Response {
+    match error {
+        AiGatewayError::UpstreamError {
+            status: status @ (401 | 403),
+            message,
+            ..
+        } if byok.api_key.is_some() => {
+            let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::UNAUTHORIZED);
+            (
+                http_status,
+                Json(OpenAiErrorResponse::server_error(
+                    message,
+                    "invalid_api_key",
+                )),
+            )
+                .into_response()
+        }
+        other => error_to_response(other).into_response(),
+    }
+}
+
+/// The request a failure is logged against.
+pub(crate) struct FailedRequest<'a> {
+    pub user_id: Option<i32>,
+    pub model: &'a str,
+    pub byok: &'a ByokOverride,
+    pub start: Instant,
+    pub is_streaming: bool,
+    pub ai_context: &'a AiRequestContext,
+}
+
+/// Record a request a provider failed, so failures show up in usage instead of
+/// only successes. A failure that never reached a provider isn't usage.
+pub(crate) fn log_failed_request(
+    app_state: &Arc<AiGatewayAppState>,
+    request: FailedRequest<'_>,
+    error: &AiGatewayError,
+) {
+    let FailedRequest {
+        user_id,
+        model,
+        byok,
+        start,
+        is_streaming,
+        ai_context,
+    } = request;
+    let Some(status) = crate::error::failed_request_status(error) else {
+        return;
+    };
+    let usage_service = app_state.usage_service.clone();
+    let gateway_service = app_state.gateway_service.clone();
+    let model = model.to_string();
+    let byok = byok.clone();
+    let ai_context = ai_context.clone();
+    let latency_ms = start.elapsed().as_millis() as i32;
+    tokio::spawn(async move {
+        let provider = gateway_service
+            .resolve_credentials(&model, &byok)
+            .await
+            .map_or("unknown", |credentials| credentials.provider_id);
+        if let Err(e) = usage_service
+            .log_usage_with_context(
+                user_id,
+                provider,
+                &model,
+                0,
+                0,
+                latency_ms,
+                0,
+                status,
+                is_streaming,
+                byok.api_key.is_some(),
+                PromptTokensDetails::default(),
+                &ai_context,
+            )
+            .await
+        {
+            error!(error = %e, "Failed to log failed AI request");
+        }
+    });
+}
+
+/// Record what a request cost against the budget held for it.
+pub(crate) fn settle(reservation: Option<BudgetReservation>, cost_microcents: i64) {
+    if let Some(reservation) = reservation {
+        reservation.settle(cost_microcents);
+    }
 }
 
 /// Refuse a deployment-token request that is over its project's rate limit or
@@ -436,18 +786,79 @@ pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
 /// money, so the monthly budget does not apply to it.
 pub(crate) async fn enforce_project_limits(
     app_state: &AiGatewayAppState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     caller_funded: bool,
 ) -> Result<(), AiGatewayError> {
     match auth.deployment_token_info() {
-        Some(token) => {
-            app_state
-                .limits_service
-                .enforce(token.project_id, caller_funded)
-                .await
-        }
+        Some(token) => app_state
+            .limits_service
+            .enforce(token.project_id, caller_funded, async { 0 })
+            .await
+            .map(|_| ()),
         None => Ok(()),
     }
+}
+
+/// The rate limit alone, for a deployment token's request that spends nothing
+/// (a token count): a spent or fully held budget does not refuse it.
+pub(crate) async fn enforce_rate_limit(
+    app_state: &AiGatewayAppState,
+    auth: &temps_authz::AuthContext,
+) -> Result<(), AiGatewayError> {
+    // A request that costs the operator nothing is the caller-funded case:
+    // the budget does not apply, the rate limit does.
+    enforce_project_limits(app_state, auth, true).await
+}
+
+/// [`enforce_project_limits`] for a request sent to a model, whose estimated
+/// cost is held against the project's budget until the reservation returned is
+/// settled or dropped. `None` when no budget applies.
+pub(crate) async fn reserve_project_budget<R: serde::Serialize>(
+    app_state: &AiGatewayAppState,
+    auth: &temps_authz::AuthContext,
+    byok: &ByokOverride,
+    model: &str,
+    request: &R,
+    generates: bool,
+) -> Result<Option<BudgetReservation>, AiGatewayError> {
+    let Some(token) = auth.deployment_token_info() else {
+        return Ok(None);
+    };
+    app_state
+        .limits_service
+        .enforce_request(
+            &app_state.gateway_service,
+            token.project_id,
+            byok,
+            model,
+            request,
+            generates,
+        )
+        .await
+}
+
+/// [`reserve_project_budget`] for a request sized by `size`, which runs only
+/// when a budget applies.
+pub(crate) async fn reserve_sized_project_budget(
+    app_state: &AiGatewayAppState,
+    auth: &temps_authz::AuthContext,
+    byok: &ByokOverride,
+    model: &str,
+    size: impl FnOnce() -> crate::services::budget_reservation::ExpectedTokens,
+) -> Result<Option<BudgetReservation>, AiGatewayError> {
+    let Some(token) = auth.deployment_token_info() else {
+        return Ok(None);
+    };
+    app_state
+        .limits_service
+        .enforce_sized_request(
+            &app_state.gateway_service,
+            token.project_id,
+            byok,
+            model,
+            size,
+        )
+        .await
 }
 
 // ============================================================================
@@ -464,7 +875,8 @@ pub(crate) async fn enforce_project_limits(
         (status = 400, description = "Invalid request", body = OpenAiErrorResponse),
         (status = 401, description = "Unauthorized", body = OpenAiErrorResponse),
         (status = 404, description = "Model not found", body = OpenAiErrorResponse),
-        (status = 500, description = "Internal error", body = OpenAiErrorResponse)
+        (status = 500, description = "Internal error", body = OpenAiErrorResponse),
+        (status = 503, description = "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = OpenAiErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -519,11 +931,19 @@ async fn chat_completions(
     if let Some(error) = reject_deployment_token_base_url(&auth, &byok) {
         return Ok(error_to_response(error).into_response());
     }
-    if let Err(limit_error) =
-        enforce_project_limits(&app_state, &auth, byok.is_caller_funded()).await
+    let reservation = match reserve_project_budget(
+        &app_state,
+        &auth,
+        &byok,
+        &request.model,
+        &request,
+        true,
+    )
+    .await
     {
-        return Ok(error_to_response(limit_error).into_response());
-    }
+        Ok(reservation) => reservation,
+        Err(limit_error) => return Ok(error_to_response(limit_error).into_response()),
+    };
     let ai_context = extract_ai_context(&headers).attributed_to(&auth);
     let start = Instant::now();
     let model = request.model.clone();
@@ -571,6 +991,7 @@ async fn chat_completions(
                     cred_type == CredentialType::Byok,
                     ai_context.clone(),
                     UsageKind::ChatCompletions,
+                    reservation,
                 );
                 let body = Body::from_stream(wrapped);
 
@@ -595,7 +1016,19 @@ async fn chat_completions(
             }
             Err(e) => {
                 error!(model = model, error = %e, "AI gateway streaming request failed");
-                Ok(error_to_response(e).into_response())
+                log_failed_request(
+                    &app_state,
+                    FailedRequest {
+                        user_id,
+                        model: &model,
+                        byok: &byok,
+                        start,
+                        is_streaming: true,
+                        ai_context: &ai_context,
+                    },
+                    &e,
+                );
+                Ok(provider_error_to_response(e, &byok))
             }
         }
     } else {
@@ -609,39 +1042,46 @@ async fn chat_completions(
                 let provider_id = served.provider_id;
                 let cred_type = served.credential_type;
 
-                // Log usage asynchronously (don't block the response)
-                if let Some(ref usage) = response.usage {
-                    let usage_service = app_state.usage_service.clone();
-                    let model_clone = model.clone();
-                    let provider_clone = provider_id.to_string();
-                    let input = usage.prompt_tokens;
-                    let output = usage.completion_tokens;
-                    let cache = usage.prompt_tokens_details.unwrap_or_default();
-                    let latency_ms = latency.as_millis() as i32;
-                    let is_byok = cred_type == CredentialType::Byok;
-                    let ctx = ai_context.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = usage_service
-                            .log_usage_with_context(
-                                user_id,
-                                &provider_clone,
-                                &model_clone,
-                                input,
-                                output,
-                                latency_ms,
-                                0,
-                                200,
-                                false, // non-streaming path
-                                is_byok,
-                                cache,
-                                &ctx,
-                            )
-                            .await
-                        {
-                            error!(error = %e, "Failed to log AI usage");
-                        }
-                    });
-                }
+                // Log usage asynchronously (don't block the response). A provider
+                // that reports none gets a zero-token row, as usage unknown: the
+                // request still happened, and estimated tokens would be invented
+                // billing data.
+                let (input, output, cache) = response.usage.as_ref().map_or(
+                    (0, 0, PromptTokensDetails::default()),
+                    |usage| {
+                        (
+                            usage.prompt_tokens,
+                            usage.completion_tokens,
+                            usage.prompt_tokens_details.unwrap_or_default(),
+                        )
+                    },
+                );
+                let usage_service = app_state.usage_service.clone();
+                let model_clone = model.clone();
+                let provider_clone = provider_id.to_string();
+                let latency_ms = latency.as_millis() as i32;
+                let is_byok = cred_type == CredentialType::Byok;
+                let ctx = ai_context.clone();
+                tokio::spawn(async move {
+                    record_usage(
+                        &usage_service,
+                        reservation,
+                        UsageEntry {
+                            user_id,
+                            provider: provider_clone,
+                            model: model_clone,
+                            input_tokens: input,
+                            output_tokens: output,
+                            latency_ms,
+                            status: 200,
+                            is_streaming: false,
+                            is_byok,
+                            cache,
+                            ai_context: ctx,
+                        },
+                    )
+                    .await;
+                });
 
                 info!(
                     model = model,
@@ -707,7 +1147,19 @@ async fn chat_completions(
                     error = %e,
                     "AI gateway request failed"
                 );
-                Ok(error_to_response(e).into_response())
+                log_failed_request(
+                    &app_state,
+                    FailedRequest {
+                        user_id,
+                        model: &model,
+                        byok: &byok,
+                        start,
+                        is_streaming: false,
+                        ai_context: &ai_context,
+                    },
+                    &e,
+                );
+                Ok(provider_error_to_response(e, &byok))
             }
         }
     }
@@ -727,9 +1179,21 @@ async fn list_models(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<AiGatewayAppState>>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, AiGatewayRead);
+    // Operators (`ai_gateway:read`) see the whole catalog. A caller that may
+    // only run models (`ai_gateway:execute`, as every deployment token that
+    // uses the gateway holds) sees what its project may use, so an app can
+    // pick a model without operator rights.
+    let catalog = if auth.has_permission(&temps_authz::Permission::AiGatewayRead) {
+        app_state.provider_model_service.list_active_catalog().await
+    } else {
+        permission_guard!(auth, AiGatewayExecute);
+        app_state
+            .provider_model_service
+            .list_catalog_for_project(auth.project_id())
+            .await
+    };
 
-    match app_state.provider_model_service.list_active_catalog().await {
+    match catalog {
         Ok(models) => Ok((
             StatusCode::OK,
             Json(ModelListResponse {
@@ -751,7 +1215,8 @@ async fn list_models(
         (status = 200, description = "Embedding response", body = EmbeddingResponse),
         (status = 400, description = "Invalid request", body = OpenAiErrorResponse),
         (status = 401, description = "Unauthorized", body = OpenAiErrorResponse),
-        (status = 404, description = "Model not found", body = OpenAiErrorResponse)
+        (status = 404, description = "Model not found", body = OpenAiErrorResponse),
+        (status = 503, description = "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = OpenAiErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -796,11 +1261,13 @@ async fn embeddings(
     if let Some(error) = reject_deployment_token_base_url(&auth, &byok) {
         return Ok(error_to_response(error).into_response());
     }
-    if let Err(limit_error) =
-        enforce_project_limits(&app_state, &auth, byok.is_caller_funded()).await
-    {
-        return Ok(error_to_response(limit_error).into_response());
-    }
+    let reservation =
+        match reserve_project_budget(&app_state, &auth, &byok, &request.model, &request, false)
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(limit_error) => return Ok(error_to_response(limit_error).into_response()),
+        };
     let ai_context = extract_ai_context(&headers).attributed_to(&auth);
     let start = Instant::now();
     let user_id = auth.user_id_opt();
@@ -822,25 +1289,24 @@ async fn embeddings(
                 let is_byok = cred_type == CredentialType::Byok;
                 let ctx = ai_context.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = usage_service
-                        .log_usage_with_context(
+                    record_usage(
+                        &usage_service,
+                        reservation,
+                        UsageEntry {
                             user_id,
-                            &provider,
-                            &model,
+                            provider,
+                            model,
                             input_tokens,
-                            0,
+                            output_tokens: 0,
                             latency_ms,
-                            0,
-                            200,
-                            false,
+                            status: 200,
+                            is_streaming: false,
                             is_byok,
-                            PromptTokensDetails::default(),
-                            &ctx,
-                        )
-                        .await
-                    {
-                        error!(error = %e, "Failed to log AI embedding usage");
-                    }
+                            cache: PromptTokensDetails::default(),
+                            ai_context: ctx,
+                        },
+                    )
+                    .await;
                 });
             }
 
@@ -878,13 +1344,202 @@ async fn embeddings(
                 }
             }
         }
-        Err(e) => Ok(error_to_response(e).into_response()),
+        Err(e) => {
+            error!(model = %request.model, error = %e, "AI gateway embeddings request failed");
+            log_failed_request(
+                &app_state,
+                FailedRequest {
+                    user_id,
+                    model: &request.model,
+                    byok: &byok,
+                    start,
+                    is_streaming: false,
+                    ai_context: &ai_context,
+                },
+                &e,
+            );
+            Ok(provider_error_to_response(e, &byok))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_entry() -> UsageEntry {
+        UsageEntry {
+            user_id: None,
+            provider: "anthropic".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            latency_ms: 10,
+            status: 200,
+            is_streaming: false,
+            is_byok: false,
+            cache: PromptTokensDetails::default(),
+            ai_context: AiRequestContext {
+                project_id: Some(7),
+                token_id: Some(11),
+                ..AiRequestContext::default()
+            },
+        }
+    }
+
+    fn usage_row(cost: i64) -> temps_entities::ai_usage_logs::Model {
+        temps_entities::ai_usage_logs::Model {
+            id: 1,
+            timestamp: chrono::Utc::now(),
+            user_id: None,
+            provider: "anthropic".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            latency_ms: 10,
+            estimated_cost_microcents: cost,
+            status: 200,
+            is_streaming: false,
+            is_byok: false,
+            conversation_id: None,
+            tags: Vec::new(),
+            request_id: None,
+            trace_id: None,
+            project_id: Some(7),
+            token_id: Some(11),
+            price_known: Some(true),
+            write_id: None,
+        }
+    }
+
+    fn inserts(log: &[sea_orm::Transaction]) -> usize {
+        log.iter()
+            .filter(|entry| format!("{entry:?}").contains("INSERT INTO"))
+            .count()
+    }
+
+    /// Wait, on paused time, until the replay task let go of the database.
+    async fn replay_finished(db: &Arc<sea_orm::DatabaseConnection>) {
+        for _ in 0..600 {
+            if Arc::strong_count(db) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        panic!("the replay never finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paid_reply_whose_usage_cannot_be_written_is_written_once_the_database_is_back() {
+        let failing = || sea_orm::DbErr::Custom("connection reset".to_string());
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // Every attempt fails: a price lookup and an insert, then three
+                // looks for a row an attempt may have written, then the price
+                // of the cost kept unrecorded. Then a first replay fails.
+                .append_query_errors((0..7).map(|_| failing()))
+                // The database is back: no row was written, so it is priced
+                // and written.
+                .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![usage_row(0)]])
+                .into_connection(),
+        );
+        let waiting = Arc::new(crate::services::usage_replay::WaitingUsage::default());
+        let usage_service = UsageService::with_waiting(db.clone(), waiting.clone());
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+        drop(usage_service);
+
+        // Until the row is written its cost counts, and the project's paid
+        // requests wait: the rows they would be admitted on are short.
+        assert_eq!(waiting.len(), 1);
+        let kept = ledger.unrecorded_of(7);
+        assert!(kept > 0, "the cost was lost");
+        assert_eq!(ledger.spend_of(7).1, 0, "the hold is released");
+        assert_eq!(
+            ledger.reserve(7, 1_000_000_000, 10).unwrap_err(),
+            crate::services::budget_reservation::Refused::Unrecorded { awaiting_rows: 1 }
+        );
+
+        replay_finished(&db).await;
+
+        assert_eq!(waiting.len(), 0);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(
+            inserts(&log),
+            2,
+            "the first attempt and the replay insert; the retries only looked for the row"
+        );
+        // The row now carries the cost, so it is settled until the next read
+        // of the rows, no longer kept apart, and requests resume.
+        assert_eq!(ledger.unrecorded_of(7), 0);
+        assert_eq!(ledger.spend_of(7), (0, 0, kept));
+        assert!(ledger.reserve(7, 1_000_000_000, 10).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_usage_write_that_succeeds_on_a_retry_settles_normally() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // Price lookup, then a failed insert. The retry finds no row,
+                // so it prices the request and writes it.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![usage_row(0)]])
+                .into_connection(),
+        );
+        let usage_service = UsageService::new(db.clone());
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+
+        let (_, reserved, settled) = ledger.spend_of(7);
+        assert_eq!(reserved, 0);
+        assert!(settled > 0);
+        assert_eq!(ledger.unrecorded_of(7), 0);
+        drop(usage_service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(inserts(&log), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retried_usage_write_whose_first_insert_committed_is_not_written_twice() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // The insert commits but its reply is lost. The retry finds
+                // the row and takes its cost.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([vec![usage_row(4_321)]])
+                .into_connection(),
+        );
+        let usage_service = UsageService::new(db.clone());
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+
+        assert_eq!(ledger.spend_of(7), (0, 0, 4_321));
+        drop(usage_service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(inserts(&log), 1, "the row was written once");
+        let looked_up = &log[2].statements()[0].sql;
+        assert!(
+            looked_up.contains(r#""timestamp" = "#) && looked_up.contains(r#""write_id" = "#),
+            "the retry looks the row up by its time and write id: {looked_up}"
+        );
+    }
 
     // Helper to build a chat completion request
     fn sample_chat_request() -> ChatCompletionRequest {
@@ -984,7 +1639,7 @@ mod tests {
 
     #[test]
     fn deployment_token_requests_are_attributed_to_their_project_and_token() {
-        let auth = temps_auth::AuthContext::new_deployment_token(
+        let auth = temps_authz::AuthContext::new_deployment_token(
             7,
             None,
             None,
@@ -995,6 +1650,58 @@ mod tests {
         let ctx = extract_ai_context(&HeaderMap::new()).attributed_to(&auth);
         assert_eq!(ctx.project_id, Some(7));
         assert_eq!(ctx.token_id, Some(11));
+    }
+
+    /// The token a workspace attached to a project gets (a deployed
+    /// container's permissions, no deployment) may call the gateway, is
+    /// attributed to its project and its own token, and is held to its
+    /// project's limits.
+    #[tokio::test]
+    async fn a_workspace_token_uses_the_gateway_within_its_projects_limits() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let limits = temps_entities::ai_gateway_config::Model {
+            id: 1,
+            scope: "project:7".to_string(),
+            allowed_models: None,
+            max_requests_per_minute: Some(1),
+            max_cost_per_month_microcents: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            provider_type: "gateway".to_string(),
+            agent_cli_provider_id: None,
+            interactive_bridge_enabled: false,
+            summary_provider_id: None,
+            summary_model: None,
+            summary_thinking_level: None,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![limits]])
+            .into_connection();
+        let state = crate::handlers::types::test_app_state(
+            Arc::new(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let auth = temps_authz::AuthContext::new_deployment_token(
+            7,
+            Some(3),
+            None,
+            11,
+            "Workspace sbx_example".to_string(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+
+        assert!(auth.has_permission(&temps_authz::Permission::AiGatewayExecute));
+        let ctx = extract_ai_context(&HeaderMap::new()).attributed_to(&auth);
+        assert_eq!((ctx.project_id, ctx.token_id), (Some(7), Some(11)));
+        enforce_project_limits(&state, &auth, false)
+            .await
+            .expect("within the project's limit");
+        match enforce_project_limits(&state, &auth, false).await {
+            Err(AiGatewayError::RateLimited {
+                project_id, limit, ..
+            }) => assert_eq!((project_id, limit), (7, 1)),
+            other => panic!("expected the project's rate limit, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1024,14 +1731,85 @@ mod tests {
         let _ = error_to_response(err);
     }
 
-    #[test]
-    fn test_error_to_response_upstream_error() {
-        let err = AiGatewayError::UpstreamError {
+    async fn upstream_response(status: u16, message: &str) -> (StatusCode, String) {
+        let response = error_to_response(AiGatewayError::UpstreamError {
             model: "gpt-4o".to_string(),
-            status: 429,
-            message: "Rate limited".to_string(),
+            status,
+            message: message.to_string(),
+        })
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn an_upstream_status_never_reads_as_the_callers_own_key_being_wrong() {
+        for upstream in [401, 403] {
+            let (status, body) = upstream_response(upstream, "bad key sk-echoed").await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(!body.contains("sk-echoed"), "{body}");
+            assert!(body.contains(&upstream.to_string()), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_failures_map_to_gateway_statuses() {
+        for (upstream, expected) in [
+            (429, StatusCode::TOO_MANY_REQUESTS),
+            (400, StatusCode::BAD_REQUEST),
+            (500, StatusCode::BAD_GATEWAY),
+            (503, StatusCode::BAD_GATEWAY),
+            (408, StatusCode::GATEWAY_TIMEOUT),
+            (504, StatusCode::GATEWAY_TIMEOUT),
+        ] {
+            let (status, body) = upstream_response(upstream, "provider said no").await;
+            assert_eq!(status, expected, "upstream {upstream}");
+            assert!(body.contains("provider said no"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reply_is_a_502_that_keeps_the_reason_private() {
+        let response = error_to_response(AiGatewayError::UpstreamMalformedResponse {
+            provider: "openai".to_string(),
+            reason: "error decoding near private text".to_string(),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("private text"), "{body}");
+    }
+
+    #[test]
+    fn only_a_failure_that_reached_a_provider_is_recorded() {
+        let upstream = |status| AiGatewayError::UpstreamError {
+            model: "gpt-4o".to_string(),
+            status,
+            message: String::new(),
         };
-        let _ = error_to_response(err);
+        assert_eq!(
+            crate::error::failed_request_status(&upstream(401)),
+            Some(401)
+        );
+        assert_eq!(
+            crate::error::failed_request_status(&upstream(500)),
+            Some(500)
+        );
+        let malformed = AiGatewayError::UpstreamMalformedResponse {
+            provider: "openai".to_string(),
+            reason: String::new(),
+        };
+        assert_eq!(crate::error::failed_request_status(&malformed), Some(502));
+        let refused = AiGatewayError::Validation {
+            message: "model is required".to_string(),
+        };
+        assert_eq!(crate::error::failed_request_status(&refused), None);
     }
 
     #[test]
@@ -1241,7 +2019,7 @@ mod tests {
     }
     #[test]
     fn test_deployment_token_rejects_custom_byok_base_url() {
-        let auth = temps_auth::AuthContext::new_deployment_token(
+        let auth = temps_authz::AuthContext::new_deployment_token(
             7,
             None,
             None,
@@ -1262,7 +2040,7 @@ mod tests {
 
     #[test]
     fn test_deployment_token_allows_byok_without_custom_base_url() {
-        let auth = temps_auth::AuthContext::new_deployment_token(
+        let auth = temps_authz::AuthContext::new_deployment_token(
             7,
             None,
             None,
@@ -1383,6 +2161,7 @@ mod tests {
             false,
             AiRequestContext::default(),
             UsageKind::Responses,
+            None,
         );
         let forwarded: Vec<u8> = wrapped
             .collect::<Vec<_>>()
@@ -1391,6 +2170,377 @@ mod tests {
             .flat_map(|chunk| chunk.expect("chunk").to_vec())
             .collect();
         assert_eq!(forwarded, bytes);
+    }
+
+    /// Whether a stream dropped after its first chunk is read to its end, and
+    /// what the request then cost the budget that was held for it.
+    async fn read_after_disconnect(with_budget: bool) -> (bool, bool) {
+        use crate::services::budget_reservation::SpendLedger;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use temps_entities::{ai_provider_models, ai_usage_logs};
+        use tokio_stream::StreamExt;
+
+        let reached_end = Arc::new(AtomicBool::new(false));
+        let end = reached_end.clone();
+        let source = async_stream::stream! {
+            yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"));
+            tokio::task::yield_now().await;
+            end.store(true, Ordering::SeqCst);
+            yield Ok(Bytes::from_static(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":1000000}}\n\n",
+            ));
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<ai_provider_models::Model>::new()])
+                .append_query_results([vec![ai_usage_logs::Model {
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    id: 1,
+                    timestamp: chrono::Utc::now(),
+                    user_id: None,
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    latency_ms: 0,
+                    estimated_cost_microcents: 0,
+                    status: 200,
+                    is_streaming: true,
+                    is_byok: false,
+                    conversation_id: None,
+                    tags: vec![],
+                    request_id: None,
+                    trace_id: None,
+                    project_id: None,
+                    token_id: None,
+                    price_known: None,
+                    write_id: None,
+                }]])
+                .into_connection(),
+        );
+        let ledger = Arc::new(SpendLedger::default());
+        let reservation = with_budget.then(|| ledger.reserve(1, 100, 100).expect("room"));
+        let mut wrapped = wrap_stream_with_usage_tracking(
+            Box::pin(source),
+            Arc::new(UsageService::new(db.clone())),
+            None,
+            "openai".into(),
+            "gpt-4o".into(),
+            Instant::now(),
+            false,
+            AiRequestContext::default(),
+            UsageKind::ChatCompletions,
+            reservation,
+        );
+        wrapped.next().await.expect("first chunk").expect("bytes");
+        drop(wrapped);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&db) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("usage is logged");
+        let spent = ledger.reserve(1, 100, 1).is_err();
+        (reached_end.load(Ordering::SeqCst), spent)
+    }
+
+    /// Token counts come last, so a caller with a budget that disconnects
+    /// before them would otherwise leave the request unaccounted.
+    #[tokio::test]
+    async fn a_disconnect_does_not_leave_a_budgeted_request_unaccounted() {
+        assert_eq!(read_after_disconnect(true).await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_without_a_budget_ends_the_upstream_stream() {
+        assert_eq!(read_after_disconnect(false).await, (false, false));
+    }
+
+    /// Endpoints that answer with Problem Details tell the caller when to retry
+    /// too.
+    #[test]
+    fn limit_refusals_as_problems_carry_retry_after() {
+        for (error, seconds) in [
+            (
+                AiGatewayError::RateLimited {
+                    project_id: 7,
+                    limit: 1,
+                    retry_after_secs: 12,
+                },
+                12,
+            ),
+            (
+                AiGatewayError::BudgetExceeded {
+                    project_id: 7,
+                    limit_microcents: 1,
+                    used_microcents: 2,
+                    retry_after_secs: 3_600,
+                },
+                3_600,
+            ),
+            (
+                AiGatewayError::BudgetHeld {
+                    project_id: 7,
+                    limit_microcents: 2,
+                    used_microcents: 1,
+                    held_microcents: 1,
+                    retry_after_secs: 5,
+                },
+                5,
+            ),
+        ] {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(problem.retry_after_secs(), Some(seconds));
+        }
+    }
+
+    #[test]
+    fn a_held_budget_is_a_429_to_retry_soon() {
+        let response = error_to_response(AiGatewayError::BudgetHeld {
+            project_id: 7,
+            limit_microcents: 100_000_000,
+            used_microcents: 90_000_000,
+            held_microcents: 10_000_000,
+            retry_after_secs: 5,
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "5");
+    }
+
+    #[test]
+    fn usage_waiting_to_be_written_is_a_503_to_retry_later_in_every_shape() {
+        let waiting = || AiGatewayError::UsageUnrecorded {
+            project_id: 7,
+            awaiting_rows: 2,
+            retry_after_secs: 30,
+        };
+        let response = error_to_response(waiting()).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "30");
+        let problem = Problem::from(waiting());
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.retry_after_secs(), Some(30));
+        assert!(waiting()
+            .to_string()
+            .contains("Project 7 has 2 usage record(s)"));
+    }
+
+    #[test]
+    fn a_refused_caller_key_is_passed_through_and_a_refused_stored_key_is_not() {
+        let refused = || AiGatewayError::UpstreamError {
+            model: "m".into(),
+            status: 401,
+            message: "invalid x-api-key".into(),
+        };
+        let byok = ByokOverride {
+            api_key: Some("caller-key".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider_error_to_response(refused(), &byok).status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            provider_error_to_response(refused(), &ByokOverride::default()).status(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+
+    /// `Responses` and embeddings failures went missing from usage the same way
+    /// chat's did.
+    #[test]
+    fn every_inference_route_logs_its_failures() {
+        let gateway = include_str!("gateway.rs");
+        let embeddings = gateway
+            .split("async fn embeddings(")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(test)]").next())
+            .expect("the handler");
+        assert!(embeddings.contains("log_failed_request("));
+        let responses = include_str!("native.rs")
+            .split(".create_response(&request, &byok)")
+            .nth(1)
+            .and_then(|rest| rest.split("match outcome").next())
+            .expect("the failure arm");
+        assert!(responses.contains("log_failed_request("));
+        // The streaming and non-streaming routes share this handler.
+        assert!(responses.contains("is_streaming: request.stream"));
+    }
+
+    /// A provider's 4xx or 5xx comes back as a reply with no usage, and must not be
+    /// logged as a success.
+    #[test]
+    fn a_responses_reply_logs_the_status_the_provider_gave() {
+        let reply_arm = include_str!("native.rs")
+            .split("ResponsesOutcome::Reply { reply, usage } =>")
+            .nth(1)
+            .and_then(|rest| rest.split("ResponsesOutcome::Stream").next())
+            .expect("the reply arm");
+        assert!(reply_arm.contains("reply.status.as_u16()"));
+        assert!(!reply_arm.contains("200,"), "{reply_arm}");
+    }
+
+    /// Every way a stream ends without usage: the provider never reported it
+    /// but ended the reply, the connection closed before the reply's end
+    /// event, and the provider failed partway. None may lose the request from
+    /// the log, and only the reply that reached its end event is a success.
+    #[tokio::test]
+    async fn a_stream_that_reports_no_usage_still_logs_one_row() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use temps_entities::ai_usage_logs;
+        use tokio_stream::StreamExt;
+
+        for (ending, status) in [
+            ("[DONE]", 200),
+            ("finish_reason", 200),
+            ("closed", 502),
+            ("failed", 502),
+        ] {
+            let mut chunks: Vec<Result<Bytes, AiGatewayError>> =
+                vec![Ok(Bytes::from_static(b"data: {}\n\n"))];
+            match ending {
+                "[DONE]" => chunks.push(Ok(Bytes::from_static(b"data: [DONE]\n\n"))),
+                // The last choice finished, then the connection closed
+                // without `[DONE]`.
+                "finish_reason" => chunks.push(Ok(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                ))),
+                "failed" => chunks.push(Err(AiGatewayError::UpstreamMalformedResponse {
+                    provider: "openai".into(),
+                    reason: "stream cut short".into(),
+                })),
+                _ => {}
+            }
+            // No tokens means no price lookup: the row is the only query.
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![ai_usage_logs::Model {
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        id: 1,
+                        timestamp: chrono::Utc::now(),
+                        user_id: None,
+                        provider: "openai".into(),
+                        model: "streaming-test-model".into(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        latency_ms: 0,
+                        estimated_cost_microcents: 0,
+                        status,
+                        is_streaming: true,
+                        is_byok: false,
+                        conversation_id: None,
+                        tags: vec![],
+                        request_id: None,
+                        trace_id: None,
+                        project_id: None,
+                        token_id: None,
+                        price_known: None,
+                        write_id: None,
+                    }]])
+                    .into_connection(),
+            );
+            let wrapped = wrap_stream_with_usage_tracking(
+                Box::pin(tokio_stream::iter(chunks)),
+                Arc::new(UsageService::new(db.clone())),
+                None,
+                "openai".into(),
+                "streaming-test-model".into(),
+                Instant::now(),
+                false,
+                AiRequestContext::default(),
+                UsageKind::ChatCompletions,
+                None,
+            );
+            let _ = wrapped.collect::<Vec<_>>().await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while Arc::strong_count(&db) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("usage is logged");
+
+            let log = Arc::try_unwrap(db)
+                .expect("the logger dropped its connection clone")
+                .into_transaction_log();
+            let sql = format!("{log:?}");
+            assert_eq!(sql.matches("INSERT INTO").count(), 1, "{ending}: {sql}");
+            assert!(
+                sql.contains(&format!("Int(Some({status}))")),
+                "{ending}: {sql}"
+            );
+        }
+    }
+
+    /// A reply is judged by its last event, not by how the connection ends: a
+    /// caller that stops reading once it has the end event (the console chat
+    /// does) got the whole reply.
+    #[tokio::test]
+    async fn a_stream_whose_end_event_was_read_is_a_success_when_the_caller_then_leaves() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use tokio_stream::StreamExt;
+
+        for (kind, reply, end) in [
+            (
+                UsageKind::ChatCompletions,
+                &b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"[..],
+                &b"data: [DONE]\n\n"[..],
+            ),
+            (
+                UsageKind::AnthropicMessages,
+                &b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"[..],
+                &b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            ),
+        ] {
+            let (reply, end) = (Bytes::from_static(reply), Bytes::from_static(end));
+            // The connection stays open after the end event, as a proxy's may.
+            let source = async_stream::stream! {
+                yield Ok(reply);
+                yield Ok(end);
+                std::future::pending::<()>().await;
+            };
+            // No tokens means no price lookup: the row is the only query.
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![usage_row(0)]])
+                    .into_connection(),
+            );
+            let mut wrapped = wrap_stream_with_usage_tracking(
+                Box::pin(source),
+                Arc::new(UsageService::new(db.clone())),
+                None,
+                "openai".into(),
+                "streaming-test-model".into(),
+                Instant::now(),
+                false,
+                AiRequestContext::default(),
+                kind,
+                None,
+            );
+            wrapped.next().await.expect("reply").expect("bytes");
+            wrapped.next().await.expect("end event").expect("bytes");
+            drop(wrapped);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while Arc::strong_count(&db) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("usage is logged");
+
+            let log = Arc::try_unwrap(db)
+                .expect("the logger dropped its connection clone")
+                .into_transaction_log();
+            let sql = format!("{log:?}");
+            assert_eq!(sql.matches("INSERT INTO").count(), 1, "{sql}");
+            assert!(sql.contains("Int(Some(200))"), "{sql}");
+        }
     }
 
     #[tokio::test]
@@ -1461,6 +2611,8 @@ mod tests {
                             trace_id: None,
                             project_id: None,
                             token_id: None,
+                            price_known: None,
+                            write_id: None,
                         }]])
                         .into_connection(),
                 );
@@ -1474,6 +2626,7 @@ mod tests {
                     is_byok,
                     AiRequestContext::default(),
                     UsageKind::Responses,
+                    None,
                 );
                 let mut forwarded = 0;
                 while let Some(chunk) = wrapped.next().await {
@@ -1615,3 +2768,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod list_models_tests;
+#[cfg(test)]
+mod usage_durability_tests;

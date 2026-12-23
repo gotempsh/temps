@@ -177,7 +177,7 @@ pub async fn scrape_prometheus(
     headers: Option<&[(&str, &str)]>,
     timeout: Duration,
 ) -> Result<PrometheusMetrics, String> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(timeout)
         .build()
         .unwrap_or_default();

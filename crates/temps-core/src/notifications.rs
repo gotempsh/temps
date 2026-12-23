@@ -25,6 +25,20 @@ pub trait NotificationService: Send + Sync {
     ) -> Result<(), NotificationError>;
     async fn is_configured(&self) -> Result<bool, NotificationError>;
 
+    /// [`send_notification`](Self::send_notification) for a caller that
+    /// sends again until somebody received it: `Ok(false)` when this call
+    /// reached no destination, because none accepted it or it was
+    /// throttled. A throttled one counts as not received, since the send it
+    /// was folded into may itself have reached nobody.
+    ///
+    /// Default impl reports every successful send as received.
+    async fn send_notification_confirmed(
+        &self,
+        notification: NotificationData,
+    ) -> Result<bool, NotificationError> {
+        self.send_notification(notification).await.map(|()| true)
+    }
+
     /// Send a one-to-one transactional email to the exact recipients in
     /// `message.to`.
     ///
@@ -97,6 +111,11 @@ pub trait NotificationService: Send + Sync {
         Ok(())
     }
 }
+
+/// The metadata key naming the cron monitor a notification is about, set on
+/// its failures and their recoveries. Two monitors can share a title (the same
+/// slug in two projects), so repeats are only counted within one monitor.
+pub const CRON_MONITOR_ID_KEY: &str = "cron_monitor_id";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationData {

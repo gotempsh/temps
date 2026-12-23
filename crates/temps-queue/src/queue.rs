@@ -588,9 +588,11 @@ mod tests {
             commit: "abc123def456".to_string(),
             project_id: 123,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         // Publish job
@@ -746,9 +748,11 @@ mod tests {
             commit: "abc123".to_string(),
             project_id: 123,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         });
 
         let cert_job = Job::ProvisionCertificate(ProvisionCertificateJob {

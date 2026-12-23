@@ -5,11 +5,13 @@
 name = "temps-ingress"
 version.workspace = true
 edition.workspace = true
+description = "Ingress connectors (Cloudflare Tunnel, Tailscale): control-plane providers and node-facing handlers for non-public cluster entry"
 license.workspace = true
 authors.workspace = true
 
 [dependencies]
 temps-core = { path = "../temps-core" }
+temps-connector-pins = { path = "../temps-connector-pins" }
 temps-auth = { path = "../temps-auth" }
 temps-entities = { path = "../temps-entities" }
 temps-dns = { path = "../temps-dns" }
@@ -17,12 +19,13 @@ temps-routes = { path = "../temps-routes" }
 temps-config = { path = "../temps-config" }
 temps-domains = { path = "../temps-domains" }
 temps-projects = { path = "../temps-projects" }
+temps-alarms = { path = "../temps-alarms" }
 
-anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+futures.workspace = true
 uuid.workspace = true
 hex.workspace = true
 rand.workspace = true
@@ -38,5 +41,10 @@ url.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
-temps-database = { path = "../temps-database" }
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+temps-test-utils = { path = "../temps-test-utils" }
 sea-orm = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

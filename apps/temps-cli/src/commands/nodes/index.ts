@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { requireAuth } from '../../config/store.js'
+import { registerNodesAdminCommands } from './admin.js'
+import { getApiUrl, requireAuth } from '../../config/store.js'
 import { setupClient, getErrorMessage } from '../../lib/api-client.js'
 import {
   nodeCapabilityGet,
   nodePairingCancel,
   nodePairingCreate,
   nodePairingList,
+  nodeTransportStatusGet,
+  wireguardMeshDisable,
   wireguardMeshEnable,
   wireguardMeshHubSet,
   wireguardMeshStatusGet,
@@ -16,6 +19,8 @@ import {
 import type {
   NodeCapabilityResponse,
   NodePairingResponse,
+  NodeTransportCheck,
+  NodeTransportStatus,
   WireguardMeshCheckStatus,
   WireguardMeshHubTarget,
   WireguardMeshLink,
@@ -25,6 +30,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerNodesSshCommands } from './ssh.js'
+import { registerNodesResourcesCommands } from './resources.js'
 import { parseId, parsePortOption, validPort } from './options.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
@@ -38,6 +44,7 @@ import {
   info,
   success,
   warning,
+  cancelled,
 } from '../../ui/output.js'
 
 // ============================================================================
@@ -57,6 +64,26 @@ export function describeCapability(capability: NodeCapabilityResponse): string {
     )
   }
   return targets.join(' + ')
+}
+
+/**
+ * One node transport check as a status word and, when it is still open, the
+ * reason and the setting that closes it. The CLI never flips the setting
+ * itself: requiring mutual TLS before every node has a certificate is what
+ * the setting warns against.
+ */
+export function describeTransportCheck(check: NodeTransportCheck): {
+  status: string
+  detail: string | null
+} {
+  if (check.configured) return { status: 'hardened', detail: null }
+  const setting = `${check.setting} = ${String(check.value)} (hardened: ${String(check.hardened_value)})`
+  return { status: 'open', detail: `${check.reason ?? 'Not hardened.'} Setting: ${setting}.` }
+}
+
+/** Node names reached without mutual TLS. */
+export function nodesWithoutMtls(status: NodeTransportStatus): string[] {
+  return status.nodes.filter((node) => !node.mtls).map((node) => node.name)
 }
 
 /**
@@ -95,14 +122,61 @@ export function describeConnection(connection: WireguardMeshNodeConnection): str
   }
 }
 
+/**
+ * The URL a node should join at: the configured external URL, but over
+ * HTTPS when this CLI reached the same host over HTTPS. A quick install
+ * stores `http://` while its console is served over HTTPS, and a join over
+ * plain HTTP would send the join token across the internet in clear text.
+ */
+export function joinUrlFor(
+  configured: string | null | undefined,
+  reachedUrl?: string
+): string | null {
+  const url = configured?.trim()
+  if (!url) return null
+  if (!reachedUrl) return url
+  try {
+    const join = new URL(url)
+    const reached = new URL(reachedUrl)
+    if (
+      join.protocol === 'http:' &&
+      reached.protocol === 'https:' &&
+      join.hostname === reached.hostname
+    ) {
+      join.protocol = 'https:'
+      // The HTTPS port is the one that answered, not the HTTP one
+      // (`:8080` behind HTTPS on 443, or HTTPS on `:8443`); the path stays.
+      join.port = reached.port
+      return join.toString().replace(/\/$/, '')
+    }
+  } catch {
+    // Not a URL: show it as configured.
+  }
+  return url
+}
+
 /** The `temps join` command for a node, over the internet or a private network. */
 export function joinCommand(
   mesh: Pick<WireguardMeshStatusResponse, 'join_url'>,
-  overInternet: boolean
+  overInternet: boolean,
+  reachedUrl?: string
 ): string {
-  const url = mesh.join_url ?? '<control-plane-url>'
+  const url = joinUrlFor(mesh.join_url, reachedUrl) ?? '<control-plane-url>'
   const address = overInternet ? '<worker-public-ip>' : '<worker-private-ip>'
   return `temps join ${url} <join-token> --private-address ${address}`
+}
+
+/**
+ * `command` with every line indented by `indent`. A server command spans
+ * several lines joined with `\` continuations, so each line is indented
+ * rather than only the first; the leading space the pairing command starts
+ * with (it keeps the command out of the shell history) is kept.
+ */
+export function indentCommand(command: string, indent: string): string {
+  return command
+    .split('\n')
+    .map((line) => `${indent}${line}`)
+    .join('\n')
 }
 
 /** A pairing's progress in words an operator can act on. */
@@ -313,6 +387,15 @@ export function registerNodesCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(capabilityAction)
 
+  nodes
+    .command('transport')
+    .description(
+      'Show which nodes the control plane reaches without mutual TLS and whether the shared ' +
+        'join token is still accepted, with the setting that closes each'
+    )
+    .option('--json', 'Output in JSON format')
+    .action(transportAction)
+
   const mesh = nodes
     .command('mesh')
     .description(
@@ -326,7 +409,7 @@ export function registerNodesCommands(program: Command): void {
     .command('enable')
     .description(
       'Turn the WireGuard mesh on. The control plane and every agent move onto it within a ' +
-        'minute; it cannot be turned off again'
+        'minute; it can be turned off again only while no node is on it'
     )
     .option('--cidr <cidr>', 'Mesh address pool (private IPv4, clear of the compute pool)')
     .option('--port <port>', 'UDP port every node must accept from the others', parsePortOption)
@@ -338,6 +421,17 @@ export function registerNodesCommands(program: Command): void {
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .option('--json', 'Output in JSON format')
     .action(meshEnableAction)
+
+  mesh
+    .command('disable')
+    .description(
+      'Turn the WireGuard mesh off. Refused, with the reason, while a node is on it, a ' +
+        'pairing is in progress or the cluster network runs over it. The control plane stops ' +
+        'tending its end; the interface itself goes away when `temps serve` restarts'
+    )
+    .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
+    .option('--json', 'Output in JSON format')
+    .action(meshDisableAction)
 
   const hub = mesh
     .command('hub')
@@ -403,6 +497,8 @@ export function registerNodesCommands(program: Command): void {
     .action(pairCancelAction)
 
   registerNodesSshCommands(nodes)
+  registerNodesResourcesCommands(nodes)
+  registerNodesAdminCommands(nodes)
 }
 
 // ============================================================================
@@ -445,6 +541,44 @@ async function capabilityAction(options: { json?: boolean }): Promise<void> {
     console.log(`  ${colors.muted(capabilityRemedy(result))}`)
   }
 
+  newline()
+}
+
+async function transportAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const result = await withSpinner('Reading node transport...', async () => {
+    const { data, error } = await nodeTransportStatusGet()
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (options.json) {
+    json(result)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Node transport`)
+  const checks: [string, NodeTransportCheck][] = [
+    ['Mutual TLS', result.mtls],
+    ['Shared join token', result.shared_join_token],
+  ]
+  for (const [title, check] of checks) {
+    const described = describeTransportCheck(check)
+    keyValue(
+      title,
+      described.status === 'hardened' ? colors.success(described.status) : colors.warning(described.status)
+    )
+    if (described.detail) {
+      console.log(`  ${colors.muted(described.detail)}`)
+    }
+  }
+  const plain = nodesWithoutMtls(result)
+  keyValue('Nodes without mutual TLS', plain.length > 0 ? plain.join(', ') : 'none')
   newline()
 }
 
@@ -586,7 +720,7 @@ async function meshHubSetAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -603,7 +737,7 @@ async function meshHubUnsetAction(options: { yes?: boolean; json?: boolean }): P
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -652,11 +786,12 @@ async function meshEnableAction(options: {
     const confirmed = await promptConfirm({
       message:
         'Turn on the WireGuard mesh? Every node must accept its UDP port from the others, ' +
-        'cross-node traffic pauses while nodes switch, and it cannot be turned off again.',
+        'cross-node traffic pauses while nodes switch, and it can be turned off again only ' +
+        'while no node is on it.',
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -680,6 +815,39 @@ async function meshEnableAction(options: {
     return
   }
   success(`WireGuard mesh enabled (${result.cidr}, UDP ${result.listen_port})`)
+  printMesh(result)
+}
+
+async function meshDisableAction(options: { yes?: boolean; json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  if (!options.yes) {
+    const confirmed = await promptConfirm({
+      message:
+        'Turn off the WireGuard mesh? Nodes can no longer join over the internet until it is ' +
+        'turned on again.',
+      default: false,
+    })
+    if (!confirmed) {
+      cancelled()
+      return
+    }
+  }
+
+  const result = await withSpinner('Turning the WireGuard mesh off...', async () => {
+    const { data, error } = await wireguardMeshDisable()
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (options.json) {
+    json(result)
+    return
+  }
+  success('WireGuard mesh turned off')
   printMesh(result)
 }
 
@@ -749,12 +917,13 @@ async function pairCreateAction(options: {
   }
   success(`Pairing ${result.pairing.name} (${result.pairing.node_endpoint}) created`)
   newline()
-  console.log(`  ${colors.muted('On the node, as root (the command holds a secret; it is shown once):')}`)
-  console.log(`    ${result.join_command}`)
   console.log(
-    `  ${colors.muted('It pipes the code to `temps join --pair -`, keeping it out of the process list. Not in a root shell? Put sudo right before `temps join`.')}`
+    `  ${colors.muted('On the node (Linux), as a user who can use sudo. The command holds a secret; it is shown once:')}`
   )
-  console.log(`  ${colors.muted('Then:')} temps agent service install`)
+  console.log(indentCommand(result.join_command, '    '))
+  console.log(
+    `  ${colors.muted('It installs the release this control plane runs, pipes the code to `temps join --pair -` (out of the process list and sudo\'s log), then starts the agent service.')}`
+  )
   newline()
   console.log(
     `  ${colors.muted('The control plane dials')} ${result.pairing.node_endpoint} ` +
@@ -781,7 +950,7 @@ async function pairCancelAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -873,7 +1042,7 @@ function printMesh(mesh: WireguardMeshStatusResponse): void {
 
   newline()
   console.log(`  ${colors.muted('Join a node over the internet (it must reach this control plane):')}`)
-  console.log(`    ${joinCommand(mesh, true)}`)
+  console.log(`    ${joinCommand(mesh, true, getApiUrl())}`)
   console.log(`  ${colors.muted('Or pair a node this control plane can reach:')}`)
   console.log('    bunx @temps-sdk/cli nodes pair create --address <node-public-ip>')
   if (!mesh.join_url) {

@@ -171,8 +171,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         }
     }
 

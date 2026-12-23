@@ -18,6 +18,7 @@ use temps_import_types::plan::{
     DeploymentConfiguration, EnvironmentConfiguration, PlanComplexity, PlanMetadata,
     ProjectConfiguration, ProjectType, Protocol,
 };
+use temps_import_types::sanitize_slug;
 use temps_import_types::{
     CredentialValidation, DataImplication, DataImplicationSeverity, DeploymentStrategy, DomainPlan,
     DomainSnapshot, EnvironmentVariable, ImportContext, ImportCredentials, ImportError,
@@ -25,8 +26,9 @@ use temps_import_types::{
     ImporterCapabilities, ManualAction, ManualActionTiming, MigrationStep, MigrationSummary,
     NetworkConfiguration, NetworkInfo, NetworkMode, PortMapping, ProjectSnapshot, ResourceCounts,
     ResourceInfo, ResourceLimits, RiskLevel, ServiceAction, ServicePlan, ServiceSnapshot,
-    SnapshotServiceType, StepResourceType, StepResult, UnsupportedFeature, WorkloadDescriptor,
-    WorkloadId, WorkloadImporter, WorkloadSnapshot, WorkloadStatus, WorkloadType,
+    SiblingWorkload, SnapshotServiceType, StepResourceType, StepResult, UnsupportedFeature,
+    WorkloadDescriptor, WorkloadId, WorkloadImporter, WorkloadSnapshot, WorkloadStatus,
+    WorkloadType,
 };
 use tracing::info;
 
@@ -59,13 +61,6 @@ impl PortainerImporter {
 // ---------------------------------------------------------------------------
 // Mapping helpers
 // ---------------------------------------------------------------------------
-
-fn sanitize_slug(name: &str) -> String {
-    name.to_lowercase()
-        .replace(|c: char| !c.is_alphanumeric() && c != '-', "-")
-        .trim_matches('-')
-        .to_string()
-}
 
 /// Parse `endpoint/kind/name` back into its parts
 fn parse_workload_id(id: &str) -> Option<(i64, String, String)> {
@@ -530,14 +525,16 @@ impl PortainerImporter {
         });
 
         let mut critical_warnings = Vec::new();
-        // Portainer's API exposes no repository metadata for a container, so
-        // the imported project is never linked to a git repo and the first
-        // deployment cannot start automatically.
+        // Portainer's API exposes no repository metadata for a container.
         let mut manual_actions = vec![ManualAction {
             timing: ManualActionTiming::AfterMigration,
-            description: "Link a git repository or trigger the first deployment manually"
-                .to_string(),
-            reason: "Portainer has no repository metadata for this container — the import records configuration only, so temps has nothing to build from yet".to_string(),
+            description:
+                "Link a git repository to the project if temps should build the application"
+                    .to_string(),
+            reason: format!(
+                "Portainer has no repository metadata for this container. Without one, temps runs the image '{}'",
+                deployment.image
+            ),
         }];
         for service_plan in &service_plans {
             if service_plan
@@ -583,19 +580,17 @@ impl PortainerImporter {
             RiskLevel::Low
         };
 
-        let workload_count = 1 + additional_deployments.len();
         let summary = MigrationSummary {
             headline: format!(
-                "Migrate '{}' from Portainer: {} container(s), {} database(s)",
+                "Migrate '{}' from Portainer: 1 container, {} database(s)",
                 project_name,
-                workload_count,
                 service_plans.len()
             ),
             overall_risk,
             resource_counts: ResourceCounts {
                 projects: 1,
                 environments: 1,
-                deployments: workload_count,
+                deployments: 1,
                 environment_variables: deployment.env_vars.len(),
                 services: service_plans.len(),
                 domains: 0,
@@ -624,7 +619,7 @@ impl PortainerImporter {
             PlanComplexity::High
         };
 
-        Ok(ImportPlan {
+        let mut plan = ImportPlan {
             version: "1.0".to_string(),
             source: ImportSource::Portainer.to_string(),
             source_id: source_id.to_string(),
@@ -648,6 +643,9 @@ impl PortainerImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments,
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata: PlanMetadata {
@@ -670,7 +668,17 @@ impl PortainerImporter {
                 },
             },
             cost_analysis: None,
-        })
+        };
+        plan.leave_out_workloads(extras.additional_workloads.iter().map(|workload| {
+            SiblingWorkload::not_selectable(
+                workload
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| workload.id.as_str().to_string()),
+                "Portainer lists a stack as one workload, so its other containers cannot be picked on their own",
+            )
+        }));
+        Ok(plan)
     }
 }
 
@@ -950,6 +958,7 @@ impl WorkloadImporter for PortainerImporter {
             services,
             // Portainer has no domain management.
             domains: Vec::<DomainSnapshot>::new(),
+            excluded_domains: vec![],
             git_info: None,
             detected_framework: None,
             source_metadata: serde_json::json!({
@@ -1020,12 +1029,11 @@ async fn execute_plan(
     plan: ImportPlan,
     services: &dyn ImportServiceProvider,
 ) -> ImportResult<ImportOutcome> {
-    use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    };
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
     use std::time::Instant;
     use temps_entities::{
-        deployment_containers, deployments, environments, prelude::DeploymentMetadata, projects,
+        deployment_containers, deployments, environments, prelude::DeploymentMetadata,
+        project_deployment_counters, projects,
     };
 
     let start_time = Instant::now();
@@ -1101,8 +1109,9 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
+        storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
         storage_service_claim_user_id: None,
         is_public_repo: None,
@@ -1123,7 +1132,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1152,13 +1161,29 @@ async fn execute_plan(
         resource_name: environment.name.clone(),
     });
 
-    let deployment_count = deployments::Entity::find()
-        .filter(deployments::Column::ProjectId.eq(project.id))
-        .paginate(db, 100)
-        .num_items()
-        .await
-        .map_err(|e| ImportError::ExecutionFailed(format!("Failed to count deployments: {}", e)))?;
-    let deployment_slug = format!("{}-{}", project.slug, deployment_count + 1);
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
+
+    let deployment_slug =
+        project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
+            .await
+            .map_err(|e| {
+                ImportError::ExecutionFailed(format!(
+                    "Failed to allocate the next deployment number for project {}: {}",
+                    project.id, e
+                ))
+            })?;
 
     let deployment_metadata = DeploymentMetadata {
         builder: Some("portainer-import".to_string()),
@@ -1352,6 +1377,7 @@ mod tests {
             additional_workloads: vec![],
             services: vec![service],
             domains: vec![],
+            excluded_domains: vec![],
             git_info: None,
             detected_framework: None,
             source_metadata: serde_json::json!({ ENDPOINT_ID_KEY: 1, "kind": "stack" }),
@@ -1485,6 +1511,33 @@ mod tests {
     }
 
     #[test]
+    fn other_stack_containers_are_listed_as_not_imported() {
+        let mut snapshot = project_snapshot(true);
+        let mut worker = snapshot.primary_workload.clone();
+        worker.name = Some("lab-worker".to_string());
+        snapshot.additional_workloads = vec![worker];
+        let plan = PortainerImporter::new()
+            .generate_project_plan(snapshot)
+            .unwrap();
+
+        assert!(plan.summary.headline.contains("1 container,"));
+        assert_eq!(plan.summary.resource_counts.deployments, 1);
+        assert_eq!(plan.not_imported.len(), 1);
+        let sibling = &plan.not_imported[0];
+        assert_eq!(sibling.name, "lab-worker");
+        // A stack's containers cannot be picked one by one.
+        assert_eq!(sibling.workload_id, None);
+        assert!(!sibling.how_to_move.contains("Run the import again"));
+        assert!(sibling.how_to_move.contains("Docker Compose project"));
+        assert!(plan
+            .summary
+            .manual_actions_required
+            .iter()
+            .any(|action| action.description.contains("'lab-worker'")
+                && action.description.contains("NOT imported")));
+    }
+
+    #[test]
     fn unpublished_database_produces_data_not_migrated_warning() {
         let importer = PortainerImporter::new();
         let plan = importer
@@ -1513,19 +1566,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_warns_the_first_deployment_needs_a_manual_trigger() {
+    fn plan_says_the_image_runs_unless_a_repository_is_linked() {
         let importer = PortainerImporter::new();
         let plan = importer
             .generate_project_plan(project_snapshot(true))
             .unwrap();
-        assert!(
-            plan.summary
-                .manual_actions_required
-                .iter()
-                .any(|a| a.description.contains("trigger the first deployment")),
-            "Portainer's API has no repository metadata, so the plan must tell the \
-             user the first deployment won't start automatically"
-        );
+        assert!(plan
+            .summary
+            .manual_actions_required
+            .iter()
+            .any(|a| a.description.contains("Link a git repository")
+                && a.reason.contains(&plan.deployment.image)));
     }
 
     /// Live end-to-end against a real Portainer instance. Skips unless

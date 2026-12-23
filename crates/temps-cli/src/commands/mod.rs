@@ -1,28 +1,45 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod admin_gate;
 pub mod agent;
+pub mod agent_dns_standby;
+pub mod agent_edge;
 pub mod agent_ingress;
+pub mod agent_labels;
+pub mod agent_launchd;
+pub mod agent_leave;
 pub mod agent_service;
+mod agent_service_binary;
+mod agent_service_start;
 pub mod api_key;
 mod api_url;
 pub mod backfill;
 pub mod backup;
+mod backup_restore_sql;
+mod backup_restore_summary;
 pub mod build;
 pub mod ch_backfill_domains;
 pub mod cloud_telemetry_backfill;
+pub mod control_plane_tls;
 pub mod data_dir_discovery;
 pub mod deploy;
+mod deploy_wait;
+pub mod docker_pools;
 pub mod doctor;
 pub mod domain;
 pub mod edge;
 pub mod firecracker;
 pub mod host_preflight;
+pub mod images;
 pub mod join;
+pub mod join_staged_token;
+pub mod mac_worker;
 pub mod microsandbox;
 pub mod migrate;
 pub mod network;
 pub mod node;
+pub mod process_lock;
 pub mod proxy;
 pub mod reset_password;
 pub mod sandbox;
@@ -51,6 +68,7 @@ pub(crate) fn parse_bool_setting(raw: &str) -> Result<bool, String> {
     }
 }
 
+pub use admin_gate::AdminGateCommand;
 pub use agent::AgentCommand;
 pub use api_key::ApiKeyCommand;
 pub use backfill::BackfillCommand;
@@ -61,6 +79,7 @@ pub use doctor::DoctorCommand;
 pub use domain::DomainCommand;
 pub use edge::EdgeCommand;
 pub use firecracker::FirecrackerCommand;
+pub use images::ImagesCommand;
 pub use join::JoinCommand;
 pub use microsandbox::MicrosandboxCommand;
 pub use migrate::MigrateCommand;

@@ -243,6 +243,11 @@ test("proxy isolates browser cookies and strips plugin-set cookies", async () =>
   }
   expect(await response!.json()).toEqual({ cookie: null });
   expect(response!.headers.has("set-cookie")).toBe(false);
+  // The prefix without a slash is the plugin's root too, under either
+  // address; the page `plugin init` writes asks for it that way.
+  for (const root of ["/x/cookie-test", "/api/x/cookie-test"])
+    expect((await fetch(r.url + root)).status).toBe(200);
+  expect((await fetch(r.url + "/x/cookie-tests")).status).toBe(404);
   await r.stop();
 }, 15000);
 test("shutdown kills descendants launched through a wrapper", async () => {

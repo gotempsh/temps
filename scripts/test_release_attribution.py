@@ -37,7 +37,7 @@ class ReleaseAttributionTests(unittest.TestCase):
     def test_installer_extracts_only_the_binary_into_path(self) -> None:
         installer = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
 
-        self.assertIn('tar -xzf "$tarball" -C "$bin_dir" temps', installer)
+        self.assertIn('tar --no-same-owner -xzf "$tarball" -C "$bin_dir" temps', installer)
 
 
 if __name__ == "__main__":

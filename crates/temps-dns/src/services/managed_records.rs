@@ -214,6 +214,16 @@ pub struct RecordSnapshot {
     pub environment_id: Option<i32>,
     /// The run that last wrote it, from its marker.
     pub run_id: Option<i32>,
+    /// Whether the provider proxies it (Cloudflare's orange cloud).
+    #[serde(default)]
+    pub proxied: bool,
+    /// Set when this install's marker covers the record except for its
+    /// proxy flag, which someone toggled at the provider after the write:
+    /// the run that wrote it. Such a record is unmanaged (`managed` is
+    /// false) until that run reclaims it with
+    /// [`ManagedDnsRecordService::reclaim_proxy_toggled_record`].
+    #[serde(default)]
+    pub proxy_toggled_run_id: Option<i32>,
 }
 
 impl RecordSnapshot {
@@ -246,6 +256,8 @@ impl RecordSnapshot {
             project_id: marker.as_ref().and_then(|m| m.project_id),
             environment_id: marker.as_ref().and_then(|m| m.environment_id),
             run_id: marker.as_ref().and_then(|m| m.run_id),
+            proxied: record.proxied,
+            proxy_toggled_run_id: None,
         })
     }
 }
@@ -266,6 +278,17 @@ enum RegistryState {
     /// (instance, type) — user content or a tampered/mismatched marker.
     /// Never overwrite it.
     Occupied,
+}
+
+/// This install's marker over a record whose proxy flag was toggled at the
+/// provider since, and the TXT record holding it.
+struct ProxyToggled {
+    marker: OwnershipMarker,
+    marker_record: DnsRecord,
+    /// The record as it was verified: its content unchanged since the run
+    /// wrote it, only its proxy flag flipped. A reclaim signs exactly this
+    /// fingerprint, never a later read of the record.
+    fingerprint: String,
 }
 
 /// Per-key async locks that self-clean when the last holder releases.
@@ -469,17 +492,54 @@ impl ManagedDnsRecordService {
         proxied_override: Option<bool>,
         scope: OwnershipScope,
     ) -> Result<DnsRecord, DnsError> {
-        self.set_managed_record_with_transaction(domain, request, proxied_override, scope, None)
+        self.set_managed_record_checked(domain, request, proxied_override, scope, None, None)
             .await
     }
 
+    /// [`Self::set_managed_record`] for a caller that derived
+    /// `request.name` from `expected_zone` earlier: refused with a conflict,
+    /// before anything is written, when `domain` now resolves to another
+    /// zone (one was added or removed in between), since the relative name
+    /// would then point at a different record.
+    pub async fn set_managed_record_in_zone(
+        &self,
+        expected_zone: &str,
+        domain: &str,
+        request: DnsRecordRequest,
+        proxied_override: Option<bool>,
+        scope: OwnershipScope,
+    ) -> Result<DnsRecord, DnsError> {
+        self.set_managed_record_checked(
+            domain,
+            request,
+            proxied_override,
+            scope,
+            None,
+            Some(expected_zone),
+        )
+        .await
+    }
+
     pub(crate) async fn set_managed_record_with_transaction(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+        proxied_override: Option<bool>,
+        scope: OwnershipScope,
+        transaction: Option<&DatabaseTransaction>,
+    ) -> Result<DnsRecord, DnsError> {
+        self.set_managed_record_checked(domain, request, proxied_override, scope, transaction, None)
+            .await
+    }
+
+    async fn set_managed_record_checked(
         &self,
         domain: &str,
         mut request: DnsRecordRequest,
         proxied_override: Option<bool>,
         scope: OwnershipScope,
         transaction: Option<&DatabaseTransaction>,
+        expected_zone: Option<&str>,
     ) -> Result<DnsRecord, DnsError> {
         self.validate_scope(scope).await?;
         let (provider_model, managed) = self
@@ -487,10 +547,11 @@ impl ManagedDnsRecordService {
             .find_provider_for_domain(domain)
             .await?
             .ok_or_else(|| DnsError::DomainNotManaged(domain.to_string()))?;
+        let zone = managed.domain.clone();
+        ensure_expected_zone(expected_zone, domain, &zone, &request)?;
         let provider = self
             .provider_service
             .create_provider_instance(&provider_model)?;
-        let zone = managed.domain.clone();
 
         request.name = Self::validate_record_request(&zone, &request)?;
         request.proxied = proxied_override.unwrap_or(managed.proxied_by_default);
@@ -714,17 +775,84 @@ impl ManagedDnsRecordService {
         name: &str,
         record_type: DnsRecordType,
     ) -> Result<Option<RecordSnapshot>, DnsError> {
-        let (provider_model, _) = self
+        let (provider_model, managed) = self
             .provider_service
             .find_provider_for_domain(domain)
             .await?
             .ok_or_else(|| DnsError::DomainNotManaged(domain.to_string()))?;
         let ownership = self.record_ownership(domain, name, record_type).await?;
-        Ok(RecordSnapshot::of(
-            provider_model.id,
+        let Some(mut snapshot) = RecordSnapshot::of(provider_model.id, record_type, ownership)
+        else {
+            return Ok(None);
+        };
+        if !snapshot.managed {
+            let provider = self
+                .provider_service
+                .create_provider_instance(&provider_model)?;
+            let name = Self::validate_record_name(&managed.domain, name)?;
+            let instance = self.instance_id().await?;
+            snapshot.proxy_toggled_run_id = Self::proxy_toggled_marker(
+                provider.as_ref(),
+                &managed.domain,
+                &name,
+                record_type,
+                &instance,
+                &self.signing_key,
+            )
+            .await?
+            .and_then(|toggled| toggled.marker.run_id);
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Take back a record a workflow run wrote whose only change since is
+    /// its proxy flag, toggled at the provider (Cloudflare's orange cloud):
+    /// re-sign its marker for the record as it is now, keeping the marker's
+    /// project, environment, controller and run. The record itself is not
+    /// touched. Afterwards the run can undo it like any record it wrote
+    /// (ADR 064 D4), which a stale marker would refuse.
+    ///
+    /// Refused unless this install's marker, in a scope `scope` permits and
+    /// naming `run_id`, covers the record's current content with the
+    /// opposite proxy flag: any other change is someone else's.
+    pub async fn reclaim_proxy_toggled_record(
+        &self,
+        domain: &str,
+        name: &str,
+        record_type: DnsRecordType,
+        scope: OwnershipScope,
+        run_id: i32,
+    ) -> Result<(), DnsError> {
+        let (provider_model, managed) = self
+            .provider_service
+            .find_provider_for_domain(domain)
+            .await?
+            .ok_or_else(|| DnsError::DomainNotManaged(domain.to_string()))?;
+        let provider = self
+            .provider_service
+            .create_provider_instance(&provider_model)?;
+        let zone = managed.domain.clone();
+        Self::validate_record_type(record_type)?;
+        let name = Self::validate_record_name(&zone, name)?;
+        let instance = self.instance_id().await?;
+        let _db_lock = Self::lock_record_in_db(self.db.as_ref(), &zone, &name).await?;
+        let _lease = self.locks.acquire(&zone, &name).await;
+        Self::guarded_reclaim_proxy_toggle(
+            provider.as_ref(),
+            &zone,
+            &name,
             record_type,
-            ownership,
-        ))
+            &instance,
+            &self.signing_key,
+            scope,
+            run_id,
+        )
+        .await?;
+        info!(
+            "Reclaimed {} record '{}' in zone {} for run {} after its proxy flag was toggled at provider {}",
+            record_type, name, zone, run_id, provider_model.name
+        );
+        Ok(())
     }
 
     async fn validate_scope(&self, scope: OwnershipScope) -> Result<(), DnsError> {
@@ -908,8 +1036,9 @@ impl ManagedDnsRecordService {
                 RecordOwnership::OwnedByOther(_, _) => format!(
                     "a {sibling_type} record already exists at this name and is managed by another temps install; adding a {record_type} record next to it would split the name's traffic"
                 ),
-                RecordOwnership::Unmanaged(_) => format!(
-                    "a {sibling_type} record already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic"
+                RecordOwnership::Unmanaged(record) => format!(
+                    "a {sibling_type} record ({}) already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic",
+                    record.content.to_value_string()
                 ),
             };
             return Err(Self::record_conflict(zone, name, record_type, &reason));
@@ -978,7 +1107,7 @@ impl ManagedDnsRecordService {
             (_, RegistryState::Owned(marker, _)) if !scope.permits(marker) => {
                 return Err(scope.refusal(zone, &request.name, record_type, marker));
             }
-            (Some(_), RegistryState::Owned(marker, _)) => {
+            (Some(record), RegistryState::Owned(marker, _)) => {
                 let current = current_fingerprint.as_deref().unwrap_or_default();
                 if !marker.matches_fingerprint(current) {
                     return Err(Self::record_conflict(
@@ -987,6 +1116,15 @@ impl ManagedDnsRecordService {
                         record_type,
                         "the ownership marker is stale and does not match the provider record; explicitly import the record to adopt its current value",
                     ));
+                }
+                // The prior write may have landed before publication was saved.
+                // A committed match needs no target or ownership-marker write.
+                if marker.record_fingerprint == desired_fingerprint
+                    && marker.pending_fingerprint.is_none()
+                    && marker.run_id == scope.run_id
+                    && request.ttl == Some(record.ttl)
+                {
+                    return Ok(record.clone());
                 }
             }
             (None, RegistryState::Owned(marker, _))
@@ -1000,21 +1138,25 @@ impl ManagedDnsRecordService {
                 ));
             }
             (None, RegistryState::Absent) => {}
-            (Some(_), RegistryState::Absent) => {
-                return Err(Self::record_conflict(
-                    zone,
-                    &request.name,
-                    record_type,
-                    "an existing record with this name is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
-                ));
-            }
-            (Some(_), RegistryState::Occupied) => {
+            (Some(record), RegistryState::Absent) => {
                 return Err(Self::record_conflict(
                     zone,
                     &request.name,
                     record_type,
                     &format!(
-                        "an existing record with this name is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        "an existing record with this name ({}) is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
+                        record.content.to_value_string()
+                    ),
+                ));
+            }
+            (Some(record), RegistryState::Occupied) => {
+                return Err(Self::record_conflict(
+                    zone,
+                    &request.name,
+                    record_type,
+                    &format!(
+                        "an existing record with this name ({}) is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        record.content.to_value_string(),
                         registry_record_name(&request.name, record_type)
                     ),
                 ));
@@ -1237,6 +1379,127 @@ impl ManagedDnsRecordService {
                 );
             }
         }
+    }
+
+    /// The single record at (name, type) when this install's marker covers
+    /// its content with the opposite proxy flag, and nothing else differs:
+    /// someone toggled the proxy at the provider after Temps wrote it.
+    /// `None` for anything else, a record the marker covers as it is
+    /// included.
+    async fn proxy_toggled_marker(
+        provider: &dyn DnsProvider,
+        zone: &str,
+        name: &str,
+        record_type: DnsRecordType,
+        instance: &str,
+        signing_key: &[u8; 32],
+    ) -> Result<Option<ProxyToggled>, DnsError> {
+        let mut existing = provider.get_records(zone, name, record_type).await?;
+        if existing.len() != 1 {
+            return Ok(None);
+        }
+        let record = existing.remove(0);
+        let RegistryState::Owned(marker, marker_record) =
+            Self::registry_state(provider, zone, name, record_type, instance, signing_key).await?
+        else {
+            return Ok(None);
+        };
+        let current = record_fingerprint(&record.content, record.proxied)?;
+        let toggled = record_fingerprint(&record.content, !record.proxied)?;
+        if marker.matches_fingerprint(&current) || !marker.matches_fingerprint(&toggled) {
+            return Ok(None);
+        }
+        Ok(Some(ProxyToggled {
+            marker,
+            marker_record: *marker_record,
+            fingerprint: current,
+        }))
+    }
+
+    /// See [`Self::reclaim_proxy_toggled_record`]. The caller holds the
+    /// record's locks.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the zone, record key, install identity, signing key, scope and run each \
+                  identify a different part of the marker being re-signed, matching the \
+                  other guarded_* helpers"
+    )]
+    pub(crate) async fn guarded_reclaim_proxy_toggle(
+        provider: &dyn DnsProvider,
+        zone: &str,
+        name: &str,
+        record_type: DnsRecordType,
+        instance: &str,
+        signing_key: &[u8; 32],
+        scope: OwnershipScope,
+        run_id: i32,
+    ) -> Result<(), DnsError> {
+        Self::require_lossless_writes(provider, zone, name, record_type)?;
+        let Some(ProxyToggled {
+            marker,
+            marker_record,
+            fingerprint,
+        }) = Self::proxy_toggled_marker(provider, zone, name, record_type, instance, signing_key)
+            .await?
+        else {
+            return Err(Self::record_conflict(
+                zone,
+                name,
+                record_type,
+                &format!(
+                    "the record is not one run {run_id} wrote with only its proxy flag changed since, so temps will not take it back"
+                ),
+            ));
+        };
+        if !scope.permits(&marker) {
+            return Err(scope.refusal(zone, name, record_type, &marker));
+        }
+        if marker.run_id != Some(run_id) {
+            return Err(Self::record_conflict(
+                zone,
+                name,
+                record_type,
+                &format!(
+                    "the record was last written by {}, not run {run_id}, so that run cannot take it back",
+                    marker
+                        .run_id
+                        .map_or_else(|| "a write outside any run".to_string(), |id| format!("run {id}"))
+                ),
+            ));
+        }
+        // Sign only the record that was verified above. A record edited
+        // since (another address, another proxy flag, a second record) is
+        // someone else's change: refuse rather than sign it as this run's.
+        let records = provider.get_records(zone, name, record_type).await?;
+        let unchanged = match records.as_slice() {
+            [record] => record_fingerprint(&record.content, record.proxied)? == fingerprint,
+            _ => false,
+        };
+        if !unchanged {
+            return Err(Self::record_conflict(
+                zone,
+                name,
+                record_type,
+                "the record changed while temps was taking it back, so temps will not take it back",
+            ));
+        }
+        let stamp_scope = scope.stamped_over(Some(&marker));
+        let reclaimed = OwnershipMarker::new_signed(
+            signing_key,
+            instance,
+            zone,
+            name,
+            record_type,
+            &fingerprint,
+            stamp_scope.project_id,
+            stamp_scope.environment_id,
+            stamp_scope.controller,
+        )?
+        .with_run_id(signing_key, marker.run_id)?;
+        let registry_request =
+            Self::marker_request(&registry_record_name(name, record_type), &reclaimed)?;
+        Self::rewrite_marker(provider, zone, &marker_record, registry_request).await?;
+        Ok(())
     }
 
     pub(crate) async fn guarded_remove(
@@ -1781,6 +2044,29 @@ struct DeliveryCleanupTarget {
     name: String,
 }
 
+/// Refuse when `domain` resolves to a zone other than the one the caller
+/// derived `request.name` from.
+fn ensure_expected_zone(
+    expected_zone: Option<&str>,
+    domain: &str,
+    zone: &str,
+    request: &DnsRecordRequest,
+) -> Result<(), DnsError> {
+    match expected_zone {
+        Some(expected) if !crate::providers::traits::dns_names_equal(expected, zone) => {
+            Err(DnsError::RecordConflict {
+                domain: zone.to_string(),
+                name: request.name.clone(),
+                record_type: request.content.record_type().to_string(),
+                reason: format!(
+                    "{domain} is now in zone {zone}, not {expected} as planned (a managed zone was added or removed), so nothing was written. Check the plan again"
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,7 +2078,7 @@ mod tests {
 
     #[tokio::test]
     async fn database_record_lock_serializes_processes_sharing_a_database() {
-        let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) => {
                 eprintln!("Docker/Postgres unavailable; skipping DNS advisory lock test: {error}");
@@ -1852,6 +2138,10 @@ mod tests {
         /// Simulates a concurrent writer: inserted into the zone right after
         /// the first TXT (marker) write, i.e. after every ownership check.
         race_record: Mutex<Option<(String, DnsRecordContent)>>,
+        /// Simulates an operator's edit between two reads: once this many
+        /// zone listings have been answered, the `app` record of the
+        /// content's type takes the new content.
+        edit_after_reads: Mutex<Option<(usize, DnsRecordContent)>>,
     }
 
     impl MockProvider {
@@ -1868,6 +2158,7 @@ mod tests {
                 apply_failed_target_updates: false,
                 provider_type: DnsProviderType::Cloudflare,
                 race_record: Mutex::new(None),
+                edit_after_reads: Mutex::new(None),
             }
         }
 
@@ -1961,7 +2252,24 @@ mod tests {
             if *self.listings_fail.lock().unwrap() {
                 return Err(DnsError::ApiError("simulated listing failure".to_string()));
             }
-            Ok(self.records.lock().unwrap().values().cloned().collect())
+            let listed = self.records.lock().unwrap().values().cloned().collect();
+            let mut pending = self.edit_after_reads.lock().unwrap();
+            if let Some((reads, content)) = pending.as_mut() {
+                *reads = reads.saturating_sub(1);
+                if *reads == 0 {
+                    let record_type = content.record_type().to_string();
+                    if let Some(record) = self
+                        .records
+                        .lock()
+                        .unwrap()
+                        .get_mut(&("app".to_string(), record_type))
+                    {
+                        record.content = content.clone();
+                    }
+                    *pending = None;
+                }
+            }
+            Ok(listed)
         }
 
         async fn get_record(
@@ -2243,6 +2551,42 @@ mod tests {
         assert!(provider.has_record("_temps-owned-a.app", DnsRecordType::TXT));
     }
 
+    /// A name derived from one zone is never written into another: when
+    /// the domain resolves to a different zone than the caller planned
+    /// with, the write is a conflict naming both zones.
+    #[test]
+    fn a_record_planned_for_one_zone_is_not_written_in_another() {
+        let request = a_request("myapp.apps", false);
+        assert!(
+            ensure_expected_zone(None, "myapp.apps.example.com", "example.com", &request).is_ok()
+        );
+        assert!(ensure_expected_zone(
+            Some("Example.com."),
+            "myapp.apps.example.com",
+            "example.com",
+            &request
+        )
+        .is_ok());
+
+        let error = ensure_expected_zone(
+            Some("example.com"),
+            "myapp.apps.example.com",
+            "apps.example.com",
+            &request,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DnsError::RecordConflict { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("now in zone apps.example.com, not example.com"),
+            "{message}"
+        );
+        assert!(message.contains("A 'myapp.apps'"), "{message}");
+    }
+
     #[tokio::test]
     async fn set_refuses_to_overwrite_unmanaged_record() {
         // The core ADR-031 invariant: an existing record without a marker is
@@ -2265,6 +2609,11 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, DnsError::RecordConflict { .. }));
+        // The refusal names the record and what it holds now, so the
+        // operator can tell whose record is in the way.
+        let message = err.to_string();
+        assert!(message.contains("A 'app'"), "{message}");
+        assert!(message.contains("(203.0.113.1)"), "{message}");
         // Original record untouched
         assert_eq!(
             provider.record_value("app", DnsRecordType::A).unwrap(),
@@ -2779,6 +3128,29 @@ mod tests {
 
         assert!(matches!(err, DnsError::RecordConflict { .. }));
         assert!(provider.has_record("app", DnsRecordType::A));
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_matching_tunnel_cname_and_ownership_marker() {
+        let mut provider = MockProvider::new();
+        let scope = OwnershipScope::for_controller("ingress-connector");
+        let request = DnsRecordRequest {
+            name: "app".into(),
+            content: DnsRecordContent::CNAME {
+                target: "tunnel.example.net".into(),
+            },
+            ttl: Some(1),
+            proxied: true,
+        };
+        let created = test_guarded_set_scoped(&provider, request.clone(), scope)
+            .await
+            .unwrap();
+        provider.fail_target_updates = true;
+        *provider.txt_updates_before_failure.lock().unwrap() = Some(0);
+        let result = test_guarded_set_scoped(&provider, request, scope)
+            .await
+            .unwrap();
+        assert_eq!(created.id, result.id);
     }
 
     #[tokio::test]
@@ -4120,5 +4492,188 @@ mod tests {
         let service = service_with_db(db);
 
         assert_eq!(service.instance_id().await.unwrap(), "winner-id");
+    }
+
+    // ==================== proxy toggled at the provider ====================
+
+    const RUN_SCOPE: OwnershipScope = OwnershipScope {
+        project_id: Some(1),
+        environment_id: Some(2),
+        controller: Some("reachability"),
+        run_id: Some(7),
+    };
+
+    /// `app` A written DNS-only by run 7, then proxied by hand at the
+    /// provider, as a reported install did after the record pointed at the
+    /// wrong address.
+    async fn record_proxied_after_run_wrote_it() -> MockProvider {
+        let provider = MockProvider::new();
+        test_guarded_set_scoped(&provider, a_request("app", false), RUN_SCOPE)
+            .await
+            .unwrap();
+        set_proxied(&provider, true);
+        provider
+    }
+
+    fn set_proxied(provider: &MockProvider, proxied: bool) {
+        provider
+            .records
+            .lock()
+            .unwrap()
+            .get_mut(&("app".to_string(), "A".to_string()))
+            .unwrap()
+            .proxied = proxied;
+    }
+
+    async fn reclaim(provider: &MockProvider, run_id: i32) -> Result<(), DnsError> {
+        ManagedDnsRecordService::guarded_reclaim_proxy_toggle(
+            provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            &SIGNING_KEY,
+            RUN_SCOPE,
+            run_id,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_proxy_toggle_alone_is_reclaimed_by_the_run_that_wrote_the_record() {
+        let provider = record_proxied_after_run_wrote_it().await;
+        // The toggle leaves the marker stale: the record reads as unmanaged
+        // and a plain removal is refused, which is how undo left it behind.
+        assert!(matches!(
+            ownership_of_app(&provider).await,
+            RecordOwnership::Unmanaged(_)
+        ));
+        assert!(test_guarded_remove_scoped(
+            &provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            RUN_SCOPE
+        )
+        .await
+        .is_err());
+        let toggled = ManagedDnsRecordService::proxy_toggled_marker(
+            &provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            &SIGNING_KEY,
+        )
+        .await
+        .unwrap()
+        .expect("the marker covers the record with its proxy flag flipped");
+        assert_eq!(toggled.marker.run_id, Some(7));
+
+        reclaim(&provider, 7).await.unwrap();
+
+        let RecordOwnership::Owned(record, marker) = ownership_of_app(&provider).await else {
+            panic!("the reclaimed record is managed again");
+        };
+        assert!(record.proxied, "the record itself is not touched");
+        assert_eq!(marker.run_id, Some(7));
+        assert_eq!(marker.project_id, Some(1));
+        assert_eq!(marker.environment_id, Some(2));
+        assert_eq!(marker.controller.as_deref(), Some("reachability"));
+
+        test_guarded_remove_scoped(
+            &provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            RUN_SCOPE,
+        )
+        .await
+        .unwrap();
+        assert!(!provider.has_record("app", DnsRecordType::A));
+        assert!(!provider.has_record(
+            &registry_record_name("app", DnsRecordType::A),
+            DnsRecordType::TXT
+        ));
+    }
+
+    #[tokio::test]
+    async fn another_run_cannot_reclaim_a_proxy_toggled_record() {
+        let provider = record_proxied_after_run_wrote_it().await;
+        let error = reclaim(&provider, 8).await.unwrap_err();
+        assert!(error.to_string().contains("run 7"), "{error}");
+        assert!(matches!(
+            ownership_of_app(&provider).await,
+            RecordOwnership::Unmanaged(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_record_whose_content_changed_is_never_reclaimed() {
+        let provider = record_proxied_after_run_wrote_it().await;
+        provider
+            .records
+            .lock()
+            .unwrap()
+            .get_mut(&("app".to_string(), "A".to_string()))
+            .unwrap()
+            .content = a_content("192.0.2.99");
+        assert!(ManagedDnsRecordService::proxy_toggled_marker(
+            &provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            &SIGNING_KEY,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(reclaim(&provider, 7).await.is_err());
+        assert_eq!(
+            provider.record_value("app", DnsRecordType::A).as_deref(),
+            Some("192.0.2.99")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_after_the_proxy_toggle_is_verified_is_never_signed() {
+        let provider = record_proxied_after_run_wrote_it().await;
+        // The operator points the record elsewhere right after temps has
+        // verified that only its proxy flag changed.
+        *provider.edit_after_reads.lock().unwrap() = Some((1, a_content("192.0.2.99")));
+
+        let error = reclaim(&provider, 7).await.unwrap_err();
+
+        assert!(error.to_string().contains("changed while temps"), "{error}");
+        assert_eq!(
+            provider.record_value("app", DnsRecordType::A).as_deref(),
+            Some("192.0.2.99")
+        );
+        // The edit is not signed as run 7's: the record stays unmanaged, so
+        // undo cannot delete or overwrite it.
+        assert!(matches!(
+            ownership_of_app(&provider).await,
+            RecordOwnership::Unmanaged(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_record_the_marker_still_covers_is_not_a_proxy_toggle() {
+        let provider = record_proxied_after_run_wrote_it().await;
+        set_proxied(&provider, false);
+        assert!(ManagedDnsRecordService::proxy_toggled_marker(
+            &provider,
+            "example.com",
+            "app",
+            DnsRecordType::A,
+            INSTANCE,
+            &SIGNING_KEY,
+        )
+        .await
+        .unwrap()
+        .is_none());
     }
 }

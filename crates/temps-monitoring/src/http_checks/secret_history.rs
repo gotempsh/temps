@@ -39,7 +39,7 @@ impl HttpChecksService {
                 secret_id,
             });
         }
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let query = secret_history::Entity::find()
             .filter(secret_history::Column::ProjectId.eq(project_id))
@@ -51,7 +51,7 @@ impl HttpChecksService {
             .await
             .map_err(|e| db_error(project_id, "count secret history", e))?;
         let items = query
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await
             .map_err(|e| db_error(project_id, "list secret history", e))?
             .into_iter()

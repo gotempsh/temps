@@ -7,6 +7,7 @@ export const previewPermissions = {
   "admin": [
     "analytics:read",
     "analytics:write",
+    "analytics_persons:delete",
     "api_keys:create",
     "api_keys:delete",
     "api_keys:read",
@@ -20,6 +21,7 @@ export const previewPermissions = {
     "crons:delete",
     "crons:read",
     "crons:write",
+    "database_backups:create",
     "deployments:create",
     "deployments:delete",
     "deployments:read",
@@ -48,6 +50,7 @@ export const previewPermissions = {
     "load_balancer:read",
     "load_balancer:write",
     "logs:read",
+    "logs:write",
     "logs:delete",
     "metrics:read",
     "notifications:read",
@@ -75,6 +78,8 @@ export const previewPermissions = {
     "cluster_ca:rotate",
     "dns_providers:read",
     "dns_providers:write",
+    "registry_logins:read",
+    "registry_logins:write",
     "dns_automation:write",
     "secrets:read",
     "speed_insights:read",
@@ -135,6 +140,8 @@ export const previewPermissions = {
     "flags:read",
     "flags:write",
     "flags:delete",
+    "surveys:read",
+    "surveys:write",
     "status_page:read",
     "status_page:write",
     "status_page:create",
@@ -151,7 +158,16 @@ export const previewPermissions = {
     "stacks:create",
     "sandboxes:read",
     "sandboxes:write",
-    "sandboxes:exec"
+    "sandboxes:exec",
+    "edge_rules:read",
+    "edge_rules:write",
+    "workflows:read",
+    "workflows:write",
+    "workflow_runs:create",
+    "workflow_runs:write",
+    "workflow_runs:delete",
+    "workflow_events:create",
+    "workflow_payloads:read"
   ],
   "reader": [
     "projects:read",
@@ -188,10 +204,13 @@ export const previewPermissions = {
     "blob:read",
     "kv:read",
     "flags:read",
+    "surveys:read",
     "status_page:read",
     "otel:read",
     "ai_gateway:read",
     "stacks:read",
-    "sandboxes:read"
+    "sandboxes:read",
+    "edge_rules:read",
+    "workflows:read"
   ]
 } as const;

@@ -552,7 +552,7 @@ impl CloudBulkActivationService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<(Vec<BulkJob>, u64), CloudBulkActivationError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE);
@@ -567,12 +567,13 @@ impl CloudBulkActivationService {
                     operation: "count jobs",
                     source,
                 })?;
-        let items = paginator.fetch_page(page - 1).await.map_err(|source| {
-            CloudBulkActivationError::Store {
+        let items = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await
+            .map_err(|source| CloudBulkActivationError::Store {
                 operation: "read a page of jobs",
                 source,
-            }
-        })?;
+            })?;
         Ok((items, total))
     }
 

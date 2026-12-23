@@ -12,6 +12,8 @@ use temps_core::UtcDateTime;
 use temps_entities::{funnel_steps, funnels};
 use tokio::sync::RwLock;
 
+use super::error::FunnelError;
+
 // ============================================================================
 // Caching Infrastructure
 // ============================================================================
@@ -31,8 +33,11 @@ impl<T> CacheEntry<T> {
         }
     }
 
+    /// Expired from `expires_at` on, so a zero TTL expires an entry at once.
+    /// A strict comparison let it live until the clock advanced, which on a
+    /// microsecond clock is after the next read.
     fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Utc::now() >= self.expires_at
     }
 }
 
@@ -343,11 +348,27 @@ pub struct FunnelFilter {
     pub end_date: Option<UtcDateTime>,
 }
 
+/// A funnel's per-session step times as SQL; see
+/// [`FunnelService::funnel_sessions_sql`].
+#[derive(Debug, Clone)]
+pub struct FunnelSessionsSql {
+    pub funnel_name: String,
+    /// Event name of each step, in order.
+    pub step_names: Vec<String>,
+    /// `WITH ..., funnel_sessions AS (...)`; empty when the funnel has no steps.
+    pub with: String,
+    /// Values bound as `$1..$n` by `with`.
+    pub values: Vec<sea_orm::Value>,
+}
+
 /// Default cache TTL in minutes (5 minutes)
 const METRICS_CACHE_TTL_MINUTES: i64 = 5;
 
+/// Longest funnel name, in characters.
+const MAX_FUNNEL_NAME_LEN: usize = 200;
+
 pub struct FunnelService {
-    db: Arc<DatabaseConnection>,
+    pub(super) db: Arc<DatabaseConnection>,
     metrics_cache: MetricsCache<FunnelMetricsCacheKey, FunnelMetrics>,
 }
 
@@ -396,19 +417,36 @@ impl FunnelService {
         project_id: i32,
         funnel_id: i32,
         request: CreateFunnelRequest,
-    ) -> Result<(), DbErr> {
-        let db = self.db.as_ref();
+    ) -> Result<(), FunnelError> {
+        // The funnel row and its steps change together or not at all.
+        let txn = self.db.begin().await?;
+        let db = &txn;
 
-        // Find the funnel and verify it belongs to the project
+        // Find the funnel, live and in the project: a deleted (inactive)
+        // funnel is gone for every endpoint, so it is never written again.
         let funnel = funnels::Entity::find_by_id(funnel_id)
             .filter(funnels::Column::ProjectId.eq(project_id))
+            .filter(funnels::Column::IsActive.eq(true))
             .one(db)
             .await?
-            .ok_or_else(|| DbErr::RecordNotFound("Funnel not found".to_string()))?;
+            .ok_or(FunnelError::NotFound {
+                project_id,
+                funnel_id,
+            })?;
+
+        // A name saved before the shared name check is kept as it is when the
+        // edit does not change it.
+        let name = temps_core::names::renamed_display_name(
+            "name",
+            &request.name,
+            &funnel.name,
+            MAX_FUNNEL_NAME_LEN,
+        )
+        .map_err(|source| FunnelError::InvalidName { project_id, source })?;
 
         // Update funnel
         let mut funnel: funnels::ActiveModel = funnel.into();
-        funnel.name = Set(request.name);
+        funnel.name = Set(name);
         funnel.description = Set(request.description);
         funnel.updated_at = Set(Utc::now());
         funnel.update(db).await?;
@@ -431,6 +469,7 @@ impl FunnelService {
             };
             funnel_steps::Entity::insert(step_model).exec(db).await?;
         }
+        txn.commit().await?;
 
         // Invalidate cache for this funnel
         self.invalidate_funnel_cache(funnel_id).await;
@@ -439,15 +478,20 @@ impl FunnelService {
     }
 
     /// Delete a funnel (soft delete)
-    pub async fn delete_funnel(&self, project_id: i32, funnel_id: i32) -> Result<(), DbErr> {
+    pub async fn delete_funnel(&self, project_id: i32, funnel_id: i32) -> Result<(), FunnelError> {
         let db = self.db.as_ref();
 
-        // Find the funnel and verify it belongs to the project
+        // Find the funnel, live and in the project: a deleted (inactive)
+        // funnel is gone for every endpoint, so it is never written again.
         let funnel = funnels::Entity::find_by_id(funnel_id)
             .filter(funnels::Column::ProjectId.eq(project_id))
+            .filter(funnels::Column::IsActive.eq(true))
             .one(db)
             .await?
-            .ok_or_else(|| DbErr::RecordNotFound("Funnel not found".to_string()))?;
+            .ok_or(FunnelError::NotFound {
+                project_id,
+                funnel_id,
+            })?;
 
         // Soft delete by setting is_active to false
         let mut funnel: funnels::ActiveModel = funnel.into();
@@ -466,13 +510,16 @@ impl FunnelService {
         &self,
         project_id: i32,
         request: CreateFunnelRequest,
-    ) -> Result<i32, DbErr> {
-        let db = self.db.as_ref();
+    ) -> Result<i32, FunnelError> {
+        let name = temps_core::names::display_name("name", &request.name, MAX_FUNNEL_NAME_LEN)
+            .map_err(|source| FunnelError::InvalidName { project_id, source })?;
+        // The funnel row and its steps are created together or not at all.
+        let txn = self.db.begin().await?;
+        let db = &txn;
 
-        // Create funnel without transaction
         let funnel = funnels::ActiveModel {
             project_id: Set(project_id),
-            name: Set(request.name),
+            name: Set(name),
             description: Set(request.description),
             is_active: Set(true),
             created_at: Set(Utc::now()),
@@ -496,6 +543,7 @@ impl FunnelService {
 
             funnel_steps::Entity::insert(step_model).exec(db).await?;
         }
+        txn.commit().await?;
 
         Ok(funnel_id)
     }
@@ -510,9 +558,9 @@ impl FunnelService {
     ) -> Result<(Vec<(String, i64)>, u64), DbErr> {
         let db = self.db.as_ref();
 
-        let page = page.unwrap_or(1).max(1);
-        let page_size = page_size.unwrap_or(50).min(100); // Default 50, max 100
-        let offset = (page - 1) * page_size;
+        let page = temps_core::pagination::clamp_page(page);
+        let page_size = page_size.unwrap_or(50).clamp(1, 100); // Default 50, 1..=100
+        let offset = temps_core::config::page_offset(page, page_size);
 
         // Query to get total count of unique events
         let count_sql = r#"
@@ -705,11 +753,27 @@ impl FunnelService {
         steps_data: &[(i32, String, Option<String>)],
         filter: &FunnelFilter,
     ) -> Result<(String, Vec<sea_orm::Value>), DbErr> {
+        let (with, values) = self.build_funnel_sessions_query(project_id, steps_data, filter)?;
+        let aggregation = self.build_aggregation_select(steps_data.len());
+        Ok((format!("{with}\n{aggregation}"), values))
+    }
+
+    /// The step CTEs and `funnel_sessions`, without a final `SELECT`.
+    fn build_funnel_sessions_query(
+        &self,
+        project_id: i32,
+        steps_data: &[(i32, String, Option<String>)],
+        filter: &FunnelFilter,
+    ) -> Result<(String, Vec<sea_orm::Value>), DbErr> {
         let mut values: Vec<sea_orm::Value> = vec![project_id.into()];
         let mut param_index = 2;
 
-        // Build global filter conditions
-        let mut global_conditions = Vec::new();
+        // Build global filter conditions. Traffic a project filter excluded
+        // stays out of funnels as out of every report; bot verdicts do not,
+        // as funnels never left them out and UA-less server-side events are
+        // stored as the bot `unknown`.
+        let mut global_conditions =
+            vec![temps_entities::events::not_excluded_by_traffic_filter("")];
         if let Some(env_id) = filter.environment_id {
             global_conditions.push(format!("environment_id = ${}", param_index));
             values.push(env_id.into());
@@ -780,17 +844,61 @@ impl FunnelService {
         // Each step is joined with temporal ordering (step N must happen after step N-1)
         let funnel_join = self.build_funnel_join_query(steps_data.len());
 
-        // Build the aggregation query
-        let aggregation = self.build_aggregation_select(steps_data.len());
-
-        let query = format!(
-            "WITH {ctes},\n{funnel_join}\n{aggregation}",
+        let with = format!(
+            "WITH {ctes},\n{funnel_join}",
             ctes = ctes.join(",\n"),
             funnel_join = funnel_join,
-            aggregation = aggregation
         );
+        Ok((with, values))
+    }
 
-        Ok((query, values))
+    /// The funnel's per-session step times as SQL, for analyses that reuse
+    /// this crate's step matching (ADR-126 D6, drop-off).
+    ///
+    /// `None` when the funnel is not in `project_id`. Otherwise a
+    /// `WITH ..., funnel_sessions AS (...)` prefix whose `funnel_sessions`
+    /// has `session_id` and `step{N}_time` for every session that reached
+    /// step 1 (later steps `NULL` when not reached, in order), and the
+    /// values it binds as `$1..$n`. The caller appends its own `SELECT` and
+    /// binds from `$n+1`.
+    pub async fn funnel_sessions_sql(
+        &self,
+        project_id: i32,
+        funnel_id: i32,
+        filter: &FunnelFilter,
+    ) -> Result<Option<FunnelSessionsSql>, DbErr> {
+        let db = self.db.as_ref();
+        let Some(funnel) = funnels::Entity::find_by_id(funnel_id)
+            .filter(funnels::Column::ProjectId.eq(project_id))
+            .one(db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let steps = funnel_steps::Entity::find()
+            .filter(funnel_steps::Column::FunnelId.eq(funnel.id))
+            .order_by_asc(funnel_steps::Column::StepOrder)
+            .all(db)
+            .await?;
+        let steps_data: Vec<(i32, String, Option<String>)> = steps
+            .iter()
+            .map(|s| (s.step_order, s.event_name.clone(), s.event_filter.clone()))
+            .collect();
+        if steps_data.is_empty() {
+            return Ok(Some(FunnelSessionsSql {
+                funnel_name: funnel.name,
+                step_names: Vec::new(),
+                with: String::new(),
+                values: Vec::new(),
+            }));
+        }
+        let (with, values) = self.build_funnel_sessions_query(project_id, &steps_data, filter)?;
+        Ok(Some(FunnelSessionsSql {
+            funnel_name: funnel.name,
+            step_names: steps_data.into_iter().map(|(_, name, _)| name).collect(),
+            with,
+            values,
+        }))
     }
 
     /// Build step-specific filter conditions from event_filter JSON
@@ -1078,10 +1186,10 @@ impl FunnelService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{
         deployments, environments, events, projects, upstream_config::UpstreamList,
     };
+    use temps_test_utils::TestDatabase;
 
     async fn create_test_project(db: Arc<DatabaseConnection>) -> (i32, i32, i32) {
         // Create project
@@ -1145,6 +1253,175 @@ mod tests {
         let deployment_id = deployment_result.last_insert_id;
 
         (project_id, environment_id, deployment_id)
+    }
+
+    fn one_step_request(name: &str) -> CreateFunnelRequest {
+        CreateFunnelRequest {
+            name: name.to_string(),
+            description: None,
+            steps: vec![CreateFunnelStep {
+                event_name: "page_view".to_string(),
+                event_filter: vec![],
+            }],
+        }
+    }
+
+    /// A blank, oversized or control-character name (#2466) is refused on
+    /// create and on a rename; a funnel saved before the check keeps its
+    /// name through an edit that does not change it.
+    #[tokio::test]
+    async fn funnel_names_are_checked_on_create_and_rename() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let (project_id, _, _) = create_test_project(db.clone()).await;
+        let service = FunnelService::new(db.clone());
+
+        let too_long = "f".repeat(MAX_FUNNEL_NAME_LEN + 1);
+        for name in ["", "   ", too_long.as_str(), "signup\nfunnel"] {
+            let err = service
+                .create_funnel(project_id, one_step_request(name))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, FunnelError::InvalidName { project_id: p, .. } if p == project_id),
+                "{name:?}: {err:?}"
+            );
+        }
+        let stored = funnels::Entity::find()
+            .filter(funnels::Column::ProjectId.eq(project_id))
+            .count(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "a refused name must write nothing");
+
+        let funnel_id = service
+            .create_funnel(project_id, one_step_request("  Signup  "))
+            .await
+            .unwrap();
+        let err = service
+            .update_funnel(project_id, funnel_id, one_step_request(" "))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FunnelError::InvalidName { .. }), "{err:?}");
+
+        // A name stored before the check still saves unchanged.
+        let legacy = "Legacy\tname";
+        let mut row: funnels::ActiveModel = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        row.name = Set(legacy.to_string());
+        row.update(db.as_ref()).await.unwrap();
+        service
+            .update_funnel(project_id, funnel_id, one_step_request(legacy))
+            .await
+            .expect("an unchanged legacy name must still save");
+        service
+            .update_funnel(project_id, funnel_id, one_step_request("Checkout"))
+            .await
+            .expect("renaming to a clean name works");
+        let after = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.name, "Checkout");
+    }
+
+    /// A deleted funnel is soft-deleted (inactive). Updating or deleting it
+    /// again is a NotFound that writes nothing: an update used to rewrite
+    /// its name and steps and commit, and only the read after it said 404.
+    #[tokio::test]
+    async fn a_deleted_funnel_is_not_found_and_not_modified() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let (project_id, _, _) = create_test_project(db.clone()).await;
+        let service = FunnelService::new(db.clone());
+        let funnel_id = service
+            .create_funnel(
+                project_id,
+                CreateFunnelRequest {
+                    name: "Signup".to_string(),
+                    description: None,
+                    steps: vec![CreateFunnelStep {
+                        event_name: "page_view".to_string(),
+                        event_filter: vec![],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        service.delete_funnel(project_id, funnel_id).await.unwrap();
+        let deleted = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = service
+            .update_funnel(
+                project_id,
+                funnel_id,
+                CreateFunnelRequest {
+                    name: "Renamed".to_string(),
+                    description: Some("rewritten".to_string()),
+                    steps: vec![CreateFunnelStep {
+                        event_name: "checkout".to_string(),
+                        event_filter: vec![],
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FunnelError::NotFound { project_id: p, funnel_id: f } if p == project_id && f == funnel_id),
+            "got {err:?}"
+        );
+        let again = service
+            .delete_funnel(project_id, funnel_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(again, FunnelError::NotFound { .. }),
+            "got {again:?}"
+        );
+
+        // Nothing about the deleted funnel changed.
+        let after = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, deleted);
+        let steps: Vec<String> = funnel_steps::Entity::find()
+            .filter(funnel_steps::Column::FunnelId.eq(funnel_id))
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|step| step.event_name)
+            .collect();
+        assert_eq!(steps, vec!["page_view".to_string()]);
     }
 
     #[tokio::test]
@@ -1383,6 +1660,83 @@ mod tests {
         assert_eq!(metrics.step_conversions[0].completions, 1);
         assert_eq!(metrics.step_conversions[1].completions, 1);
         assert_eq!(metrics.overall_conversion_rate, 100.0);
+    }
+
+    #[tokio::test]
+    async fn test_funnel_leaves_out_traffic_filter_exclusions() {
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("Failed to create test database");
+        let db = test_db.db.clone();
+        let (project_id, environment_id, deployment_id) = create_test_project(db.clone()).await;
+        let service = FunnelService::new(db.clone());
+        let funnel_request = CreateFunnelRequest {
+            name: "Filtered Funnel".to_string(),
+            description: None,
+            steps: ["button_click", "form_submit"]
+                .into_iter()
+                .map(|name| CreateFunnelStep {
+                    event_name: name.to_string(),
+                    event_filter: vec![],
+                })
+                .collect(),
+        };
+        let funnel_id = service
+            .create_funnel(project_id, funnel_request)
+            .await
+            .expect("Failed to create funnel");
+
+        // (session, is_crawler, crawler_name): a visitor, one an IP rule
+        // excluded, and a server-side sender, whose events carry no user agent
+        // and are stored as the bot `unknown`.
+        let now = Utc::now();
+        for (session, is_crawler, crawler_name) in [
+            ("session-counted", false, None),
+            ("session-filtered", true, Some("rule:ip")),
+            ("session-server-side", true, Some("unknown")),
+        ] {
+            for (offset, name) in [(0, "button_click"), (3, "form_submit")] {
+                events::Entity::insert(events::ActiveModel {
+                    project_id: Set(project_id),
+                    environment_id: Set(Some(environment_id)),
+                    deployment_id: Set(Some(deployment_id)),
+                    session_id: Set(Some(session.to_string())),
+                    event_type: Set("custom".to_string()),
+                    event_name: Set(Some(name.to_string())),
+                    timestamp: Set(now + chrono::Duration::seconds(offset)),
+                    hostname: Set("test.com".to_string()),
+                    pathname: Set("/".to_string()),
+                    page_path: Set("/".to_string()),
+                    href: Set("http://test.com".to_string()),
+                    is_crawler: Set(is_crawler),
+                    crawler_name: Set(crawler_name.map(str::to_string)),
+                    ..Default::default()
+                })
+                .exec(db.as_ref())
+                .await
+                .expect("Failed to insert funnel event");
+            }
+        }
+
+        let metrics = service
+            .get_funnel_metrics(
+                funnel_id,
+                FunnelFilter {
+                    project_id: Some(project_id),
+                    environment_id: None,
+                    country_code: None,
+                    start_date: None,
+                    end_date: None,
+                },
+            )
+            .await
+            .expect("Failed to get funnel metrics");
+
+        assert_eq!(
+            metrics.total_entries, 2,
+            "the filtered session entered, or the server-side one did not"
+        );
+        assert_eq!(metrics.step_conversions[1].completions, 2);
     }
 
     #[tokio::test]

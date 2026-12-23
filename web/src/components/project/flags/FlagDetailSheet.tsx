@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { EnvironmentResponse, FlagResponse } from '@/api/client'
+import type {
+  EnvironmentResponse,
+  ExperimentResponse,
+  FlagResponse,
+} from '@/api/client'
+import { FlagExperimentSection } from '@/components/experiments/FlagExperiment'
 import {
   archiveFlagMutation,
+  reshuffleFlagMutation,
   setFlagEnvironmentMutation,
   updateFlagMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -19,6 +25,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
 import {
@@ -31,11 +38,15 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useMutation } from '@tanstack/react-query'
-import { Archive, Loader2, RotateCcw } from 'lucide-react'
+import { Archive, Loader2, RotateCcw, Shuffle } from 'lucide-react'
+import { Link } from 'react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { FlagRulesEditor } from './FlagRulesEditor'
+import { FlagTestPanel } from './FlagTestPanel'
 import { FlagValueField } from './FlagValueField'
+import { FlagVariantsEditor } from './FlagVariantsEditor'
 import {
   asFlagValueType,
   environmentOverride,
@@ -43,9 +54,13 @@ import {
   parseFlagValue,
   toEditableString,
 } from './flag-value'
+import { useDraftBaseline } from './draft-baseline'
 
 interface FlagDetailSheetProps {
   projectId: number
+  projectSlug: string
+  /** The flag's running experiment, which owns its exposure rate. */
+  runningExperiment?: ExperimentResponse
   flag: FlagResponse | null
   environments: EnvironmentResponse[]
   open: boolean
@@ -60,6 +75,8 @@ interface FlagDetailSheetProps {
  */
 export function FlagDetailSheet({
   projectId,
+  projectSlug,
+  runningExperiment,
   flag,
   environments,
   open,
@@ -73,6 +90,8 @@ export function FlagDetailSheet({
           <FlagDetailBody
             key={flag.key}
             projectId={projectId}
+            projectSlug={projectSlug}
+            runningExperiment={runningExperiment}
             flag={flag}
             environments={environments}
             onOpenChange={onOpenChange}
@@ -86,6 +105,8 @@ export function FlagDetailSheet({
 
 interface FlagDetailBodyProps {
   projectId: number
+  projectSlug: string
+  runningExperiment?: ExperimentResponse
   flag: FlagResponse
   environments: EnvironmentResponse[]
   onOpenChange: (open: boolean) => void
@@ -94,6 +115,8 @@ interface FlagDetailBodyProps {
 
 function FlagDetailBody({
   projectId,
+  projectSlug,
+  runningExperiment,
   flag,
   environments,
   onOpenChange,
@@ -106,7 +129,31 @@ function FlagDetailBody({
   )
   const [description, setDescription] = useState(flag.description ?? '')
   const [defaultError, setDefaultError] = useState<string | null>(null)
+  const [exposurePercent, setExposurePercent] = useState(() =>
+    exposureText(flag.exposure_sample_rate)
+  )
+  const [exposureError, setExposureError] = useState<string | null>(null)
+  // The definition draft stays mounted across refetches (another section's
+  // save refetches the flag); this is the revision it is based on.
+  const [definitionRevision, definitionSaved] = useDraftBaseline(
+    flag.updated_at,
+    {
+      default_value: flag.default_value,
+      description: flag.description ?? '',
+      exposure_sample_rate: flag.exposure_sample_rate ?? 0,
+    },
+    (stored) =>
+      defaultValue !== toEditableString(stored.default_value, valueType) ||
+      description !== stored.description ||
+      exposurePercent !== exposureText(stored.exposure_sample_rate),
+    (stored) => {
+      setDefaultValue(toEditableString(stored.default_value, valueType))
+      setDescription(stored.description)
+      setExposurePercent(exposureText(stored.exposure_sample_rate))
+    }
+  )
   const [confirmArchive, setConfirmArchive] = useState(false)
+  const [confirmReshuffle, setConfirmReshuffle] = useState(false)
 
   const update = useMutation({
     ...updateFlagMutation(),
@@ -114,8 +161,25 @@ function FlagDetailBody({
       toast.success('Flag updated')
       onChanged()
     },
+    onError: (error) => {
+      const status = (error as { status?: number } | null)?.status
+      toast.error(
+        status === 409
+          ? 'The flag changed after you opened it. Close and reopen it, then apply your change again.'
+          : flagErrorMessage(error, 'Could not update the flag')
+      )
+    },
+  })
+
+  const reshuffle = useMutation({
+    ...reshuffleFlagMutation(),
+    onSuccess: () => {
+      toast.success('Rollout buckets reshuffled')
+      setConfirmReshuffle(false)
+      onChanged()
+    },
     onError: (error) =>
-      toast.error(flagErrorMessage(error, 'Could not update the flag')),
+      toast.error(flagErrorMessage(error, 'Could not reshuffle the flag')),
   })
 
   const setEnvironment = useMutation({
@@ -145,19 +209,46 @@ function FlagDetailBody({
     }
     setDefaultError(null)
 
-    update.mutate({
-      path: { project_id: projectId, key: flag.key },
-      body: {
-        default_value: parsed.value,
-        description: description.trim() || null,
+    const percent = Number(exposurePercent)
+    if (
+      exposurePercent.trim() === '' ||
+      !Number.isFinite(percent) ||
+      percent < 0 ||
+      percent > 100
+    ) {
+      setExposureError('Enter a percentage between 0 and 100.')
+      return
+    }
+    setExposureError(null)
+    // The server stores the trimmed text; keep the draft equal to what is
+    // saved so the next refetch advances the draft's baseline revision.
+    const trimmedDescription = description.trim()
+    setDescription(trimmedDescription)
+
+    update.mutate(
+      {
+        path: { project_id: projectId, key: flag.key },
+        body: {
+          default_value: parsed.value,
+          description: trimmedDescription || null,
+          // Sent only when edited: the field shows a rounded percentage, and
+          // saving that back would change a rate nobody touched.
+          ...(exposurePercent === exposureText(flag.exposure_sample_rate)
+            ? {}
+            : { exposure_sample_rate: percent / 100 }),
+          expected_updated_at: definitionRevision,
+        },
       },
-    })
+      // The server may store the value normalised (`2.0` as `2`), so the
+      // draft is replaced by what the refetch returns.
+      { onSuccess: () => definitionSaved() }
+    )
   }
 
   const setClientVisible = (next: boolean) => {
     update.mutate({
       path: { project_id: projectId, key: flag.key },
-      body: { client_visible: next },
+      body: { client_visible: next, expected_updated_at: flag.updated_at },
     })
   }
 
@@ -200,6 +291,15 @@ function FlagDetailBody({
             </div>
           </div>
         </section>
+
+        <Separator />
+
+        <FlagExperimentSection
+          projectId={projectId}
+          projectSlug={projectSlug}
+          flag={flag}
+          running={runningExperiment}
+        />
 
         <Separator />
 
@@ -247,6 +347,43 @@ function FlagDetailBody({
             />
           </div>
 
+          <div className="space-y-2 rounded-md border p-3">
+            <Label htmlFor="sheet-exposure-rate">
+              Record exposures (% of visitors)
+            </Label>
+            <Input
+              id="sheet-exposure-rate"
+              type="number"
+              min={0}
+              max={100}
+              step="any"
+              value={exposurePercent}
+              disabled={!!runningExperiment}
+              onChange={(e) => {
+                setExposurePercent(e.target.value)
+                if (exposureError) setExposureError(null)
+              }}
+              className="w-full tabular-nums sm:w-[120px]"
+            />
+            {runningExperiment ? (
+              <p className="text-xs text-muted-foreground">
+                Set by the running experiment; restored to{' '}
+                {Math.round(
+                  (runningExperiment.previous_exposure_sample_rate ?? 0) * 100
+                )}
+                % when it ends.
+              </p>
+            ) : exposureError ? (
+              <p className="text-xs text-destructive">{exposureError}</p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {flag.client_visible
+                  ? 'When above 0, browsers record a flag_exposure analytics event the first time this share of visitors reads the flag on a page. Off (0) by default.'
+                  : 'Applies once the flag is exposed to browsers: a flag_exposure analytics event per page for this share of visitors.'}
+              </p>
+            )}
+          </div>
+
           <Button
             type="button"
             size="sm"
@@ -263,6 +400,18 @@ function FlagDetailBody({
 
         <Separator />
 
+        <section>
+          <FlagVariantsEditor
+            // Stays mounted across refetches so unsaved edits survive; it
+            // tracks its own baseline revision.
+            projectId={projectId}
+            flag={flag}
+            onChanged={onChanged}
+          />
+        </section>
+
+        <Separator />
+
         {/* ---------------------------------------------------------- */}
         <section className="space-y-4">
           <div className="space-y-1">
@@ -271,34 +420,87 @@ function FlagDetailBody({
             </h3>
             <p className="text-sm text-muted-foreground">
               Disabling a flag makes it serve the default, ignoring any value
-              set here.
+              and rules set here. Rules run before the value: the first one that
+              matches decides.
             </p>
           </div>
 
           <div className="divide-y rounded-md border">
             {environments.map((environment) => (
-              <EnvironmentRow
-                // Keyed on the server state as well as the id: when a
-                // mutation lands, the row remounts and re-seeds its draft
-                // from the new value instead of syncing it in an effect.
-                key={environmentRowKey(flag, environment.id)}
-                flag={flag}
-                environment={environment}
-                projectId={projectId}
-                pending={setEnvironment.isPending}
-                onSet={(body) =>
-                  setEnvironment.mutate({
-                    path: {
-                      project_id: projectId,
-                      key: flag.key,
-                      environment_id: environment.id,
-                    },
-                    body,
-                  })
-                }
-              />
+              <div key={environment.id}>
+                <EnvironmentRow
+                  // Keyed on the server state as well as the id: when a
+                  // mutation lands, the row remounts and re-seeds its draft
+                  // from the new value instead of syncing it in an effect.
+                  key={environmentRowKey(flag, environment.id)}
+                  flag={flag}
+                  environment={environment}
+                  projectId={projectId}
+                  pending={setEnvironment.isPending}
+                  onSet={(body) =>
+                    setEnvironment.mutate({
+                      path: {
+                        project_id: projectId,
+                        key: flag.key,
+                        environment_id: environment.id,
+                      },
+                      body,
+                    })
+                  }
+                />
+                <div className="px-4 pb-4">
+                  <FlagRulesEditor
+                    projectId={projectId}
+                    flag={flag}
+                    environment={environment}
+                    onChanged={onChanged}
+                  />
+                </div>
+              </div>
             ))}
           </div>
+        </section>
+
+        <Separator />
+
+        <section className="space-y-4">
+          <div className="space-y-1">
+            <h3 className="text-base font-semibold tracking-tight">
+              Test this flag
+            </h3>
+            <p className="text-sm text-muted-foreground">
+              See what a user would get, and why, before you ship a rule.
+            </p>
+          </div>
+          <FlagTestPanel
+            projectId={projectId}
+            flag={flag}
+            environments={environments}
+          />
+        </section>
+
+        <Separator />
+
+        <section className="space-y-2">
+          <h3 className="text-base font-semibold tracking-tight">
+            Rollout buckets
+          </h3>
+          <p className="text-sm text-muted-foreground">
+            The same user always lands in the same percentage bucket and split
+            arm. Reshuffling draws a new assignment for every rollout and split
+            of this flag in every environment. Never do it during a running
+            experiment.
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setConfirmReshuffle(true)}
+            disabled={reshuffle.isPending}
+          >
+            <Shuffle className="mr-1.5 h-4 w-4" />
+            Reshuffle
+          </Button>
         </section>
 
         <Separator />
@@ -310,18 +512,66 @@ function FlagDetailBody({
             Archiving stops the flag being served. Apps fall back to the default
             value compiled into their own code.
           </p>
+          {runningExperiment ? (
+            <p className="text-sm">
+              The experiment{' '}
+              <Link
+                className="font-medium underline"
+                to={`/projects/${projectSlug}/analytics/experiments/${runningExperiment.id}`}
+              >
+                {runningExperiment.name}
+              </Link>{' '}
+              runs on this flag. Stop it before archiving the flag.
+            </p>
+          ) : null}
           <Button
             type="button"
             size="sm"
             variant="outline"
             onClick={() => setConfirmArchive(true)}
-            disabled={archive.isPending || Boolean(flag.archived_at)}
+            disabled={
+              archive.isPending ||
+              Boolean(flag.archived_at) ||
+              Boolean(runningExperiment)
+            }
           >
             <Archive className="mr-1.5 h-4 w-4" />
             {flag.archived_at ? 'Already archived' : 'Archive flag'}
           </Button>
         </section>
       </div>
+
+      <AlertDialog open={confirmReshuffle} onOpenChange={setConfirmReshuffle}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reshuffle {flag.key}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Users in a partial rollout or split may switch to a different
+              value on their next request. Results of an experiment running on
+              this flag become meaningless.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={reshuffle.isPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault()
+                reshuffle.mutate({
+                  path: { project_id: projectId, key: flag.key },
+                })
+              }}
+              disabled={reshuffle.isPending}
+            >
+              {reshuffle.isPending && (
+                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+              )}
+              Reshuffle
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirmArchive} onOpenChange={setConfirmArchive}>
         <AlertDialogContent>
@@ -371,6 +621,11 @@ function environmentRowKey(flag: FlagResponse, environmentId: number): string {
     JSON.stringify(override?.value ?? null),
     JSON.stringify(flag.default_value ?? null),
   ].join(':')
+}
+
+/** The exposure rate as the percentage the field edits, rounded for display. */
+function exposureText(rate: number | null | undefined): string {
+  return String(Math.round((rate ?? 0) * 10000) / 100)
 }
 
 interface EnvironmentRowProps {

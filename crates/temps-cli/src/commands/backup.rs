@@ -5,10 +5,13 @@ use clap::{Args, Subcommand};
 use colored::Colorize;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
+
+use super::backup_restore_sql::{self, BackupRowCheck, RestoreTarget};
+use super::backup_restore_summary;
 
 /// `server_config_encryption` written by servers before F-009: AES-256-GCM keyed by
 /// an unsalted SHA-256 of the S3 secret. Still accepted so old recovery sets restore.
@@ -145,7 +148,7 @@ struct ListBackupsArgs {
 struct RestoreBackupArgs {
     /// Database connection URL to restore to. Prefer TEMPS_DATABASE_URL (or TEMPS_DATABASE_URL_FILE / the systemd credential temps_database_url): the flag form puts the password in the process command line
     #[arg(long, env = "TEMPS_DATABASE_URL", hide_env_values = true)]
-    database_url: String,
+    database_url: Option<String>,
 
     /// Temps data directory whose recovery secrets will be restored
     #[arg(long, env = "TEMPS_DATA_DIR")]
@@ -230,7 +233,7 @@ struct RestoreServiceArgs {
 
     /// Database URL for the temps database (needed to query service config). Prefer TEMPS_DATABASE_URL (or TEMPS_DATABASE_URL_FILE / the systemd credential temps_database_url): the flag form puts the password in the process command line
     #[arg(long, env = "TEMPS_DATABASE_URL", hide_env_values = true)]
-    database_url: String,
+    database_url: Option<String>,
 
     /// S3 region
     #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
@@ -269,32 +272,11 @@ impl BackupCommand {
             args.endpoint.as_deref(),
             args.force_path_style,
         ))?;
-        // Construct index.json key
-        let index_key = if args.bucket_path.is_empty() {
-            "index.json".to_string()
-        } else {
-            format!("{}/index.json", args.bucket_path.trim_matches('/'))
-        };
-
-        // Download index.json from S3
-        let index_data = rt.block_on(async {
-            let response = s3_client
-                .get_object()
-                .bucket(&args.bucket_name)
-                .key(&index_key)
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to download index.json from S3: {}. Make sure the file exists in the bucket.", e))?;
-
-            let data = response.body.collect().await
-                .map_err(|e| anyhow::anyhow!("Failed to read index.json data: {}", e))?;
-
-            Ok::<Vec<u8>, anyhow::Error>(data.into_bytes().to_vec())
-        })?;
-
-        // Parse index.json
-        let index: BackupIndex = serde_json::from_slice(&index_data)
-            .map_err(|e| anyhow::anyhow!("Failed to parse index.json: {}", e))?;
+        let index = rt.block_on(Self::read_backup_index(
+            &s3_client,
+            &args.bucket_name,
+            &args.bucket_path,
+        ))?;
 
         if index.backups.is_empty() {
             println!();
@@ -376,6 +358,13 @@ impl BackupCommand {
     }
 
     fn execute_restore(args: RestoreBackupArgs) -> anyhow::Result<()> {
+        // A restore overwrites what it targets, so the target must be this
+        // command's own configuration, never a discovered service.
+        let database_url = crate::database_url_source::resolve_database_url(
+            args.database_url.as_deref(),
+            crate::database_url_source::UrlDiscovery::ThisProcess,
+        )?
+        .into_url();
         info!("Restoring backup from S3: {}", args.backup_id);
 
         // Create tokio runtime for async operations
@@ -400,35 +389,12 @@ impl BackupCommand {
             args.force_path_style,
         );
 
-        // Construct index.json key
-        let index_key = if args.bucket_path.is_empty() {
-            "index.json".to_string()
-        } else {
-            format!("{}/index.json", args.bucket_path.trim_matches('/'))
-        };
-
-        // Download and parse index.json
         println!("{}", "Reading backup index...".bright_white());
-        let index_data = rt.block_on(async {
-            let response = s3_client
-                .get_object()
-                .bucket(&args.bucket_name)
-                .key(&index_key)
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to download index.json from S3: {}", e))?;
-
-            let data = response
-                .body
-                .collect()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to read index.json data: {}", e))?;
-
-            Ok::<Vec<u8>, anyhow::Error>(data.into_bytes().to_vec())
-        })?;
-
-        let index: BackupIndex = serde_json::from_slice(&index_data)
-            .map_err(|e| anyhow::anyhow!("Failed to parse index.json: {}", e))?;
+        let index = rt.block_on(Self::read_backup_index(
+            &s3_client,
+            &args.bucket_name,
+            &args.bucket_path,
+        ))?;
 
         // Find the backup by backup_id
         let backup = index
@@ -437,8 +403,11 @@ impl BackupCommand {
             .find(|b| b.backup_id == args.backup_id)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Backup with ID '{}' not found in index.json",
-                    args.backup_id
+                    "Backup with ID '{}' not found in s3://{}/{} ({} backups listed; `temps backup list` shows them)",
+                    args.backup_id,
+                    args.bucket_name,
+                    Self::backup_index_key(&args.bucket_path),
+                    index.backups.len()
                 )
             })?;
 
@@ -447,11 +416,7 @@ impl BackupCommand {
             "{}",
             format!("Reading backup metadata from: {}", backup.metadata_location).bright_white()
         );
-        let metadata_key = backup.metadata_location.trim_start_matches('/').to_string();
-        let binding = metadata_key
-            .replace("backup.sql.gz", "metadata.json")
-            .replace("backup.postgresql.gz", "metadata.json");
-        let metadata_key = binding;
+        let metadata_key = Self::manifest_key(&backup.metadata_location);
         let metadata_key = metadata_key.as_str();
         let metadata_data = rt.block_on(async {
             let response = s3_client
@@ -513,16 +478,14 @@ impl BackupCommand {
             )?;
         }
 
-        if !args.database_url.starts_with("postgres://")
-            && !args.database_url.starts_with("postgresql://")
-        {
+        if !database_url.starts_with("postgres://") && !database_url.starts_with("postgresql://") {
             return Err(anyhow::anyhow!(
                 "Only PostgreSQL databases are supported. Database URL must start with postgres:// or postgresql://"
             ));
         }
 
         rt.block_on(Self::validate_restore_dry_run(
-            &args.database_url,
+            &database_url,
             &s3_client,
             &args.bucket_name,
             backup,
@@ -593,7 +556,7 @@ impl BackupCommand {
         println!(
             "{} {}",
             "Target Database:".bright_white(),
-            Self::redact_database_url(&args.database_url).bright_white()
+            Self::redact_database_url(&database_url).bright_white()
         );
         println!();
         println!(
@@ -711,7 +674,7 @@ impl BackupCommand {
 
         println!("{}", "Restoring PostgreSQL database...".bright_white());
         let is_plain_sql = backup_key.ends_with(".sql.gz") || backup_key.ends_with(".sql");
-        Self::restore_postgres(&args.database_url, &final_backup_path, is_plain_sql)?;
+        Self::restore_postgres(&rt, &database_url, &final_backup_path, is_plain_sql)?;
         drop(decompressed_backup);
 
         // The PostgreSQL restore is the primary mutation the operator
@@ -720,7 +683,7 @@ impl BackupCommand {
         // services or materialize secrets in the wrong storage model.
         let restored_db = rt
             .block_on(sea_orm::Database::connect(temps_database::connect_options(
-                &args.database_url,
+                &database_url,
             )))
             .map_err(|error| {
                 anyhow::anyhow!(
@@ -738,32 +701,180 @@ impl BackupCommand {
         // Restore external services only after the restored database's durable
         // installation mode has accepted this recovery configuration.
         rt.block_on(Self::restore_external_services(
-            &args.database_url,
+            &database_url,
             &s3_client,
             &s3_credentials,
             &metadata,
             &encryption_key,
         ))?;
-        if !restored_mode.is_stateless() && !bootstrap_stateless {
+        let secrets = if !restored_mode.is_stateless() && !bootstrap_stateless {
             Self::install_recovery_secrets(&data_dir, &encryption_key, &auth_secret)?;
+            backup_restore_summary::SecretsOutcome::InstalledInto(data_dir.clone())
+        } else {
+            backup_restore_summary::SecretsOutcome::Injected
+        };
+
+        let report = rt.block_on(Self::restore_report(
+            &restored_db,
+            &metadata,
+            &data_dir,
+            &encryption_key,
+            restored_mode.is_stateless(),
+            secrets,
+        ));
+        println!();
+        let rendered = report.render();
+        if report.is_complete() {
+            println!("{}", rendered.bright_green());
+        } else {
+            println!("{}", rendered.bright_yellow());
         }
 
-        println!();
-        println!(
-            "{}",
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-        );
-        println!(
-            "{}",
-            "   ✅ Backup restored successfully!".bright_green().bold()
-        );
-        println!(
-            "{}",
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-        );
-        println!();
-
         Ok(())
+    }
+
+    /// Check what the restore could not bring back and build the closing
+    /// summary. Each check degrades to an item asking for a manual check.
+    async fn restore_report(
+        restored_db: &sea_orm::DatabaseConnection,
+        metadata: &BackupMetadata,
+        data_dir: &Path,
+        encryption_key: &str,
+        stateless: bool,
+        secrets: backup_restore_summary::SecretsOutcome,
+    ) -> backup_restore_summary::RestoreReport {
+        use backup_restore_summary::{
+            check_addresses, check_apps, check_gateway, reconcile_cloud_link_state,
+            services_without_data, AppsCheck, CloudLinkOutcome, GatewayCheck,
+        };
+
+        let restored_ids: Vec<i32> = metadata
+            .external_service_backups
+            .iter()
+            .map(|backup| backup.service_id)
+            .collect();
+        let restored_services = metadata
+            .external_service_backups
+            .iter()
+            .map(|backup| {
+                format!(
+                    "{} ({})",
+                    backup.metadata.service_name, backup.metadata.service_type
+                )
+            })
+            .collect();
+        let services_without_data = match services_without_data(restored_db, &restored_ids).await {
+            Ok(services) => services,
+            Err(error) => vec![format!("(the list could not be read: {error})")],
+        };
+        let (apps, gateway) = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) => (
+                check_apps(restored_db, &docker).await,
+                check_gateway(restored_db, &docker).await,
+            ),
+            Err(error) => {
+                let reason = format!("Docker is not reachable: {error}");
+                (
+                    AppsCheck::Failed(reason.clone()),
+                    GatewayCheck::Failed(reason),
+                )
+            }
+        };
+        let cloud_link = if stateless {
+            CloudLinkOutcome::InDatabase
+        } else {
+            reconcile_cloud_link_state(data_dir, encryption_key)
+        };
+        backup_restore_summary::RestoreReport {
+            restored_services,
+            services_without_data,
+            secrets,
+            apps,
+            gateway,
+            cloud_link,
+            addresses: check_addresses(restored_db).await,
+        }
+    }
+
+    /// The manifest key of an index entry. Entries written by older servers
+    /// may name the dump instead: only a final `backup.sql.gz` or
+    /// `backup.postgresql.gz` is replaced, never a directory that shares the
+    /// name.
+    fn manifest_key(metadata_location: &str) -> String {
+        let key = metadata_location.trim_start_matches('/');
+        let (directory, file) = match key.rsplit_once('/') {
+            Some((directory, file)) => (Some(directory), file),
+            None => (None, key),
+        };
+        if !matches!(file, "backup.sql.gz" | "backup.postgresql.gz") {
+            return key.to_string();
+        }
+        match directory {
+            Some(directory) => format!("{directory}/metadata.json"),
+            None => "metadata.json".to_string(),
+        }
+    }
+
+    /// The key of the recovery index under `bucket_path`, which is the S3
+    /// source's path followed by `backups`.
+    fn backup_index_key(bucket_path: &str) -> String {
+        let prefix = bucket_path.trim_matches('/');
+        if prefix.is_empty() {
+            "index.json".to_string()
+        } else {
+            format!("{prefix}/index.json")
+        }
+    }
+
+    /// Why the index could not be downloaded, naming the exact object that
+    /// was looked for, so a wrong `--bucket-path` is obvious.
+    fn backup_index_download_error(
+        bucket: &str,
+        key: &str,
+        code: Option<&str>,
+        detail: &str,
+    ) -> anyhow::Error {
+        let location = format!("s3://{bucket}/{key}");
+        match code {
+            Some("NoSuchKey") => anyhow::anyhow!(
+                "No backup index at {location}. --bucket-path (S3_BUCKET_PATH) must be the S3 source's path followed by /backups: for a source whose path is 'platform-a', use 'platform-a/backups'; for a source with no path, use 'backups'. The index is written when the first control-plane backup completes."
+            ),
+            Some("NoSuchBucket") => {
+                anyhow::anyhow!("Bucket '{bucket}' does not exist (looking for {location})")
+            }
+            _ => anyhow::anyhow!("Failed to download the backup index {location}: {detail}"),
+        }
+    }
+
+    /// Download and parse the recovery index under `bucket_path`.
+    async fn read_backup_index(
+        s3_client: &aws_sdk_s3::Client,
+        bucket: &str,
+        bucket_path: &str,
+    ) -> anyhow::Result<BackupIndex> {
+        use aws_sdk_s3::error::ProvideErrorMetadata;
+
+        let key = Self::backup_index_key(bucket_path);
+        let response = s3_client
+            .get_object()
+            .bucket(bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|error| {
+                let detail = match (error.code(), error.message()) {
+                    (Some(code), Some(message)) => format!("{code}: {message}"),
+                    (Some(code), None) => code.to_string(),
+                    _ => format!("{error:?}"),
+                };
+                Self::backup_index_download_error(bucket, &key, error.code(), &detail)
+            })?;
+        let data = response.body.collect().await.map_err(|error| {
+            anyhow::anyhow!("Failed to read the backup index s3://{bucket}/{key}: {error}")
+        })?;
+        serde_json::from_slice(&data.into_bytes()).map_err(|error| {
+            anyhow::anyhow!("Backup index s3://{bucket}/{key} could not be parsed: {error}")
+        })
     }
 
     async fn create_s3_client(
@@ -853,29 +964,6 @@ impl BackupCommand {
             .version()
             .await
             .map_err(|error| anyhow::anyhow!("Docker is not reachable: {}", error))?;
-
-        let restore_tool =
-            if backup.location.ends_with(".sql.gz") || backup.location.ends_with(".sql") {
-                "psql"
-            } else {
-                "pg_restore"
-            };
-        let tool_status = std::process::Command::new(restore_tool)
-            .arg("--version")
-            .status()
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "{} is required for this backup format but could not be executed: {}",
-                    restore_tool,
-                    error
-                )
-            })?;
-        if !tool_status.success() {
-            return Err(anyhow::anyhow!(
-                "{} --version exited unsuccessfully",
-                restore_tool
-            ));
-        }
 
         println!(
             "{}",
@@ -1300,71 +1388,25 @@ impl BackupCommand {
     }
 
     fn restore_postgres(
+        rt: &tokio::runtime::Runtime,
         database_url: &str,
         backup_file: &Path,
         is_plain_sql: bool,
     ) -> anyhow::Result<()> {
-        use url::Url;
+        let target = RestoreTarget::from_database_url(database_url)?;
+        let server_major = rt.block_on(Self::begin_restoring_mode(database_url))?;
 
-        let url = Url::parse(database_url)
-            .map_err(|e| anyhow::anyhow!("Failed to parse database URL: {}", e))?;
-
-        let host = url.host_str().unwrap_or("localhost");
-        let port = url.port().unwrap_or(5432);
-        let database = url.path().trim_start_matches('/');
-        let username = url.username();
-        let password = url.password();
-
-        let tool = if is_plain_sql { "psql" } else { "pg_restore" };
-        let mut cmd = std::process::Command::new(tool);
-        if is_plain_sql {
-            // Current control-plane backups are pg_dumpall globals followed
-            // by a plain pg_dump stream. `pg_restore` cannot read that format.
-            cmd.arg("--no-password")
-                .arg("--set=ON_ERROR_STOP=on")
-                .arg("--host")
-                .arg(host)
-                .arg("--port")
-                .arg(port.to_string())
-                .arg("--username")
-                .arg(username)
-                .arg("--dbname")
-                .arg(database)
-                .arg("--file")
-                .arg(backup_file);
-        } else {
-            cmd.arg("--verbose")
-                .arg("--clean")
-                .arg("--if-exists")
-                .arg("--no-owner")
-                .arg("--no-acl")
-                .arg("--dbname")
-                .arg(database)
-                .arg("--host")
-                .arg(host)
-                .arg("--port")
-                .arg(port.to_string())
-                .arg("--username")
-                .arg(username)
-                .arg(backup_file);
-        }
-
-        if let Some(pwd) = password {
-            cmd.env("PGPASSWORD", pwd);
-        }
-
-        println!("{}", format!("Running {}...", tool).bright_white());
-        let output = cmd.output().map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to execute {}: {}. Make sure the PostgreSQL client tools are installed and in PATH",
-                tool,
-                e,
-            )
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow::anyhow!("{} failed: {}", tool, stderr));
+        let restored = Self::replay_backup(rt, &target, backup_file, is_plain_sql, server_major);
+        // Whatever happened, the database doesn't stay in restoring mode: its
+        // background jobs are stopped there.
+        let ended = rt.block_on(Self::end_restoring_mode(database_url));
+        match (restored, ended) {
+            (Ok(()), Ok(())) => {}
+            (Ok(()), Err(error)) => return Err(error),
+            (Err(error), Ok(())) => return Err(error),
+            (Err(error), Err(ended_error)) => {
+                return Err(anyhow::anyhow!("{}. In addition, {}", error, ended_error));
+            }
         }
 
         println!(
@@ -1372,6 +1414,159 @@ impl BackupCommand {
             "✓ PostgreSQL database restored successfully".bright_green()
         );
         Ok(())
+    }
+
+    /// Prepare the target and return its major version. The connection is closed
+    /// before returning: the setting outlives it, on the database.
+    async fn begin_restoring_mode(database_url: &str) -> anyhow::Result<u32> {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect(temps_database::connect_options(database_url))
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to connect to the database to restore into: {}",
+                    error
+                )
+            })?;
+        let major: i32 = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT current_setting('server_version_num')::int / 10000 AS major".to_string(),
+            ))
+            .await
+            .and_then(|row| match row {
+                Some(row) => row.try_get("", "major"),
+                None => Err(sea_orm::DbErr::RecordNotFound(
+                    "server_version_num".to_string(),
+                )),
+            })
+            .map_err(|error| anyhow::anyhow!("Failed to read the target's version: {}", error))?;
+        db.execute_unprepared(backup_restore_sql::BEGIN_RESTORING_MODE_SQL)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Failed to put the target in restoring mode: {}", error)
+            })?;
+        u32::try_from(major)
+            .map_err(|error| anyhow::anyhow!("Unexpected server version {}: {}", major, error))
+    }
+
+    async fn end_restoring_mode(database_url: &str) -> anyhow::Result<()> {
+        use sea_orm::{ConnectionTrait, Database};
+
+        let failed = |error: sea_orm::DbErr| {
+            anyhow::anyhow!(
+                "the target may still be in TimescaleDB restoring mode, with background jobs \
+                 stopped. Run `SELECT timescaledb_post_restore();` on it: {}",
+                error
+            )
+        };
+        let db = Database::connect(temps_database::connect_options(database_url))
+            .await
+            .map_err(failed)?;
+        db.execute_unprepared(backup_restore_sql::END_RESTORING_MODE_SQL)
+            .await
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Replay the file with the host's client tools if they can read it, and in a
+    /// container otherwise: a host that can take a backup only needs Docker.
+    fn replay_backup(
+        rt: &tokio::runtime::Runtime,
+        target: &RestoreTarget,
+        backup_file: &Path,
+        is_plain_sql: bool,
+        server_major: u32,
+    ) -> anyhow::Result<()> {
+        // Holds the filtered copy until the tool has read it.
+        let filtered = is_plain_sql
+            .then(|| Self::filter_globals(backup_file, &target.username))
+            .transpose()?;
+        let input = filtered
+            .as_ref()
+            .map_or(backup_file, |filtered| filtered.path());
+
+        let input_arg = input.to_string_lossy();
+        let (tool, args) = target.tool_command(is_plain_sql, &input_arg);
+        if !backup_restore_sql::host_tool_can_restore(tool, server_major) {
+            println!(
+                "{}",
+                format!("Running {tool} in a postgres:{server_major} container...").bright_white()
+            );
+            return rt.block_on(backup_restore_sql::run_tool_in_container(
+                target,
+                is_plain_sql,
+                input,
+                server_major,
+            ));
+        }
+
+        println!("{}", format!("Running {}...", tool).bright_white());
+        let mut cmd = tokio::process::Command::new(tool);
+        cmd.args(&args)
+            .kill_on_drop(true)
+            .envs(target.tls_env.iter().map(|(name, value)| (*name, value)));
+        if let Some(password) = &target.password {
+            cmd.env("PGPASSWORD", password);
+        }
+        let output = rt
+            .block_on(backup_restore_sql::within_restore_deadline(
+                backup_restore_sql::RESTORE_TOOL_TIMEOUT,
+                tool,
+                cmd.output(),
+            ))?
+            .map_err(|error| anyhow::anyhow!("Failed to execute {}: {}", tool, error))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("{} failed: {}", tool, stderr));
+        }
+        Ok(())
+    }
+
+    fn filter_globals(
+        backup_file: &Path,
+        connecting_role: &str,
+    ) -> anyhow::Result<tempfile::NamedTempFile> {
+        let input = std::fs::File::open(backup_file).map_err(|error| {
+            anyhow::anyhow!("Failed to open backup {}: {}", backup_file.display(), error)
+        })?;
+        let temporary = tempfile::Builder::new()
+            .prefix("temps-restore-")
+            .suffix(".sql")
+            .tempfile()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to create a temporary file for the restore: {}",
+                    error
+                )
+            })?;
+        let mut output = BufWriter::new(temporary.as_file());
+        let removed = backup_restore_sql::filter_protected_roles(
+            BufReader::new(input),
+            &mut output,
+            connecting_role,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to prepare backup {}: {}",
+                backup_file.display(),
+                error
+            )
+        })?;
+        output.flush().map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to prepare backup {}: {}",
+                backup_file.display(),
+                error
+            )
+        })?;
+        drop(output);
+        info!(
+            removed,
+            "Left the target's own roles out of the restored globals"
+        );
+        Ok(temporary)
     }
 
     fn extract_encryption_key(server_config: &str) -> anyhow::Result<String> {
@@ -1619,7 +1814,7 @@ impl BackupCommand {
         metadata: &BackupMetadata,
         encryption_key: &str,
     ) -> anyhow::Result<()> {
-        use sea_orm::{Database, EntityTrait};
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, Database, EntityTrait};
         use temps_core::EncryptionService;
         use temps_entities::{backups, external_services};
 
@@ -1736,15 +1931,54 @@ impl BackupCommand {
                         ext_backup.metadata.service_name
                     )
                 })?;
-            if backup_model.state != "completed"
-                || backup_model.s3_location != ext_backup.s3_location
-            {
-                return Err(anyhow::anyhow!(
-                    "Recovery manifest backup identity mismatch for service '{}' (backup row {})",
-                    ext_backup.metadata.service_name,
-                    ext_backup.backup_id
-                ));
-            }
+            let backup_model = match backup_restore_sql::check_backup_row(
+                &backup_model,
+                &ext_backup.s3_location,
+                &ext_backup.backup_type,
+            ) {
+                BackupRowCheck::Matches => backup_model,
+                BackupRowCheck::TakeFromManifest => {
+                    let metadata = backup_restore_sql::metadata_with_walg_selector(
+                        &backup_model.metadata,
+                        &backup_model.backup_id,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "Cannot restore service '{}' from the recovery manifest: {}",
+                            ext_backup.metadata.service_name,
+                            error
+                        )
+                    })?;
+                    let mut row: backups::ActiveModel = backup_model.into();
+                    row.metadata = Set(metadata);
+                    row.state = Set(ext_backup.state.clone());
+                    row.s3_location = Set(ext_backup.s3_location.clone());
+                    row.size_bytes = Set(ext_backup.size_bytes);
+                    row.finished_at = Set(Some(chrono::Utc::now()));
+                    row.update(db.as_ref()).await.map_err(|error| {
+                        anyhow::anyhow!(
+                            "Failed to record backup row {} for service '{}' from the recovery \
+                             manifest: {}",
+                            ext_backup.backup_id,
+                            ext_backup.metadata.service_name,
+                            error
+                        )
+                    })?
+                }
+                BackupRowCheck::Conflict => {
+                    return Err(anyhow::anyhow!(
+                        "Recovery manifest backup identity mismatch for service '{}' (backup row \
+                         {}): the restored row says state '{}' at '{}', the manifest says '{}' at \
+                         '{}'",
+                        ext_backup.metadata.service_name,
+                        ext_backup.backup_id,
+                        backup_model.state,
+                        backup_model.s3_location,
+                        ext_backup.state,
+                        ext_backup.s3_location
+                    ));
+                }
+            };
 
             // A clean disaster-recovery host has the service rows from the
             // restored control plane but no containers yet. `start_service`
@@ -1868,6 +2102,7 @@ impl BackupCommand {
             managed_by_cloud: false,
             lifecycle_reconcile_failed_at: None,
             lifecycle_reconcile_generation: 0,
+            worker_credentials: "scoped".to_string(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             backing_service_id: None,
@@ -1881,12 +2116,20 @@ impl BackupCommand {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("Invalid WAL-G snapshot selector: {}", error))?;
+            // This restore takes no restore run: refuse while one is
+            // restoring the cluster in place, whose members and scratch copy
+            // this one would remove.
+            manager
+                .refuse_restore_during_in_place_run(service_model.id)
+                .await
+                .map_err(|error| anyhow::anyhow!("Cannot restore the cluster now: {}", error))?;
             manager
                 .restore_postgres_cluster(
                     service_model,
                     &backup_model.s3_location,
                     s3_credentials,
                     target_user_data.as_deref(),
+                    &temps_providers::externalsvc::NoopRestoreGate,
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!("Failed to restore cluster: {}", error))?;
@@ -1902,6 +2145,8 @@ impl BackupCommand {
                 source_config: service_config,
                 pool: db,
                 gate: &temps_providers::externalsvc::NoopRestoreGate,
+                restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+                container_network: None,
             };
             service
                 .restore_in_place(restore_context)
@@ -1914,6 +2159,13 @@ impl BackupCommand {
     }
 
     fn execute_restore_service(args: RestoreServiceArgs) -> anyhow::Result<()> {
+        // A restore overwrites what it targets, so the target must be this
+        // command's own configuration, never a discovered service.
+        let database_url = crate::database_url_source::resolve_database_url(
+            args.database_url.as_deref(),
+            crate::database_url_source::UrlDiscovery::ThisProcess,
+        )?
+        .into_url();
         info!(
             "Restoring external service from backup: {}",
             args.service_name
@@ -1941,35 +2193,12 @@ impl BackupCommand {
             args.force_path_style,
         );
 
-        // Construct index.json key
-        let index_key = if args.bucket_path.is_empty() {
-            "index.json".to_string()
-        } else {
-            format!("{}/index.json", args.bucket_path.trim_matches('/'))
-        };
-
-        // Download and parse index.json
         println!("{}", "Reading backup index...".bright_white());
-        let index_data = rt.block_on(async {
-            let response = s3_client
-                .get_object()
-                .bucket(&args.bucket_name)
-                .key(&index_key)
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to download index.json from S3: {}", e))?;
-
-            let data = response
-                .body
-                .collect()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to read index.json data: {}", e))?;
-
-            Ok::<Vec<u8>, anyhow::Error>(data.into_bytes().to_vec())
-        })?;
-
-        let index: BackupIndex = serde_json::from_slice(&index_data)
-            .map_err(|e| anyhow::anyhow!("Failed to parse index.json: {}", e))?;
+        let index = rt.block_on(Self::read_backup_index(
+            &s3_client,
+            &args.bucket_name,
+            &args.bucket_path,
+        ))?;
 
         // Find the backup by backup_id
         let backup = index
@@ -1978,18 +2207,17 @@ impl BackupCommand {
             .find(|b| b.backup_id == args.backup_id)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Backup with ID '{}' not found in index.json",
-                    args.backup_id
+                    "Backup with ID '{}' not found in s3://{}/{} ({} backups listed; `temps backup list` shows them)",
+                    args.backup_id,
+                    args.bucket_name,
+                    Self::backup_index_key(&args.bucket_path),
+                    index.backups.len()
                 )
             })?;
 
         // Download and parse metadata.json
         println!("{}", "Reading backup metadata...".bright_white());
-        let metadata_key = backup.metadata_location.trim_start_matches('/').to_string();
-        let binding = metadata_key
-            .replace("backup.sql.gz", "metadata.json")
-            .replace("backup.postgresql.gz", "metadata.json");
-        let metadata_key = binding;
+        let metadata_key = Self::manifest_key(&backup.metadata_location);
         let metadata_key = metadata_key.as_str();
 
         let metadata_data = rt.block_on(async {
@@ -2060,7 +2288,7 @@ impl BackupCommand {
         println!("{}", "Connecting to temps database...".bright_white());
         let db = rt
             .block_on(Database::connect(temps_database::connect_options(
-                &args.database_url,
+                &database_url,
             )))
             .map_err(|e| anyhow::anyhow!("Failed to connect to temps database: {}", e))?;
 
@@ -2266,6 +2494,18 @@ mod tests {
             .expect_err("a failed child must make the recovery set unusable");
 
         assert!(error.to_string().contains("postgres-test"));
+    }
+
+    /// A schedule that backs up only the control plane publishes a recovery
+    /// set with no external-service backups; that set is complete and
+    /// restorable, not an empty or partial one.
+    #[test]
+    fn recovery_set_with_only_the_control_plane_is_restorable() {
+        let mut value = metadata();
+        value.external_service_backups.clear();
+
+        BackupCommand::validate_recovery_set(&value, "recovery-uuid")
+            .expect("a control-plane-only recovery set is complete");
     }
 
     #[test]
@@ -2569,5 +2809,115 @@ mod tests {
             .expect_err("cross-bucket artifact references must fail closed");
 
         assert!(error.to_string().contains("does not match"));
+    }
+
+    /// Serve every request with one canned S3 response, the way S3 answers a
+    /// GET for a key or bucket that does not exist.
+    async fn fake_s3(status: &'static str, code: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake S3");
+        let address = listener.local_addr().expect("fake S3 address");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0_u8; 8192];
+                let _ = socket.read(&mut request).await;
+                let body = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>not here</Message></Error>"
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{address}")
+    }
+
+    async fn read_index_error(endpoint: &str, bucket_path: &str) -> String {
+        let client = BackupCommand::create_s3_client(
+            "test-access-key",
+            "test-secret-key",
+            None,
+            "us-east-1",
+            Some(endpoint),
+            true,
+        )
+        .await
+        .expect("client");
+        BackupCommand::read_backup_index(&client, "recovery-bucket", bucket_path)
+            .await
+            .expect_err("the index does not exist")
+            .to_string()
+    }
+
+    #[test]
+    fn manifest_key_replaces_only_a_final_dump_file_name() {
+        for (location, key) in [
+            (
+                "/archive/backups/2026/id/metadata.json",
+                "archive/backups/2026/id/metadata.json",
+            ),
+            (
+                "backups/2026/id/backup.sql.gz",
+                "backups/2026/id/metadata.json",
+            ),
+            (
+                "backups/2026/id/backup.postgresql.gz",
+                "backups/2026/id/metadata.json",
+            ),
+            (
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+            ),
+            (
+                "archive/backup.sql.gz/backups/2026/id/backup.sql.gz",
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+            ),
+            ("backup.sql.gz", "metadata.json"),
+        ] {
+            assert_eq!(BackupCommand::manifest_key(location), key, "{location}");
+        }
+    }
+
+    /// `temps backup list` with the wrong bucket path used to say only
+    /// "service error". It now names the object it looked for and how the
+    /// path is formed.
+    #[tokio::test]
+    async fn missing_index_names_the_key_that_was_looked_for() {
+        let endpoint = fake_s3("404 Not Found", "NoSuchKey").await;
+
+        let message = read_index_error(&endpoint, "/platform-a/").await;
+        assert!(
+            message.starts_with("No backup index at s3://recovery-bucket/platform-a/index.json."),
+            "{message}"
+        );
+        assert!(message.contains("'platform-a/backups'"), "{message}");
+        assert!(!message.contains("service error"), "{message}");
+
+        let message = read_index_error(&endpoint, "").await;
+        assert!(
+            message.starts_with("No backup index at s3://recovery-bucket/index.json."),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_bucket_and_other_failures_name_the_index_location() {
+        let endpoint = fake_s3("404 Not Found", "NoSuchBucket").await;
+        let message = read_index_error(&endpoint, "backups").await;
+        assert_eq!(
+            message,
+            "Bucket 'recovery-bucket' does not exist (looking for s3://recovery-bucket/backups/index.json)"
+        );
+
+        let endpoint = fake_s3("403 Forbidden", "AccessDenied").await;
+        let message = read_index_error(&endpoint, "backups").await;
+        assert_eq!(
+            message,
+            "Failed to download the backup index s3://recovery-bucket/backups/index.json: AccessDenied: not here"
+        );
     }
 }

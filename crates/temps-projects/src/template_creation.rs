@@ -10,6 +10,7 @@
 //! service needs, and who may link those databases.
 
 use std::collections::{BTreeMap, BTreeSet};
+use temps_presets::stored_preset::StoredPresetConfigExt;
 
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -23,10 +24,10 @@ use utoipa::ToSchema;
 use crate::services::types::{CreateProjectEnvVar, CreateProjectRequest, Project, SlugClaimCaller};
 use crate::ProjectService;
 use std::sync::Arc;
-use temps_core::templates::{
+use temps_entities::source_type::SourceType;
+use temps_presets::templates::{
     EnvVarTemplate, ProjectTemplate, ServiceTemplateInstance, TemplateServiceSpec,
 };
-use temps_entities::source_type::SourceType;
 use tracing::info;
 
 /// A variable value supplied when creating from a template.
@@ -259,7 +260,7 @@ pub fn project_created_from_template_telemetry_event(
     deploy_mode: &'static str,
     service_count: usize,
 ) -> temps_core::telemetry::TelemetryEvent {
-    let safe_slug = temps_core::templates::telemetry_safe_template_slug(template_slug);
+    let safe_slug = temps_presets::templates::telemetry_safe_template_slug(template_slug);
     temps_core::telemetry::TelemetryEvent::new(
         temps_core::telemetry::TelemetryEventKind::ProjectCreatedFromTemplate,
     )
@@ -309,7 +310,7 @@ pub struct EffectiveImageTemplateRuntime {
 }
 
 pub fn image_template_preset_config(
-    service: &temps_core::templates::TemplateServiceSpec,
+    service: &temps_presets::templates::TemplateServiceSpec,
     runtime: &EffectiveImageTemplateRuntime,
 ) -> Result<serde_json::Value, TemplateRuntimeOverrideError> {
     let mut config = match service.preset_config.as_ref() {
@@ -361,7 +362,7 @@ pub fn has_template_runtime_overrides(request: &TemplateRuntimeOverrides) -> boo
 }
 
 pub fn resolve_image_template_runtime(
-    template: &temps_core::templates::TemplateServiceSpec,
+    template: &temps_presets::templates::TemplateServiceSpec,
     request: &TemplateRuntimeOverrides,
 ) -> Result<Option<EffectiveImageTemplateRuntime>, TemplateRuntimeOverrideError> {
     let Some(template_image) = template.image.as_deref().filter(|image| !image.is_empty()) else {
@@ -391,7 +392,7 @@ pub fn resolve_image_template_runtime(
                 .to_string(),
         });
     }
-    if !temps_core::templates::is_pinned_image_reference(image_ref) {
+    if !temps_presets::templates::is_pinned_image_reference(image_ref) {
         return Err(TemplateRuntimeOverrideError::InvalidImage {
             reason: "use an immutable image reference ending in @sha256:<64 hex characters>"
                 .to_string(),
@@ -482,7 +483,7 @@ pub fn validate_template_service_selection(
         .iter()
         .filter(|required| {
             !selected_service_types.iter().any(|selected| {
-                temps_core::templates::managed_service_types_compatible(required, selected)
+                temps_presets::templates::managed_service_types_compatible(required, selected)
             })
         })
         .cloned()
@@ -497,7 +498,7 @@ pub fn validate_template_service_selection(
             selected_service_types
                 .iter()
                 .filter(|selected| {
-                    temps_core::templates::managed_service_types_compatible(required, selected)
+                    temps_presets::templates::managed_service_types_compatible(required, selected)
                 })
                 .count()
                 > 1
@@ -527,6 +528,18 @@ pub enum TemplateEnvironmentError {
     AlreadyConfigured { name: String },
     #[error("Environment variable '{name}' is not declared by the target template")]
     Unknown { name: String },
+    /// A requested name project creation would refuse; checked here so the
+    /// request fails before a repository is created for it.
+    #[error("Template environment variable {source}")]
+    InvalidName {
+        #[source]
+        source: temps_core::names::NameError,
+    },
+    #[error(
+        "Environment variable '{name}' is marked as a secret but has no value; provide a value \
+         or clear the secret flag"
+    )]
+    SecretWithoutValue { name: String },
 }
 
 pub fn require_template_creation_permissions(auth: &AuthContext) -> Result<(), Problem> {
@@ -536,7 +549,7 @@ pub fn require_template_creation_permissions(auth: &AuthContext) -> Result<(), P
 }
 
 pub fn template_environment_variable_is_secret(
-    variable: &temps_core::templates::EnvVarTemplate,
+    variable: &temps_presets::templates::EnvVarTemplate,
 ) -> bool {
     variable.is_secret()
 }
@@ -564,28 +577,36 @@ pub fn secure_template_value(
 }
 
 pub fn canonicalize_template_environment_variables(
-    variables: &[temps_core::templates::EnvVarTemplate],
+    variables: &[temps_presets::templates::EnvVarTemplate],
     requested: &[EnvVarInput],
     generated_app_url: Option<&str>,
 ) -> Result<Vec<CreateProjectEnvVar>, TemplateEnvironmentError> {
     let mut requested_by_name = BTreeMap::new();
     for variable in requested {
+        // The name project creation stores, so a name it would refuse, or two
+        // that are the same once trimmed, fail here, before anything exists.
+        let name = temps_core::names::env_var_key("name", &variable.name)
+            .map_err(|source| TemplateEnvironmentError::InvalidName { source })?;
         if requested_by_name
-            .insert(
-                variable.name.clone(),
-                (variable.value.clone(), variable.is_secret),
-            )
+            .insert(name.clone(), (variable.value.clone(), variable.is_secret))
             .is_some()
         {
-            return Err(TemplateEnvironmentError::Duplicate {
-                name: variable.name.clone(),
-            });
+            return Err(TemplateEnvironmentError::Duplicate { name });
         }
     }
 
     let mut resolved = Vec::with_capacity(variables.len() + requested_by_name.len());
+    let mut declared = BTreeSet::new();
     for variable in variables {
-        let requested_value = requested_by_name.remove(&variable.name);
+        // A template may declare a name with stray spaces (` CONFIG `); it
+        // is matched, generated and stored under the name project creation
+        // keeps, as the requested names above are.
+        let name = temps_core::names::env_var_key("name", &variable.name)
+            .map_err(|source| TemplateEnvironmentError::InvalidName { source })?;
+        if !declared.insert(name.clone()) {
+            return Err(TemplateEnvironmentError::Duplicate { name });
+        }
+        let requested_value = requested_by_name.remove(&name);
         let explicitly_supplied = requested_value.is_some();
         let requested_secret = requested_value
             .as_ref()
@@ -599,11 +620,11 @@ pub fn canonicalize_template_environment_variables(
             value = match variable.default_generator.as_deref() {
                 Some("app_url") => generated_app_url.map(str::to_string),
                 Some(generator @ ("random_secret" | "random_hex_32")) => {
-                    Some(secure_template_value(&variable.name, generator)?)
+                    Some(secure_template_value(&name, generator)?)
                 }
                 Some(generator) => {
                     return Err(TemplateEnvironmentError::UnsupportedGenerator {
-                        name: variable.name.clone(),
+                        name: name.clone(),
                         generator: generator.to_string(),
                     });
                 }
@@ -612,14 +633,12 @@ pub fn canonicalize_template_environment_variables(
         }
 
         if variable.required && value.as_deref().is_none_or(str::is_empty) {
-            return Err(TemplateEnvironmentError::MissingRequired {
-                name: variable.name.clone(),
-            });
+            return Err(TemplateEnvironmentError::MissingRequired { name: name.clone() });
         }
         if let Some(value) = value {
             if !value.is_empty() || explicitly_supplied {
                 resolved.push(CreateProjectEnvVar {
-                    key: variable.name.clone(),
+                    key: name.clone(),
                     value,
                     is_secret: requested_secret
                         || template_environment_variable_is_secret(variable),
@@ -637,11 +656,20 @@ pub fn canonicalize_template_environment_variables(
                 is_secret,
             }),
     );
+    // Project creation refuses an empty secret; refuse it here too.
+    if let Some(empty_secret) = resolved
+        .iter()
+        .find(|variable| variable.is_secret && variable.value.is_empty())
+    {
+        return Err(TemplateEnvironmentError::SecretWithoutValue {
+            name: empty_secret.key.clone(),
+        });
+    }
     Ok(resolved)
 }
 
 pub fn canonicalize_template_upgrade_environment_variables(
-    variables: &[temps_core::templates::EnvVarTemplate],
+    variables: &[temps_presets::templates::EnvVarTemplate],
     requested: &[EnvVarInput],
     configured_names: &BTreeSet<String>,
     generated_app_url: Option<&str>,
@@ -720,9 +748,9 @@ pub fn canonicalize_template_upgrade_environment_variables(
 }
 
 pub fn missing_required_template_configuration(
-    variables: &[temps_core::templates::EnvVarTemplate],
+    variables: &[temps_presets::templates::EnvVarTemplate],
     configured_names: &BTreeSet<String>,
-) -> Vec<temps_core::templates::EnvVarTemplate> {
+) -> Vec<temps_presets::templates::EnvVarTemplate> {
     variables
         .iter()
         .filter(|variable| {
@@ -736,7 +764,7 @@ pub fn missing_required_template_configuration(
 }
 
 pub fn upgrade_needs_generated_app_url(
-    variables: &[temps_core::templates::EnvVarTemplate],
+    variables: &[temps_presets::templates::EnvVarTemplate],
     requested: &[EnvVarInput],
     configured_names: &BTreeSet<String>,
 ) -> bool {
@@ -752,7 +780,7 @@ pub fn upgrade_needs_generated_app_url(
 }
 
 pub fn template_needs_generated_app_url(
-    variables: &[temps_core::templates::EnvVarTemplate],
+    variables: &[temps_presets::templates::EnvVarTemplate],
     requested: &[EnvVarInput],
 ) -> bool {
     variables.iter().any(|variable| {
@@ -827,7 +855,7 @@ pub struct TemplateServiceRequest {
     /// Slug planned (and preflight-checked) before any side effect.
     pub project_slug: String,
     /// Bounded provenance stored on the project (see
-    /// [`temps_core::templates::template_provenance`]); `None` for services
+    /// [`temps_presets::templates::template_provenance`]); `None` for services
     /// that did not come from a catalog template, such as imported apps.
     pub provenance: Option<String>,
     /// Values supplied by the caller.
@@ -951,6 +979,7 @@ impl TemplateServiceCreator {
                     environment_variables: env_vars,
                     automatic_deploy: false,
                     storage_service_ids: request.storage_service_ids.clone(),
+                    storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
                     storage_service_claim_user_id: Some(caller.auth.user_id()),
                     is_public_repo: None,
@@ -984,6 +1013,7 @@ impl TemplateServiceCreator {
                     environment_variables: env_vars,
                     automatic_deploy: repository_automatic_deploy(repository),
                     storage_service_ids: request.storage_service_ids.clone(),
+                    storage_service_env_aliases: Default::default(),
                     storage_service_claim_ids: request.storage_service_claim_ids.clone(),
                     storage_service_claim_user_id: Some(caller.auth.user_id()),
                     is_public_repo: Some(repository.is_public),
@@ -1096,7 +1126,12 @@ impl TemplateServiceCreator {
             }
             _ => self
                 .project_service
-                .queue_initial_deployment(project.id)
+                .queue_initial_deployment_as(
+                    project.id,
+                    temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                        docker_socket_authorized,
+                    ),
+                )
                 .await
                 .map_err(Problem::from),
         }
@@ -1233,7 +1268,7 @@ fn template_environment_problem(error: TemplateEnvironmentError) -> Problem {
 
 /// The source of a service built from a template's public repository: the
 /// whole repository is cloned and the service builds from its directory.
-pub fn public_repository_target(source: &temps_core::templates::GitRef) -> RepositoryTarget {
+pub fn public_repository_target(source: &temps_presets::templates::GitRef) -> RepositoryTarget {
     let (repo_owner, repo_name) = parse_owner_repo_from_git_url(&source.url);
     RepositoryTarget {
         repo_owner,
@@ -1304,7 +1339,7 @@ mod tests {
 
     #[test]
     fn the_unconnected_public_upstream_never_deploys_on_push() {
-        let upstream = public_repository_target(&temps_core::templates::GitRef {
+        let upstream = public_repository_target(&temps_presets::templates::GitRef {
             url: "https://github.com/example/starter.git".to_string(),
             r#ref: "main".to_string(),
             path: Some("apps/web".to_string()),
@@ -1351,6 +1386,90 @@ mod tests {
         )
         .expect_err("a variable supplied twice is rejected");
         assert_eq!(duplicate.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    fn problem_detail(problem: &Problem) -> String {
+        problem
+            .body
+            .get("detail")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn extra_variables_project_creation_would_refuse_fail_the_preflight() {
+        let variables = vec![variable("API_TOKEN", true)];
+        let token = input("API_TOKEN", "x");
+
+        // A name with a space is refused before any repository is created.
+        let invalid = validate_template_variables(&variables, &[token.clone(), input("A B", "1")])
+            .expect_err("a name project creation refuses is rejected");
+        assert_eq!(invalid.status_code, StatusCode::BAD_REQUEST);
+        assert!(
+            problem_detail(&invalid).contains("\"A B\""),
+            "{}",
+            problem_detail(&invalid)
+        );
+
+        // Two names that are the same once trimmed are one name given twice.
+        let duplicate = validate_template_variables(
+            &variables,
+            &[input("FOO", "1"), input(" FOO ", "2"), token.clone()],
+        )
+        .expect_err("names equal after trimming are a duplicate");
+        assert_eq!(duplicate.status_code, StatusCode::BAD_REQUEST);
+        assert!(
+            problem_detail(&duplicate).contains("'FOO'"),
+            "{}",
+            problem_detail(&duplicate)
+        );
+
+        // An empty secret is refused here, as project creation would.
+        let empty_secret = EnvVarInput {
+            is_secret: true,
+            ..input("EXTRA_SECRET", "")
+        };
+        let secret = validate_template_variables(&variables, &[token.clone(), empty_secret])
+            .expect_err("an empty secret is rejected");
+        assert!(
+            problem_detail(&secret).contains("EXTRA_SECRET"),
+            "{}",
+            problem_detail(&secret)
+        );
+
+        // A dotted name is one project creation keeps, and a padded name is
+        // stored trimmed, matching the template's own variable.
+        let resolved = canonicalize_template_environment_variables(
+            &variables,
+            &[input(" API_TOKEN ", "x"), input("app.port", "8080")],
+            None,
+        )
+        .expect("valid names are accepted");
+        let keys: Vec<&str> = resolved.iter().map(|v| v.key.as_str()).collect();
+        assert_eq!(keys, vec!["API_TOKEN", "app.port"]);
+    }
+
+    #[test]
+    fn a_template_name_declared_with_spaces_matches_the_trimmed_name() {
+        let padded = vec![variable(" CONFIG ", true)];
+        for supplied in ["CONFIG", " CONFIG "] {
+            let resolved =
+                canonicalize_template_environment_variables(&padded, &[input(supplied, "x")], None)
+                    .expect("the declared variable is matched");
+            let keys: Vec<(&str, &str)> = resolved
+                .iter()
+                .map(|v| (v.key.as_str(), v.value.as_str()))
+                .collect();
+            assert_eq!(keys, vec![("CONFIG", "x")]);
+        }
+
+        // Two declarations that are the same name once trimmed are refused.
+        let twice = vec![variable("CONFIG", false), variable(" CONFIG", false)];
+        assert!(matches!(
+            canonicalize_template_environment_variables(&twice, &[], None),
+            Err(TemplateEnvironmentError::Duplicate { ref name }) if name == "CONFIG"
+        ));
     }
 
     #[test]

@@ -25,19 +25,21 @@ use temps_core::{
     SensitiveAction, SensitiveActionAuthorizer,
 };
 use tracing::error;
-use utoipa::{OpenApi, ToSchema};
+use utoipa::OpenApi;
 
 use temps_core::gate::GateKind;
 
+use super::edge_rules::{EdgeRulePurpose, HttpPolicy};
 use super::model::{
     ActionKind, AddressAudience, AddressReachability, AddressSource, ApplyRequest, Audience,
-    DecideRequest, Decision, DnsRecordState, EnvironmentReachability, Intent, JournalEntry,
-    JournalState, PlanBlocked, PlanOption, PlanOptionKind, PlanRequest, PlanStep, PlannedRecord,
-    PreviousChoice, ReachAction, ReachState, ReachabilityPlan, ResumeRequest, RunResource,
-    RunState, RunStep, RunStepStatus, RunView, StepKind, UndoResult,
+    AudienceChoice, DecideRequest, Decision, DnsRecordState, EnvironmentReachability, FindingKind,
+    FindingLevel, Intent, JournalEntry, JournalState, PlanBlocked, PlanOption, PlanOptionKind,
+    PlanRequest, PlanStep, PlannedRecord, PreviousChoice, PrivateDns, ReachAction, ReachFinding,
+    ReachState, ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState,
+    RunStep, RunStepStatus, RunView, ServiceDefinition, StepKind, UndoResult, WayInChoice,
 };
 use super::plan::permissions_for;
-use super::service::ReachabilityService;
+use super::service::{Decided, ReachabilityService};
 use super::token_check::{
     PermissionCheck, PermissionState, TokenCheckRequest, TokenCheckResult, TokenPermission,
     ZoneScope,
@@ -50,17 +52,11 @@ pub struct ReachabilityAppState {
     pub sensitive_action_authorizer: Arc<dyn SensitiveActionAuthorizer>,
 }
 
-/// Whether HTTP-01 can issue a certificate here: a direct ingress answers
-/// on port 80.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct CertificateMethods {
-    pub http01_available: bool,
-}
-
 #[derive(OpenApi)]
 #[openapi(
     paths(
         get_environment_reachability,
+        get_reachability_choices,
         plan_environment_reachability,
         apply_environment_reachability,
         list_reachability_runs,
@@ -69,7 +65,6 @@ pub struct CertificateMethods {
         undo_reachability_run,
         decide_reachability_conflict,
         check_cloudflare_token,
-        get_certificate_methods,
     ),
     components(schemas(
         EnvironmentReachability,
@@ -79,8 +74,17 @@ pub struct CertificateMethods {
         ReachState,
         ReachAction,
         ActionKind,
+        ReachFinding,
+        PrivateDns,
+        FindingKind,
+        FindingLevel,
+        EdgeRulePurpose,
+        HttpPolicy,
         PlanRequest,
         ReachabilityPlan,
+        ReachabilityChoices,
+        AudienceChoice,
+        WayInChoice,
         PlanOption,
         PlanOptionKind,
         PlanStep,
@@ -109,7 +113,6 @@ pub struct CertificateMethods {
         PermissionState,
         TokenPermission,
         ZoneScope,
-        CertificateMethods,
     )),
     tags((name = "Reachability", description = "Making a project reachable (ADR 064)"))
 )]
@@ -119,6 +122,7 @@ pub fn configure_routes() -> Router<Arc<ReachabilityAppState>> {
     let base = "/projects/{project_id}/environments/{environment_id}/reachability";
     Router::new()
         .route(base, get(get_environment_reachability))
+        .route(&format!("{base}/choices"), get(get_reachability_choices))
         .route(&format!("{base}/plan"), post(plan_environment_reachability))
         .route(
             &format!("{base}/apply"),
@@ -145,7 +149,6 @@ pub fn configure_routes() -> Router<Arc<ReachabilityAppState>> {
             "/ingress/cloudflare/token-check",
             post(check_cloudflare_token),
         )
-        .route("/ingress/certificate-methods", get(get_certificate_methods))
 }
 
 /// One audit record per run started or undone. Answers are never recorded:
@@ -176,9 +179,8 @@ impl AuditOperation for ReachabilityAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation: {e}"))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -261,6 +263,41 @@ async fn get_environment_reachability(
             .service
             .environment(project_id, environment_id)
             .await?,
+    ))
+}
+
+/// Which audiences, and which ways in, can work for an environment.
+///
+/// Per audience (and per gate for `signed_in`): whether any way in fits,
+/// why not and what would fix it, the ways in a plan would offer with no
+/// address asked for, and the address Temps would suggest (ADR 069 D3).
+/// Runs the same planner as `…/reachability/plan` and stores nothing:
+/// the answer is advisory, and `apply` still holds a run to the plan made
+/// for the address the user chooses.
+#[utoipa::path(
+    tag = "Reachability",
+    get,
+    path = "/projects/{project_id}/environments/{environment_id}/reachability/choices",
+    operation_id = "get_reachability_choices",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("environment_id" = i32, Path, description = "Environment ID")
+    ),
+    responses(
+        (status = 200, body = ReachabilityChoices),
+        (status = 404, description = "Project or environment not found")
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_reachability_choices(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ReachabilityAppState>>,
+    Path((project_id, environment_id)): Path<(i32, i32)>,
+) -> Result<impl IntoResponse, Problem> {
+    project_scope_guard!(auth, project_id);
+    project_permission_guard!(auth, ProjectsRead, project_id, state.project_access_checker);
+    Ok(Json(
+        state.service.choices(project_id, environment_id).await?,
     ))
 }
 
@@ -381,7 +418,7 @@ async fn apply_environment_reachability(
             "Putting Cloudflare Access in front of it",
         )?;
     }
-    if let Some(action) = audience_action(change) {
+    if let Some(action) = audience_action(change.clone()) {
         require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action).await?;
     }
     let option = request.option;
@@ -392,6 +429,7 @@ async fn apply_environment_reachability(
             project_id,
             environment_id,
             request,
+            change.as_ref(),
             Some(auth.user_id()),
             email,
         )
@@ -507,7 +545,8 @@ async fn resume_reachability_run(
         .run(project_id, environment_id, run_id)
         .await?;
     if let Some(kind) = PlanOptionKind::parse(&current.option) {
-        require_all(&auth, &permissions_for(kind), "Resuming this run")?;
+        let needed = resume_permissions(kind, &current.steps);
+        require_all(&auth, &needed, "Resuming this run")?;
     }
     let run = state
         .service
@@ -525,12 +564,26 @@ async fn resume_reachability_run(
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
-/// Remove exactly what a run created, newest first.
+/// What carrying a run of `kind` on needs, on top of `projects:write`: what
+/// applying it did, `dns_providers:write` included when it puts an Access app
+/// in front of the address (ADR 065 D9).
+fn resume_permissions(kind: PlanOptionKind, steps: &[RunStep]) -> Vec<Permission> {
+    let mut needed = permissions_for(kind);
+    if steps.iter().any(|step| step.kind == StepKind::AccessApp)
+        && !needed.contains(&Permission::DnsProvidersWrite)
+    {
+        needed.push(Permission::DnsProvidersWrite);
+    }
+    needed
+}
+
+/// Remove what a run created, newest first; its DNS account and zones stay.
 ///
 /// What the run found already there stays, and a hostname choice it changed
-/// is put back as it was. Refused while Temps is still recovering an
-/// interrupted run. Removing a certificate needs a recent password or
-/// passkey confirmation.
+/// is put back as it was. The DNS provider account and zones it added stay
+/// too, for you to remove under DNS providers. Refused while Temps is still
+/// recovering an interrupted run. Removing a certificate needs a recent
+/// password or passkey confirmation.
 #[utoipa::path(
     tag = "Reachability",
     post,
@@ -549,7 +602,7 @@ async fn resume_reachability_run(
     ),
     security(("bearer_auth" = []))
 )]
-async fn undo_reachability_run(
+pub(super) async fn undo_reachability_run(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ReachabilityAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
@@ -562,42 +615,95 @@ async fn undo_reachability_run(
         project_id,
         state.project_access_checker
     );
-    let pending = state
+    // Authorized and undone on one read: a run changed in between is refused.
+    let row = state
         .service
-        .undo_pending(project_id, environment_id, run_id)
+        .find_run(project_id, environment_id, run_id)
         .await?;
-    require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
-    if let Some(domain) = pending.iter().find_map(|r| match r {
-        RunResource::Certificate { domain } => Some(domain.clone()),
-        _ => None,
-    }) {
-        require_sensitive_action(
-            state.sensitive_action_authorizer.as_ref(),
-            &auth,
-            SensitiveAction::DeleteDomain { domain },
-        )
-        .await?;
-    }
-    if let Some(action) = undo_audience_action(&pending) {
-        require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action).await?;
-    }
-    let run = state
-        .service
-        .undo(project_id, environment_id, run_id)
-        .await?;
+    let pending = ReachabilityService::undo_pending(&row);
+    require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
+    let attempt = state.service.undo_from(environment_id, row).await?;
     audit(
         &state,
         "REACHABILITY_RUN_UNDONE",
         &auth,
         &metadata,
-        &run,
-        serde_json::json!({
-            "removed": pending.iter().map(RunResource::describe).collect::<Vec<_>>(),
-            "state": run.state.as_str(),
-        }),
+        &attempt.run,
+        undo_audit_details(&attempt.results, &attempt.run),
     )
     .await;
-    Ok(Json(run))
+    Ok(Json(attempt.run))
+}
+
+/// What undoing `pending` needs: the permissions its removals need, a
+/// recent confirmation to delete a certificate record, and one to put an
+/// address back to another audience.
+async fn require_undo_access(
+    authorizer: &dyn SensitiveActionAuthorizer,
+    auth: &AuthContext,
+    pending: &[RunResource],
+) -> Result<(), Problem> {
+    require_all(auth, &undo_permissions(pending), "Undoing this run")?;
+    if let Some(domain) = pending.iter().find_map(|r| match r {
+        RunResource::Certificate { domain, .. } => Some(domain.clone()),
+        _ => None,
+    }) {
+        require_sensitive_action(authorizer, auth, SensitiveAction::DeleteDomain { domain })
+            .await?;
+    }
+    if let Some(action) = undo_audience_action(pending) {
+        require_sensitive_action(authorizer, auth, action).await?;
+    }
+    Ok(())
+}
+
+/// What an undo attempt did, for its audit record: from this attempt's own
+/// per-resource results, never from what was left to undo before it, so a
+/// resource kept on purpose or one whose removal failed is never logged as
+/// removed.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct UndoAuditDetails {
+    /// Removed, or put back as it was.
+    removed: Vec<String>,
+    /// Left in place on purpose.
+    kept: Vec<UndoAuditNote>,
+    /// Not removed: undo again to retry.
+    failed: Vec<UndoAuditNote>,
+    state: &'static str,
+    /// Why undo stopped or what it could not finish, as the run shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct UndoAuditNote {
+    resource: String,
+    reason: String,
+}
+
+fn undo_audit_details(results: &[UndoResult], run: &RunView) -> serde_json::Value {
+    let mut details = UndoAuditDetails {
+        removed: Vec::new(),
+        kept: Vec::new(),
+        failed: Vec::new(),
+        state: run.state.as_str(),
+        error: run.error.clone(),
+    };
+    for result in results {
+        let resource = result.resource.describe();
+        match (&result.kept, result.ok) {
+            (Some(reason), _) => details.kept.push(UndoAuditNote {
+                resource,
+                reason: reason.clone(),
+            }),
+            (None, true) => details.removed.push(resource),
+            (None, false) => details.failed.push(UndoAuditNote {
+                resource,
+                reason: result.error.clone().unwrap_or_default(),
+            }),
+        }
+    }
+    serde_json::to_value(&details).unwrap_or_default()
 }
 
 /// Answer a conflict: a DNS record someone else changed while the run was
@@ -627,7 +733,7 @@ async fn undo_reachability_run(
     ),
     security(("bearer_auth" = []))
 )]
-async fn decide_reachability_conflict(
+pub(super) async fn decide_reachability_conflict(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<ReachabilityAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
@@ -641,9 +747,10 @@ async fn decide_reachability_conflict(
         project_id,
         state.project_access_checker
     );
-    let current = state
+    // Authorized and decided on one read, as an undo is.
+    let row = state
         .service
-        .run(project_id, environment_id, run_id)
+        .find_run(project_id, environment_id, run_id)
         .await?;
     // Writing the record either way needs what the run's DNS step needed;
     // carrying on with undo needs what undo needs.
@@ -652,34 +759,15 @@ async fn decide_reachability_conflict(
         &[Permission::DnsProvidersWrite],
         "Deciding this conflict",
     )?;
-    if current.state == RunState::UndoPaused {
-        let pending = state
-            .service
-            .undo_pending(project_id, environment_id, run_id)
-            .await?;
-        require_all(&auth, &undo_permissions(&pending), "Undoing this run")?;
-        if let Some(domain) = pending.iter().find_map(|r| match r {
-            RunResource::Certificate { domain } => Some(domain.clone()),
-            _ => None,
-        }) {
-            require_sensitive_action(
-                state.sensitive_action_authorizer.as_ref(),
-                &auth,
-                SensitiveAction::DeleteDomain { domain },
-            )
-            .await?;
-        }
-        if let Some(action) = undo_audience_action(&pending) {
-            require_sensitive_action(state.sensitive_action_authorizer.as_ref(), &auth, action)
-                .await?;
-        }
+    if RunState::parse(&row.state) == RunState::UndoPaused {
+        // What undo carries on with once this is decided: a restore turns
+        // the entry back into something to undo, and is authorized as such.
+        let pending = state.service.undo_pending_after(&row, &request)?;
+        require_undo_access(state.sensitive_action_authorizer.as_ref(), &auth, &pending).await?;
     }
     // ADR 065 D4: deleting a Tailscale Service is confirmed with step-up,
     // and journaled with the definition the user was shown.
-    let shown = state
-        .service
-        .service_to_delete(project_id, environment_id, run_id, &request)
-        .await?;
+    let shown = ReachabilityService::service_to_delete(&row, &request);
     if let Some((tailnet, name, _)) = &shown {
         require_sensitive_action(
             state.sensitive_action_authorizer.as_ref(),
@@ -693,31 +781,41 @@ async fn decide_reachability_conflict(
     }
     let key = request.key.clone();
     let decision = request.decision;
-    let run = state
+    let decided = state
         .service
-        .decide(project_id, environment_id, run_id, request)
+        .decide_from(project_id, environment_id, row, request)
         .await?;
-    if let Some((tailnet, name, definition)) = shown {
-        audit(
-            &state,
-            "TAILSCALE_SERVICE_DELETE_CONFIRMED",
-            &auth,
-            &metadata,
-            &run,
-            serde_json::json!({ "tailnet": tailnet, "service": name, "shown": definition }),
-        )
-        .await;
+    for (action, details) in decide_audit_records(&decided, &key, decision, shown) {
+        audit(&state, action, &auth, &metadata, &decided.run, details).await;
     }
-    audit(
-        &state,
+    Ok(Json(decided.run))
+}
+
+/// The audit records of a decision, in order: the confirmed Tailscale
+/// Service delete, the decision, and, when it carried undo on, what that
+/// undo removed, kept and could not remove, as an undo request logs it.
+fn decide_audit_records(
+    decided: &Decided,
+    key: &str,
+    decision: Decision,
+    shown: Option<(String, String, ServiceDefinition)>,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let run = &decided.run;
+    let mut records = Vec::new();
+    if let Some((tailnet, name, definition)) = shown {
+        records.push((
+            "TAILSCALE_SERVICE_DELETE_CONFIRMED",
+            serde_json::json!({ "tailnet": tailnet, "service": name, "shown": definition }),
+        ));
+    }
+    records.push((
         "REACHABILITY_CONFLICT_DECIDED",
-        &auth,
-        &metadata,
-        &run,
         serde_json::json!({ "key": key, "decision": decision, "state": run.state.as_str() }),
-    )
-    .await;
-    Ok(Json(run))
+    ));
+    if let Some(results) = &decided.undo {
+        records.push(("REACHABILITY_RUN_UNDONE", undo_audit_details(results, run)));
+    }
+    records
 }
 
 /// The step-up an apply needs when its option changes an existing
@@ -792,8 +890,18 @@ fn undo_permissions(pending: &[RunResource]) -> Vec<Permission> {
             RunResource::Connector { .. }
             | RunResource::HostnameChoice { .. }
             | RunResource::EnvironmentHosts { .. } => Permission::SettingsWrite,
+            // Part of publishing through a tunnel (ADR 070), which applying
+            // `existing_tunnel` needs settings:write for; undo needs the same.
+            RunResource::EdgeRule { .. } => Permission::SettingsWrite,
+            // Putting the address back behind an Access app uses that app and
+            // the saved token, which applying needs dns_providers:write for
+            // (ADR 065 D9).
+            RunResource::AddressAudience { before, .. } if before.gate_access.is_some() => {
+                Permission::DnsProvidersWrite
+            }
             RunResource::CustomDomain { .. }
             | RunResource::AddressAudience { .. }
+            | RunResource::HttpPolicy { .. }
             | RunResource::TailscaleServe { .. }
             | RunResource::TailscaleService { .. } => Permission::ProjectsWrite,
             RunResource::TailscaleCredential { .. } => Permission::SettingsWrite,
@@ -832,28 +940,6 @@ async fn check_cloudflare_token(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DnsProvidersWrite);
     Ok(Json(state.service.token_check(request).await))
-}
-
-/// Which certificate methods fit this cluster.
-///
-/// HTTP-01 needs an ingress that answers on port 80; without one, issue
-/// certificates through DNS-01.
-#[utoipa::path(
-    tag = "Reachability",
-    get,
-    path = "/ingress/certificate-methods",
-    operation_id = "get_certificate_methods",
-    responses((status = 200, body = CertificateMethods)),
-    security(("bearer_auth" = []))
-)]
-async fn get_certificate_methods(
-    RequireAuth(auth): RequireAuth,
-    State(state): State<Arc<ReachabilityAppState>>,
-) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, DomainsRead);
-    Ok(Json(CertificateMethods {
-        http01_available: state.service.http01_available().await?,
-    }))
 }
 
 #[cfg(test)]
@@ -927,6 +1013,356 @@ mod tests {
             domain: "app.example.com".into(),
         };
         assert!(undo_audience_action(&[attached, gate]).is_none());
+    }
+
+    /// The undo audit lists what this attempt actually removed: a record
+    /// kept on purpose is listed as kept with its reason, a failed removal
+    /// as failed, and neither as removed.
+    #[test]
+    fn the_undo_audit_lists_only_what_was_removed() {
+        let attached = RunResource::CustomDomain {
+            id: 50,
+            domain: "myapp.example.com".into(),
+        };
+        let certificate = RunResource::Certificate {
+            domain: "myapp.example.com".into(),
+            domain_id: None,
+        };
+        let record = RunResource::DnsRecord {
+            hostname: "myapp.example.com".into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+            content: Some("203.0.113.5".into()),
+        };
+        let results = vec![
+            UndoResult::kept(
+                certificate.clone(),
+                "Kept the certificate record for myapp.example.com",
+                "recorded before ids were kept",
+            ),
+            UndoResult::failed(record.clone(), "Removed the record", "the provider is down"),
+            UndoResult::done(attached.clone(), "Detached myapp.example.com"),
+        ];
+        assert_eq!(
+            undo_audit_details(&results, &run_in(RunState::Failed, None)),
+            serde_json::json!({
+                "removed": [attached.describe()],
+                "kept": [{
+                    "resource": certificate.describe(),
+                    "reason": "recorded before ids were kept",
+                }],
+                "failed": [{
+                    "resource": record.describe(),
+                    "reason": "the provider is down",
+                }],
+                "state": "failed",
+            })
+        );
+    }
+
+    /// A run in `state`, showing `error`.
+    fn run_in(state: RunState, error: Option<&str>) -> RunView {
+        let now = chrono::Utc::now();
+        super::super::service::run_view(&temps_entities::reachability_runs::Model {
+            id: 7,
+            project_id: Some(1),
+            environment_id: Some(2),
+            kind: "apply".into(),
+            audience: "public".into(),
+            address: Some("myapp.example.com".into()),
+            option: "direct".into(),
+            plan_id: None,
+            state: state.as_str().to_string(),
+            steps: serde_json::json!([]),
+            journal: serde_json::json!([]),
+            context: serde_json::json!({}),
+            undo: None,
+            error: error.map(str::to_string),
+            live_url: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: Some(now),
+        })
+    }
+
+    /// An undo that stopped is audited with why, and with the resource it
+    /// stopped at among what it could not remove.
+    #[test]
+    fn the_undo_audit_says_why_undo_stopped() {
+        let record = RunResource::DnsRecord {
+            hostname: "myapp.example.com".into(),
+            label: "myapp".into(),
+            record_type: "A".into(),
+            content: Some("203.0.113.5".into()),
+        };
+        let why = "Temps could not read the A record for myapp.example.com.";
+        let results = vec![UndoResult::failed(
+            record.clone(),
+            "Could not undo the record",
+            why,
+        )];
+        let error = format!("Undo stopped: {why}");
+        assert_eq!(
+            undo_audit_details(&results, &run_in(RunState::Succeeded, Some(&error))),
+            serde_json::json!({
+                "removed": [],
+                "kept": [],
+                "failed": [{ "resource": record.describe(), "reason": why }],
+                "state": "succeeded",
+                "error": error,
+            })
+        );
+    }
+
+    /// A decision that carries undo on is audited as the decision and as
+    /// the undo it carried on, with what that removed, kept and could not
+    /// remove; one that only answers the conflict is audited as a decision.
+    #[test]
+    fn a_decision_that_carries_undo_on_is_audited_as_an_undo() {
+        let attached = RunResource::CustomDomain {
+            id: 50,
+            domain: "myapp.example.com".into(),
+        };
+        let decided = Decided {
+            run: run_in(RunState::Undone, None),
+            undo: Some(vec![UndoResult::done(
+                attached.clone(),
+                "Removed custom domain myapp.example.com",
+            )]),
+        };
+        let records = decide_audit_records(&decided, "run7/dns/myapp", Decision::Keep, None);
+        let actions: Vec<&str> = records.iter().map(|(action, _)| *action).collect();
+        assert_eq!(
+            actions,
+            vec!["REACHABILITY_CONFLICT_DECIDED", "REACHABILITY_RUN_UNDONE"]
+        );
+        assert_eq!(
+            records[1].1,
+            serde_json::json!({
+                "removed": [attached.describe()],
+                "kept": [],
+                "failed": [],
+                "state": "undone",
+            })
+        );
+
+        let answered = Decided {
+            run: run_in(RunState::Interrupted, None),
+            undo: None,
+        };
+        let records = decide_audit_records(&answered, "run7/dns/myapp", Decision::Keep, None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "REACHABILITY_CONFLICT_DECIDED");
+    }
+
+    fn operator() -> temps_entities::users::Model {
+        let now = chrono::Utc::now();
+        temps_entities::users::Model {
+            id: 1,
+            name: "Operator".to_string(),
+            email: "operator@example.com".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: true,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Answers every request with one decision.
+    struct Fixed(temps_core::SensitiveActionDecision);
+
+    #[async_trait::async_trait]
+    impl SensitiveActionAuthorizer for Fixed {
+        async fn authorize(
+            &self,
+            _action: &SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Restoring a private address to public while undoing (a decision that
+    /// puts it back) needs the same step-up undoing it does: refused without
+    /// a recent confirmation, allowed with one.
+    #[tokio::test]
+    async fn restoring_an_audience_while_undoing_needs_a_step_up() {
+        let restore = vec![RunResource::AddressAudience {
+            hostname: "myapp.example.com".into(),
+            before: AddressAudience::public(),
+            after: AddressAudience::signed_in(GateKind::Temps, None),
+        }];
+        let auth =
+            AuthContext::new_persisted_session(operator(), temps_auth::permissions::Role::Admin, 9);
+        let refused = require_undo_access(
+            &Fixed(temps_core::SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false,
+            }),
+            &auth,
+            &restore,
+        )
+        .await
+        .expect_err("no recent confirmation");
+        assert_eq!(refused.status_code, StatusCode::PRECONDITION_REQUIRED);
+        require_undo_access(
+            &Fixed(temps_core::SensitiveActionDecision::Allow),
+            &auth,
+            &restore,
+        )
+        .await
+        .expect("confirmed");
+    }
+
+    fn behind_an_access_app() -> AddressAudience {
+        AddressAudience {
+            gate_access: Some(super::super::model::AccessBinding {
+                provider_id: 7,
+                app_id: "app-1".into(),
+                aud: "aud-1".into(),
+            }),
+            ..AddressAudience::signed_in(GateKind::CloudflareAccess, None)
+        }
+    }
+
+    /// Undoing a change that took an address out from behind an Access app
+    /// uses that app again: refused, whoever confirmed, without the
+    /// permission applying it needs. A Temps sign-in needs none of it.
+    #[tokio::test]
+    async fn restoring_an_access_sign_in_needs_the_permission_to_use_the_app() {
+        let restore = |before: AddressAudience| {
+            vec![
+                RunResource::AddressAudience {
+                    hostname: "myapp.example.com".into(),
+                    before,
+                    after: AddressAudience::public(),
+                },
+                http_policy(),
+            ]
+        };
+        let allowed = Fixed(temps_core::SensitiveActionDecision::Allow);
+        let as_role = |role| AuthContext::new_persisted_session(operator(), role, 9);
+        let member = as_role(temps_auth::permissions::Role::User);
+        let refused = require_undo_access(&allowed, &member, &restore(behind_an_access_app()))
+            .await
+            .expect_err("a project writer may not use the Access app");
+        assert_eq!(refused.status_code, StatusCode::FORBIDDEN);
+        require_undo_access(
+            &allowed,
+            &member,
+            &restore(AddressAudience::signed_in(GateKind::Temps, None)),
+        )
+        .await
+        .expect("a Temps sign-in");
+        require_undo_access(
+            &allowed,
+            &as_role(temps_auth::permissions::Role::Admin),
+            &restore(behind_an_access_app()),
+        )
+        .await
+        .expect("an admin");
+    }
+
+    /// Resuming a run that puts an Access app in front of an address creates
+    /// or uses the app, so it needs what applying it did.
+    #[test]
+    fn resuming_an_access_run_needs_the_permission_to_use_the_app() {
+        let steps = |kinds: &[StepKind]| -> Vec<RunStep> {
+            kinds
+                .iter()
+                .map(|kind| RunStep {
+                    kind: *kind,
+                    label: String::new(),
+                    status: RunStepStatus::Pending,
+                    detail: None,
+                })
+                .collect()
+        };
+        let kind = PlanOptionKind::ExistingTunnel;
+        assert_eq!(
+            resume_permissions(kind, &steps(&[StepKind::SetAudience])),
+            [Permission::SettingsWrite]
+        );
+        assert_eq!(
+            resume_permissions(kind, &steps(&[StepKind::AccessApp, StepKind::SetAudience])),
+            [Permission::SettingsWrite, Permission::DnsProvidersWrite]
+        );
+    }
+
+    fn edge_rule(purpose: EdgeRulePurpose) -> RunResource {
+        RunResource::EdgeRule {
+            hostname: "app.example.com".into(),
+            purpose,
+            provider_id: 3,
+            zone: "example.com".into(),
+            zone_id: "z1".into(),
+            ruleset_id: "rs1".into(),
+            rule_id: "r1".into(),
+            expression: "(http.host eq \"app.example.com\")".into(),
+        }
+    }
+
+    fn http_policy() -> RunResource {
+        RunResource::HttpPolicy {
+            hostname: "app.example.com".into(),
+            before: None,
+            after: HttpPolicy::HttpsOnly,
+        }
+    }
+
+    /// ADR 070: removing an edge rule needs what adding it through the
+    /// tunnel did, settings:write; putting the address's choice back is a
+    /// project change, like its audience.
+    #[test]
+    fn undoing_edge_rules_and_the_http_choice_needs_what_applying_them_did() {
+        for purpose in [
+            EdgeRulePurpose::HttpsRedirect,
+            EdgeRulePurpose::StandardPorts,
+        ] {
+            assert_eq!(
+                undo_permissions(&[edge_rule(purpose)]),
+                vec![Permission::SettingsWrite]
+            );
+        }
+        assert_eq!(
+            undo_permissions(&[http_policy()]),
+            vec![Permission::ProjectsWrite]
+        );
+        // A mixed run asks for each permission once, in the order met.
+        let record = RunResource::DnsRecord {
+            hostname: "app.example.com".into(),
+            label: "app".into(),
+            record_type: "A".into(),
+            content: None,
+        };
+        assert_eq!(
+            undo_permissions(&[
+                edge_rule(EdgeRulePurpose::HttpsRedirect),
+                http_policy(),
+                edge_rule(EdgeRulePurpose::StandardPorts),
+                record,
+                http_policy(),
+            ]),
+            vec![
+                Permission::SettingsWrite,
+                Permission::ProjectsWrite,
+                Permission::DnsProvidersWrite,
+            ]
+        );
     }
     use temps_core::tailnet::TailnetPrincipal;
 

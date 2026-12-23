@@ -131,7 +131,7 @@ instead of starting an app that cannot resolve its dependency hostnames.
 
 | Variable             | CLI Flag         | Default    | Description                  |
 | -------------------- | ---------------- | ---------- | ---------------------------- |
-| `TEMPS_DATABASE_URL` | `--database-url` | (required) | PostgreSQL connection string |
+| `TEMPS_DATABASE_URL` | `--database-url` | -- | PostgreSQL connection string. `serve`, `proxy` and `setup` need a database URL from this, the flag, `TEMPS_DATABASE_URL_FILE` or the `temps_database_url` credential |
 | `TEMPS_DATABASE_URL_FILE` | -- | -- | Path to a file whose content is the connection string. Used only when `TEMPS_DATABASE_URL` is not set |
 
 When neither variable is set, Temps also reads the systemd credential
@@ -139,6 +139,36 @@ When neither variable is set, Temps also reads the systemd credential
 from `$CREDENTIALS_DIRECTORY`. Prefer any of these over `--database-url`: the
 flag puts the password in `ps` output and in the service definition, and Temps
 logs a warning when it is used.
+
+Admin commands run from a shell on the server's host (`temps doctor`,
+`temps migrate`, `temps reset-admin-password`, `temps api-key`,
+`temps domain import`, `temps backfill`, `temps network setup-multi-node`, and
+the pre-update lock-capacity check of `temps upgrade`) fall back to the
+installed service when none of the above is set: they read `--database-url`
+and `--data-dir` from `/etc/systemd/system/temps.service` (with its drop-ins,
+`Environment=`, `EnvironmentFile=` and `LoadCredential=`) or from the launchd
+agent `~/Library/LaunchAgents/dev.temps.temps.plist`, and say which file they
+used. With the server's database, a command that needs the encryption key reads
+it the way the server does (the service's `TEMPS_ENCRYPTION_KEY` /
+`TEMPS_ENCRYPTION_KEY_FILE`, else its data directory) and never creates one.
+A URL is the server's database when it names the same host, port and database
+as the service's URL: `postgres://` or `postgresql://`, an explicit default
+port, credentials and options such as `sslmode` do not matter, but `localhost`
+and `127.0.0.1` count as different hosts. With any other database, or when the
+service definition is ignored (`temps doctor` shows why), these commands
+resolve the key as `temps serve` would on this host, and may create one.
+If this shell sets any of `TEMPS_STATELESS`, `TEMPS_AUTH_SECRET`,
+`TEMPS_AUTH_SECRET_FILE`, `TEMPS_ENCRYPTION_KEY` or `TEMPS_ENCRYPTION_KEY_FILE`,
+the shell's settings replace all of the service's secret settings (to test an
+injected secret). These commands print to stderr which key they used and from
+which environment, and `temps doctor` reports the same. When the service's own
+URL cannot be read (for example a root-only `EnvironmentFile=` read without
+sudo), they cannot tell whether the database is the server's, so they create no
+key and use only one set in this shell: run them with sudo, or set
+`TEMPS_ENCRYPTION_KEY` / `TEMPS_ENCRYPTION_KEY_FILE` and pass `--data-dir`.
+`temps serve`, `temps proxy`, `temps setup` and `temps backup restore` never
+fall back: they use only their own configuration. When no source supplies a
+URL, the error lists every place that was checked.
 
 ### Database URL Format
 
@@ -158,18 +188,19 @@ Control the PostgreSQL connection pool size and timeouts:
 
 | Variable                     | Default | Description                               |
 | ---------------------------- | ------- | ----------------------------------------- |
-| `TEMPS_DB_MAX_CONNECTIONS`   | `100`   | Maximum connections in the pool            |
-| `TEMPS_DB_MIN_CONNECTIONS`   | `5`     | Minimum idle connections kept open         |
+| `TEMPS_DB_MAX_CONNECTIONS`   | `30`    | Maximum connections in the pool            |
+| `TEMPS_DB_MIN_CONNECTIONS`   | `2`     | Minimum idle connections kept open         |
 | `TEMPS_DB_ACQUIRE_TIMEOUT`   | `30`    | Seconds to wait for a connection           |
 | `TEMPS_DB_IDLE_TIMEOUT`      | `600`   | Seconds before idle connections are closed |
 
-For small servers (2GB RAM), reduce `TEMPS_DB_MAX_CONNECTIONS` to `20-30`. If you see `slow_acquire_threshold` warnings in logs, it means the pool is saturated — either increase the max or investigate long-running queries.
+Each pooled connection keeps its own prepared-statement cache and buffers, and once a traffic burst has opened a connection, background work keeps it in use, so the pool would seldom shrink back on its own; Temps closes each connection after five minutes so the pool settles back to what the load needs. The default of 30 fits a 2 GB server and leaves PostgreSQL (100 connections by default) room for backups, migrations and you. Earlier versions defaulted to 100, which could add about 300 MB to the server's memory after a burst and use up every connection the database allows. A value of 0 or one that is not a number is ignored, and `TEMPS_DB_MIN_CONNECTIONS` is capped at the maximum.
+
+Raise `TEMPS_DB_MAX_CONNECTIONS` on a larger machine with heavy console or proxy traffic if you see `slow_acquire_threshold` warnings in the logs (the pool is saturated), and only as far as the database's own `max_connections` allows. Investigate long-running queries first.
 
 ```bash
-# Example: tuning for a small VPS
-export TEMPS_DB_MAX_CONNECTIONS=30
+# Example: a busier server with a database sized for it
+export TEMPS_DB_MAX_CONNECTIONS=60
 export TEMPS_DB_MIN_CONNECTIONS=2
-export TEMPS_DB_IDLE_TIMEOUT=300
 ```
 
 ### Waiting for the Database at Startup
@@ -370,8 +401,14 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 | Variable           | Description                               |
 | ------------------ | ----------------------------------------- |
 | `TEMPS_API_URL`    | Your Temps API URL                        |
-| `TEMPS_TOKEN`      | Your API key or deployment token          |
+| `TEMPS_API_TOKEN`  | Your API key or deployment token (set for you in a deployment; the older `TEMPS_TOKEN` is still read) |
 | `TEMPS_PROJECT_ID` | Project ID (optional, can be set in code) |
+
+When both token variables are set, the KV and Blob SDKs use `TEMPS_API_TOKEN`
+(the one a deployment receives) and the `temps` CLI uses `TEMPS_TOKEN`. A
+deployment that set its own `TEMPS_TOKEN` and relied on the SDKs reading it
+now gets the injected `TEMPS_API_TOKEN` instead; pass `token` to the client
+to choose one explicitly.
 
 ### React Analytics SDK
 
@@ -385,7 +422,7 @@ Use `bunx @temps-sdk/cli configure show` to view current configuration.
 ```bash
 # Node.js SDK
 export TEMPS_API_URL=https://app.temps.davidviejo.dev
-export TEMPS_TOKEN=your-token-here
+export TEMPS_API_TOKEN=your-token-here
 
 # Next.js with React Analytics
 export NEXT_PUBLIC_TEMPS_API_URL=https://app.temps.davidviejo.dev
@@ -435,7 +472,7 @@ bunx @temps-sdk/cli environments vars set \
 
 When a service belongs to a [Project](/docs/projects) (a group of services), the project's shared variables are one more layer. For a deployment of the service, from highest to lowest priority:
 
-1. **Values Temps sets for the platform**, such as `SENTRY_DSN`, `TEMPS_API_URL`, `TEMPS_API_TOKEN` and `CRON_SECRET`. A project variable cannot replace them. `HOST` (default `0.0.0.0`) is the exception: a service or project variable can set it.
+1. **Values Temps sets for the platform**, such as `SENTRY_DSN`, `TEMPS_API_URL`, `TEMPS_API_TOKEN`, `CRON_SECRET` and `TEMPS_PLUGIN_SECRET`. A project variable cannot replace them. `HOST` (default `0.0.0.0`) is the exception: a service or project variable can set it.
 2. **The service's own variables** (the environment-level and service-level values above). Where a service variable and a project variable with the same name both apply to the environment, the service's value wins.
 3. **The project's shared variables.** Within the project, a variable scoped to the environment's slug (for example `production`) wins over the project's all-environments variable with the same name.
 4. **Defaults from linked databases and storage**, such as `DATABASE_URL` from a linked PostgreSQL. A project variable overrides them, so one shared value can point every service at the same external database.

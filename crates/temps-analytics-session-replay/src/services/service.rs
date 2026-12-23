@@ -217,7 +217,7 @@ pub struct VisitorInfo {
     pub id: i32,
     pub visitor_id: String,
     pub project_id: i32,
-    pub environment_id: i32,
+    pub environment_id: Option<i32>,
     pub first_seen: UtcDateTime,
     pub last_seen: UtcDateTime,
     pub user_agent: Option<String>,
@@ -247,7 +247,7 @@ pub struct SessionReplayQueryResult {
     pub visitor_internal_id: i32,
     pub visitor_uuid: String,
     pub visitor_project_id: i32,
-    pub visitor_environment_id: i32,
+    pub visitor_environment_id: Option<i32>,
     pub visitor_first_seen: UtcDateTime,
     pub visitor_last_seen: UtcDateTime,
     pub visitor_user_agent: Option<String>,
@@ -287,7 +287,7 @@ struct SessionWithVisitorAndCountRow {
     pub visitor_internal_id: i32,
     pub visitor_uuid: String,
     pub visitor_project_id: i32,
-    pub visitor_environment_id: i32,
+    pub visitor_environment_id: Option<i32>,
     pub visitor_first_seen: UtcDateTime,
     pub visitor_last_seen: UtcDateTime,
     pub visitor_user_agent: Option<String>,
@@ -345,7 +345,7 @@ pub struct SessionReplayWithVisitor {
     pub visitor_user_agent: Option<String>,
     pub visitor_uuid: String,
     pub visitor_project_id: i32,
-    pub visitor_environment_id: i32,
+    pub visitor_environment_id: Option<i32>,
     pub visitor_first_seen: UtcDateTime,
     pub visitor_last_seen: UtcDateTime,
     pub visitor_is_crawler: bool,
@@ -371,17 +371,6 @@ pub struct SessionEvent {
 pub struct SessionReplayWithEvents {
     pub session: SessionReplayInfo,
     pub events: Vec<SessionEvent>,
-}
-
-/// Translate `visitor.environment_id`'s legacy `0` sentinel into `None`.
-///
-/// `visitor.environment_id` is `NOT NULL` with no foreign key, so the analytics
-/// ingest path encodes "no environment" there as a magic `0`
-/// (`events_service.rs`). `session_replay_sessions.environment_id` *does* have
-/// a foreign key, so copying the sentinel across would FK-violate. Making that
-/// column nullable is only half the fix; this is the other half.
-fn environment_id_from_visitor(visitor_environment_id: i32) -> Option<i32> {
-    (visitor_environment_id != 0).then_some(visitor_environment_id)
 }
 
 /// Cap on visitor rows `initialize_session` may create per project per
@@ -643,7 +632,7 @@ impl SessionReplayService {
                     &txn,
                     &metadata.visitor_id,
                     project_id,
-                    environment_id.unwrap_or(0),
+                    environment_id,
                     &metadata.user_agent,
                 )
                 .await?
@@ -771,7 +760,10 @@ impl SessionReplayService {
     /// row yet. Mirrors `ProxyLogBatchWriter::upsert_visitor` and
     /// `EventsService::upsert_visitor_on_miss` (same columns, same
     /// `ON CONFLICT (visitor_id, project_id)` key) so whichever writer lands
-    /// first creates the canonical row and the others just bump `last_seen`.
+    /// first creates the canonical row. The writers stamp different clocks, so
+    /// on conflict `first_seen` only moves earlier and `last_seen` only later
+    /// (#2459); this writer knows no location or attribution, and the others
+    /// fill those in when they touch the row.
     ///
     /// Only the fields available at `init` time (visitor id, project,
     /// environment, user agent) are populated; the rest default to their
@@ -786,7 +778,7 @@ impl SessionReplayService {
         txn: &DatabaseTransaction,
         visitor_id: &str,
         project_id: i32,
-        environment_id: i32,
+        environment_id: Option<i32>,
         user_agent: &str,
     ) -> Result<i32, SessionReplayError> {
         let now = chrono::Utc::now();
@@ -803,7 +795,8 @@ impl SessionReplayService {
                 NULL, NULL, NULL, NULL, NULL, NULL
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen)
             RETURNING id"#,
             [
                 visitor_id.to_string().into(),
@@ -1165,7 +1158,7 @@ impl SessionReplayService {
 
         let visitor_id_int = visitor.id;
         let project_id = visitor.project_id;
-        let environment_id = environment_id_from_visitor(visitor.environment_id);
+        let environment_id = visitor.environment_id;
 
         // Unpack the events
         let unpacked = self.unpack_events(&packed_data)?;
@@ -1277,7 +1270,7 @@ impl SessionReplayService {
                 .ok_or_else(|| SessionReplayError::VisitorNotFound(visitor_id.to_string()))?;
 
             let project_id = visitor.project_id;
-            let environment_id = environment_id_from_visitor(visitor.environment_id);
+            let environment_id = visitor.environment_id;
 
             // Parse user agent if available
             let browser_info = if let Some(meta) = metadata.as_ref() {
@@ -1725,7 +1718,7 @@ impl SessionReplayService {
             pub visitor_internal_id: i32,
             pub visitor_uuid: String,
             pub visitor_project_id: i32,
-            pub visitor_environment_id: i32,
+            pub visitor_environment_id: Option<i32>,
             pub visitor_first_seen: UtcDateTime,
             pub visitor_last_seen: UtcDateTime,
             pub visitor_user_agent: Option<String>,
@@ -2007,7 +2000,7 @@ impl SessionReplayService {
             pub visitor_internal_id: i32,
             pub visitor_uuid: String,
             pub visitor_project_id: i32,
-            pub visitor_environment_id: i32,
+            pub visitor_environment_id: Option<i32>,
             pub visitor_first_seen: UtcDateTime,
             pub visitor_last_seen: UtcDateTime,
             pub visitor_user_agent: Option<String>,
@@ -2377,7 +2370,7 @@ mod tests {
         );
     }
 
-    fn make_visitor_model(environment_id: i32) -> visitor::Model {
+    fn make_visitor_model(environment_id: Option<i32>) -> visitor::Model {
         let now = chrono::Utc::now();
         visitor::Model {
             id: 5,
@@ -2398,6 +2391,10 @@ mod tests {
             first_utm_source: None,
             first_utm_medium: None,
             first_utm_campaign: None,
+            user_id: None,
+            identity_source: None,
+            identified_at: None,
+            trait_sources: None,
         }
     }
 
@@ -2436,7 +2433,7 @@ mod tests {
                     rows_affected: 1,
                 }])
                 // 1. visitor lookup
-                .append_query_results(vec![vec![make_visitor_model(3)]])
+                .append_query_results(vec![vec![make_visitor_model(Some(3))]])
                 // 1b. the visitor's `last_seen` is refreshed
                 .append_exec_results(vec![sea_orm::MockExecResult {
                     last_insert_id: 0,
@@ -2513,7 +2510,7 @@ mod tests {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
-                .append_query_results(vec![vec![make_visitor_model(3)]])
+                .append_query_results(vec![vec![make_visitor_model(Some(3))]])
                 .append_exec_results(vec![sea_orm::MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
@@ -2564,7 +2561,7 @@ mod tests {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
-                .append_query_results(vec![vec![make_visitor_model(3)]])
+                .append_query_results(vec![vec![make_visitor_model(Some(3))]])
                 // The refresh matches no row: retention removed it.
                 .append_exec_results(vec![sea_orm::MockExecResult {
                     last_insert_id: 0,
@@ -2621,7 +2618,7 @@ mod tests {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
-                .append_query_results(vec![vec![make_visitor_model(3)]])
+                .append_query_results(vec![vec![make_visitor_model(Some(3))]])
                 .append_exec_results(vec![sea_orm::MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
@@ -2662,16 +2659,6 @@ mod tests {
             insert.contains("Int(Some(3))") && insert.contains("Int(Some(11))"),
             "a fully resolved route must keep its attribution: {insert}"
         );
-    }
-
-    /// `visitor.environment_id` is `NOT NULL` with no FK, so the analytics
-    /// ingest path still encodes "no environment" there as a magic `0`. That
-    /// sentinel must not be copied into `session_replay_sessions`, whose
-    /// `environment_id` *does* have an FK.
-    #[test]
-    fn environment_id_from_visitor_maps_zero_sentinel_to_none() {
-        assert_eq!(environment_id_from_visitor(0), None);
-        assert_eq!(environment_id_from_visitor(3), Some(3));
     }
 
     /// Build the wire payload the browser SDK sends: zlib-compressed JSON,
@@ -3134,6 +3121,77 @@ mod tests {
                 .await
                 .unwrap(),
             42
+        );
+    }
+
+    /// #2459: init's upsert lands on a row another writer stamped with a
+    /// later clock. It must not move `last_seen` back, and it keeps the
+    /// earlier of the two `first_seen` values.
+    #[tokio::test]
+    async fn the_on_miss_upsert_never_moves_last_seen_back() {
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
+        use temps_entities::projects;
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("replay-visitor-clock".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("replay-visitor-clock".to_string()),
+            // Session replay needs a stored visitor id; a new project would
+            // otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ahead = (Utc::now() + chrono::Duration::seconds(30)).trunc_subsecs(6);
+        let row = visitor::ActiveModel {
+            visitor_id: Set("replay-visitor-uuid".to_string()),
+            project_id: Set(project.id),
+            first_seen: Set(ahead),
+            last_seen: Set(ahead),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        let service = SessionReplayService::new(db.clone());
+        let txn = db.begin().await.expect("begin");
+        let id = service
+            .upsert_visitor_on_miss(&txn, "replay-visitor-uuid", project.id, None, "test-agent")
+            .await
+            .expect("upsert");
+        txn.commit().await.expect("commit");
+        assert_eq!(id, row.id);
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(stored.last_seen, ahead, "last_seen must not move backwards");
+        assert!(
+            stored.first_seen < ahead,
+            "first_seen takes the earlier value"
         );
     }
 }

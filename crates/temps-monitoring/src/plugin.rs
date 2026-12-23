@@ -86,6 +86,19 @@ impl TempsPlugin for MonitoringPlugin {
             .map_err(|error| PluginError::InitializationFailed(error.to_string()))?;
             context.register_service(Arc::new(checks));
 
+            // Whether deployed containers reach this instance. One object is
+            // shared by its loop and the status endpoint.
+            context.register_service(Arc::new(
+                crate::control_plane_reach::ControlPlaneReach::new(
+                    context.require_service::<temps_config::ConfigService>(),
+                    Arc::new(crate::control_plane_reach::DockerVantage::new(
+                        context.require_service::<temps_core::DockerHandle>(),
+                    )),
+                    Arc::new(crate::control_plane_reach::SystemLookup),
+                    context.require_service::<AlarmService>(),
+                ),
+            ));
+
             tracing::debug!("MonitoringPlugin: AlarmService registered");
             Ok(())
         })
@@ -102,6 +115,11 @@ impl TempsPlugin for MonitoringPlugin {
             context
                 .require_service::<crate::http_checks::HttpChecksService>()
                 .start();
+            tokio::spawn(
+                context
+                    .require_service::<crate::control_plane_reach::ControlPlaneReach>()
+                    .run(),
+            );
             Ok(())
         })
     }
@@ -137,13 +155,23 @@ impl TempsPlugin for MonitoringPlugin {
                     .get_service::<dyn temps_core::ProjectAccessChecker>(),
             },
         ));
-        Some(PluginRoutes::new(alarm_router.merge(checks).merge(crons)))
+        let reach = crate::control_plane_reach::handlers::routes().with_state(Arc::new(
+            crate::control_plane_reach::handlers::ControlPlaneReachAppState {
+                reach: context.require_service::<crate::control_plane_reach::ControlPlaneReach>(),
+            },
+        ));
+        Some(PluginRoutes::new(
+            alarm_router.merge(checks).merge(crons).merge(reach),
+        ))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {
         let mut api = <AlarmsApiDoc as OpenApiTrait>::openapi();
         api.merge(<crate::http_checks::handlers::HttpChecksApiDoc as OpenApiTrait>::openapi());
         api.merge(<crate::cron_monitors::handlers::CronMonitorsApiDoc as OpenApiTrait>::openapi());
+        api.merge(
+            <crate::control_plane_reach::handlers::ControlPlaneReachApiDoc as OpenApiTrait>::openapi(),
+        );
         Some(api)
     }
 }

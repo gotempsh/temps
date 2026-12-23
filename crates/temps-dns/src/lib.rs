@@ -19,6 +19,7 @@
 //! - **Route53**: (Planned) AWS Route 53 support
 //! - **DigitalOcean**: (Planned) DigitalOcean DNS support
 //! - **deSEC**: Token-authenticated DNS management and DNS-01 automation
+//! - **PowerDNS**: Self-hosted PowerDNS Authoritative Server via its HTTP API
 //!
 //! # Usage
 //!
@@ -41,6 +42,7 @@
 //! }
 //! ```
 
+pub mod cp_dns_report;
 pub mod cp_resolver;
 pub mod errors;
 pub mod handlers;
@@ -51,8 +53,9 @@ pub mod proxy_sync;
 pub mod services;
 
 // Re-export main types
+pub use cp_dns_report::{control_plane_report, ControlPlaneDnsReporter, CP_REPORT_INTERVAL};
 pub use cp_resolver::{
-    probe_control_plane_resolver, start_control_plane_resolver,
+    control_plane_resolver_unsupported, probe_control_plane_resolver, start_control_plane_resolver,
     start_control_plane_resolver_with_config, ControlPlaneResolver, OverlayDnsSlot,
 };
 pub use errors::DnsError;
@@ -63,12 +66,16 @@ pub use providers::{
     DeSecProvider, DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord,
     DnsRecordContent, DnsRecordRequest, DnsRecordType, DnsZone, ManualDnsProvider,
     NamecheapCredentials, NamecheapProvider, PebbleCredentials, PebbleDnsProvider,
-    ProviderCredentials,
+    ProviderCredentials, RecordScope, ScopedDnsProvider,
 };
 pub use proxy_sync::{proxy_dns_sync_router, start_proxy_dns_sync_service, ProxyDnsSyncError};
+pub use services::observability::{DnsObservabilityError, DnsObservabilityService};
 pub use services::{
-    ChangeSet, DeploymentDnsPublisher, DnsOperationResult, DnsProviderService, DnsRecordService,
-    DnsRegistry, DnsRegistryError, EndpointDraft, ManagedDnsRecordService, ManualDnsInstructions,
-    OwnerKind as InternalOwnerKind, OwnershipScope, RecordOwnership, RecordSnapshot,
-    RecordType as InternalRecordType, ResolverHealth, StaleResolver, ZoneSnapshot,
+    cluster_member_fqdn, ChangeSet, DeploymentDnsPublisher, DnsOperationResult, DnsProviderService,
+    DnsRecordService, DnsRegistry, DnsRegistryError, EndpointDraft, ManagedDnsRecordService,
+    ManualDnsInstructions, MemberFollow, OwnerKind as InternalOwnerKind, OwnershipScope,
+    RecordOwnership, RecordSnapshot, RecordType as InternalRecordType, ResolverHealth,
+    ServiceAddressDrift, ServiceAddressFollowError, ServiceAddressFollower, StaleResolver,
+    ZoneSnapshot, CLUSTER_MEMBER_RECORD_TTL,
 };
+pub use temps_node_dns::{open_dns_policy_slot, DnsPolicySlot};

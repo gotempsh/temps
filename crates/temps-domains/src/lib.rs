@@ -3,8 +3,10 @@
 
 //! domains services and utilities
 
+pub mod address_record;
 pub mod dns_provider;
 pub mod domain_service;
+pub mod failure_cause;
 pub mod handlers;
 pub mod plugin;
 pub mod tls;
@@ -25,12 +27,15 @@ pub use tls::{
 pub use plugin::DomainsPlugin;
 
 // Export handlers state for use in other contexts
-pub use handlers::{
-    configure_routes, create_domain_app_state, create_domain_app_state_with_dns, DomainAppState,
-};
+pub use handlers::{configure_routes, DomainAppState};
 
 // Export domain service
-pub use domain_service::{ChallengeData, DomainService, DomainServiceError};
+pub use domain_service::{
+    normalize_domain_name, ChallengeData, CreatedDomainRemoval, Dns01Automation, Dns01ManualReason,
+    Dns01Outcome, Dns01Policy, Dns01PropagationCheck, Dns01ProviderSource, DomainService,
+    DomainServiceError,
+};
+pub use failure_cause::CertFailureCause;
 
 // Keep the old TlsService available temporarily for backward compatibility
 // This can be removed once all code is migrated to use the new abstracted version

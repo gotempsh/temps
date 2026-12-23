@@ -14,11 +14,14 @@ export type ClusterMemberHealth = ClusterMemberHealthResponse
 
 /** How the panel presents the cluster's failover protection. */
 export interface ProtectionPresentation {
-  tone: 'protected' | 'not-protected' | 'unknown'
+  tone: 'protected' | 'not-protected' | 'no-writes' | 'unknown'
   title: string
   /** The server's detail without the title it already starts with. */
   body: string
 }
+
+/** How the server's detail opens when the primary takes no writes. */
+const NOT_ACCEPTING_WRITES = 'Not accepting writes'
 
 function withoutPrefix(detail: string, title: string): string {
   if (!detail.startsWith(`${title}: `)) return detail
@@ -42,6 +45,15 @@ export function describeProtection(
         body: protection.detail,
       }
     case 'not_protected': {
+      // F-ha-20: a primary that takes no writes is an outage, not a
+      // missing standby, whatever standby stands ready.
+      if (protection.detail.startsWith(NOT_ACCEPTING_WRITES)) {
+        return {
+          tone: 'no-writes',
+          title: NOT_ACCEPTING_WRITES,
+          body: withoutPrefix(protection.detail, NOT_ACCEPTING_WRITES),
+        }
+      }
       const title = protection.detail.startsWith('Not yet protected')
         ? 'Not yet protected'
         : 'Not protected'
@@ -63,7 +75,8 @@ export function describeProtection(
 /**
  * Bucket a member into one of four health states for the row's left dot.
  * Order of precedence (most-severe wins):
- * - unreachable: monitor hasn't heard from the node in >30s OR health<0.
+ * - unreachable: monitor hasn't heard from the node in >30s OR its health
+ *                check fails (health 0; -1 means not checked yet).
  *                Overrides reported_state — a stale "primary" badge means
  *                nothing if the node isn't actually responding.
  * - down: state is terminal/non-data (draining, demoted, dropped, …).
@@ -83,7 +96,8 @@ export function bucketMemberHealth(m: ClusterMemberHealth): MemberHealthBucket {
   // wrongly mark every node unreachable when the backend is mid-restart.
   const health = m.health ?? 1
   const sinceReport = m.seconds_since_report ?? 0
-  if (health < 0 || sinceReport > STALE_REPORT_SECONDS) {
+  // pg_auto_failover's health: 1 good, 0 failing, -1 not checked yet.
+  if (health === 0 || sinceReport > STALE_REPORT_SECONDS) {
     return 'unreachable'
   }
 

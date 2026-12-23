@@ -20,6 +20,15 @@ use crate::error::BlobError;
 /// Default bucket name for blobs
 pub const DEFAULT_BUCKET: &str = "temps-blobs";
 
+/// Largest page S3 `ListObjectsV2` serves.
+const MAX_LIST_LIMIT: i32 = 1000;
+
+/// A caller-supplied list `limit` bounded to `1..=1000`; zero or a negative
+/// value would be rejected by the object store.
+fn clamp_list_limit(limit: i32) -> i32 {
+    limit.clamp(1, MAX_LIST_LIMIT)
+}
+
 /// Options for PUT operations
 #[derive(Debug, Clone, Default)]
 pub struct PutOptions {
@@ -261,6 +270,43 @@ impl BlobService {
         Ok(deleted)
     }
 
+    /// Delete blobs, failing on the first object that could not be deleted,
+    /// with its key. Unlike [`Self::del`], which skips failures for the
+    /// best-effort API, a caller that drops its only reference to the objects
+    /// afterwards (workflow payload cleanup) learns that some remain.
+    pub async fn delete_each(
+        &self,
+        project_id: i32,
+        pathnames: Vec<String>,
+    ) -> Result<i64, BlobError> {
+        if pathnames.is_empty() {
+            return Ok(0);
+        }
+        let client = self
+            .rustfs_service
+            .get_connection()
+            .await
+            .map_err(|e| BlobError::ConnectionFailed(e.to_string()))?;
+        let keys = pathnames
+            .iter()
+            .map(|pathname| self.object_key(project_id, pathname))
+            .collect();
+        delete_keys(keys, |key| {
+            let client = client.clone();
+            async move {
+                client
+                    .delete_object()
+                    .bucket(DEFAULT_BUCKET)
+                    .key(&key)
+                    .send()
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+        })
+        .await
+    }
+
     /// Get blob metadata
     pub async fn head(&self, project_id: i32, pathname: &str) -> Result<BlobInfo, BlobError> {
         let client = self
@@ -330,7 +376,7 @@ impl BlobService {
             .prefix(&prefix);
 
         if let Some(limit) = options.limit {
-            request = request.max_keys(limit);
+            request = request.max_keys(clamp_list_limit(limit));
         }
 
         if let Some(cursor) = options.cursor {
@@ -529,8 +575,32 @@ fn guess_content_type(pathname: &str) -> String {
     .to_string()
 }
 
+/// Delete `keys` one by one with `delete`, stopping at the first failure.
+async fn delete_keys<F, Fut>(keys: Vec<String>, delete: F) -> Result<i64, BlobError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut deleted = 0i64;
+    for key in keys {
+        delete(key.clone())
+            .await
+            .map_err(|reason| BlobError::S3(format!("deleting object {key} failed: {reason}")))?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_limit_is_clamped_to_a_valid_range() {
+        assert_eq!(super::clamp_list_limit(0), 1);
+        assert_eq!(super::clamp_list_limit(-5), 1);
+        assert_eq!(super::clamp_list_limit(50), 50);
+        assert_eq!(super::clamp_list_limit(i32::MAX), 1000);
+    }
+
     use super::*;
     use temps_core::EncryptionService;
 
@@ -591,6 +661,43 @@ mod tests {
         assert_eq!(
             service.blob_url(123, "images/avatar.png"),
             "/api/blob/123/images/avatar.png"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_keys_stops_at_the_first_failure_and_names_its_key() {
+        let attempted = std::sync::Mutex::new(Vec::new());
+        let result = delete_keys(vec!["a".into(), "b".into(), "c".into()], |key| {
+            attempted.lock().unwrap().push(key.clone());
+            async move {
+                if key == "b" {
+                    Err("AccessDenied".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, BlobError::S3(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("deleting object b failed: AccessDenied"),
+            "{error}"
+        );
+        assert_eq!(*attempted.lock().unwrap(), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn delete_keys_counts_every_deleted_key() {
+        let deleted = delete_keys(vec!["a".into(), "b".into()], |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(
+            delete_keys(Vec::new(), |_| async { Ok(()) }).await.unwrap(),
+            0
         );
     }
 }

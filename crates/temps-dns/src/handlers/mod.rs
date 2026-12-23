@@ -24,7 +24,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::{permission_check, Permission, RequireAuth};
+use temps_authz::{permission_check, Permission, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
 use temps_core::{AuditContext, AuditOperation, ForceRouteReloadJob, Job, RequestMetadata};
@@ -34,7 +34,8 @@ use crate::errors::{DnsError, HostnameModeSaved};
 use crate::providers::{
     AzureCredentials, BunnyCredentials, CloudflareCredentials, DeSecCredentials,
     DigitalOceanCredentials, DnsProviderType, DnsRecord, DnsZone, GcpCredentials,
-    NamecheapCredentials, PebbleCredentials, ProviderCredentials, Route53Credentials,
+    NamecheapCredentials, PebbleCredentials, PowerDnsCredentials, ProviderCredentials,
+    Route53Credentials,
 };
 use crate::services::hostname_sync::{
     AdoptRecordDecision, ConflictDecisions, HostnameModeResult, SkipRecordDecision,
@@ -43,6 +44,31 @@ use crate::services::{
     AddManagedDomainRequest, CreateProviderRequest, DnsProviderService, DnsRecordService,
     UpdateManagedDomainRequest, UpdateProviderRequest,
 };
+
+/// The DNS observability service's errors (ADR-095) as problem details,
+/// for the handlers that serve them (in `temps-nodes`).
+impl From<crate::services::observability::DnsObservabilityError> for Problem {
+    fn from(error: crate::services::observability::DnsObservabilityError) -> Self {
+        use crate::services::observability::DnsObservabilityError;
+        match &error {
+            DnsObservabilityError::InvalidFilter { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid filter")
+                    .with_detail(error.to_string())
+            }
+            DnsObservabilityError::Database { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("DNS observability database error")
+                    .with_detail(error.to_string())
+            }
+            DnsObservabilityError::Metrics { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("DNS traffic unavailable")
+                    .with_detail(error.to_string())
+            }
+        }
+    }
+}
 
 /// Audit record for managed-domain write operations.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -67,9 +93,8 @@ impl AuditOperation for DnsGovernanceAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -151,6 +176,12 @@ pub struct CreateDnsProviderRequest {
     pub credentials: DnsProviderCredentials,
     /// Optional description
     pub description: Option<String>,
+    /// Limit what Temps may touch through this provider to these domains
+    /// and the names under them ("delegated subdomain"). Empty or absent:
+    /// every record in the zones it manages.
+    #[serde(default)]
+    #[schema(example = json!(["apps.example.com"]))]
+    pub record_scope: Vec<String>,
 }
 
 /// Request to update a DNS provider
@@ -164,6 +195,11 @@ pub struct UpdateDnsProviderRequest {
     pub description: Option<String>,
     /// Active status
     pub is_active: Option<bool>,
+    /// New record scope: the domains Temps may touch through this provider,
+    /// each with the names under it. An empty list removes the limit;
+    /// absent leaves it as it is.
+    #[schema(example = json!(["apps.example.com"]))]
+    pub record_scope: Option<Vec<String>>,
 }
 
 /// DNS provider credentials (API-facing)
@@ -224,6 +260,18 @@ pub enum DnsProviderCredentials {
         subscription_id: String,
         #[schema(example = "my-resource-group")]
         resource_group: String,
+    },
+    /// PowerDNS Authoritative Server HTTP API
+    #[serde(rename = "powerdns")]
+    PowerDns {
+        /// PowerDNS webserver URL, with or without the `/api/v1` path
+        #[schema(example = "http://127.0.0.1:8081")]
+        api_url: String,
+        /// Value of the server's `api-key` setting
+        api_key: SecretString,
+        /// Server ID (defaults to `localhost`)
+        #[schema(example = "localhost")]
+        server_id: Option<String>,
     },
     /// Pebble challtestsrv mock DNS (LOCAL DEV/TEST ONLY)
     Pebble {
@@ -307,6 +355,15 @@ impl From<DnsProviderCredentials> for ProviderCredentials {
                 subscription_id,
                 resource_group,
             }),
+            DnsProviderCredentials::PowerDns {
+                api_url,
+                api_key,
+                server_id,
+            } => ProviderCredentials::PowerDns(PowerDnsCredentials {
+                api_url,
+                api_key: api_key.into_exposed(),
+                server_id,
+            }),
             DnsProviderCredentials::Pebble { management_url } => {
                 ProviderCredentials::Pebble(PebbleCredentials { management_url })
             }
@@ -329,6 +386,10 @@ pub struct DnsProviderResponse {
     /// Whether this provider benefits from the flat hostname mode (e.g. Cloudflare
     /// Universal SSL). The UI surfaces/recommends the Flat toggle when true.
     pub flat_hostnames_supported: bool,
+    /// The domains Temps may touch through this provider, each with the
+    /// names under it. Empty: every record in the zones it manages.
+    #[schema(example = json!(["apps.example.com"]))]
+    pub record_scope: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -615,6 +676,9 @@ impl From<DnsError> for Problem {
             DnsError::DeliveryProfileNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Delivery Profile Not Found")
                 .with_detail(error.to_string()),
+            DnsError::DeliveryProfileNameTaken { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Delivery Profile Name Taken")
+                .with_detail(error.to_string()),
             DnsError::ManagedDomainAlreadyExists { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Managed DNS Domain Already Exists")
@@ -687,6 +751,14 @@ impl From<DnsError> for Problem {
             DnsError::ProxyNotSupportedByProvider { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Proxying Not Supported")
+                    .with_detail(error.to_string())
+            }
+            DnsError::OutsideRecordScope { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Outside The Provider's Record Scope")
+                .with_detail(error.to_string()),
+            DnsError::RecordScopeNeedsPerRecordWrites { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Provider Cannot Be Limited To A Record Scope")
                     .with_detail(error.to_string())
             }
             DnsError::ConnectionFailed(_) | DnsError::Request(_) => {
@@ -785,6 +857,7 @@ async fn list_dns_providers(
                 last_used_at: p.last_used_at.map(|t| t.to_rfc3339()),
                 last_error: p.last_error,
                 flat_hostnames_supported: flat_supported,
+                record_scope: p.record_scope.unwrap_or_default(),
                 created_at: p.created_at.to_rfc3339(),
                 updated_at: p.updated_at.to_rfc3339(),
             }
@@ -815,9 +888,13 @@ async fn create_dns_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<DnsAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(request): Json<CreateDnsProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::DnsProvidersWrite);
+
+    // A bad scope is refused before the credentials reach the provider.
+    crate::providers::RecordScope::parse(&request.record_scope)?;
 
     let credentials: ProviderCredentials = request.credentials.into();
 
@@ -835,6 +912,7 @@ async fn create_dns_provider(
             provider_type: request.provider_type,
             credentials,
             description: request.description,
+            record_scope: request.record_scope,
         })
         .await?;
 
@@ -854,6 +932,7 @@ async fn create_dns_provider(
         last_used_at: provider.last_used_at.map(|t| t.to_rfc3339()),
         last_error: provider.last_error,
         flat_hostnames_supported: flat_supported,
+        record_scope: provider.record_scope.clone().unwrap_or_default(),
         created_at: provider.created_at.to_rfc3339(),
         updated_at: provider.updated_at.to_rfc3339(),
     };
@@ -865,10 +944,15 @@ async fn create_dns_provider(
         provider.id,
         "",
         "DNS_PROVIDER_CREATED",
-        serde_json::json!({
-            "provider_name": provider.name,
-            "provider_type": provider.provider_type,
-        }),
+        with_record_scope(
+            provider_write_audit_details(
+                &provider.name,
+                &provider.provider_type,
+                ai_call.is_some(),
+                None,
+            ),
+            &response.record_scope,
+        ),
     )
     .await;
 
@@ -913,6 +997,7 @@ async fn get_dns_provider(
         last_used_at: provider.last_used_at.map(|t| t.to_rfc3339()),
         last_error: provider.last_error,
         flat_hostnames_supported: flat_supported,
+        record_scope: provider.record_scope.clone().unwrap_or_default(),
         created_at: provider.created_at.to_rfc3339(),
         updated_at: provider.updated_at.to_rfc3339(),
     };
@@ -945,17 +1030,25 @@ async fn update_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<DnsAppState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Path(id): Path<i32>,
     Json(request): Json<UpdateDnsProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::DnsProvidersWrite);
+
+    // A bad scope is refused before new credentials reach the provider.
+    if let Some(scope) = &request.record_scope {
+        crate::providers::RecordScope::parse(scope)?;
+    }
 
     let changed_fields = serde_json::json!({
         "name": request.name.is_some(),
         "credentials": request.credentials.is_some(),
         "description": request.description.is_some(),
         "is_active": request.is_active,
+        "record_scope": request.record_scope.is_some(),
     });
+    let scope_changed = request.record_scope.is_some();
     let credentials: Option<ProviderCredentials> = request.credentials.map(|c| c.into());
 
     if let Some(credentials) = &credentials {
@@ -976,6 +1069,7 @@ async fn update_provider(
                 credentials,
                 description: request.description,
                 is_active: request.is_active,
+                record_scope: request.record_scope,
             },
         )
         .await?;
@@ -996,6 +1090,7 @@ async fn update_provider(
         last_used_at: provider.last_used_at.map(|t| t.to_rfc3339()),
         last_error: provider.last_error,
         flat_hostnames_supported: flat_supported,
+        record_scope: provider.record_scope.clone().unwrap_or_default(),
         created_at: provider.created_at.to_rfc3339(),
         updated_at: provider.updated_at.to_rfc3339(),
     };
@@ -1007,7 +1102,21 @@ async fn update_provider(
         provider.id,
         "",
         "DNS_PROVIDER_UPDATED",
-        changed_fields,
+        {
+            let details = provider_write_audit_details(
+                &response.name,
+                &response.provider_type,
+                ai_call.is_some(),
+                Some(changed_fields),
+            );
+            // The scope is what this provider may touch: the audit keeps the
+            // value it was set to, not only that it changed.
+            if scope_changed {
+                with_record_scope(details, &response.record_scope)
+            } else {
+                details
+            }
+        },
     )
     .await;
 
@@ -1551,6 +1660,7 @@ async fn queue_route_reload(state: &DnsAppState) -> Result<(), temps_core::Queue
         .send(Job::ForceRouteReload(ForceRouteReloadJob {
             environment_id: None,
             deployment_id: None,
+            request_id: None,
         }))
         .await
 }
@@ -1595,9 +1705,37 @@ fn hostname_mode_failure_audit_details(
     })
 }
 
+/// What a DNS provider create or update records: which provider, whether the
+/// AI assistant issued it (its user agent says so too, but a field can be
+/// filtered on), and for an update which fields changed. Never a credential:
+/// `changed` holds booleans only.
+fn provider_write_audit_details(
+    provider_name: &str,
+    provider_type: &str,
+    via_ai_assistant: bool,
+    changed: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "provider_name": provider_name,
+        "provider_type": provider_type,
+        "via_ai_assistant": via_ai_assistant,
+    });
+    if let Some(changed) = changed {
+        details["changed_fields"] = changed;
+    }
+    details
+}
+
+/// `details` with the provider's record scope as it now is (`[]`: whole
+/// zones). Domain names, never secret.
+fn with_record_scope(mut details: serde_json::Value, scope: &[String]) -> serde_json::Value {
+    details["record_scope"] = serde_json::json!(scope);
+    details
+}
+
 async fn log_dns_governance_audit(
     state: &Arc<DnsAppState>,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     provider_id: i32,
     domain: &str,
@@ -1715,7 +1853,7 @@ pub fn configure_routes() -> Router<Arc<DnsAppState>> {
 /// Configure internal DNS sync routes (ADR-011).
 ///
 /// These are *not* user-facing — they're polled by the per-node Hickory
-/// resolver running inside `temps-agent`. Auth is per-node bearer token,
+/// resolver running inside `temps-node-agent`. Auth is per-node bearer token,
 /// not the user JWT used by [`configure_routes`].
 pub fn configure_internal_routes() -> Router<Arc<dns_sync::DnsSyncAppState>> {
     Router::new()
@@ -1830,6 +1968,7 @@ pub struct DnsApiDoc;
 #[cfg(test)]
 mod tests {
     use super::managed_domain_automation_enabled;
+    use super::{provider_write_audit_details, CreateDnsProviderRequest};
     use crate::errors::DnsError;
     use axum::http::StatusCode;
     use temps_core::problemdetails::Problem;
@@ -2182,6 +2321,28 @@ mod tests {
         assert!(detail.contains("zone 'example.com'"), "{detail}");
         assert!(detail.contains("DNS provider 7"), "{detail}");
         assert!(detail.contains("retry"), "{detail}");
+    }
+
+    #[test]
+    fn provider_write_audit_names_the_provider_and_the_assistant_never_the_secret() {
+        let request: CreateDnsProviderRequest = serde_json::from_value(serde_json::json!({
+            "name": "Edge zone",
+            "provider_type": "cloudflare",
+            "credentials": {"type": "cloudflare", "api_token": "fixture-token-value"},
+        }))
+        .expect("request parses");
+        let details = provider_write_audit_details(&request.name, "cloudflare", true, None);
+        assert_eq!(details["provider_name"], "Edge zone");
+        assert_eq!(details["provider_type"], "cloudflare");
+        assert_eq!(details["via_ai_assistant"], true);
+        assert!(!details.to_string().contains("fixture-token-value"));
+        assert!(!format!("{request:?}").contains("fixture-token-value"));
+
+        let changed = serde_json::json!({"credentials": true, "name": false});
+        let details =
+            provider_write_audit_details("Edge zone", "cloudflare", false, Some(changed.clone()));
+        assert_eq!(details["via_ai_assistant"], false);
+        assert_eq!(details["changed_fields"], changed);
     }
 
     #[test]

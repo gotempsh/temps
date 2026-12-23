@@ -49,7 +49,7 @@ const { blobs } = await blob.list({ prefix: 'avatars/' });
 await blob.del(url);
 ```
 
-That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_TOKEN` from your environment automatically.
+That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both. The older `TEMPS_TOKEN` name is still read.
 
 ## Configuration
 
@@ -57,7 +57,7 @@ That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_TOKEN` from you
 
 ```bash
 TEMPS_API_URL=https://your-instance.temps.dev   # Your Temps API URL
-TEMPS_TOKEN=your-token                           # API key or deployment token
+TEMPS_API_TOKEN=your-token                           # API key or deployment token
 TEMPS_PROJECT_ID=42                              # Required for API keys, optional for deployment tokens
 ```
 
@@ -110,10 +110,7 @@ await blob.put('videos/clip.mp4', stream);
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `contentType` | `string` | Auto-detected | MIME type of the file |
-| `addRandomSuffix` | `boolean` | `true` | Append a random suffix to prevent name collisions |
-| `cacheControl` | `string` | - | Cache-Control header value |
-| `contentEncoding` | `string` | - | Content encoding (e.g., `'gzip'`) |
-| `contentDisposition` | `string` | - | Content disposition (e.g., `'attachment; filename="file.txt"'`) |
+| `addRandomSuffix` | `boolean` | `false` | Append a random suffix to prevent name collisions |
 
 **Returns `BlobInfo`:**
 
@@ -225,7 +222,6 @@ export async function POST(request: Request) {
     {
       contentType: file.type,
       addRandomSuffix: false,
-      cacheControl: 'public, max-age=31536000, immutable',
     }
   );
 
@@ -264,7 +260,6 @@ async function uploadAsset(filePath: string) {
 
   const { url } = await blob.put(`assets/${hash}.${ext}`, content, {
     addRandomSuffix: false,
-    cacheControl: 'public, max-age=31536000, immutable',
   });
 
   return url;

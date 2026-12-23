@@ -3,10 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 use temps_core::docker_socket_grant::DockerSocketCapability;
-use temps_core::templates::{EnvVarTemplate, ServiceTemplateInstance, TemplateService};
 use temps_core::UtcDateTime;
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_entities::source_type::SourceType;
+use temps_presets::templates::{EnvVarTemplate, ServiceTemplateInstance, TemplateService};
 use utoipa::ToSchema;
 
 use crate::services::custom_domains::CustomDomainService;
@@ -30,6 +30,9 @@ pub struct AppState {
     pub config_service: Arc<temps_config::ConfigService>,
     pub public_hostname_resolver: Arc<dyn temps_core::PublicHostnameResolver>,
     pub project_archive_cleaner: Arc<dyn temps_core::ProjectArchiveCleaner>,
+    /// Removes a deleted project's built images from the runtimes holding
+    /// them, best-effort, after its rows are gone.
+    pub project_image_cleaner: Arc<dyn temps_core::ProjectImageCleaner>,
     pub telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
     /// Optional checker enforcing team-based project access for human sessions.
     ///
@@ -47,10 +50,14 @@ pub struct AppState {
     /// in the handler, so the challenge cannot drift away from the guard it
     /// protects. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
-    /// Optional hook run right after the deletion fence commits, so features
-    /// that serve project data publicly stop doing so before cleanup starts.
-    /// `None` when no plugin registers one.
-    pub project_deletion_hook: Option<Arc<dyn temps_core::ProjectDeletionHook>>,
+    /// Hooks run right after the deletion fence commits and before the
+    /// project's rows are deleted, so features that serve project data
+    /// publicly stop doing so before cleanup starts, and features that run
+    /// something for the project (functions) retire it while their rows
+    /// still say what to retire. Registered by plugins; empty when none
+    /// does. A failing hook fails the deletion, leaving the project fenced
+    /// for a retried `DELETE`.
+    pub project_deletion_hooks: Arc<temps_core::ProjectDeletionHooks>,
 }
 
 // Domain-related types
@@ -172,13 +179,41 @@ pub struct ProjectList {
 pub struct ProjectEnvVarInput {
     /// Variable name, e.g. `DATABASE_URL`
     pub key: String,
-    /// Variable value
+    /// Variable value. Leave empty when `generate` is set.
+    #[serde(default)]
     pub value: String,
     /// Mark the variable as a secret. Secret values are encrypted at rest,
     /// masked in list responses, and revealable only through an audited,
     /// permission-checked endpoint. Defaults to `false`.
     #[serde(default)]
     pub is_secret: bool,
+    /// Ask the server to generate the value (always stored as a secret)
+    /// instead of sending one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate: Option<temps_environments::services::generated_value::GenerateValueRequest>,
+}
+
+/// A managed service (a database, a cache, object storage) to create with a
+/// new project and link to it, so one request sets up the project and what
+/// it needs. If any part of the request fails, the project and every service
+/// it created are removed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CreateProjectManagedService {
+    /// Name of the new service; no other service may have it.
+    #[schema(example = "shop-db")]
+    pub name: String,
+    pub service_type: temps_providers::handlers::types::CreatableServiceTypeRoute,
+    pub version: Option<String>,
+    /// Service-type-specific configuration, as for
+    /// `POST /external-services`. Read
+    /// `GET /external-services/types/{service_type}/parameters` for the
+    /// schema; credentials it marks as generated may be left out.
+    #[serde(default)]
+    pub parameters: std::collections::HashMap<String, serde_json::Value>,
+    /// Variable aliases for the service's link: app name → injected name,
+    /// such as `{"DATABASE_URL": "POSTGRES_URL"}`.
+    #[serde(default)]
+    pub env_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// Cloudflare availability and the default used by future project creation.
@@ -230,8 +265,17 @@ pub struct CreateProjectRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<PresetConfigSchema>)]
     pub preset_config: Option<serde_json::Value>,
+    /// Build output directory; the same setting as `preset_config.outputDir`.
+    /// Rejected when the preset has no such setting or `preset_config` sets
+    /// a different value.
     pub output_dir: Option<String>,
+    /// Build command; the same setting as `preset_config.buildCommand`.
+    /// Rejected when the preset has no such setting or `preset_config` sets
+    /// a different value.
     pub build_command: Option<String>,
+    /// Install command; the same setting as `preset_config.installCommand`.
+    /// Rejected when the preset has no such setting or `preset_config` sets
+    /// a different value.
     pub install_command: Option<String>,
     /// Environment variables to seed the default (production) environment with.
     ///
@@ -247,6 +291,23 @@ pub struct CreateProjectRequest {
     pub performance_metrics_enabled: bool,
     #[serde(default)]
     pub storage_service_ids: Vec<i32>,
+    /// Variable aliases for each linked storage service, keyed by service id
+    /// (as a string, JSON object keys being strings): app name → injected
+    /// name, such as `{"12": {"DATABASE_URL": "POSTGRES_URL"}}`. Set before
+    /// the first deployment is queued.
+    #[serde(default)]
+    pub storage_service_env_aliases:
+        std::collections::BTreeMap<i32, std::collections::BTreeMap<String, String>>,
+    /// Managed services to create with the project and link to it, in one
+    /// request: if a service fails to start, or a variable or link cannot be
+    /// written, the project and every service created for it are removed. If
+    /// a removal fails as well, the error names each project or service left
+    /// behind, to delete before retrying. Needs `external_services:create` and
+    /// `external_services:write`. Standalone services on this server only;
+    /// create a cluster or a service on a worker node on its own and link it
+    /// with `storage_service_ids`. Only accepted on creation.
+    #[serde(default)]
+    pub managed_services: Vec<CreateProjectManagedService>,
     pub use_default_wildcard: Option<bool>,
     pub custom_domain: Option<String>,
     pub is_public_repo: Option<bool>,
@@ -357,6 +418,8 @@ pub struct PaginationParams {
     /// Return only services that are members of this project group.
     /// Mutually exclusive with `ungrouped`.
     pub project_group_id: Option<i32>,
+    /// The order: `last_deployed` (the default) or `created`, newest first.
+    pub sort: Option<crate::services::project::ProjectOrder>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -399,9 +462,9 @@ pub struct ProjectResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<PresetConfigSchema>)]
     pub preset_config: Option<serde_json::Value>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub last_deployment: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub last_deployment: Option<chrono::DateTime<chrono::Utc>>,
     pub git_provider_connection_id: Option<i32>,
     /// Git provider behind `git_provider_connection_id`: `github`,
     /// `github_app`, `gitlab`, `gitea`, `bitbucket` or `generic`. `null` when
@@ -413,6 +476,11 @@ pub struct ProjectResponse {
     /// a connected project may have no clone URL stored at all.
     #[schema(example = "gitlab")]
     pub git_provider_type: Option<String>,
+    /// Whether this service runs a plugin, or was created to run one and has
+    /// not been deployed yet. Temps reaches a plugin inside its container; the
+    /// service's own address is not one people open.
+    #[schema(example = false)]
+    pub is_plugin: bool,
     /// Authoritative repository visibility. A missing connection alone does
     /// not imply that an incompletely configured repository is public.
     pub is_public_repo: bool,
@@ -422,7 +490,13 @@ pub struct ProjectResponse {
     /// Deployment configuration (resources, autoscaling, features)
     pub deployment_config: DeploymentConfig,
     /// Attack mode - when enabled, requires CAPTCHA verification for all project environments
+    ///
+    /// Kept for one release for consoles that predate Shield modes; it is
+    /// true exactly when `shield_mode` is `attack`.
     pub attack_mode: bool,
+    /// How Shield acts on verdicts in the project's environments (ADR 066
+    /// D1); an environment can set its own.
+    pub shield_mode: temps_shield::ShieldMode,
     /// Opt-in to AI summarization of metric alert notifications (NULL/false = off).
     pub ai_alert_summaries_enabled: Option<bool>,
     /// Opt-in to AI summarization of API traffic analytics (NULL/false = off).
@@ -507,6 +581,14 @@ pub struct ProjectResponse {
     /// responses only; `null` there means there is nothing to warn about.
     #[serde(default)]
     pub reachability_warning: Option<temps_core::environment_address::ReachabilityWarning>,
+    /// Each long-lived (non-preview) environment, production first, with
+    /// whether it serves a deployment now and since when, so a list can say
+    /// which projects are online without a call per project.
+    ///
+    /// Populated on the project list (`GET /projects`) only; absent on the
+    /// single-project responses, where the environments endpoints say more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_status: Option<Vec<crate::services::project::EnvironmentLiveStatus>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -524,6 +606,16 @@ impl ProjectResponse {
     /// operator, not disappear from the response.
     pub fn with_docker_socket(mut self, capability: DockerSocketCapability) -> Self {
         self.docker_socket = Some(capability);
+        self
+    }
+
+    /// Whether each long-lived environment serves a deployment now. Used by
+    /// the project list only.
+    pub fn with_environment_status(
+        mut self,
+        status: Vec<crate::services::project::EnvironmentLiveStatus>,
+    ) -> Self {
+        self.environment_status = Some(status);
         self
     }
 
@@ -552,14 +644,21 @@ impl ProjectResponse {
             service_template_image_url: project.service_template_image_url,
             service_template_version: project.service_template_version,
             preset_config: project.preset_config,
-            created_at: project.created_at.timestamp_millis(),
-            updated_at: project.updated_at.timestamp_millis(),
-            last_deployment: project.last_deployment.map(|d| d.timestamp_millis()),
+            created_at: project.created_at,
+            updated_at: project.updated_at,
+            last_deployment: project.last_deployment,
             git_provider_connection_id: project.git_provider_connection_id,
             git_provider_type: project.git_provider_type,
+            is_plugin: project.is_plugin,
             is_public_repo: project.is_public_repo,
             git_url: project.git_url,
             attack_mode: project.attack_mode,
+            shield_mode: temps_shield::ShieldMode::effective(
+                None,
+                &project.shield_mode,
+                None,
+                project.attack_mode,
+            ),
             ai_alert_summaries_enabled: project.ai_alert_summaries_enabled,
             ai_api_traffic_summary_enabled: project.ai_api_traffic_summary_enabled,
             error_source_context_enabled: project.error_source_context_enabled,
@@ -583,6 +682,8 @@ impl ProjectResponse {
             // list path deliberately leaves it unset.
             docker_socket: None,
             reachability_warning: None,
+            // Filled in by the list handler via `with_environment_status`.
+            environment_status: None,
             deployment_config: DeploymentConfig {
                 cpu_request: project
                     .deployment_config
@@ -673,6 +774,10 @@ impl ProjectResponse {
                     .deployment_config
                     .clone()
                     .and_then(|c| c.max_concurrent_connections),
+                load_balancing: project
+                    .deployment_config
+                    .as_ref()
+                    .and_then(|c| c.load_balancing.clone()),
                 health: project
                     .deployment_config
                     .as_ref()
@@ -681,6 +786,10 @@ impl ProjectResponse {
                     .deployment_config
                     .clone()
                     .and_then(|c| c.health_check_timeout_seconds),
+                stop_timeout_seconds: project
+                    .deployment_config
+                    .as_ref()
+                    .and_then(|c| c.stop_timeout_seconds),
                 container_exec_enabled: project
                     .deployment_config
                     .clone()
@@ -699,14 +808,25 @@ impl ProjectResponse {
     }
 }
 
+/// A custom domain to add. Unknown fields are refused, so a misspelt one is
+/// an error instead of being ignored.
 #[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CustomDomainRequest {
+    /// Hostname. Stored lower-cased and without a trailing dot
+    /// (`Shop.Example.COM.` is stored as `shop.example.com`).
+    #[schema(example = "shop.example.com")]
     pub domain: String,
+    /// Redirect every request to this URL instead of serving the environment.
+    /// `http://` or `https://`; a bare host gets `https://`.
     pub redirect_to: Option<String>,
+    /// Status of the redirect: 301, 302, 303, 307 or 308. Left out, the
+    /// redirect answers 301. Requires `redirect_to`.
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub environment_id: i32,
-    /// Docker Compose service name this domain routes to (only for docker-compose projects)
+    /// Docker Compose service this domain routes to. Only for Docker Compose
+    /// projects; refused on others.
     pub service_name: Option<String>,
 }
 
@@ -730,15 +850,18 @@ pub struct CustomDomainResponse {
     pub domain: String,
     pub domain_id: Option<i32>,
     pub environment: Option<DomainEnvironmentResponse>,
+    /// Every request to the domain is redirected to this URL.
     pub redirect_to: Option<String>,
+    /// Status set for the redirect. `null` with a `redirect_to` means the
+    /// default: the redirect answers 301.
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub status: String,
     pub message: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub expiration_time: Option<i64>,
-    pub last_renewed: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub expiration_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_renewed: Option<chrono::DateTime<chrono::Utc>>,
     /// Docker Compose service name this domain routes to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
@@ -767,14 +890,10 @@ impl From<CustomDomainWithInfo> for CustomDomainResponse {
             branch: domain.branch,
             status: domain.status,
             message: domain.message,
-            created_at: domain.created_at.timestamp_millis(),
-            updated_at: domain.updated_at.timestamp_millis(),
-            expiration_time: domain_info
-                .as_ref()
-                .and_then(|info| info.expiration_time.map(|dt| dt.timestamp_millis())),
-            last_renewed: domain_info
-                .as_ref()
-                .and_then(|info| info.last_renewed.map(|dt| dt.timestamp_millis())),
+            created_at: domain.created_at,
+            updated_at: domain.updated_at,
+            expiration_time: domain_info.as_ref().and_then(|info| info.expiration_time),
+            last_renewed: domain_info.as_ref().and_then(|info| info.last_renewed),
             service_name: domain.service_name,
         }
     }
@@ -828,6 +947,7 @@ pub struct UpdateDeploymentSettingsRequest {
 #[derive(Serialize, Deserialize, Clone, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateDeploymentConfigRequest {
+    pub load_balancing: Option<temps_entities::deployment_config::LoadBalancingConfig>,
     pub cpu_request: Option<i32>,
     pub cpu_limit: Option<i32>,
     pub memory_request: Option<i32>,
@@ -882,6 +1002,16 @@ pub struct UpdateDeploymentConfigRequest {
     /// 300 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_timeout_seconds: Option<i32>,
+    /// How long, in seconds (1-3600), a deployment's containers get to finish
+    /// in-flight work after their stop signal (SIGTERM unless the image sets
+    /// `STOPSIGNAL`) before they are killed: the previous deployment once a
+    /// new one is live, and a deployment a user stops, restarts, pauses or
+    /// tears down. Idle sleep and cleanup of a deployment that never went
+    /// live keep 10 seconds; deleting the project removes its containers
+    /// without waiting. Absent leaves the current value unchanged; the
+    /// platform default is 10 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<temps_core::repo_config::HealthCheckConfig>,
 }
@@ -983,7 +1113,16 @@ pub struct UpdateProjectSettingsRequest {
     pub preset: Option<String>,
     pub directory: Option<String>,
     /// Enable/disable attack mode (CAPTCHA protection) for all project environments
+    ///
+    /// Kept for consoles that predate Shield modes: `true` sets the Shield
+    /// mode to `attack`, `false` turns attack back to `log`. When
+    /// `shield_mode` is also sent, `shield_mode` wins.
     pub attack_mode: Option<bool>,
+    /// How Shield acts on verdicts in the project's environments (ADR 066
+    /// D1): `off`, `log`, `selective` or `attack`. `attack_mode` is written
+    /// to match for one release. Omit to leave it unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shield_mode: Option<temps_shield::ShieldMode>,
     /// Opt in to AI summarization of metric alert notifications (ADR-021).
     pub ai_alert_summaries_enabled: Option<bool>,
     /// Opt in to AI summarization of API traffic analytics.
@@ -1071,6 +1210,7 @@ impl From<UpdateProjectSettingsRequest> for crate::services::types::UpdateProjec
             preset: request.preset,
             directory: request.directory,
             attack_mode: request.attack_mode,
+            shield_mode: request.shield_mode,
             enable_preview_environments: request.enable_preview_environments,
             preview_envs_on_demand: request.preview_envs_on_demand,
             preview_envs_idle_timeout_seconds: request.preview_envs_idle_timeout_seconds,
@@ -1102,8 +1242,8 @@ pub struct EnvironmentVariableResponse {
     pub id: i32,
     pub key: String,
     pub value: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub environments: Vec<EnvironmentInfo>,
 }
 
@@ -1125,7 +1265,7 @@ pub struct EnvironmentDomainResponse {
     pub id: i32,
     pub environment_id: i32,
     pub domain: String,
-    pub created_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -1191,14 +1331,28 @@ pub struct ContainerLogsQuery {
     pub tail: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+/// Changes to a custom domain; omitted fields are kept, and a field is
+/// cleared by sending it empty. Unknown fields are refused, so a misspelt one
+/// is an error instead of a silent no-op.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateCustomDomainRequest {
+    /// New hostname, normalised like on create (lower-cased, no trailing dot).
     pub domain: Option<String>,
     pub environment_id: Option<i32>,
+    /// Redirect target; an empty string clears the redirect, and its
+    /// `status_code` with it.
     pub redirect_to: Option<String>,
-    pub status_code: Option<i32>,
+    /// Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears
+    /// it, and the redirect then answers 301, the default. Only valid while
+    /// the domain has a `redirect_to`.
+    #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
+    #[schema(value_type = Option<i32>, nullable)]
+    pub status_code: Option<Option<i32>>,
+    /// Branch; an empty string clears it.
     pub branch: Option<String>,
-    /// Docker Compose service name this domain routes to (empty string clears it)
+    /// Docker Compose service this domain routes to (Compose projects only);
+    /// an empty string clears it.
     pub service_name: Option<String>,
 }
 
@@ -1292,6 +1446,11 @@ pub struct CreateEnvironmentRequest {
 impl From<ProjectError> for Problem {
     fn from(error: ProjectError) -> Self {
         match error {
+            ProjectError::PipelineEnvironmentNotFound { project_id, environment_id } => problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Environment Not Found").with_detail(format!("Active environment {environment_id} in project {project_id} was not found")),
+            ProjectError::PipelineEnvironmentLookup { project_id, environment_id, source } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Environment Lookup Failed").with_detail(format!("Failed to load environment {environment_id} in project {project_id}: {source}")),
+
             ProjectError::DatabaseConnectionError(reason) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Database Error")
@@ -1348,6 +1507,36 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
+            err @ ProjectError::ManagedServiceInvalid { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Managed Service")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Managed Service Name Taken")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceCreationFailed { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Failed")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::CreationRollbackIncomplete { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Rollback Incomplete")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::StorageAliasesOnUpdate { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Storage Aliases Are Set On The Link")
+                    .with_detail(err.to_string())
+            }
+
             ProjectError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Input")
                 .with_detail(msg),
@@ -1391,6 +1580,16 @@ impl From<ProjectError> for Problem {
                     .with_title("Project Has Active Domain Delivery")
                     .with_detail(error.to_string())
             }
+
+            ProjectError::TelemetryDetachPending { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Database Maintenance Pending")
+                    .with_detail(error.to_string())
+            }
+
+            ProjectError::DeleteContended { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Project Delete Conflicted")
+                .with_detail(error.to_string()),
 
             ProjectError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
@@ -1460,6 +1659,9 @@ impl From<crate::services::custom_domains::CustomDomainError> for Problem {
             CustomDomainError::NotFound(msg) => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Custom Domain Not Found")
                 .with_detail(msg),
+            CustomDomainError::ProjectNotFound { project_id } => {
+                temps_core::api_problems::project_not_found(project_id)
+            }
             CustomDomainError::InvalidDomain(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Domain")
                 .with_detail(msg),
@@ -1479,6 +1681,17 @@ impl From<crate::services::custom_domains::CustomDomainError> for Problem {
             CustomDomainError::DeliveryBindingBlocksChange { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Domain delivery is configured")
+                    .with_detail(error.to_string())
+            }
+            CustomDomainError::StatusCodeWithoutRedirect { .. }
+            | CustomDomainError::ServiceNameRequiresCompose { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Custom Domain")
+                    .with_detail(error.to_string())
+            }
+            CustomDomainError::InvalidRedirectStatusCode { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Redirect Status Code")
                     .with_detail(error.to_string())
             }
             CustomDomainError::InvalidRedirectUrl(msg) => {
@@ -1668,6 +1881,7 @@ mod tests {
             gate_access_aud: None,
             private_via: None,
             private_service: None,
+            http_policy: None,
         };
         let response = CustomDomainLookupResponse::from(Some(CustomDomainWithInfo {
             custom_domain: model,

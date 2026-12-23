@@ -88,7 +88,11 @@ const controlPlane = {
   allowed: true,
   eligible: true,
   reason: null,
+  running_sandboxes: 0,
+  stopped_sandboxes: 0,
+  hosted_sandboxes: 0,
   live_sandboxes: 0,
+  takes_unrequested_sandboxes: true,
 }
 const worker = { ...controlPlane, id: 3, name: 'worker-1', is_control_plane: false }
 
@@ -162,6 +166,86 @@ describe('control-plane exclusion warning', () => {
     route = placementRoutes([3])
     await run('nodes', 'allow-all')
     expect(requests.find((r) => r.method === 'PUT')?.body).toEqual({ allowed_node_ids: null })
+  })
+})
+
+describe('automatic placement warning', () => {
+  const dedicated = { ...worker, dedicated: true, takes_unrequested_sandboxes: false }
+  const nowhere = {
+    available: false,
+    reason:
+      'new sandboxes created without a node will fail: node 3 (worker-1) is dedicated (temps.sh/role=dedicated) and only takes sandboxes that request it',
+  }
+  const onlyDedicated: Route = (req) => {
+    if (req.path !== '/v1/sandboxes/placement') return undefined
+    const allowed = req.method === 'GET' ? null : [3]
+    return {
+      status: 200,
+      body: {
+        allowed_node_ids: allowed,
+        nodes: [controlPlane, dedicated],
+        automatic_placement: req.method === 'GET' ? { available: true, reason: null } : nowhere,
+      },
+    }
+  }
+
+  it('says creates without a node will fail when only a dedicated worker is left', async () => {
+    route = onlyDedicated
+    await run('nodes', 'deny', 'control-plane')
+    expect(err()).toContain('new sandboxes created without a node will fail')
+    expect(err()).toContain('--node <worker>')
+  })
+
+  it('warns on stderr under --json too', async () => {
+    route = onlyDedicated
+    await run('nodes', 'deny', 'control-plane', '--json')
+    expect(err()).toContain('new sandboxes created without a node will fail')
+    expect(JSON.parse(out()).automatic_placement).toEqual(nowhere)
+  })
+
+  it('warns on stderr when listing an unplaceable list with --json', async () => {
+    route = (req) =>
+      req.path === '/v1/sandboxes/placement'
+        ? {
+            status: 200,
+            body: { allowed_node_ids: [3], nodes: [controlPlane, dedicated], automatic_placement: nowhere },
+          }
+        : undefined
+    await run('nodes', 'list', '--json')
+    expect(err()).toContain('new sandboxes created without a node will fail')
+    expect(err()).toContain('--node <worker>')
+    expect(JSON.parse(out()).automatic_placement).toEqual(nowhere)
+  })
+
+  it('lists without a warning on stderr when creates can be placed', async () => {
+    route = (req) =>
+      req.path === '/v1/sandboxes/placement'
+        ? {
+            status: 200,
+            body: { allowed_node_ids: null, nodes: [controlPlane], automatic_placement: { available: true, reason: null } },
+          }
+        : undefined
+    await run('nodes', 'list', '--json')
+    expect(err()).not.toContain('will fail')
+  })
+
+  it('shows running and stopped sandboxes apart', async () => {
+    route = (req) =>
+      req.path === '/v1/sandboxes/placement'
+        ? {
+            status: 200,
+            body: {
+              allowed_node_ids: null,
+              nodes: [controlPlane, { ...worker, running_sandboxes: 2, stopped_sandboxes: 13, hosted_sandboxes: 15, live_sandboxes: 15 }],
+              automatic_placement: { available: true, reason: null },
+            },
+          }
+        : undefined
+    await run('nodes', 'list')
+    expect(out()).toContain('Running')
+    expect(out()).toContain('Stopped')
+    expect(out()).toContain('13')
+    expect(out()).not.toContain('created without a node will fail')
   })
 })
 
@@ -365,5 +449,25 @@ describe('unsupported on a worker node (422)', () => {
       'Not Supported On Worker Nodes — Snapshots are not available yet for sandboxes on worker nodes',
     )
     await expect(run('snapshot', 'sbx_1')).rejects.toThrow('--node control-plane')
+  })
+})
+
+describe('sandbox create limits and clone options', () => {
+  it('sends --pids-limit and --creation-id', async () => {
+    route = () => ({ status: 201, body: { sandbox: sandboxInner() } })
+    await run('create', '--pids-limit', '256', '--creation-id', 'create-0001', '--json')
+    expect(requests[0]?.body).toEqual({ pids_limit: 256, creation_id: 'create-0001' })
+  })
+
+  it('rejects a malformed creation id before sending anything', async () => {
+    route = () => ({ status: 201, body: { sandbox: sandboxInner() } })
+    await expect(run('create', '--creation-id', 'short', '--json')).rejects.toThrow('--creation-id must be 8 to 64')
+    expect(requests).toEqual([])
+  })
+
+  it('clone --strip-git-metadata asks for the .git directory to be removed', async () => {
+    route = (req) => (req.path === '/v1/sandboxes/sbx_1/source' ? { status: 200, body: { sandbox: sandboxInner() } } : undefined)
+    await run('clone', 'sbx_1', '--git-url', 'https://git.example.com/app.git', '--strip-git-metadata')
+    expect(requests[0]?.body).toMatchObject({ strip_git_metadata: true })
   })
 })

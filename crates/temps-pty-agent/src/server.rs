@@ -9,7 +9,8 @@
 //! broadcast sender. When a connection closes, its receiver is dropped;
 //! the PTY + sender live on until explicit KILL or child-exit.
 //!
-//! The broadcast channel carries `Bytes` (shared, zero-copy fan-out). On
+//! The broadcast channel carries [`TabEvent`]s: output as `Bytes` (shared,
+//! zero-copy fan-out) and the child's exit as its own variant. On
 //! subscriber lag we drop the oldest frames — better than blocking the PTY
 //! reader and starving other subscribers of output.
 
@@ -36,6 +37,18 @@ const RING_BYTES: usize = 64 * 1024;
 /// backpressure without dropping on a mildly-slow subscriber.
 const BROADCAST_DEPTH: usize = 256;
 
+/// What the PTY-reader task fans out to subscribers.
+///
+/// Exit is a variant of its own, never an in-band marker: output is arbitrary
+/// bytes, so any marker byte can also start a chunk of real output (a binary
+/// file, a framed protocol) and would end the session early.
+#[derive(Clone, Debug)]
+enum TabEvent {
+    Output(Bytes),
+    /// JSON-encoded [`ExitEvent`].
+    Exit(Bytes),
+}
+
 struct Tab {
     kind: String,
     label: Option<String>,
@@ -45,7 +58,7 @@ struct Tab {
     ring: Mutex<Ring>,
     /// Fan-out to subscribers. PTY-reader task holds the sender; each
     /// connection keeps its own receiver.
-    tx: broadcast::Sender<Bytes>,
+    tx: broadcast::Sender<TabEvent>,
     /// Stdin half of the master fd, wrapped for concurrent writes from
     /// multiple subscribers. Writes are serialized by the mutex so two
     /// subscribers don't interleave INPUT frames mid-character.
@@ -164,19 +177,10 @@ impl Tabs {
             return Ok((existing, true));
         }
 
-        // Default env — replicates the shape session_manager gives the
-        // sandbox. Caller can override via the OPEN payload (tests on
-        // macOS need a minimal PATH + their own HOME).
-        let env = req.env.clone().unwrap_or_else(|| {
-            vec![
-                ("TERM".into(), "xterm-256color".into()),
-                (
-                    "PATH".into(),
-                    "/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
-                ),
-                ("HOME".into(), std::env::var("HOME").unwrap_or_else(|_| "/home/temps".into())),
-            ]
-        });
+        // The shell gets the sandbox's own environment (`default_shell_env`)
+        // with whatever the OPEN payload adds on top: a session's
+        // credentials, or a test host's PATH and HOME.
+        let env = shell_env(req.env.clone(), std::env::vars());
         let cwd = req.cwd.as_deref().unwrap_or("/workspace");
         let pty = spawn_pty(&req.cmd, cwd, &env, req.cols.max(1), req.rows.max(1))?;
         let Pty {
@@ -237,7 +241,7 @@ async fn pty_reader_task(
                 // If every subscriber has disconnected `send` returns Err,
                 // which is fine — we just keep reading into the ring so the
                 // next attacher gets replay.
-                let _ = tab.tx.send(chunk);
+                let _ = tab.tx.send(TabEvent::Output(chunk));
             }
             Err(e) => {
                 tracing::debug!("pty read error on tab {tab_id}: {e}");
@@ -263,15 +267,7 @@ async fn pty_reader_task(
     // Fire the EXIT event as a JSON OP_EXIT frame broadcast to all
     // subscribers. Encode once, wrap as a Bytes.
     if let Ok(json) = serde_json::to_vec(&evt) {
-        // We reuse the OUTPUT channel to carry the EXIT frame; subscribers
-        // know to distinguish OUTPUT vs EXIT by the framed stream they sit
-        // on — but since we fan out on a raw broadcast<Bytes>, the
-        // connection-level task must tag it. Simpler: we use a sentinel
-        // tagged vec. Prefix a single 0xFE byte → "synthetic exit event".
-        let mut tagged = Vec::with_capacity(1 + json.len());
-        tagged.push(0xFE);
-        tagged.extend_from_slice(&json);
-        let _ = tab.tx.send(Bytes::from(tagged));
+        let _ = tab.tx.send(TabEvent::Exit(Bytes::from(json)));
     }
     tabs.remove(&tab_id).await;
 }
@@ -399,21 +395,19 @@ pub async fn handle_connection(tabs: Arc<Tabs>, stream: UnixStream) -> io::Resul
 
 async fn broadcast_forward(
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    mut rx: broadcast::Receiver<Bytes>,
+    mut rx: broadcast::Receiver<TabEvent>,
 ) {
     loop {
         match rx.recv().await {
-            Ok(chunk) => {
-                // 0xFE-prefixed synthetic = EXIT event; forward as OP_EXIT
-                // so the client knows the child died.
-                if !chunk.is_empty() && chunk[0] == 0xFE {
-                    let _ = write_frame(&mut *writer.lock().await, OP_EXIT, &chunk[1..]).await;
-                    // After EXIT, the PTY reader has already dropped the
-                    // tab; break so the connection can no-op INPUT/RESIZE
-                    // frames until the client either DETACHes or OPENs a
-                    // replacement.
-                    break;
-                }
+            Ok(TabEvent::Exit(json)) => {
+                // Forward as OP_EXIT so the client knows the child died.
+                let _ = write_frame(&mut *writer.lock().await, OP_EXIT, &json).await;
+                // After EXIT, the PTY reader has already dropped the tab;
+                // break so the connection can no-op INPUT/RESIZE frames until
+                // the client either DETACHes or OPENs a replacement.
+                break;
+            }
+            Ok(TabEvent::Output(chunk)) => {
                 if write_frame(&mut *writer.lock().await, OP_OUTPUT, &chunk)
                     .await
                     .is_err()
@@ -529,13 +523,164 @@ pub async fn run(socket_path: &str) -> io::Result<()> {
     }
 }
 
-// PermissionsExt import sugar so the single use above reads clean.
-#[allow(unused_imports)]
-use std::os::unix::fs::PermissionsExt;
+/// `PATH` every terminal shell gets: the sandbox user's tool directories
+/// first, then the preset images' toolchain directories (`go` and `cargo`
+/// live outside the system directories on the go and rust presets), then the
+/// system ones. Pinned rather than inherited because the agent's own `PATH`
+/// can be the minimal one its supervisor started with. The toolchain part is
+/// `SANDBOX_TOOLCHAIN_PATH` in temps-sandbox-providers, whose tests check this
+/// constant against it (this crate is compiled inside the image and cannot
+/// import it).
+const SHELL_PATH: &str = "/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:/go/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Variables the shell maintains itself; inheriting the agent's copies
+/// would start every tab with the agent's working directory and depth.
+const SHELL_OWNED_VARS: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
+
+/// Environment for a tab opened without an explicit `env`.
+///
+/// Starts from the agent's own environment, which is the sandbox
+/// container's: the egress proxy (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`
+/// and their lowercase forms) and the variables the sandbox owner set.
+/// Dropping those leaves a terminal where `curl`, `git clone` and
+/// `npm install` cannot reach the internet, because a managed sandbox
+/// network only routes outbound traffic through the proxy. `TERM` and
+/// `PATH` are then pinned, and `HOME` defaults to the sandbox user's.
+fn default_shell_env(
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = inherited
+        .into_iter()
+        .filter(|(key, _)| {
+            key != "TERM"
+                && key != "PATH"
+                && key != "GIT_TERMINAL_PROMPT"
+                && !SHELL_OWNED_VARS.contains(&key.as_str())
+        })
+        .collect();
+    if !env
+        .iter()
+        .any(|(key, value)| key == "HOME" && !value.is_empty())
+    {
+        env.retain(|(key, _)| key != "HOME");
+        env.push(("HOME".into(), "/home/temps".into()));
+    }
+    env.push(("TERM".into(), "xterm-256color".into()));
+    env.push(("PATH".into(), SHELL_PATH.into()));
+    // Also cover restored images whose baked environment predates this default.
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    env
+}
+
+/// The environment for a new tab: the sandbox's own ([`default_shell_env`])
+/// with `requested` layered on top, a requested value replacing an inherited
+/// one of the same name.
+///
+/// Layered, never substituted: a caller that adds one variable (a session
+/// credential) must not take away the sandbox's proxy settings and the
+/// owner's variables. On Docker the terminal handler re-imports those from
+/// the container anyway; in a microVM nothing else would bring them back.
+fn shell_env(
+    requested: Option<Vec<(String, String)>>,
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut env = default_shell_env(inherited);
+    for (key, value) in requested.unwrap_or_default() {
+        env.retain(|(k, _)| *k != key);
+        env.push((key, value));
+    }
+    env
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_env_is_layered_over_the_sandbox_environment() {
+        let inherited = vec![
+            ("HTTPS_PROXY".to_string(), "http://proxy:3128".to_string()),
+            ("OWNER_SETTING".to_string(), "kept".to_string()),
+            ("SHARED".to_string(), "from-sandbox".to_string()),
+        ];
+        let env = shell_env(
+            Some(vec![
+                ("SESSION_TOKEN".to_string(), "t".to_string()),
+                ("SHARED".to_string(), "from-session".to_string()),
+            ]),
+            inherited,
+        );
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("HTTPS_PROXY"), Some("http://proxy:3128"));
+        assert_eq!(get("OWNER_SETTING"), Some("kept"));
+        assert_eq!(get("SESSION_TOKEN"), Some("t"));
+        assert_eq!(get("SHARED"), Some("from-session"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "SHARED").count(), 1);
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+    }
+
+    #[test]
+    fn no_requested_env_is_the_sandbox_environment() {
+        let inherited = vec![("OWNER_SETTING".to_string(), "kept".to_string())];
+        assert_eq!(
+            shell_env(None, inherited.clone()),
+            default_shell_env(inherited)
+        );
+    }
+
+    /// Output that starts with the byte the agent once used as its in-band
+    /// exit marker (0xFE) is still output, and the session goes on to the
+    /// real exit.
+    #[tokio::test]
+    async fn output_starting_with_0xfe_is_not_an_exit() {
+        let (ours, theirs) = UnixStream::pair().expect("socket pair");
+        let (_r, w) = ours.into_split();
+        let (tx, rx) = broadcast::channel(8);
+        let forward = tokio::spawn(broadcast_forward(Arc::new(Mutex::new(w)), rx));
+        tx.send(TabEvent::Output(Bytes::from_static(&[0xFE, b'{', b'x'])))
+            .expect("send");
+        tx.send(TabEvent::Output(Bytes::from_static(b"more")))
+            .expect("send");
+        tx.send(TabEvent::Exit(Bytes::from_static(
+            br#"{"tab_id":"t","code":0,"signal":null}"#,
+        )))
+        .expect("send");
+        forward.await.expect("forward task");
+
+        let mut theirs = theirs;
+        let mut frames = Vec::new();
+        while let Some(frame) = read_frame(&mut theirs).await.expect("frame") {
+            frames.push(frame);
+        }
+        assert_eq!(
+            frames,
+            vec![
+                (OP_OUTPUT, vec![0xFE, b'{', b'x']),
+                (OP_OUTPUT, b"more".to_vec()),
+                (
+                    OP_EXIT,
+                    br#"{"tab_id":"t","code":0,"signal":null}"#.to_vec()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn terminal_git_never_prompts_even_when_inherited_environment_enables_it() {
+        for inherited in [vec![], vec![("GIT_TERMINAL_PROMPT".into(), "1".into())]] {
+            let env = default_shell_env(inherited);
+            let values: Vec<_> = env
+                .iter()
+                .filter(|(key, _)| key == "GIT_TERMINAL_PROMPT")
+                .collect();
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0].1, "0");
+        }
+    }
 
     #[tokio::test]
     async fn run_refuses_to_displace_a_live_agent() {
@@ -674,5 +819,64 @@ mod tests {
         let tail = r.tail(10);
         assert_eq!(tail.len(), 10);
         assert!(tail.iter().all(|&b| b == b'a'));
+    }
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn default_shell_env_keeps_the_sandbox_egress_proxy_and_owner_vars() {
+        let env = default_shell_env(pairs(&[
+            ("HTTP_PROXY", "http://temps-sandbox-egress-proxy:3128"),
+            ("https_proxy", "http://temps-sandbox-egress-proxy:3128"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+            ("DATABASE_URL", "postgres://db/app"),
+            ("HOME", "/home/temps"),
+        ]));
+        assert_eq!(
+            lookup(&env, "HTTP_PROXY"),
+            Some("http://temps-sandbox-egress-proxy:3128")
+        );
+        assert_eq!(
+            lookup(&env, "https_proxy"),
+            Some("http://temps-sandbox-egress-proxy:3128")
+        );
+        assert_eq!(lookup(&env, "NO_PROXY"), Some("localhost,127.0.0.1"));
+        assert_eq!(lookup(&env, "DATABASE_URL"), Some("postgres://db/app"));
+        assert_eq!(lookup(&env, "HOME"), Some("/home/temps"));
+    }
+
+    #[test]
+    fn default_shell_env_pins_term_and_path_over_the_inherited_ones() {
+        let env = default_shell_env(pairs(&[
+            ("PATH", "/usr/bin"),
+            ("TERM", "dumb"),
+            ("PWD", "/"),
+            ("SHLVL", "3"),
+        ]));
+        assert_eq!(lookup(&env, "PATH"), Some(SHELL_PATH));
+        assert_eq!(lookup(&env, "TERM"), Some("xterm-256color"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "PATH").count(), 1);
+        assert_eq!(env.iter().filter(|(k, _)| k == "TERM").count(), 1);
+        assert_eq!(lookup(&env, "PWD"), None);
+        assert_eq!(lookup(&env, "SHLVL"), None);
+    }
+
+    #[test]
+    fn default_shell_env_defaults_a_missing_or_empty_home() {
+        let missing = default_shell_env(Vec::new());
+        assert_eq!(lookup(&missing, "HOME"), Some("/home/temps"));
+
+        let empty = default_shell_env(pairs(&[("HOME", "")]));
+        assert_eq!(lookup(&empty, "HOME"), Some("/home/temps"));
+        assert_eq!(empty.iter().filter(|(k, _)| k == "HOME").count(), 1);
     }
 }

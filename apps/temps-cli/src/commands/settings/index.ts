@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import {
   getGeoDatabaseStatus,
   getSettings,
@@ -15,8 +16,9 @@ import type {
   GeoSettingsMasked,
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { registerAdvancedSettingsCommands } from './advanced.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
 
 interface UpdateOptions {
   setting?: string
@@ -344,6 +346,8 @@ export function registerSettingsCommands(program: Command): void {
     .description('Set the preview domain pattern')
     .requiredOption('--domain <domain>', 'Preview domain pattern')
     .action(setPreviewDomain)
+
+  registerAdvancedSettingsCommands(settings)
 }
 
 async function showGeoStatus(options: { json?: boolean }): Promise<void> {
@@ -417,7 +421,7 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
   })
 
   if (!appSettings) {
-    warning('Settings not found')
+    failure('Settings not found')
     return
   }
 
@@ -612,7 +616,7 @@ async function updateSettingsAction(options: UpdateOptions): Promise<void> {
   if (isAutomation) {
     const result = buildAutomationSettingsUpdate(options, currentSettings ?? undefined)
     if ('error' in result) {
-      warning(result.error)
+      failure(result.error)
       return
     }
     Object.assign(updates, result.updates)
@@ -824,10 +828,10 @@ async function updateSettingsAction(options: UpdateOptions): Promise<void> {
     // above so a change to one setting can never clobber another.
     const { error } = await updateSettings({
       client,
-      body: { ...currentSettings, ...updates } as AppSettings,
+      body: settingsWriteBody(currentSettings, updates) as AppSettings,
     })
     if (error) {
-      throw new Error(getErrorMessage(error))
+      throw new Error(settingsWriteError(error))
     }
   })
 
@@ -848,10 +852,10 @@ async function setExternalUrl(options: SetExternalUrlOptions): Promise<void> {
     }
     const { error } = await updateSettings({
       client,
-      body: { ...currentSettings, external_url: options.url } as AppSettings,
+      body: settingsWriteBody(currentSettings, { external_url: options.url }) as AppSettings,
     })
     if (error) {
-      throw new Error(getErrorMessage(error))
+      throw new Error(settingsWriteError(error))
     }
   })
 
@@ -872,10 +876,10 @@ async function setPreviewDomain(options: SetPreviewDomainOptions): Promise<void>
     }
     const { error } = await updateSettings({
       client,
-      body: { ...currentSettings, preview_domain: options.domain } as AppSettings,
+      body: settingsWriteBody(currentSettings, { preview_domain: options.domain }) as AppSettings,
     })
     if (error) {
-      throw new Error(getErrorMessage(error))
+      throw new Error(settingsWriteError(error))
     }
   })
 

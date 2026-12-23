@@ -5,6 +5,8 @@ import { EnvironmentResponse, ProjectResponse } from '@/api/client'
 import {
   deleteEnvironmentMutation,
   getEnvironmentOptions,
+  getEnvironmentQueryKey,
+  getEnvironmentsQueryKey,
   updateEnvironmentSubdomainMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
@@ -16,12 +18,23 @@ import { SettingsSection } from '@/components/ui/settings-section'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useSettings } from '@/hooks/useSettings'
+import { queryKeyPrefix } from '@/lib/refresh'
+import { supersedes } from '@/lib/server-draft'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Globe, HardDrive, Loader2, RefreshCw, Trash2 } from 'lucide-react'
+import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
+import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentEgressCard } from './EnvironmentEgressCard'
+import { EnvironmentIngressCard } from './EnvironmentIngressCard'
+import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
+import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
+import { InternalAccessCard } from '../InternalAccessCard'
+import { environmentEgress } from '@/components/workloads/egress-recording'
+import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
+import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
 import { ProjectIpAccessCard } from '../ProjectIpAccessCard'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 
@@ -124,6 +137,7 @@ function SubdomainCard({
 
   return (
     <SettingsSection
+      id="setting-environment-subdomain"
       title="Subdomain"
       icon={Globe}
       description="Rename the auto-managed hostname for this environment. The previous subdomain stops resolving as soon as the change is applied. Custom domains attached to this environment are unaffected."
@@ -178,61 +192,6 @@ function SubdomainCard({
   )
 }
 
-function PurgeAssetCacheCard({
-  projectId,
-  environmentId,
-  environmentName,
-}: {
-  projectId: number
-  environmentId: number
-  environmentName: string
-}) {
-  const [isPurging, setIsPurging] = useState(false)
-  const [showConfirm, setShowConfirm] = useState(false)
-
-  const handlePurge = async () => {
-    setIsPurging(true)
-    try {
-      const response = await fetch(
-        `/api/projects/${projectId}/environments/${environmentId}/asset-cache`,
-        { method: 'DELETE' }
-      )
-      const data = await response.json()
-      const deleted = data?.deleted ?? 0
-      toast.success(`Purged ${deleted} cached asset${deleted !== 1 ? 's' : ''}`)
-    } catch {
-      toast.error('Failed to purge asset cache')
-    } finally {
-      setIsPurging(false)
-      setShowConfirm(false)
-    }
-  }
-
-  return (
-    <SettingsSection
-      title="Asset Cache"
-      icon={HardDrive}
-      description="Static assets (JS chunks, CSS, fonts) are cached for stale-chunk fallback. Purge if you need to force-clear cached assets for this environment."
-    >
-      <Button variant="outline" size="sm" onClick={() => setShowConfirm(true)}>
-        <RefreshCw className="h-4 w-4 mr-2" />
-        Purge Asset Cache
-      </Button>
-      <ConfirmDeleteDialog
-        open={showConfirm}
-        onOpenChange={setShowConfirm}
-        verb="Purge"
-        confirmLabel="Purge Cache"
-        resourceType="asset cache of environment"
-        resourceName={environmentName}
-        consequences="All cached static assets for this environment are deleted. In-flight users with old HTML may see broken pages until they refresh. Orphaned blobs are cleaned up automatically overnight."
-        isPending={isPurging}
-        onConfirm={() => void handlePurge()}
-      />
-    </SettingsSection>
-  )
-}
-
 export function EnvironmentDetail({
   project,
   environmentId: propEnvironmentId,
@@ -249,6 +208,10 @@ export function EnvironmentDetail({
 
   // Use prop if provided, otherwise use URL param
   const environmentId = propEnvironmentId ?? Number(paramEnvironmentId)
+  const environmentPath = {
+    project_id: project.id,
+    env_id: Number(environmentId),
+  }
 
   // Use the passed initialEnvironment if available, otherwise fetch
   const {
@@ -256,12 +219,7 @@ export function EnvironmentDetail({
     isLoading: isLoadingEnvironment,
     error: environmentError,
   } = useQuery({
-    ...getEnvironmentOptions({
-      path: {
-        project_id: project.id,
-        env_id: Number(environmentId!),
-      },
-    }),
+    ...getEnvironmentOptions({ path: environmentPath }),
     initialData: initialEnvironment,
     staleTime: Infinity, // Keep initial data fresh indefinitely
     gcTime: 1000 * 60 * 10, // 10 minutes - keep in cache
@@ -302,13 +260,37 @@ export function EnvironmentDetail({
     return <EnvironmentDetailSkeleton />
   }
 
-  if (environmentError) {
+  // Only when there is nothing to show: a refresh that fails after a save
+  // must not unmount the settings and lose what is being edited.
+  if (environmentError && !environment) {
     return (
       <ErrorAlert
         title="Error loading environment"
         description={environmentError.message}
       />
     )
+  }
+
+  // The query above never refetches (it starts from the caller's
+  // environment), so a card that saves stores what the server answered under
+  // its own key: the page, and a card mounted again later, then show the
+  // saved value instead of the one from before. Two cards save the same
+  // record and their answers can arrive in either order: the newest copy
+  // wins, for every field, and one older than the cached copy is not stored.
+  // A read of the environment still on its way may predate the save, so it
+  // is cancelled first, and a new one is asked for once the copy is stored.
+  const storeSavedEnvironment = async (updated: EnvironmentResponse) => {
+    const detailKey = getEnvironmentQueryKey({ path: environmentPath })
+    await queryClient.cancelQueries({ queryKey: detailKey })
+    queryClient.setQueryData<EnvironmentResponse>(detailKey, (cached) =>
+      !cached || supersedes(updated, cached) ? updated : cached
+    )
+    queryClient.invalidateQueries({ queryKey: detailKey })
+    queryClient.invalidateQueries({
+      queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
+        path: { project_id: project.id },
+      }),
+    })
   }
 
   if (!environment) return null
@@ -322,16 +304,59 @@ export function EnvironmentDetail({
       <EnvironmentConfigurationCard
         project={project}
         environment={environment}
-        onUpdate={() => {
-          queryClient.invalidateQueries({ queryKey: ['environment'] })
-        }}
+        onUpdate={storeSavedEnvironment}
       />
 
       <ProjectIpAccessCard
         key={`ip-access:${environment.id}`}
         projectId={project.id}
+        projectSlug={project.slug}
         environmentId={environment.id}
         scopeName={environment.name}
+      />
+
+      <InternalAccessCard
+        key={`internal-access:${environment.id}`}
+        projectId={project.id}
+        projectName={project.name}
+        projectSlug={project.slug}
+        environmentId={environment.id}
+        environmentName={environment.name}
+        environmentSlug={environment.slug}
+      />
+
+      <EnvironmentIngressCard
+        key={`ingress:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentEgressCard
+        key={`egress-profile:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <OutboundRecordingCard
+        key={`egress-recording:${environment.id}`}
+        workload={environmentEgress(project.id, environment.id)}
+      />
+      <OutboundActivityCard
+        key={`egress-activity:${environment.id}`}
+        workload={environmentEgress(project.id, environment.id)}
+      />
+
+      <EnvironmentContainerExecCard
+        key={`container-exec:${environment.id}`}
+        projectId={project.id}
+        environment={environment}
+        onUpdate={storeSavedEnvironment}
+      />
+
+      <EnvironmentVolumesCard
+        key={`volumes:${environment.id}`}
+        environmentId={environment.id}
+        project={project}
       />
 
       <SubdomainCard
@@ -354,21 +379,16 @@ export function EnvironmentDetail({
       />
 
       <SettingsSection
-        title="Danger Zone"
+        id="setting-environment-danger-zone"
+        title="Danger zone"
         icon={Trash2}
-        description="Irreversible and destructive actions"
-        className="border-destructive/50 bg-destructive/5"
+        description="Permanently delete this environment and everything in it. This cannot be undone."
       >
         <div className="space-y-4">
-          <p className="text-sm text-muted-foreground">
-            Deleting this environment will remove all configurations,
-            deployments, and data associated with it. This action cannot be
-            undone.
-          </p>
           {isProduction && (
-            <p className="text-sm text-muted-foreground bg-muted p-3 rounded-md border">
-              ℹ️ The production environment cannot be deleted to prevent
-              accidental data loss.
+            <p className="text-sm text-muted-foreground">
+              The production environment cannot be deleted, so its data is never
+              lost by accident.
             </p>
           )}
           <Button
@@ -378,12 +398,12 @@ export function EnvironmentDetail({
             onClick={() => setShowDeleteConfirm(true)}
           >
             <Trash2 className="h-4 w-4 mr-2" />
-            Delete Environment
+            Delete environment
           </Button>
           <ConfirmDeleteDialog
             open={showDeleteConfirm}
             onOpenChange={setShowDeleteConfirm}
-            confirmLabel="Delete Environment"
+            confirmLabel="Delete environment"
             resourceType="environment"
             resourceName={environment.name}
             consequences="All configurations, deployments, and data associated with it are removed."

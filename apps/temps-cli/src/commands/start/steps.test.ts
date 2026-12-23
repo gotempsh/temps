@@ -9,22 +9,37 @@ import { createServer as createHttpServer } from 'node:http'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localPaths, type LocalState } from './runtime.js'
+import { StartError as StartErrorClass, localPaths, type LocalState } from './runtime.js'
 import {
   acquireLock,
+  clickhouseAnswers,
+  deleteLocalData,
   destroySandboxes,
+  ensureClickHouse,
+  fetchSigstoreBundle,
   findBundledSkill,
   installSkill,
   isLocalServer,
   isPortFree,
+  mintApiKey,
+  originWarning,
   pickPort,
   processAlive,
   readState,
   removeWorkloads,
+  runSetup,
+  serverEnv,
+  serverProcessEnv,
+  stopClickHouse,
   stopServer,
   tailFile,
+  verifyArchiveOrigin,
   withLock,
   writeState,
+  type ClickHouseProbe,
+  type DockerRunner,
+  type OriginDeps,
+  type RunResult,
 } from './steps.js'
 
 const dirs: string[] = []
@@ -48,6 +63,67 @@ const STATE: LocalState = {
   adminPassword: 'Tl-secret-9a',
   setupComplete: true,
 }
+
+describe('a server command that fails after printing its secret', () => {
+  /** A stand-in `temps` that prints `output` on stdout and fails. */
+  async function failingBinary(dir: string, output: string): Promise<string> {
+    const bin = join(dir, 'temps')
+    await writeFile(bin, `#!/bin/sh\ncat <<'EOF'\n${output}\nEOF\nexit 3\n`, { mode: 0o755 })
+    return bin
+  }
+
+  async function failure(promise: Promise<unknown>): Promise<string> {
+    const error = await promise.then(() => null, (e: unknown) => e)
+    expect(error).toBeInstanceOf(StartErrorClass)
+    return (error as Error).message
+  }
+
+  test('setup reports the failure without the ClickHouse password', async () => {
+    const dir = tempDir()
+    const state = { ...STATE, clickhousePort: 58123, clickhousePassword: 'ch-secret-77' }
+    const bin = await failingBinary(dir, `clickhouse auth failed for temps:ch-secret-77 at 127.0.0.1:58123`)
+    const message = await failure(runSetup(bin, state, localPaths(dir)))
+    expect(message).toContain('clickhouse auth failed')
+    expect(message).not.toContain('ch-secret-77')
+  })
+
+  test('setup reports the failure without the admin or database password', async () => {
+    const dir = tempDir()
+    const bin = await failingBinary(
+      dir,
+      `{"admin_password": "${STATE.adminPassword}"}\npostgresql://temps:${STATE.dbPassword}@127.0.0.1\nmigration 12 failed`,
+    )
+    const message = await failure(runSetup(bin, STATE, localPaths(dir)))
+    expect(message).toContain('exited with 3')
+    expect(message).toContain('migration 12 failed')
+    expect(message).not.toContain(STATE.adminPassword)
+    expect(message).not.toContain(STATE.dbPassword)
+  })
+
+  test("setup runs without the shell's ClickHouse settings when the install has none", async () => {
+    const dir = tempDir()
+    const bin = join(dir, 'temps')
+    // Prints what it was given, then fails so the output comes back.
+    await writeFile(bin, `#!/bin/sh\necho "url=\${TEMPS_CLICKHOUSE_URL:-none} db=\${TEMPS_DATABASE_URL:+set}"\nexit 3\n`, { mode: 0o755 })
+    const saved = process.env.TEMPS_CLICKHOUSE_URL
+    process.env.TEMPS_CLICKHOUSE_URL = 'http://elsewhere:8123'
+    try {
+      const message = await failure(runSetup(bin, STATE, localPaths(dir)))
+      expect(message).toContain('url=none db=set')
+    } finally {
+      if (saved === undefined) delete process.env.TEMPS_CLICKHOUSE_URL
+      else process.env.TEMPS_CLICKHOUSE_URL = saved
+    }
+  })
+
+  test('api-key reports the failure without the key', async () => {
+    const dir = tempDir()
+    const bin = await failingBinary(dir, '{"api_key": "tk_abc123DEF456"}\nconnection closed')
+    const message = await failure(mintApiKey(bin, STATE, localPaths(dir), 'cli'))
+    expect(message).toContain('connection closed')
+    expect(message).not.toContain('abc123DEF456')
+  })
+})
 
 describe('state file', () => {
   test('round-trips and is readable only by its owner', async () => {
@@ -431,4 +507,366 @@ describe('removeWorkloads', () => {
       cleanup()
     }
   }, 180_000)
+})
+
+describe('originWarning', () => {
+  const identity = 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3'
+
+  test('nothing to say when the origin was verified or the binary was cached', () => {
+    expect(originWarning('v1.2.3', 'temps-linux-amd64', { kind: 'cosign', identity }, 'ab')).toBeNull()
+    expect(originWarning('v1.2.3', 'temps-linux-amd64', { kind: 'gh', identity }, 'ab')).toBeNull()
+    expect(originWarning('v1.2.3', 'temps-linux-amd64', undefined, undefined)).toBeNull()
+  })
+
+  test('an unverified origin gives the digest and the commands to check it', () => {
+    const warning = originWarning('v1.2.3', 'temps-linux-amd64', { kind: 'unverified', identity }, 'c0ffee')
+    expect(warning).toContain('NOT verified')
+    expect(warning).toContain('SHA-256 c0ffee')
+    expect(warning).toContain(`--certificate-identity ${identity}`)
+    expect(warning).toContain('gh release download v1.2.3')
+  })
+
+  test('an unsigned release says --allow-unsigned let it in', () => {
+    const warning = originWarning('v0.0.8', 'temps-linux-amd64', { kind: 'unsigned' }, 'c0ffee')
+    expect(warning).toContain('--allow-unsigned')
+    expect(warning).toContain('NOT verified')
+  })
+})
+
+describe('fetchSigstoreBundle', () => {
+  /** Answer with `statuses` in turn (the last one repeats); 200 sends `body`. */
+  async function bundleServer(statuses: number[], body = '{"bundle":true}') {
+    let requests = 0
+    const server = createHttpServer((_req, res) => {
+      const status = statuses[Math.min(requests, statuses.length - 1)] as number
+      requests++
+      res.writeHead(status).end(status === 200 ? body : '')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/bundle`
+    return {
+      url,
+      requests: () => requests,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    }
+  }
+  const fast = { baseDelayMs: 1 }
+
+  test('retries transient failures, then returns the bundle', async () => {
+    const server = await bundleServer([503, 429, 200])
+    try {
+      expect(await fetchSigstoreBundle(server.url, fast)).toBe('{"bundle":true}')
+      expect(server.requests()).toBe(3)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('gives up after the last attempt with the status', async () => {
+    const server = await bundleServer([502])
+    try {
+      const error = await fetchSigstoreBundle(server.url, fast).catch((e) => e)
+      expect(error).toBeInstanceOf(StartErrorClass)
+      expect(error.reason).toBe('http_error')
+      expect(error.message).toContain('HTTP 502')
+      expect(error.message).toContain('after 3 attempts')
+      expect(server.requests()).toBe(3)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('a 404 means no bundle, without retrying', async () => {
+    const server = await bundleServer([404])
+    try {
+      expect(await fetchSigstoreBundle(server.url, fast)).toBeNull()
+      expect(server.requests()).toBe(1)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('another client error fails at once', async () => {
+    const server = await bundleServer([403])
+    try {
+      const error = await fetchSigstoreBundle(server.url, fast).catch((e) => e)
+      expect(error.message).toContain('HTTP 403')
+      expect(server.requests()).toBe(1)
+    } finally {
+      await server.close()
+    }
+  })
+
+  test('refuses an oversized bundle without buffering or retrying it', async () => {
+    const server = await bundleServer([200], 'x'.repeat(4096))
+    try {
+      const error = await fetchSigstoreBundle(server.url, { ...fast, maxBytes: 1024 }).catch((e) => e)
+      expect(error).toBeInstanceOf(StartErrorClass)
+      expect(error.reason).toBe('bundle_too_large')
+      expect(server.requests()).toBe(1)
+    } finally {
+      await server.close()
+    }
+  })
+})
+
+describe('verifyArchiveOrigin', () => {
+  const identity = 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3'
+
+  /** What gh attestation verify --format json prints for an attestation built from `ref`. */
+  const ghJson = (ref: string) =>
+    JSON.stringify([{ verificationResult: { signature: { certificate: { sourceRepositoryRef: ref } } } }])
+
+  /**
+   * Fake network and tools: `tools` maps a command to its exit code; absent means not installed.
+   * A succeeding `gh attestation verify` prints an attestation built from `ghSourceRef`.
+   */
+  function fakeDeps(bundle: string | null, tools: Record<string, number>, ghAuth = 0, ghSourceRef = 'refs/tags/v1.2.3') {
+    const calls: { command: string; args: readonly string[]; bundleOnDisk: boolean }[] = []
+    const fetched: string[] = []
+    const deps: OriginDeps = {
+      async fetchBundle(url) {
+        fetched.push(url)
+        return bundle
+      },
+      async runTool(command, args): Promise<RunResult | null> {
+        const bundleArg = args.indexOf('--bundle')
+        calls.push({
+          command,
+          args,
+          bundleOnDisk: bundleArg >= 0 && existsSync(args[bundleArg + 1] as string),
+        })
+        if (!(command in tools)) return null
+        if (command === 'gh' && args[0] === 'auth') return { code: ghAuth, stdout: '', stderr: '' }
+        const code = tools[command] as number
+        const stdout = command === 'gh' && args[0] === 'attestation' && code === 0 ? ghJson(ghSourceRef) : ''
+        return { code, stdout, stderr: code ? `${command}: refused by test` : '' }
+      },
+    }
+    return { deps, calls, fetched }
+  }
+
+  async function archive(): Promise<string> {
+    const path = join(tempDir(), 'temps-linux-amd64.tar.gz')
+    await writeFile(path, 'archive bytes')
+    return path
+  }
+
+  test('a release without a signature is refused, naming the tag, the asset and the opt-out', async () => {
+    const { deps, fetched } = fakeDeps(null, { cosign: 0 })
+    const error = await verifyArchiveOrigin(await archive(), 'v0.0.8', 'temps-linux-amd64', false, deps).catch((e) => e)
+    expect(error).toBeInstanceOf(StartErrorClass)
+    expect(error.reason).toBe('unsigned_release')
+    expect(error.message).toContain('v0.0.8')
+    expect(error.message).toContain('temps-linux-amd64.tar.gz.sigstore.json')
+    expect(error.message).toContain('--allow-unsigned')
+    expect(fetched).toEqual([
+      'https://github.com/gotempsh/temps/releases/download/v0.0.8/temps-linux-amd64.tar.gz.sigstore.json',
+    ])
+  })
+
+  test('--allow-unsigned accepts a release without a signature', async () => {
+    const { deps, calls } = fakeDeps(null, { cosign: 0 })
+    const origin = await verifyArchiveOrigin(await archive(), 'v0.0.8', 'temps-linux-amd64', true, deps)
+    expect(origin).toEqual({ kind: 'unsigned' })
+    expect(calls).toEqual([])
+  })
+
+  test('cosign verifies the bundle with the pinned identity, then the bundle is removed', async () => {
+    const path = await archive()
+    const { deps, calls } = fakeDeps('{}', { cosign: 0, gh: 0 })
+    const origin = await verifyArchiveOrigin(path, 'v1.2.3', 'temps-linux-amd64', false, deps)
+    expect(origin).toEqual({ kind: 'cosign', identity })
+    expect(calls).toHaveLength(1)
+    const [call] = calls
+    expect(call?.command).toBe('cosign')
+    expect(call?.args).toContain(identity)
+    expect(call?.bundleOnDisk).toBe(true)
+    expect(existsSync(`${path}.sigstore.json`)).toBe(false)
+  })
+
+  test('a cosign failure throws, even with --allow-unsigned', async () => {
+    for (const allowUnsigned of [false, true]) {
+      const { deps } = fakeDeps('{}', { cosign: 1 })
+      const error = await verifyArchiveOrigin(await archive(), 'v1.2.3', 'temps-linux-amd64', allowUnsigned, deps).catch((e) => e)
+      expect(error.reason).toBe('signature_failed')
+      expect(error.message).toContain(identity)
+      expect(error.message).toContain('refused by test')
+    }
+  })
+
+  test('without cosign, an authenticated gh checks the build attestation at the tag', async () => {
+    const { deps, calls } = fakeDeps('{}', { gh: 0 })
+    const origin = await verifyArchiveOrigin(await archive(), 'v1.2.3', 'temps-linux-amd64', false, deps)
+    expect(origin).toEqual({ kind: 'gh', identity })
+    const verify = calls.find((c) => c.command === 'gh' && c.args[0] === 'attestation')
+    expect(verify?.args).toContain(identity)
+    expect(verify?.args).toContain('json')
+    expect(verify?.args).not.toContain('--source-ref')
+  })
+
+  test('a gh attestation built from another ref is refused', async () => {
+    for (const ref of ['refs/heads/main', 'refs/tags/V1.2.3', 'refs/tags/v1.2.4']) {
+      const { deps } = fakeDeps('{}', { gh: 0 }, 0, ref)
+      const error = await verifyArchiveOrigin(await archive(), 'v1.2.3', 'temps-linux-amd64', false, deps).catch((e) => e)
+      expect(error.reason).toBe('signature_failed')
+      expect(error.message).toContain('refs/tags/v1.2.3')
+    }
+  })
+
+  test('a gh failure throws', async () => {
+    const { deps } = fakeDeps('{}', { gh: 1 })
+    const error = await verifyArchiveOrigin(await archive(), 'v1.2.3', 'temps-linux-amd64', false, deps).catch((e) => e)
+    expect(error.reason).toBe('signature_failed')
+  })
+
+  test('with no verifier, or gh signed out, the origin is reported as unverified', async () => {
+    for (const { tools, ghAuth } of [{ tools: {}, ghAuth: 0 }, { tools: { gh: 0 }, ghAuth: 1 }]) {
+      const { deps, calls } = fakeDeps('{}', tools, ghAuth)
+      const origin = await verifyArchiveOrigin(await archive(), 'v1.2.3', 'temps-linux-amd64', false, deps)
+      expect(origin).toEqual({ kind: 'unverified', identity })
+      expect(calls.some((c) => c.args[0] === 'attestation')).toBe(false)
+    }
+  })
+})
+
+/**
+ * A stand-in for `docker`: answers from `replies` by the first argument (or
+ * `exec`/`inspect` by name) and records every call with the environment it
+ * was given.
+ */
+function fakeDocker(replies: Partial<Record<string, (args: readonly string[]) => Partial<RunResult>>>) {
+  const calls: { args: string[]; env?: NodeJS.ProcessEnv }[] = []
+  const runner: DockerRunner = async (args, options) => {
+    calls.push({ args: [...args], env: options?.env })
+    const first = args[0] ?? ''
+    const reply = replies[first === 'image' || first === 'volume' ? `${first} ${args[1]}` : first]
+    return { code: 0, stdout: '', stderr: '', ...(reply ? reply(args) : {}) }
+  }
+  return { runner, calls, commands: () => calls.map((call) => call.args.slice(0, 2).join(' ')) }
+}
+
+describe('ClickHouse for temps start', () => {
+  const state: LocalState = { ...STATE, clickhousePort: 58124, clickhousePassword: 'ch-secret-77' }
+  const quick = { timeoutMs: 50, pollMs: 1 }
+  const answers: ClickHouseProbe = async () => true
+
+  test('a first start pulls the pinned image and runs it on loopback, the password only in the environment', async () => {
+    const docker = fakeDocker({
+      inspect: () => ({ code: 1, stderr: 'No such object' }),
+      'image inspect': () => ({ code: 1 }),
+    })
+    const asked: [number, string][] = []
+    const probe: ClickHouseProbe = async (port, password) => (asked.push([port, password]), true)
+    expect(await ensureClickHouse(state, docker.runner, quick, probe)).toEqual({ created: true, pulled: true })
+    const run = docker.calls.find((call) => call.args[0] === 'run')
+    expect(run?.args).toContain('127.0.0.1:58124:8123')
+    expect(run?.args).toContain('temps-local-clickhouse-data:/var/lib/clickhouse')
+    expect(run?.args).toContain('clickhouse/clickhouse-server:26.8.36.3-alpine')
+    expect(run?.args).toContain('CLICKHOUSE_PASSWORD')
+    expect(run?.env).toEqual({ CLICKHOUSE_PASSWORD: 'ch-secret-77' })
+    for (const call of docker.calls) expect(call.args.join(' ')).not.toContain('ch-secret-77')
+    expect(docker.commands()).toContain('pull --quiet')
+    // Readiness is asked of the published port, with the state's password.
+    expect(asked).toEqual([[58124, 'ch-secret-77']])
+  })
+
+  test('a stopped container is started, not recreated', async () => {
+    const docker = fakeDocker({ inspect: () => ({ stdout: 'false\n' }) })
+    expect(await ensureClickHouse(state, docker.runner, quick, answers)).toEqual({ created: false, pulled: false })
+    expect(docker.commands()).toEqual(['inspect --format', 'start temps-local-clickhouse'])
+  })
+
+  test('a container that never answers fails with its last log lines', async () => {
+    const docker = fakeDocker({
+      inspect: () => ({ stdout: 'true\n' }),
+      logs: () => ({ stdout: 'Code: 210. DB::NetException' }),
+    })
+    const error = await ensureClickHouse(state, docker.runner, quick, async () => false).then(() => null, (e: unknown) => e)
+    expect(error).toBeInstanceOf(StartErrorClass)
+    expect((error as StartErrorClass).reason).toBe('not_ready')
+    expect((error as Error).message).toContain('temps-local-clickhouse did not answer')
+    expect((error as Error).message).toContain('DB::NetException')
+  })
+
+  test('the probe asks the published port with the user and password in headers', async () => {
+    const seen: string[] = []
+    const server = createHttpServer((req, res) => {
+      seen.push(`${req.url} ${req.headers['x-clickhouse-user']} ${req.headers['x-clickhouse-key']}`)
+      const ok = req.headers['x-clickhouse-key'] === 'ch-secret-77'
+      res.writeHead(ok ? 200 : 516).end(ok ? '1\n' : 'Code: 516. Authentication failed')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as AddressInfo).port
+    try {
+      expect(await clickhouseAnswers(port, 'ch-secret-77')).toBe(true)
+      expect(await clickhouseAnswers(port, 'wrong')).toBe(false)
+      expect(seen[0]).toBe('/?database=temps&query=SELECT%201 temps ch-secret-77')
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+    // Nothing listening yet, as while the image's temporary server runs.
+    expect(await clickhouseAnswers(port, 'ch-secret-77')).toBe(false)
+  })
+
+  test('a state without ClickHouse settings is refused before docker is touched', async () => {
+    const docker = fakeDocker({})
+    await expect(ensureClickHouse(STATE, docker.runner, quick, answers)).rejects.toThrow(/no ClickHouse port or password/)
+    expect(docker.calls).toHaveLength(0)
+  })
+
+  test('the server is pointed at ClickHouse only when the state has it', () => {
+    const paths = localPaths(tempDir())
+    expect(serverEnv(state, paths)).toMatchObject({
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret-77',
+    })
+    expect(serverEnv(STATE, paths).TEMPS_CLICKHOUSE_URL).toBeUndefined()
+  })
+
+  test("the shell's ClickHouse settings never reach the server", () => {
+    const paths = localPaths(tempDir())
+    const shell = {
+      PATH: '/usr/bin',
+      TEMPS_CLICKHOUSE_URL: 'http://elsewhere:8123',
+      TEMPS_CLICKHOUSE_DATABASE: 'other',
+      TEMPS_CLICKHOUSE_USER: 'someone',
+      TEMPS_CLICKHOUSE_PASSWORD: 'shell-secret',
+    }
+    // Without ClickHouse in the state (--no-clickhouse, or an older install),
+    // none of them, so the server keeps everything in TimescaleDB.
+    const without = serverProcessEnv(STATE, paths, shell)
+    expect(Object.keys(without).filter((name) => name.startsWith('TEMPS_CLICKHOUSE_'))).toEqual([])
+    expect(without.PATH).toBe('/usr/bin')
+    expect(without.TEMPS_DATABASE_URL).toBe(serverEnv(STATE, paths).TEMPS_DATABASE_URL)
+    // With it, the state's own.
+    expect(serverProcessEnv(state, paths, shell)).toMatchObject({
+      PATH: '/usr/bin',
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_DATABASE: 'temps',
+      TEMPS_CLICKHOUSE_USER: 'temps',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret-77',
+    })
+  })
+
+  test('stop stops a running ClickHouse and leaves a stopped one alone', async () => {
+    const running = fakeDocker({ inspect: () => ({ stdout: 'true\n' }) })
+    expect(await stopClickHouse(running.runner)).toBe(true)
+    expect(running.commands()).toContain('stop temps-local-clickhouse')
+    const stopped = fakeDocker({ inspect: () => ({ stdout: 'false\n' }) })
+    expect(await stopClickHouse(stopped.runner)).toBe(false)
+    expect(stopped.commands()).not.toContain('stop temps-local-clickhouse')
+  })
+
+  test('--delete-data removes the ClickHouse container and volume with the database ones', async () => {
+    const paths = localPaths(tempDir())
+    const docker = fakeDocker({ 'volume rm': () => ({ code: 1, stderr: 'Error: No such volume' }) })
+    await deleteLocalData(paths, docker.runner)
+    expect(docker.calls.map((call) => call.args.join(' '))).toEqual([
+      'rm -f temps-local-db',
+      'volume rm temps-local-db-data',
+      'rm -f temps-local-clickhouse',
+      'volume rm temps-local-clickhouse-data',
+    ])
+  })
 })

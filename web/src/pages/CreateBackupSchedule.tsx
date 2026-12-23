@@ -22,21 +22,20 @@ import {
   getS3SourceOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { ScheduleServicesSelector } from '@/components/backups/ScheduleServicesSelector'
+import { BackupCoverageOptions } from '@/components/backups/BackupCoverageOptions'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
-import { Switch } from '@/components/ui/switch'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { scheduleOptions } from '@/lib/schedule-options'
+import {
+  type BackupCoverageMode,
+  coverageError,
+  coverageRequest,
+} from '@/lib/backup-coverage'
+import { CRON_FORMAT_HINT, scheduleOptions } from '@/lib/schedule-options'
 import { returnToFromSearch } from '@/lib/safe-return-to'
 import { preselectedServiceId } from '@/lib/service-backup-setup'
 import { useMutation, useQuery } from '@tanstack/react-query'
@@ -54,7 +53,6 @@ import { toast } from 'sonner'
 interface NewScheduleForm {
   name: string
   description?: string
-  backup_type: string
   retention_period: number
   enabled: boolean
   /**
@@ -104,7 +102,6 @@ export function CreateBackupSchedule() {
   })
 
   const [form, setForm] = useState<Partial<NewScheduleForm>>({
-    backup_type: 'scheduled',
     retention_period: 7,
     enabled: true,
     max_runtime_hours: '',
@@ -118,12 +115,13 @@ export function CreateBackupSchedule() {
     setFieldErrors((current) => ({ ...current, [field]: undefined }))
   // 'all' (default) means the schedule backs up every database — including
   // ones created after this schedule. 'specific' means it only backs up the
-  // services explicitly picked below. Default chosen to match what most
-  // operators want: "back up everything, even when I add a new DB later."
+  // services explicitly picked below. 'control_plane' backs up only Temps's
+  // own database. Default chosen to match what most operators want: "back
+  // up everything, even when I add a new DB later."
   //
   // Opened for one database (`?service_id=`), the form starts as a schedule
   // for just that database, without the control plane.
-  const [backupMode, setBackupMode] = useState<'all' | 'specific'>(
+  const [backupMode, setBackupMode] = useState<BackupCoverageMode>(
     preselectedService !== undefined ? 'specific' : 'all'
   )
   const [selectedServiceIds, setSelectedServiceIds] = useState<number[]>(
@@ -156,11 +154,11 @@ export function CreateBackupSchedule() {
         label: source?.name ?? 'S3 Source',
         href: `/backups/s3-sources/${id}`,
       },
-      { label: 'New Schedule' },
+      { label: 'New schedule' },
     ])
   }, [setBreadcrumbs, id, source?.name])
 
-  usePageTitle('New Backup Schedule')
+  usePageTitle('New backup schedule')
 
   if (!sourceId) {
     return <Navigate to="/backups" replace />
@@ -176,12 +174,7 @@ export function CreateBackupSchedule() {
     const schedule_expression =
       selectedPreset === 'custom' ? customCron : selectedPreset
 
-    // The custom expression input only renders for scheduled backups.
-    if (
-      form.backup_type === 'scheduled' &&
-      selectedPreset === 'custom' &&
-      !schedule_expression.trim()
-    ) {
+    if (selectedPreset === 'custom' && !schedule_expression.trim()) {
       errors.cron = 'Enter a custom cron expression'
     }
 
@@ -198,10 +191,13 @@ export function CreateBackupSchedule() {
       }
     }
 
-    if (backupMode === 'specific' && selectedServiceIds.length === 0) {
-      errors.services =
-        'Select at least one database, or switch back to "All databases."'
-    }
+    // Only a schedule that would back up nothing is refused: no databases
+    // and no control plane. Control plane alone is a valid schedule.
+    errors.services = coverageError(
+      backupMode,
+      selectedServiceIds,
+      includeControlPlane
+    )
 
     setFieldErrors(errors)
     const firstInvalid = FIELD_ORDER.find((field) => errors[field])
@@ -214,16 +210,16 @@ export function CreateBackupSchedule() {
       body: {
         name: form.name ?? '',
         description: form.description,
-        backup_type: form.backup_type ?? 'scheduled',
+        // Every scheduled run takes a full backup; the server accepts no
+        // other type for a schedule.
+        backup_type: 'full',
         schedule_expression,
         retention_period: form.retention_period ?? 7,
         s3_source_id: sourceId!,
         enabled: form.enabled ?? true,
         tags: [],
         max_runtime_secs,
-        target_all_services: backupMode === 'all',
-        include_control_plane: includeControlPlane,
-        service_ids: backupMode === 'specific' ? selectedServiceIds : [],
+        ...coverageRequest(backupMode, selectedServiceIds, includeControlPlane),
       },
     })
   }
@@ -241,12 +237,10 @@ export function CreateBackupSchedule() {
         </Button>
       </div>
 
-      <div>
-        <h1 className="text-xl font-bold sm:text-2xl">New backup schedule</h1>
-        <p className="text-sm text-muted-foreground sm:text-base">
-          Run this S3 source&apos;s backup on a recurring cron schedule.
-        </p>
-      </div>
+      <PageHeader
+        title="New backup schedule"
+        description="Run this S3 source's backup on a recurring cron schedule."
+      />
 
       <div className="space-y-6">
         <section className="space-y-5 rounded-lg border p-5 sm:p-6">
@@ -258,7 +252,7 @@ export function CreateBackupSchedule() {
           </div>
           <div className="grid gap-5 md:grid-cols-2">
             <div className="grid gap-2">
-              <Label htmlFor="name">Schedule Name</Label>
+              <Label htmlFor="name">Schedule name</Label>
               <Input
                 id="name"
                 placeholder="Daily Backup"
@@ -281,7 +275,7 @@ export function CreateBackupSchedule() {
             </div>
 
             <div className="grid gap-2">
-              <Label htmlFor="description">Description (Optional)</Label>
+              <Label htmlFor="description">Description (optional)</Label>
               <Input
                 id="description"
                 placeholder="Daily backup at midnight"
@@ -302,87 +296,71 @@ export function CreateBackupSchedule() {
             </p>
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="backup-type">Backup Type</Label>
-            <Select
-              value={form.backup_type ?? 'scheduled'}
-              onValueChange={(value) =>
-                setForm({ ...form, backup_type: value })
-              }
+            <Label>Schedule</Label>
+            <RadioGroup
+              value={selectedPreset}
+              onValueChange={setSelectedPreset}
+              className="gap-4"
             >
-              <SelectTrigger id="backup-type">
-                <SelectValue placeholder="Select type" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="manual">Manual</SelectItem>
-                <SelectItem value="scheduled">Scheduled</SelectItem>
-              </SelectContent>
-            </Select>
+              {scheduleOptions.map((option) => (
+                <div
+                  key={option.value}
+                  className="flex items-start space-x-3 space-y-0"
+                >
+                  <RadioGroupItem value={option.value} id={option.value} />
+                  <div className="grid gap-1.5 leading-none">
+                    <Label
+                      htmlFor={option.value}
+                      className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
+                    >
+                      {option.label}
+                    </Label>
+                    <p className="text-sm text-muted-foreground">
+                      {option.description}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </RadioGroup>
+            {selectedPreset === 'custom' && (
+              <div className="mt-4">
+                <Label htmlFor="custom-cron">Custom cron expression</Label>
+                <Input
+                  id="custom-cron"
+                  placeholder="0 0 2 * * *"
+                  value={customCron}
+                  aria-invalid={fieldErrors.cron ? true : undefined}
+                  aria-describedby={
+                    fieldErrors.cron
+                      ? 'custom-cron-error custom-cron-format'
+                      : 'custom-cron-format'
+                  }
+                  onChange={(e) => {
+                    clearFieldError('cron')
+                    setCustomCron(e.target.value)
+                  }}
+                  className="mt-1"
+                />
+                <p
+                  id="custom-cron-format"
+                  className="mt-1 text-xs text-muted-foreground"
+                >
+                  {CRON_FORMAT_HINT}
+                </p>
+                {fieldErrors.cron && (
+                  <p
+                    id="custom-cron-error"
+                    className="mt-1 text-sm font-medium text-destructive"
+                  >
+                    {fieldErrors.cron}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
-          {form.backup_type === 'scheduled' && (
-            <div className="grid gap-2">
-              <Label>Schedule</Label>
-              <RadioGroup
-                value={selectedPreset}
-                onValueChange={setSelectedPreset}
-                className="gap-4"
-              >
-                {scheduleOptions.map((option) => (
-                  <div
-                    key={option.value}
-                    className="flex items-start space-x-3 space-y-0"
-                  >
-                    <RadioGroupItem value={option.value} id={option.value} />
-                    <div className="grid gap-1.5 leading-none">
-                      <Label
-                        htmlFor={option.value}
-                        className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
-                      >
-                        {option.label}
-                      </Label>
-                      <p className="text-sm text-muted-foreground">
-                        {option.description}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </RadioGroup>
-              {selectedPreset === 'custom' && (
-                <div className="mt-4">
-                  <Label htmlFor="custom-cron">Custom Cron Expression</Label>
-                  <Input
-                    id="custom-cron"
-                    placeholder="0 0 * * *"
-                    value={customCron}
-                    aria-invalid={fieldErrors.cron ? true : undefined}
-                    aria-describedby={
-                      fieldErrors.cron ? 'custom-cron-error' : undefined
-                    }
-                    onChange={(e) => {
-                      clearFieldError('cron')
-                      setCustomCron(e.target.value)
-                    }}
-                    className="mt-1"
-                  />
-                  {fieldErrors.cron && (
-                    <p
-                      id="custom-cron-error"
-                      className="mt-1 text-sm font-medium text-destructive"
-                    >
-                      {fieldErrors.cron}
-                    </p>
-                  )}
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Format: second minute hour day month weekday. Use names such
-                    as SUN for weekdays.
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-
           <div className="grid gap-2">
-            <Label htmlFor="retention">Retention Period (days)</Label>
+            <Label htmlFor="retention">Retention period (days)</Label>
             <Input
               id="retention"
               type="number"
@@ -402,102 +380,34 @@ export function CreateBackupSchedule() {
           <div>
             <h2 className="font-semibold">Backup coverage</h2>
             <p className="text-sm text-muted-foreground">
-              Select the databases included in every run.
+              Choose what every run backs up.
             </p>
           </div>
-          <div className="grid gap-2">
-            <Label>Backup targets</Label>
-            <RadioGroup
-              value={backupMode}
-              onValueChange={(v) => {
-                if (v === 'all') clearFieldError('services')
-                setBackupMode(v as 'all' | 'specific')
-              }}
-              className="gap-4"
-            >
-              <div className="flex items-start space-x-3 space-y-0">
-                <RadioGroupItem value="all" id="mode-all" />
-                <div className="grid gap-1 leading-none">
-                  <Label
-                    htmlFor="mode-all"
-                    className="text-sm font-medium leading-none"
-                  >
-                    All databases (recommended)
-                  </Label>
-                  <p className="text-sm text-muted-foreground">
-                    Back up every database currently on the host — and any new
-                    database you create later, automatically.
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-start space-x-3 space-y-0">
-                <RadioGroupItem value="specific" id="mode-specific" />
-                <div className="grid gap-1 leading-none">
-                  <Label
-                    htmlFor="mode-specific"
-                    className="text-sm font-medium leading-none"
-                  >
-                    Specific databases
-                  </Label>
-                  <p className="text-sm text-muted-foreground">
-                    Pick the databases this schedule should back up. New
-                    databases are not included unless you attach them.
-                  </p>
-                </div>
-              </div>
-            </RadioGroup>
-            {backupMode === 'specific' && (
-              <div
-                id="schedule-services"
-                role="group"
-                aria-label="Databases to back up"
-                aria-invalid={fieldErrors.services ? true : undefined}
-                aria-describedby={
-                  fieldErrors.services ? 'schedule-services-error' : undefined
-                }
-                tabIndex={-1}
-                className="mt-2 rounded-md border p-2 aria-invalid:border-destructive"
-              >
-                <ScheduleServicesSelector
-                  value={selectedServiceIds}
-                  onChange={(next) => {
-                    clearFieldError('services')
-                    setSelectedServiceIds(next)
-                  }}
-                  disabled={createMutation.isPending}
-                />
-              </div>
-            )}
-            {backupMode === 'specific' && fieldErrors.services && (
-              <p
-                id="schedule-services-error"
-                className="text-sm font-medium text-destructive"
-              >
-                {fieldErrors.services}
-              </p>
-            )}
-            <div className="mt-3 flex items-start justify-between gap-3 rounded-md border p-3">
-              <div className="grid gap-1 leading-tight">
-                <Label
-                  htmlFor="include-control-plane"
-                  className="text-sm font-medium"
-                >
-                  Also back up the Temps control plane
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  Includes Temps&apos;s own database (users, projects, service
-                  configs, audit logs, error groups). Recommended unless you use
-                  Temps purely as a backup orchestrator for external databases.
-                </p>
-              </div>
-              <Switch
-                id="include-control-plane"
-                checked={includeControlPlane}
-                onCheckedChange={setIncludeControlPlane}
+          <BackupCoverageOptions
+            idPrefix=""
+            mode={backupMode}
+            onModeChange={(mode) => {
+              clearFieldError('services')
+              setBackupMode(mode)
+            }}
+            includeControlPlane={includeControlPlane}
+            onIncludeControlPlaneChange={(include) => {
+              clearFieldError('services')
+              setIncludeControlPlane(include)
+            }}
+            error={fieldErrors.services}
+            disabled={createMutation.isPending}
+            servicesSelector={
+              <ScheduleServicesSelector
+                value={selectedServiceIds}
+                onChange={(next) => {
+                  clearFieldError('services')
+                  setSelectedServiceIds(next)
+                }}
                 disabled={createMutation.isPending}
               />
-            </div>
-          </div>
+            }
+          />
 
           <div className="grid gap-2">
             <Label htmlFor="max-runtime">Max runtime (hours)</Label>

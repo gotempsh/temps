@@ -23,23 +23,28 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
     },
-    routing::{get, post, put},
-    Json, Router,
+    routing::{delete, get, post, put},
+    Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::time::Duration;
-use temps_agents::sandbox::ExecStream;
+use temps_sandbox_providers::ExecStream;
 use tokio_stream::wrappers::BroadcastStream;
 use utoipa::ToSchema;
 
 use temps_auth::{permissions::Permission, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
+use temps_entities::deployment_tokens::DeploymentTokenPermission;
+use temps_entities::ingress_mode::SandboxPreviewAccess;
 
 use crate::error::SandboxError;
+use crate::handlers::shared_streams::{
+    stream_end_reason, until_access_ends, SHARED_STREAM_RECHECK,
+};
 use crate::handlers::SandboxAppState;
 
 /// Reject the request unless the caller carries a sandbox-specific scope
@@ -69,6 +74,59 @@ pub(crate) fn require_sandbox_admin(
     )
 }
 
+/// Gate a read of sandbox state: `sandboxes:read`, or `projects:read` for
+/// tokens minted before the sandbox scopes existed.
+pub(crate) fn require_sandbox_read(auth: &temps_auth::context::AuthContext) -> Result<(), Problem> {
+    sandbox_permission_guard(auth, Permission::SandboxesRead, Permission::ProjectsRead)
+}
+
+pub(crate) fn require_sandbox_write(
+    auth: &temps_auth::context::AuthContext,
+) -> Result<(), Problem> {
+    sandbox_permission_guard(auth, Permission::SandboxesWrite, Permission::ProjectsWrite)
+}
+
+/// Who is calling, as the sandbox service sees it: a signed-in user, who
+/// reaches their own sandboxes and the workspaces shared with them through
+/// an explicit grant on the workspace's project (confined to the project of
+/// a project-scoped API key), or a deployment token, which reaches no
+/// sandbox. A principal without a user is treated like a deployment token.
+pub(crate) fn sandbox_caller(auth: &temps_auth::context::AuthContext) -> SandboxCaller {
+    match auth.user_id_opt() {
+        Some(user_id) if !auth.is_deployment_token() => SandboxCaller::User {
+            user_id,
+            credential_project: auth.project_id(),
+        },
+        _ => SandboxCaller::DeploymentToken {
+            project_id: auth.project_id(),
+        },
+    }
+}
+
+/// Whether `auth`'s credential passes the instance-level gate of the
+/// handlers that perform `action` (the same pairs they pass to
+/// [`sandbox_permission_guard`]). A read-only API key of a sandbox's creator
+/// can read it but not run commands in it, whatever the sandbox allows.
+fn credential_allows(auth: &temps_auth::context::AuthContext, action: SandboxAction) -> bool {
+    let (primary, fallback) = match action {
+        SandboxAction::Read => (Permission::SandboxesRead, Permission::ProjectsRead),
+        SandboxAction::Write | SandboxAction::Manage => {
+            (Permission::SandboxesWrite, Permission::ProjectsWrite)
+        }
+        SandboxAction::Exec => (Permission::SandboxesExec, Permission::ProjectsWrite),
+    };
+    auth.has_permission(&primary) || auth.has_permission(&fallback)
+}
+
+/// Cut the actions reported to the caller down to what their credential
+/// can actually do: what the sandbox allows them and what the credential
+/// passes, both.
+fn limit_to_credential(access: &mut SandboxAccess, auth: &temps_auth::context::AuthContext) {
+    access
+        .allowed
+        .retain(|action| credential_allows(auth, *action));
+}
+
 pub(crate) fn sandbox_permission_guard(
     auth: &temps_auth::context::AuthContext,
     primary: Permission,
@@ -95,7 +153,8 @@ use crate::services::exec::{ExecOptions, ExecResult};
 use crate::services::fs::StatInfo;
 use crate::services::job_tracker::{JobState, JobStatus};
 use crate::services::sandbox_service::{
-    CreateSandboxRequest, SandboxLifecycle, SandboxSource, SandboxSummary,
+    AccessibleSandbox, CreateSandboxRequest, SandboxAccess, SandboxAction, SandboxCaller,
+    SandboxLifecycle, SandboxSource, SandboxSummary,
 };
 
 // ── Error → Problem conversion ──────────────────────────────────────────────
@@ -106,12 +165,35 @@ impl From<SandboxError> for Problem {
             SandboxError::NotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Sandbox Not Found")
                 .with_detail(error.to_string()),
+            SandboxError::ActionNotGranted { .. } => problemdetails::new(StatusCode::FORBIDDEN)
+                .with_type("https://temps.sh/probs/sandbox-action-not-granted")
+                .with_title("Workspace Action Not Granted")
+                .with_detail(error.to_string()),
+            // The checker's own error is in the server log; it may name
+            // internals, so the caller gets a fixed detail.
+            SandboxError::AccessCheckFailed { ref sandbox_id, .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_type("https://temps.sh/probs/project-access-check-failed")
+                    .with_title("Sandbox Access Check Failed")
+                    .with_detail(format!(
+                        "Could not check your access to sandbox {sandbox_id}. Try again later."
+                    ))
+            }
             SandboxError::VmNotRunning { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_type("https://temps.sh/probs/sandbox-vm-not-running")
                 .with_title("Sandbox VM Not Running")
                 .with_detail(error.to_string()),
             SandboxError::JobNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Job Not Found")
+                .with_detail(error.to_string()),
+            SandboxError::CreationNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Sandbox Create Not Found")
+                .with_detail(error.to_string()),
+            SandboxError::CreationIdInvalid { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid Creation Id")
+                .with_detail(error.to_string()),
+            SandboxError::CreationIdInUse { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Creation Id In Use")
                 .with_detail(error.to_string()),
             SandboxError::CreateFailed { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -155,9 +237,17 @@ impl From<SandboxError> for Problem {
             SandboxError::FileOp { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Sandbox FS Operation Failed")
                 .with_detail(error.to_string()),
-            SandboxError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
-                .with_title("Validation Error")
-                .with_detail(error.to_string()),
+            SandboxError::PublicAccessRuleNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_type("https://temps.sh/probs/sandbox-public-access-rule-not-found")
+                    .with_title("Public Access Rule Not Found")
+                    .with_detail(error.to_string())
+            }
+            SandboxError::CpuLimit { .. } | SandboxError::Validation { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Validation Error")
+                    .with_detail(error.to_string())
+            }
             SandboxError::InvalidState { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Invalid Sandbox State")
                 .with_detail(error.to_string()),
@@ -167,9 +257,27 @@ impl From<SandboxError> for Problem {
             SandboxError::ProjectNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Project Not Found")
                 .with_detail(error.to_string()),
+            SandboxError::AlreadyAttachedToProject { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Sandbox Already Attached To A Project")
+                    .with_detail(error.to_string())
+            }
             SandboxError::ProjectHasNoRepo { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Project Has No Repository")
                 .with_detail(error.to_string()),
+            // The provider's own error text describes a connection the caller
+            // may not own (an organization's); it was logged where the error
+            // was raised, and the response names the project and repository.
+            SandboxError::ProjectRepositoryUnresolved { .. } => {
+                problemdetails::new(StatusCode::BAD_GATEWAY)
+                    .with_title("Project Repository Unavailable")
+                    .with_detail(error.caller_detail())
+            }
+            SandboxError::GitConnectionInactive { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Git Connection Inactive")
+                    .with_detail(error.to_string())
+            }
             SandboxError::Timeout { .. } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
                 .with_title("Sandbox Operation Timed Out")
                 .with_detail(error.to_string()),
@@ -194,6 +302,12 @@ impl From<SandboxError> for Problem {
                     .with_title("Not Available For Sandboxes On Worker Nodes")
                     .with_detail(error.to_string())
             }
+            SandboxError::EgressPolicyUnsupported { .. } => {
+                problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_type("https://temps.sh/probs/sandbox-egress-policy-unsupported")
+                    .with_title("Egress Policy Not Supported By This Backend")
+                    .with_detail(error.to_string())
+            }
             SandboxError::NodeNotFound { .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
                     .with_type("https://temps.sh/probs/sandbox-node-not-found")
@@ -215,12 +329,12 @@ impl From<SandboxError> for Problem {
             // ADR 063. No `setup_path`: a worker does not make the control
             // plane able to run this; the message says what does.
             SandboxError::NoLocalHost { .. } => problemdetails::new(StatusCode::CONFLICT)
-                .with_type(temps_agents::error::NO_LOCAL_SANDBOX_HOST_TYPE)
-                .with_title(temps_agents::error::NO_LOCAL_SANDBOX_HOST_TITLE)
+                .with_type(temps_agent_core::error::NO_LOCAL_SANDBOX_HOST_TYPE)
+                .with_title(temps_agent_core::error::NO_LOCAL_SANDBOX_HOST_TITLE)
                 .with_detail(error.to_string())
                 .with_value(
                     "error_code",
-                    temps_agents::error::NO_LOCAL_SANDBOX_HOST_ERROR_CODE,
+                    temps_agent_core::error::NO_LOCAL_SANDBOX_HOST_ERROR_CODE,
                 ),
             // ADR 063: the same problem every "needs a worker" path returns,
             // so the console offers the same Add worker node action.
@@ -291,6 +405,11 @@ impl From<SandboxError> for Problem {
             SandboxError::LimitSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Limit Settings Unavailable")
+                    .with_detail(error.to_string())
+            }
+            SandboxError::RetentionSettings { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Sandbox Retention Settings Unavailable")
                     .with_detail(error.to_string())
             }
             SandboxError::UserSandboxLimitReached { .. } => {
@@ -551,6 +670,13 @@ pub struct ResourcesBody {
 
 #[derive(Debug, Deserialize, ToSchema, Default)]
 pub struct CreateSandboxBody {
+    /// Id the client gives this create, so it can read the create's steps
+    /// from `GET /v1/sandboxes/creations/{creation_id}` while it waits for
+    /// this request: 8 to 64 letters, digits, `-` or `_`, new for every
+    /// create (a UUID works). Optional.
+    #[serde(default)]
+    #[schema(example = "6f1c2a9e-3b7d-4e0a-9c55-0d2f8a1b7e43")]
+    pub creation_id: Option<String>,
     /// Permit installing/running Docker with normal guest-root privileges.
     /// Requires backend="microsandbox". Does not install Docker or expose the host socket.
     #[serde(default)]
@@ -570,8 +696,8 @@ pub struct CreateSandboxBody {
     /// Extra env vars baked into the container on create.
     #[serde(default)]
     pub env: HashMap<String, String>,
-    /// CPU cores, `[0.01, 16]` (lower if an administrator set a maximum).
-    /// Omit for the operator's default.
+    /// CPU cores, `[0.01, 16]`, bounded by the placement host and any
+    /// administrator maximum. Omit for the effective placement default.
     #[schema(minimum = 0.01, maximum = 16.0)]
     #[serde(default)]
     pub cpu_limit: Option<f64>,
@@ -664,6 +790,17 @@ pub struct CreateSandboxBody {
     #[schema(example = "worker-1")]
     pub node: Option<String>,
 
+    /// Which outside destinations the sandbox may reach (temps-native).
+    /// Omit for `{"mode": "internet"}`: any public destination on ports 80
+    /// and 443. `{"mode": "restricted", "rules": [...]}` allows only the
+    /// listed hosts (`api.example.com`, or `*.example.com` for subdomains)
+    /// and CIDR blocks, each on its `ports` (default 80 and 443). Private,
+    /// loopback, link-local and metadata addresses are never reachable.
+    /// A restricted policy needs the docker backend; elsewhere the create
+    /// fails with 422. Change it later with `PUT /v1/sandboxes/{id}/egress-policy`.
+    #[serde(default)]
+    pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
+
     // ── `@vercel/sandbox` fields accepted for compatibility and ignored.
     // We accept them so SDK calls don't 422 on `deny_unknown_fields`; we
     // don't act on them because temps has no equivalent concept today.
@@ -700,39 +837,31 @@ impl From<CreateSandboxBody> for CreateSandboxRequest {
             // operator's maximums and per-user cap; the service applies them
             // once it knows which node the sandbox lands on.
             enforce_operator_limits: true,
+            // Decided by the handler from the caller's permissions.
+            temps_api_token_permissions: Vec::new(),
             from_snapshot_artifact: None,
             host_work_dir_override: None,
             node: b.node,
+            egress_policy: b.egress_policy,
+            creation_id: b.creation_id,
         }
     }
 }
 
-/// Ceilings for the resource limits a caller may request on create. The
-/// provider treats a request value as authoritative (the operator's
-/// `agent_sandbox` settings are only the defaults for omitted fields), so
-/// without a ceiling here any `sandboxes:write` key could ask for no process
-/// cap (`pids_limit <= 0` means "unlimited" to Docker) or for more memory than
-/// the host has. Generous enough for real workloads, finite so the host's
-/// pid table and memory stay protected from untrusted code.
-pub const MAX_SANDBOX_CPU_CORES: f64 = 16.0;
-/// Floors below which the request cannot be enforced. Docker takes CPU as
-/// integer NanoCPUs, so a tiny positive value truncates to 0, which Docker
-/// reads as "no CPU quota"; it also rejects memory limits under 6 MB.
-pub const MIN_SANDBOX_CPU_CORES: f64 = 0.01;
-pub const MIN_SANDBOX_MEMORY_MB: u64 = 6;
-pub const MAX_SANDBOX_MEMORY_MB: u64 = 32 * 1024;
-pub const MAX_SANDBOX_PIDS_LIMIT: i64 = 4096;
-pub const MAX_SANDBOX_DISK_MB: u64 = 64 * 1024;
+pub use crate::services::create_policy::{
+    MAX_SANDBOX_CPU_CORES, MAX_SANDBOX_DISK_MB, MAX_SANDBOX_MEMORY_MB, MAX_SANDBOX_PIDS_LIMIT,
+    MIN_SANDBOX_CPU_CORES, MIN_SANDBOX_MEMORY_MB,
+};
 
 /// Reject caller-supplied resource limits that are non-positive, non-finite
 /// or above the ceilings. `None` is always accepted: it selects the
 /// operator's defaults.
 fn validate_resource_limits(req: &CreateSandboxRequest) -> Result<(), SandboxError> {
     if let Some(cpu) = req.cpu_limit {
-        if !cpu.is_finite() || !(MIN_SANDBOX_CPU_CORES..=MAX_SANDBOX_CPU_CORES).contains(&cpu) {
+        if !cpu.is_finite() || cpu < MIN_SANDBOX_CPU_CORES {
             return Err(SandboxError::Validation {
                 message: format!(
-                    "cpu_limit/vcpus must be between {MIN_SANDBOX_CPU_CORES} and {MAX_SANDBOX_CPU_CORES}, got {cpu}"
+                    "cpu_limit/vcpus must be finite and at least {MIN_SANDBOX_CPU_CORES}, got {cpu}"
                 ),
             });
         }
@@ -773,6 +902,9 @@ fn map_status(s: &str) -> &'static str {
     match s {
         "running" => "running",
         "stopped" => "stopped",
+        // The container is being removed; the row becomes `destroyed`
+        // (`aborted`) once the removal is confirmed.
+        "removal_pending" => "stopping",
         "destroyed" => "aborted",
         "failed" => "failed",
         _ => "pending",
@@ -826,6 +958,13 @@ pub struct SandboxInner {
     pub preview_url_template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_password_hint: Option<String>,
+    /// Who may open the preview URLs: `temps_login` (a signed-in Temps user
+    /// who may read this sandbox; the default), `password` (whoever knows the
+    /// preview password) or `public` (anyone).
+    pub preview_access: SandboxPreviewAccess,
+    /// Client networks allowed to open the preview URLs, as normalised
+    /// CIDRs. Checked before `preview_access`; empty = any address.
+    pub preview_allowed_cidrs: Vec<String>,
     /// Agent run this sandbox executes (autofixer / workflow agent).
     /// `None` for sandboxes created via this API.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -845,6 +984,67 @@ pub struct SandboxInner {
     /// Name of the hosting node; `"control-plane"` for control-plane
     /// sandboxes.
     pub node_name: String,
+    /// Which outside destinations the sandbox may reach (temps-native).
+    pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
+    /// Whether every outbound connection is recorded as an OpenTelemetry
+    /// log record of the sandbox's project. See
+    /// `GET /v1/sandboxes/{id}/egress-recording` for whether it can be.
+    pub egress_recording: bool,
+    /// When this sandbox becomes eligible to be destroyed, with its files,
+    /// because it has stayed stopped for the stopped-sandbox retention
+    /// period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+    /// resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+    /// after that time: passes run every 15 minutes and take at most 25
+    /// sandboxes each, and a worker that does not answer delays it further.
+    /// `null` when the retention will not destroy it (it is running, a
+    /// workspace, an agent run's or an AI application workspace, or the
+    /// retention is set to 0), and also when the date could not be worked
+    /// out because the retention setting or its start could not be read; in
+    /// that case `null` does not mean the sandbox is kept.
+    pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The Temps user who created the sandbox (temps-native). A workspace
+    /// shared through its project shows its creator here, not the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<i32>,
+    /// The name of that user, on a workspace shared with the caller through
+    /// its project (`access.shared`), so a client can say whose it is
+    /// (temps-native). Absent on the caller's own sandboxes, when the
+    /// creator no longer has access to the project, and when their user is
+    /// gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    /// How the caller reaches the sandbox (temps-native). Present on
+    /// `GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<SandboxAccessResponse>,
+}
+
+/// How the caller reaches a sandbox.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SandboxAccessResponse {
+    /// `false` for the sandbox's creator. `true` when the caller is someone
+    /// else who reaches this workspace through a team grant on its project.
+    pub shared: bool,
+    /// What the caller may do with this credential: `read` (see it, read
+    /// files and logs, open its preview), `write` (write files, pause,
+    /// resume, restart, extend, snapshot, mint an expiring preview link),
+    /// `exec` (run commands, open a terminal) and `manage` (destroy it).
+    /// Both what the sandbox allows the caller (the creator: all four; a
+    /// project member: what their project role allows) and what the
+    /// credential's scopes allow, so a read-only API key reports `read` only.
+    /// Taking a snapshot needs the `sandboxes:write` scope itself: a key
+    /// that reports `write` through the older `projects:write` scope alone
+    /// can do everything else `write` lists, but not snapshot.
+    pub actions: Vec<SandboxAction>,
+}
+
+impl From<SandboxAccess> for SandboxAccessResponse {
+    fn from(access: SandboxAccess) -> Self {
+        Self {
+            shared: access.shared,
+            actions: access.allowed,
+        }
+    }
 }
 
 /// `@vercel/sandbox` wraps every single-sandbox response as
@@ -866,6 +1066,12 @@ impl SandboxResponse {
         template: String,
         parts: &crate::services::preview_urls::PreviewUrlParts,
     ) -> Self {
+        let mut s = s;
+        // The preview password hint is part of a credential the creator set;
+        // someone the workspace is shared with does not see it.
+        if s.access.as_ref().is_some_and(|access| access.shared) {
+            s.preview_password_hint = None;
+        }
         let created_ms = s.created_at.timestamp_millis();
         let expires_ms = s.expires_at.timestamp_millis();
         let timeout_ms = (expires_ms - created_ms).max(0) as u64;
@@ -874,23 +1080,17 @@ impl SandboxResponse {
             .strip_prefix("sbx_")
             .unwrap_or(&s.public_id)
             .to_string();
-        // Preview URLs only route to control-plane sandboxes today; a worker
-        // sandbox advertising one would hand out a URL that never answers
-        // (ADR-048 phase 2). Clients read the empty template as "no preview".
-        let (template, routes) = if s.node_id.is_some() {
-            (String::new(), Vec::new())
-        } else {
-            let routes = s
-                .ports
-                .iter()
-                .map(|port| SandboxRoute {
-                    url: parts.url_for(&s.public_id, *port),
-                    subdomain: format!("ws-{}-{}", label, port),
-                    port: *port as u32,
-                })
-                .collect();
-            (template, routes)
-        };
+        // Worker sandboxes are served too: the proxy relays their previews
+        // through the worker's agent.
+        let routes = s
+            .ports
+            .iter()
+            .map(|port| SandboxRoute {
+                url: parts.url_for(&s.public_id, *port),
+                subdomain: format!("ws-{}-{}", label, port),
+                port: *port as u32,
+            })
+            .collect();
         Self {
             sandbox: SandboxInner {
                 id: s.public_id,
@@ -911,12 +1111,20 @@ impl SandboxResponse {
                 disk_size_mb: s.disk_size_mb,
                 preview_url_template: template,
                 preview_password_hint: s.preview_password_hint,
+                preview_access: s.preview_access,
+                preview_allowed_cidrs: s.preview_allowed_cidrs,
                 agent_run_id: s.agent_run_id,
                 lifecycle: s.lifecycle,
                 project_id: s.project_id,
                 source_repo_url: s.source_repo_url,
                 node_id: s.node_id,
                 node_name: s.node_name,
+                egress_policy: s.egress_policy,
+                egress_recording: s.egress_recording,
+                retention_destroys_at: s.retention_destroys_at,
+                owner_user_id: s.owner_user_id,
+                owner_name: s.owner_name,
+                access: s.access.map(SandboxAccessResponse::from),
             },
             routes,
         }
@@ -1252,14 +1460,37 @@ pub struct SandboxDomainResponse {
 
 /// Build a `SandboxResponse` with the preview URL template attached.
 /// Shared by every handler that returns a single sandbox so the template
-/// wiring lives in one place.
+/// wiring lives in one place. `viewer` is who the response is for: someone
+/// other than the sandbox's creator (a project member it is shared with)
+/// never gets the creator's preview password hint.
 async fn build_response(
     state: &Arc<SandboxAppState>,
     row: temps_entities::sandboxes::Model,
+    viewer: SandboxCaller,
 ) -> SandboxResponse {
     let parts = state.sandbox_service.preview_parts().await;
     let template = parts.host_template(&row.public_id);
-    let mut summary = [SandboxSummary::from(&row)];
+    let mut summary = SandboxSummary::from(&row);
+    if viewer.user_id().is_none() || row.user_id != viewer.user_id() {
+        summary.preview_password_hint = None;
+    }
+    let mut summary = [summary];
+    state.sandbox_service.fill_node_names(&mut summary).await;
+    let [summary] = summary;
+    SandboxResponse::with_template(summary, template, &parts)
+}
+
+/// [`build_response`] for a sandbox resolved for a caller, carrying how
+/// they reach it.
+async fn build_accessible_response(
+    state: &Arc<SandboxAppState>,
+    found: AccessibleSandbox,
+) -> SandboxResponse {
+    let parts = state.sandbox_service.preview_parts().await;
+    let template = parts.host_template(&found.row.public_id);
+    let mut summary = SandboxSummary::from(&found.row);
+    summary.access = Some(found.access);
+    let mut summary = [summary];
     state.sandbox_service.fill_node_names(&mut summary).await;
     let [summary] = summary;
     SandboxResponse::with_template(summary, template, &parts)
@@ -1295,7 +1526,8 @@ async fn build_summary_responses(
         (status = 400, description = "Validation error, including a CPU, memory, process or disk limit outside the allowed range or above the administrator's maximum"),
         (status = 401, description = "Unauthorized"),
         (status = 422, description = "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 502, description = "The project's git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails)
     ),
     security(("bearer_auth" = []))
 )]
@@ -1345,6 +1577,10 @@ pub async fn create_sandbox(
     let from_snapshot_id = body.from_snapshot.clone();
     let mut req: crate::services::sandbox_service::CreateSandboxRequest = body.into();
     validate_resource_limits(&req)?;
+    // A project-attached workspace gets a deployment token of its own only
+    // when its creator could have created one directly, and never with more
+    // than its creator could grant one.
+    req.temps_api_token_permissions = workspace_token_permissions(&auth);
     // Held through provider restore so a concurrent delete cannot remove the
     // verified artifact after resolution but before it is consumed.
     let mut artifact_lifecycle_guard = None;
@@ -1371,9 +1607,22 @@ pub async fn create_sandbox(
         req.from_snapshot_artifact = Some(artifact);
     }
 
-    let row = state.sandbox_service.create_sandbox(user_id, req).await?;
-    drop(artifact_lifecycle_guard);
-    let resp = build_response(&state, row).await;
+    // Detached: a client or proxy that gives up must not cancel the create
+    // halfway (see `spawn_create`).
+    let row = state
+        .sandbox_service
+        .spawn_create(user_id, req, artifact_lifecycle_guard)
+        .await
+        .map_err(|join_error| {
+            tracing::error!(user_id, error = %join_error, "sandbox create task stopped unexpectedly");
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .title("Sandbox Create Failed")
+                .detail(format!(
+                    "The sandbox create for user {user_id} stopped unexpectedly: {join_error}"
+                ))
+                .build()
+        })??;
+    let resp = build_response(&state, row, sandbox_caller(&auth)).await;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -1396,22 +1645,25 @@ pub async fn list_sandboxes(
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let page = q.page.unwrap_or(1);
-    let page_size = q.page_size.or(q.limit).unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(q.page_size.or(q.limit));
     let lifecycle = q
         .lifecycle
         .as_deref()
         .map(SandboxLifecycle::parse)
         .transpose()?;
-    let (items, total) = state
+    let (mut items, total) = state
         .sandbox_service
         .list_for_user(
-            auth.user_id(),
+            sandbox_caller(&auth),
             Some(page),
             Some(page_size),
             lifecycle,
             q.project_id,
         )
         .await?;
+    for access in items.iter_mut().filter_map(|item| item.access.as_mut()) {
+        limit_to_credential(access, &auth);
+    }
     let envelopes = build_summary_responses(&state, items).await;
     let sandboxes: Vec<SandboxInner> = envelopes.into_iter().map(|e| e.sandbox).collect();
     let has_next = (page * page_size) < total;
@@ -1432,7 +1684,9 @@ pub struct SandboxEvent {
     /// Machine-readable operation (`created`, `stopped`, `resumed`,
     /// `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
     /// `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-    /// `destroyed`).
+    /// `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+    /// stopped-sandbox retention pass, not a user; its detail carries
+    /// `stopped_at` and `idle_deadline`.
     pub event_type: String,
     /// Optional structured context (shape depends on `event_type`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1453,7 +1707,9 @@ pub struct EventsQuery {
 }
 
 /// The operations timeline for a sandbox (lifecycle events only — never
-/// shell/exec activity), newest first.
+/// shell/exec activity), newest first. Still readable by its owner after the
+/// sandbox is destroyed, so the last event (`destroyed` or
+/// `destroyed_by_retention`) says why it is gone.
 #[utoipa::path(
     tag = "Sandboxes",
     get,
@@ -1470,7 +1726,7 @@ pub async fn list_events(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let rows = state
         .sandbox_service
-        .list_events(&id, auth.user_id(), q.limit.unwrap_or(100))
+        .list_events(&id, sandbox_caller(&auth), q.limit.unwrap_or(100))
         .await?;
     let events = rows
         .into_iter()
@@ -1514,6 +1770,109 @@ pub async fn resize_sandbox(
         .sandbox_service
         .resize_sandbox(&id, auth.user_id(), body.disk_size_mb)
         .await?;
+    let envelopes = build_summary_responses(&state, vec![SandboxSummary::from(&model)]).await;
+    Ok(Json(envelopes.into_iter().next()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SandboxEgressPolicyUpdatedAudit {
+    context: temps_core::AuditContext,
+    sandbox_id: String,
+    egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
+}
+
+impl temps_core::AuditOperation for SandboxEgressPolicyUpdatedAudit {
+    fn operation_type(&self) -> String {
+        "SANDBOX_EGRESS_POLICY_UPDATED".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        serde_json::to_string(self).map_err(|source| {
+            temps_core::AuditError::serialize(
+                format!(
+                    "SandboxEgressPolicyUpdatedAudit for sandbox {}",
+                    self.sandbox_id
+                ),
+                source,
+            )
+        })
+    }
+}
+
+/// Replace which outside destinations the sandbox may reach.
+///
+/// `{"mode": "internet"}` allows any public destination on ports 80 and 443;
+/// `{"mode": "restricted", "rules": [{"host": "api.example.com", "ports": [443]},
+/// {"cidr": "1.1.1.0/24"}]}` allows only what a rule lists (`*.example.com`
+/// matches subdomains; `ports` defaults to 80 and 443). Private, loopback,
+/// link-local and metadata destinations are refused in every mode, and the
+/// Temps model, MCP and git relays keep working whatever the policy. A
+/// refused request gets a 403 from the sandbox's proxy naming the
+/// destination and the policy.
+///
+/// Applied before it is stored: on a running Docker sandbox the egress proxy
+/// is replaced, which interrupts outbound connections for a second or two
+/// and closes open tunnels; a stopped sandbox gets it on its next start.
+#[utoipa::path(
+    tag = "Sandboxes",
+    put,
+    path = "/v1/sandboxes/{id}/egress-policy",
+    params(("id" = String, Path, description = "Sandbox id (`sbx_...`)")),
+    request_body = temps_sandbox_providers::SandboxEgressPolicy,
+    responses(
+        (status = 200, description = "Policy applied and stored", body = SandboxResponse),
+        (status = 400, description = "Invalid policy (the detail names the rule and value)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "Insufficient permissions", body = temps_core::problemdetails::ProblemDetails),
+        (status = 404, description = "Sandbox not found", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "Sandbox is not running or stopped, or belongs to an agent run", body = temps_core::problemdetails::ProblemDetails),
+        (status = 422, description = "The sandbox's backend cannot enforce a restricted policy", body = temps_core::problemdetails::ProblemDetails),
+        (status = 503, description = "The sandbox's backend or node is unavailable", body = temps_core::problemdetails::ProblemDetails)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn set_egress_policy(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<SandboxAppState>>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
+    Path(id): Path<String>,
+    Json(policy): Json<temps_sandbox_providers::SandboxEgressPolicy>,
+) -> Result<impl IntoResponse, Problem> {
+    sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
+    let user_id = auth.user_id();
+    let model = state
+        .sandbox_service
+        .set_egress_policy(&id, user_id, policy)
+        .await?;
+
+    if let Some(ref audit) = state.audit_service {
+        let event = SandboxEgressPolicyUpdatedAudit {
+            context: temps_core::AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            sandbox_id: id.clone(),
+            egress_policy: model.egress_policy.0.clone(),
+        };
+        if let Err(e) = audit.create_audit_log(&event).await {
+            tracing::error!(
+                user_id = %user_id,
+                sandbox_id = %id,
+                "sandbox egress policy: failed to write audit log: {}",
+                e
+            );
+        }
+    }
+
     let envelopes = build_summary_responses(&state, vec![SandboxSummary::from(&model)]).await;
     Ok(Json(envelopes.into_iter().next()))
 }
@@ -1574,11 +1933,12 @@ pub async fn get_sandbox(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
-    let row = state
+    let mut found = state
         .sandbox_service
-        .find_by_public_id(&id, auth.user_id())
+        .find_accessible(&id, sandbox_caller(&auth), SandboxAction::Read)
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    limit_to_credential(&mut found.access, &auth);
+    Ok(Json(build_accessible_response(&state, found).await))
 }
 
 #[utoipa::path(
@@ -1601,7 +1961,7 @@ pub async fn stop_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .destroy_sandbox(&id, auth.user_id())
+        .destroy_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1626,7 +1986,7 @@ pub async fn destroy_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .destroy_sandbox(&id, auth.user_id())
+        .destroy_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1654,7 +2014,7 @@ pub async fn extend_timeout(
         .sandbox_service
         .extend_timeout(
             &id,
-            auth.user_id(),
+            sandbox_caller(&auth),
             body.resolve_secs().ok_or_else(|| {
                 Problem::from(SandboxError::Validation {
                     message: "either extra_secs or duration must be provided".to_string(),
@@ -1662,7 +2022,9 @@ pub async fn extend_timeout(
             })?,
         )
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1684,9 +2046,11 @@ pub async fn pause_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .pause_sandbox(&id, auth.user_id())
+        .pause_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1708,9 +2072,11 @@ pub async fn resume_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .resume_sandbox(&id, auth.user_id())
+        .resume_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1732,9 +2098,11 @@ pub async fn restart_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .restart_sandbox(&id, auth.user_id())
+        .restart_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1767,7 +2135,9 @@ pub async fn source_sandbox(
         .sandbox_service
         .clone_source(&id, auth.user_id(), &source)
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 // ── Exec ────────────────────────────────────────────────────────────────────
@@ -1792,7 +2162,7 @@ pub async fn exec(
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let result = state
         .sandbox_service
-        .exec(&id, auth.user_id(), body.into())
+        .exec(&id, sandbox_caller(&auth), body.into())
         .await?;
     Ok(Json(ExecResponse::from(result)))
 }
@@ -1817,7 +2187,7 @@ pub async fn exec_detached(
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let job_id = state
         .sandbox_service
-        .exec_detached(&id, auth.user_id(), body.into())
+        .exec_detached(&id, sandbox_caller(&auth), body.into())
         .await?;
     Ok((StatusCode::ACCEPTED, Json(ExecDetachedResponse { job_id })))
 }
@@ -1840,7 +2210,7 @@ pub async fn list_jobs(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let items = state
         .sandbox_service
-        .list_jobs(&id, auth.user_id())
+        .list_jobs(&id, sandbox_caller(&auth))
         .await?
         .into_iter()
         .map(JobSummaryResponse::from)
@@ -1866,7 +2236,7 @@ pub async fn job_status(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let state_snapshot = state
         .sandbox_service
-        .job_status(&id, auth.user_id(), &job_id)
+        .job_status(&id, sandbox_caller(&auth), &job_id)
         .await?;
     Ok(Json(JobStatusResponse::from(state_snapshot)))
 }
@@ -1880,7 +2250,9 @@ pub async fn job_status(
 ///
 /// A "done" sentinel event fires when the broadcast channel closes
 /// (the exec task has exited and dropped the sender), signalling
-/// callers they can stop reading.
+/// callers they can stop reading. A project member's stream on a workspace
+/// shared with them ends instead with an `error` event (`{code, message}`)
+/// once their access ends; the job may still be running.
 #[utoipa::path(
     tag = "Sandboxes",
     get,
@@ -1897,9 +2269,10 @@ pub async fn job_logs(
     Path((id, job_id)): Path<(String, String)>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
+    let caller = sandbox_caller(&auth);
     let rx = state
         .sandbox_service
-        .subscribe_job_logs(&id, auth.user_id(), &job_id)
+        .subscribe_job_logs(&id, caller, &job_id)
         .await?;
 
     // `BroadcastStream` maps `RecvError::Lagged` → an error yielded on the
@@ -1925,9 +2298,20 @@ pub async fn job_logs(
         ),
     });
 
-    let done = stream::once(async { Ok::<_, Infallible>(Event::default().event("done").data("")) });
-
-    let stream = live.chain(done);
+    // A project member's tail ends when their access does, with an `error`
+    // event instead of `done`: the job may still be running.
+    let ended = access_ended(&state, &id, caller);
+    let sandbox_id = id.clone();
+    let stream = until_access_ends(
+        live,
+        ended,
+        move |error| {
+            let (code, message) = stream_end_reason(&sandbox_id, &error);
+            let payload = serde_json::json!({ "code": code, "message": message });
+            Ok::<_, Infallible>(Event::default().event("error").data(payload.to_string()))
+        },
+        Some(Ok::<_, Infallible>(Event::default().event("done").data(""))),
+    );
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -1966,7 +2350,7 @@ pub async fn kill_job(
     let Json(body) = body.unwrap_or(Json(KillJobBody::default()));
     state
         .sandbox_service
-        .kill_job(&id, auth.user_id(), &job_id, body.force)
+        .kill_job(&id, sandbox_caller(&auth), &job_id, body.force)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2080,10 +2464,10 @@ fn split_cmd_display(s: &str) -> (String, Vec<String>) {
 async fn fetch_cmd_summary(
     state: &Arc<SandboxAppState>,
     sandbox_id: &str,
-    user_id: i32,
+    caller: SandboxCaller,
     cmd_id: &str,
 ) -> Result<crate::services::job_tracker::JobSummary, SandboxError> {
-    let summaries = state.sandbox_service.list_jobs(sandbox_id, user_id).await?;
+    let summaries = state.sandbox_service.list_jobs(sandbox_id, caller).await?;
     summaries
         .into_iter()
         .find(|s| s.id == cmd_id)
@@ -2093,6 +2477,29 @@ async fn fetch_cmd_summary(
         })
 }
 
+/// Resolves once `caller` can no longer read sandbox `id` (never for its
+/// creator); see [`until_access_ends`].
+fn access_ended(
+    state: &Arc<SandboxAppState>,
+    id: &str,
+    caller: SandboxCaller,
+) -> impl std::future::Future<Output = SandboxError> + Send + 'static {
+    let service = state.sandbox_service.clone();
+    let id = id.to_string();
+    async move {
+        service
+            .access_ended(&id, caller, SandboxAction::Read, SHARED_STREAM_RECHECK)
+            .await
+    }
+}
+
+/// One NDJSON line.
+fn ndjson_line(line: &serde_json::Value) -> axum::body::Bytes {
+    let mut bytes = line.to_string().into_bytes();
+    bytes.push(b'\n');
+    axum::body::Bytes::from(bytes)
+}
+
 /// Run a command inside the sandbox (`@vercel/sandbox`-compatible).
 ///
 /// `wait=false` (default) returns `{ command: {..., exitCode: null} }`
@@ -2100,6 +2507,10 @@ async fn fetch_cmd_summary(
 ///
 /// `wait=true` streams `application/x-ndjson`: the first line is the
 /// running envelope, the second is the finished envelope with `exitCode`.
+/// When the command's state can no longer be read before it finishes (the
+/// caller's access to a shared workspace ended, the command is gone), the
+/// second line is `{"error": {"code", "message"}}` instead; the command may
+/// still be running.
 #[utoipa::path(
     tag = "Sandboxes",
     post,
@@ -2121,13 +2532,15 @@ pub async fn cmd(
 
     let wait = body.wait;
     let options = body.into_exec_options();
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
-    let cmd_id = state
+    // The summary comes back from the start itself: once the command runs,
+    // nothing may fail the request and leave the client without its id.
+    let started = state
         .sandbox_service
-        .exec_detached(&id, user_id, options)
+        .start_detached(&id, caller, options)
         .await?;
-    let started = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+    let cmd_id = started.id.clone();
 
     if !wait {
         let env = CmdResponse {
@@ -2168,17 +2581,35 @@ pub async fn cmd(
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             delay_ms = std::cmp::min(delay_ms.saturating_mul(2), 500);
 
-            let summaries = match state_for_poll
+            // Every poll re-checks read access. A lookup that fails (access
+            // revoked, the check failing, the command gone) ends the stream
+            // with an `error` line, never silently: the command itself may
+            // still be running.
+            let lookup = match state_for_poll
                 .sandbox_service
-                .list_jobs(&sandbox_id, user_id)
+                .list_jobs(&sandbox_id, caller)
                 .await
             {
-                Ok(s) => s,
-                Err(_) => break,
+                Ok(summaries) => summaries
+                    .into_iter()
+                    .find(|s| s.id == cmd_id_for_poll)
+                    .ok_or_else(|| SandboxError::JobNotFound {
+                        sandbox_id: sandbox_id.clone(),
+                        job_id: cmd_id_for_poll.clone(),
+                    }),
+                Err(error) => Err(error),
             };
-            let Some(summary) = summaries.into_iter().find(|s| s.id == cmd_id_for_poll)
-            else {
-                break;
+            let summary = match lookup {
+                Ok(summary) => summary,
+                Err(error) => {
+                    let (code, message) = stream_end_reason(&sandbox_id, &error);
+                    // Not a `{command: ..}` envelope, so a client cannot
+                    // take it for the finished command.
+                    yield Ok(ndjson_line(&serde_json::json!({
+                        "error": { "code": code, "message": message },
+                    })));
+                    break;
+                }
             };
             if matches!(summary.status, JobStatus::Running) {
                 continue;
@@ -2237,11 +2668,11 @@ pub async fn get_cmd(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
 
     let wait = matches!(q.wait.as_deref(), Some("true") | Some("1"));
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
     let mut delay_ms = 50u64;
     loop {
-        let summary = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+        let summary = fetch_cmd_summary(&state, &id, caller, &cmd_id).await?;
         if !wait || !matches!(summary.status, JobStatus::Running) {
             return Ok(Json(CmdResponse {
                 command: CmdInner::from_summary(id, summary),
@@ -2255,7 +2686,9 @@ pub async fn get_cmd(
 /// Stream a command's stdout/stderr as `application/x-ndjson`
 /// (`@vercel/sandbox`-compatible). Each line is either
 /// `{stream:"stdout"|"stderr", data:"..."}` or
-/// `{stream:"error", data:{code, message}}`.
+/// `{stream:"error", data:{code, message}}`. A project member's stream on a
+/// workspace shared with them ends with an `access_ended` error line once
+/// their access ends.
 #[utoipa::path(
     tag = "Sandboxes",
     get,
@@ -2273,9 +2706,10 @@ pub async fn cmd_logs(
 ) -> Result<axum::response::Response, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
 
+    let caller = sandbox_caller(&auth);
     let rx = state
         .sandbox_service
-        .subscribe_job_logs(&id, auth.user_id(), &cmd_id)
+        .subscribe_job_logs(&id, caller, &cmd_id)
         .await?;
 
     let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
@@ -2307,6 +2741,22 @@ pub async fn cmd_logs(
             }
         }
     });
+    // A project member's tail ends when their access does, with an error
+    // line in the shape the stream already uses.
+    let ended = access_ended(&state, &id, caller);
+    let sandbox_id = id.clone();
+    let stream = until_access_ends(
+        stream,
+        ended,
+        move |error| {
+            let (code, message) = stream_end_reason(&sandbox_id, &error);
+            Ok::<_, std::io::Error>(ndjson_line(&serde_json::json!({
+                "stream": "error",
+                "data": { "code": code, "message": message },
+            })))
+        },
+        None,
+    );
 
     let body = axum::body::Body::from_stream(stream);
     let response = axum::response::Response::builder()
@@ -2352,15 +2802,15 @@ pub async fn cmd_kill(
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
     // Snapshot before killing — `kill_job` removes the job from the
     // tracker, so we'd lose the summary otherwise.
-    let summary = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+    let summary = fetch_cmd_summary(&state, &id, caller, &cmd_id).await?;
 
     state
         .sandbox_service
-        .kill_job(&id, user_id, &cmd_id, force)
+        .kill_job(&id, caller, &cmd_id, force)
         .await?;
 
     Ok(Json(CmdResponse {
@@ -2391,7 +2841,7 @@ pub async fn read_file(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let bytes = state
         .sandbox_service
-        .fs_read(&id, auth.user_id(), &q.path)
+        .fs_read(&id, sandbox_caller(&auth), &q.path)
         .await?;
     let size = bytes.len() as u64;
     Ok(Json(ReadFileResponse {
@@ -2457,12 +2907,12 @@ pub async fn write_file(
                 message: format!("failed to decode gzipped tar body: {}", e),
             })
         })?;
-        let user_id = auth.user_id();
+        let caller = sandbox_caller(&auth);
         for entry in entries {
             let abs_path = resolve_extract_path(&cwd, &entry.name);
             state
                 .sandbox_service
-                .fs_write(&id, user_id, &abs_path, &entry.content, entry.mode)
+                .fs_write(&id, caller, &abs_path, &entry.content, entry.mode)
                 .await?;
         }
         return Ok(StatusCode::OK);
@@ -2485,7 +2935,13 @@ pub async fn write_file(
         let mode = body_parsed.mode.unwrap_or(0o644);
         state
             .sandbox_service
-            .fs_write(&id, auth.user_id(), &body_parsed.path, &contents, mode)
+            .fs_write(
+                &id,
+                sandbox_caller(&auth),
+                &body_parsed.path,
+                &contents,
+                mode,
+            )
             .await?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -2670,7 +3126,7 @@ pub async fn write_files(
     }
     let written = state
         .sandbox_service
-        .fs_write_batch(&id, auth.user_id(), entries)
+        .fs_write_batch(&id, sandbox_caller(&auth), entries)
         .await?;
     Ok(Json(WriteFilesResponse { written }))
 }
@@ -2695,7 +3151,7 @@ pub async fn stat_path(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let info = state
         .sandbox_service
-        .fs_stat(&id, auth.user_id(), &q.path)
+        .fs_stat(&id, sandbox_caller(&auth), &q.path)
         .await?;
     Ok(Json(StatResponse::from(info)))
 }
@@ -2726,7 +3182,7 @@ pub async fn list_dir(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let listing = state
         .sandbox_service
-        .fs_list(&id, auth.user_id(), &q.path, q.page, q.page_size)
+        .fs_list(&id, sandbox_caller(&auth), &q.path, q.page, q.page_size)
         .await?;
     Ok(Json(DirectoryListingResponse::from(listing)))
 }
@@ -2751,7 +3207,7 @@ pub async fn mkdir(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .fs_mkdir(&id, auth.user_id(), &body.path)
+        .fs_mkdir(&id, sandbox_caller(&auth), &body.path)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2779,7 +3235,7 @@ pub async fn domain(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let url = state
         .sandbox_service
-        .domain(&id, auth.user_id(), q.port)
+        .domain(&id, sandbox_caller(&auth), q.port)
         .await?;
     Ok(Json(SandboxDomainResponse { url }))
 }
@@ -2816,14 +3272,21 @@ pub struct SetPreviewPasswordResponse {
 pub async fn set_preview_password(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<SandboxAppState>>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(id): Path<String>,
     Json(body): Json<SetPreviewPasswordBody>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
+    let user_id = auth.user_id();
     let hint = state
         .sandbox_service
-        .set_preview_password(&id, auth.user_id(), body.password.expose())
+        .set_preview_password(&id, user_id, body.password.expose())
         .await?;
+    let event = super::preview_access::SandboxPreviewPasswordAudit::set(
+        super::preview_access::audit_context(user_id, &metadata),
+        &id,
+    );
+    super::preview_access::write_audit(&state, &event, &id).await;
     Ok(Json(SetPreviewPasswordResponse {
         preview_password_hint: hint,
     }))
@@ -2834,7 +3297,7 @@ pub async fn set_preview_password(
     delete,
     path = "/v1/sandboxes/{id}/preview-password",
     responses(
-        (status = 204, description = "Preview password removed (sandbox is now URL-only protected)"),
+        (status = 204, description = "Preview password removed; a sandbox in `password` access returns to `temps_login`"),
         (status = 404, description = "Sandbox not found")
     ),
     security(("bearer_auth" = []))
@@ -2842,13 +3305,21 @@ pub async fn set_preview_password(
 pub async fn clear_preview_password(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<SandboxAppState>>,
+    Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
-    state
+    let user_id = auth.user_id();
+    let access = state
         .sandbox_service
-        .clear_preview_password(&id, auth.user_id())
+        .clear_preview_password(&id, user_id)
         .await?;
+    let event = super::preview_access::SandboxPreviewPasswordAudit::cleared(
+        super::preview_access::audit_context(user_id, &metadata),
+        &id,
+        access,
+    );
+    super::preview_access::write_audit(&state, &event, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2878,8 +3349,8 @@ pub struct PreviewShareLinkResponse {
     /// The full link. Its fragment contains the grant and must be treated as a
     /// credential; URL fragments are not sent to servers or in Referer headers.
     pub url: String,
-    /// Unix seconds after which the link stops working.
-    pub expires_at: u64,
+    /// When the link stops working, ISO 8601 in UTC.
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Live project runtime variables issued to a sandbox. Values are deliberately
@@ -2998,14 +3469,32 @@ pub async fn create_preview_link(
         .sandbox_service
         .preview_share_link(
             &id,
-            auth.user_id(),
+            sandbox_caller(&auth),
             body.port,
             body.path.as_deref().unwrap_or("/"),
             ttl,
         )
         .await?;
 
-    Ok(Json(PreviewShareLinkResponse { url, expires_at }))
+    Ok(Json(PreviewShareLinkResponse {
+        url,
+        expires_at: preview_link_expiry(expires_at)?,
+    }))
+}
+
+/// The expiry of a minted preview link, from the Unix seconds the sandbox
+/// service reports, as a timestamp.
+fn preview_link_expiry(unix_seconds: u64) -> Result<chrono::DateTime<chrono::Utc>, Problem> {
+    i64::try_from(unix_seconds)
+        .ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .ok_or_else(|| {
+            temps_core::problemdetails::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Invalid Preview Link Expiry")
+                .with_detail(format!(
+                    "The preview link expiry {unix_seconds} is not a representable time"
+                ))
+        })
 }
 
 pub fn routes() -> Router<Arc<SandboxAppState>> {
@@ -3014,6 +3503,10 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
         // Rootfs management. Registered before `/{id}` — a static segment so
         // it never collides with the id capture.
         .route("/v1/sandboxes/rootfs", get(rootfs_report))
+        .route(
+            "/v1/sandboxes/resource-defaults",
+            get(super::placement::get_sandbox_resource_defaults),
+        )
         // Sandbox placement (ADR-048) — static segment, same reason.
         .route(
             "/v1/sandboxes/placement",
@@ -3029,6 +3522,24 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
             post(super::placement::evict_node_sandboxes),
         )
         .route("/v1/sandboxes/rootfs/gc", post(rootfs_gc))
+        // Host image preparation and create progress — static segments.
+        .route(
+            "/v1/sandboxes/image-preparation",
+            get(super::image_preparation::get_sandbox_image_preparation)
+                .post(super::image_preparation::prepare_sandbox_images),
+        )
+        .route(
+            "/v1/sandboxes/image-preparation/nodes/{node_id}",
+            put(super::image_preparation::update_host_image_preparation),
+        )
+        .route(
+            "/v1/sandboxes/creations/{creation_id}",
+            get(super::creation::get_sandbox_creation),
+        )
+        .route(
+            "/v1/sandboxes/{id}/creation",
+            get(super::creation::get_sandbox_creation_by_sandbox),
+        )
         .route("/v1/sandboxes/{id}", get(get_sandbox))
         .route(
             "/v1/sandboxes/{id}/terminal",
@@ -3038,6 +3549,7 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
         .route("/v1/sandboxes/{id}/destroy", post(destroy_sandbox))
         .route("/v1/sandboxes/{id}/events", get(list_events))
         .route("/v1/sandboxes/{id}/resize", post(resize_sandbox))
+        .route("/v1/sandboxes/{id}/egress-policy", put(set_egress_policy))
         .route("/v1/sandboxes/{id}/pause", post(pause_sandbox))
         .route("/v1/sandboxes/{id}/resume", post(resume_sandbox))
         .route("/v1/sandboxes/{id}/restart", post(restart_sandbox))
@@ -3083,7 +3595,49 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
             "/v1/sandboxes/{id}/preview-password",
             put(set_preview_password).delete(clear_preview_password),
         )
+        .route(
+            "/v1/sandboxes/{id}/preview-access",
+            put(super::preview_access::update_preview_access),
+        )
+        .route(
+            "/v1/sandboxes/{id}/public-access",
+            get(super::public_access::get_public_access)
+                .put(super::public_access::replace_public_access)
+                .post(super::public_access::set_public_port_rule),
+        )
+        .route(
+            "/v1/sandboxes/{id}/public-access/{port}",
+            delete(super::public_access::remove_public_port_rule),
+        )
+        .route(
+            "/v1/sandboxes/{id}/project",
+            put(super::project_attach::attach_sandbox_project),
+        )
         .route("/v1/sandboxes/{id}/preview-link", post(create_preview_link))
+}
+
+/// The permissions of the `TEMPS_API_TOKEN` a workspace created by `auth`
+/// gets: none when `auth` may not create deployment tokens; full access,
+/// as a deployed container's token has, when `auth` could grant it
+/// directly; else each permission `auth` could grant (the same ceiling a
+/// token created through the API is held to), so code running in the
+/// workspace never acts with more than its creator holds.
+pub(crate) fn workspace_token_permissions(auth: &temps_auth::AuthContext) -> Vec<String> {
+    if !auth.has_permission(&Permission::DeploymentTokensCreate) {
+        return Vec::new();
+    }
+    if auth
+        .missing_permission_to_grant(&DeploymentTokenPermission::FullAccess)
+        .is_none()
+    {
+        return vec![DeploymentTokenPermission::FullAccess.as_str().to_string()];
+    }
+    DeploymentTokenPermission::all()
+        .into_iter()
+        .filter(|permission| *permission != DeploymentTokenPermission::FullAccess)
+        .filter(|permission| auth.missing_permission_to_grant(permission).is_none())
+        .map(|permission| permission.as_str().to_string())
+        .collect()
 }
 
 #[cfg(test)]
@@ -3093,6 +3647,37 @@ mod tests {
     use temps_auth::context::AuthContext;
     use temps_auth::permissions::Role;
     use temps_entities::users;
+
+    /// A workspace's token never holds more than its creator could grant
+    /// one directly: an admin's is a deployed container's full access, a
+    /// user's is the part a user could grant (the AI gateway included), and
+    /// a reader, who may not create deployment tokens, gets none.
+    #[test]
+    fn a_workspace_token_is_held_to_its_creators_ceiling() {
+        let admin = AuthContext::new_session(test_user(), Role::Admin);
+        assert_eq!(workspace_token_permissions(&admin), ["*"]);
+
+        let user = AuthContext::new_session(test_user(), Role::User);
+        let granted = workspace_token_permissions(&user);
+        assert!(!granted.is_empty());
+        assert!(!granted.iter().any(|permission| permission == "*"));
+        assert!(granted
+            .iter()
+            .any(|permission| permission == "ai_gateway:execute"));
+        for permission in &granted {
+            let permission =
+                DeploymentTokenPermission::from_str(permission).expect("a known permission");
+            assert_eq!(user.missing_permission_to_grant(&permission), None);
+        }
+        assert!(
+            user.missing_permission_to_grant(&DeploymentTokenPermission::FullAccess)
+                .is_some(),
+            "the test needs a role that cannot grant full access"
+        );
+
+        let reader = AuthContext::new_session(test_user(), Role::Reader);
+        assert!(workspace_token_permissions(&reader).is_empty());
+    }
 
     fn test_user() -> users::Model {
         let now = Utc::now();
@@ -3134,6 +3719,24 @@ mod tests {
             let problem = require_sandbox_admin(&auth).expect_err("non-admin must be refused");
             assert_eq!(problem.status_code, StatusCode::FORBIDDEN, "{role:?}");
         }
+    }
+
+    #[test]
+    fn sandbox_host_capacity_error_maps_to_bad_request() {
+        let problem = Problem::from(crate::error::from_agent_error(
+            "sandbox-example",
+            temps_agent_core::error::AgentError::SandboxCpuLimit {
+                run_id: 12,
+                requested: 4.0,
+                host: 2.0,
+            },
+        ));
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("requested 4 CPU cores") && detail.contains("0.01 to 2"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -3211,6 +3814,46 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_project_repository_problem_keeps_the_provider_error_out_of_the_response() {
+        let problem = Problem::from(SandboxError::ProjectRepositoryUnresolved {
+            project_id: 3,
+            name: "example-project".into(),
+            connection_id: 11,
+            repository: "example-owner/example-repository".into(),
+            reason: "GET https://git.example.test/api returned 404 for installation 99".into(),
+        });
+        assert_eq!(problem.status_code, StatusCode::BAD_GATEWAY);
+        assert_eq!(problem.body["title"], "Project Repository Unavailable");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Project 3"), "{detail}");
+        assert!(
+            detail.contains("example-owner/example-repository"),
+            "{detail}"
+        );
+        assert!(detail.contains("git connection 11"), "{detail}");
+        // The provider's own text describes a connection the caller may not
+        // own; it stays in the server log, not the response.
+        assert!(!detail.contains("git.example.test"), "{detail}");
+        assert!(!detail.contains("installation 99"), "{detail}");
+    }
+
+    #[test]
+    fn inactive_git_connection_problem_is_a_bad_request_naming_the_connection_and_the_fix() {
+        let problem = Problem::from(SandboxError::GitConnectionInactive { connection_id: 11 });
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(problem.body["title"], "Git Connection Inactive");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Git connection 11"), "{detail}");
+        assert!(detail.contains("deactivated"), "{detail}");
+        // The detail says how to recover, not only what failed.
+        assert!(detail.contains("reactivate it"), "{detail}");
+        assert!(
+            detail.contains("link the project to an active connection"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn platform_admin_cannot_pass_create_sandbox_permission_guard() {
         let auth = AuthContext::new_session(test_user(), Role::PlatformAdmin);
 
@@ -3219,6 +3862,45 @@ mod tests {
                 .expect_err("PlatformAdmin must not be allowed to create a sandbox");
 
         assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+    }
+
+    /// Changing what a sandbox may reach is a write: readers are refused the
+    /// guard `set_egress_policy` runs, users pass it.
+    #[test]
+    fn only_writers_may_change_a_sandbox_egress_policy() {
+        for role in [Role::Reader, Role::ApiReader, Role::PlatformAdmin] {
+            let auth = AuthContext::new_session(test_user(), role.clone());
+            let problem = sandbox_permission_guard(
+                &auth,
+                Permission::SandboxesWrite,
+                Permission::ProjectsWrite,
+            )
+            .expect_err("a reader must not change egress");
+            assert_eq!(problem.status_code, StatusCode::FORBIDDEN, "{role:?}");
+        }
+        let user = AuthContext::new_session(test_user(), Role::User);
+        assert!(sandbox_permission_guard(
+            &user,
+            Permission::SandboxesWrite,
+            Permission::ProjectsWrite
+        )
+        .is_ok());
+    }
+
+    /// The request body is the policy itself; a typo in it is a 400, not
+    /// a silently wider policy.
+    #[test]
+    fn the_egress_policy_body_rejects_unknown_fields() {
+        let typo = r#"{"mode":"restricted","rulez":[{"host":"api.example.com"}]}"#;
+        assert!(
+            serde_json::from_str::<temps_sandbox_providers::SandboxEgressPolicy>(typo).is_err()
+        );
+        let body: temps_sandbox_providers::SandboxEgressPolicy = serde_json::from_str(
+            r#"{"mode":"restricted","rules":[{"host":"api.example.com","ports":[443]},{"cidr":"1.1.1.0/24"}]}"#,
+        )
+        .expect("documented shape");
+        assert!(body.is_restricted());
+        assert_eq!(body.rules.len(), 2);
     }
 
     // ── Tar extraction (SDK fs/write path) ─────────────────────────────────
@@ -3332,6 +4014,13 @@ mod tests {
             public_id: "sbx_abc".into(),
             node_id: None,
             node_name: "control-plane".into(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
+            owner_user_id: None,
+            owner_name: None,
+            access: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3339,6 +4028,8 @@ mod tests {
             created_at: now,
             expires_at: now,
             preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
             ports: vec![],
             backend: None,
             disk_size_mb: None,
@@ -3365,6 +4056,13 @@ mod tests {
             public_id: "sbx_abcd1234ef567890".into(),
             node_id: None,
             node_name: "control-plane".into(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
+            owner_user_id: None,
+            owner_name: None,
+            access: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3372,6 +4070,8 @@ mod tests {
             created_at: now,
             expires_at: now,
             preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
             ports: vec![3000, 5173],
             backend: None,
             disk_size_mb: None,
@@ -3491,7 +4191,6 @@ mod tests {
             MIN_SANDBOX_CPU_CORES / 2.0,
             f64::NAN,
             f64::INFINITY,
-            MAX_SANDBOX_CPU_CORES + 0.5,
         ] {
             let err = validate_resource_limits(&request_with_limits(Some(cpu), None, None, None))
                 .unwrap_err();
@@ -3562,24 +4261,439 @@ mod tests {
         std::collections::BTreeMap::from([("num_items".to_string(), count.into())])
     }
 
-    /// Router over `db`, authenticated as a default-role user.
-    fn create_app(db: sea_orm::DatabaseConnection) -> axum::Router {
+    fn sandbox_router(db: sea_orm::DatabaseConnection) -> axum::Router {
         let service = Arc::new(
             crate::services::sandbox_service::tests::preview_test_service_with_db(Arc::new(db)),
         );
+        let image_preparation =
+            crate::services::sandbox_service::tests::image_preparation_for(&service);
         let state = Arc::new(SandboxAppState {
             sandbox_service: service,
             snapshot_service: None,
             project_access_checker: None,
             audit_service: None,
             sensitive_action_authorizer: Arc::new(AllowAll),
+            image_preparation,
         });
-        crate::handlers::configure_routes()
-            .with_state(state)
+        crate::handlers::configure_routes().with_state(state)
+    }
+
+    /// Router over `db`, authenticated as a default-role user.
+    fn create_app(db: sea_orm::DatabaseConnection) -> axum::Router {
+        sandbox_router(db).layer(axum::Extension(AuthContext::new_session(
+            test_user(),
+            Role::User,
+        )))
+    }
+
+    #[tokio::test]
+    async fn sandbox_host_capacity_requires_read_access() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use tower::ServiceExt;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let router = sandbox_router(db);
+        let request = || {
+            axum::http::Request::builder()
+                .uri("/v1/sandboxes/resource-defaults")
+                .body(axum::body::Body::empty())
+        };
+        let response = router.clone().oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let auth =
+            AuthContext::new_api_key(test_user(), None, Some(vec![]), "sandbox-test".into(), 7);
+        let response = router
+            .layer(axum::Extension(auth))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sandbox_host_capacity_endpoint_reports_operator_limits_for_auto_placement(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        let row = settings_row(
+            serde_json::json!({"cpu_limit": 2.0, "memory_limit_mb": 1024, "max_cpu_limit": 1.5, "max_memory_limit_mb": 512, "max_pids_limit": 100}),
+        );
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![row.clone()], vec![row]])
+            .into_connection();
+        let response = create_app(db)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/sandboxes/resource-defaults")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert!(body["node_id"].is_null());
+        assert_eq!(body["agent_cpu"], 2.0);
+        assert_eq!(body["agent_memory_mb"], 1024);
+        assert_eq!(body["max_cpu"], 1.5);
+        assert_eq!(body["max_memory_mb"], 512);
+        assert_eq!(body["max_pids"], 100);
+        assert_eq!(body["timeout_secs"], 3600);
+        Ok(())
+    }
+
+    /// A destroyed sandbox's events, as its owner gets them over HTTP: the
+    /// route, the permission guard and the ownership check, not only the
+    /// service. Another user gets a 404, as for any sandbox not theirs.
+    #[tokio::test]
+    async fn the_owner_reads_a_destroyed_sandboxes_events_over_http(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000a1";
+        let now = Utc::now();
+        let destroyed = temps_entities::sandboxes::Model {
+            id: 41,
+            node_id: None,
+            public_id: ID.to_string(),
+            user_id: Some(test_user().id),
+            agent_run_id: None,
+            name: "retained".to_string(),
+            status: "destroyed".to_string(),
+            image: None,
+            work_dir: "/workspace".to_string(),
+            timeout_secs: 3000,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: None,
+            preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "ephemeral".to_string(),
+            project_id: None,
+            source_repo_url: None,
+        };
+        let event = temps_entities::sandbox_events::Model {
+            id: 9,
+            sandbox_id: 41,
+            event_type: "destroyed_by_retention".to_string(),
+            detail: Some(serde_json::json!({ "stopped_at": now, "idle_deadline": now })),
+            created_at: now,
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .uri(format!("/v1/sandboxes/{ID}/events"))
+                .body(axum::body::Body::empty())
+        };
+        let empty =
+            || sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+
+        let response = sandbox_router(empty()).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let no_scope =
+            AuthContext::new_api_key(test_user(), None, Some(vec![]), "sandbox-test".into(), 7);
+        let response = sandbox_router(empty())
+            .layer(axum::Extension(no_scope))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed.clone()]])
+            .append_query_results([vec![event]])
+            .into_connection();
+        let response = create_app(db).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["events"][0]["event_type"], "destroyed_by_retention");
+        assert!(body["events"][0]["detail"]["stopped_at"].is_string());
+
+        let mut someone_else = test_user();
+        someone_else.id += 1;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed]])
+            .into_connection();
+        let response = sandbox_router(db)
             .layer(axum::Extension(AuthContext::new_session(
-                test_user(),
+                someone_else,
                 Role::User,
             )))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    /// A teams checker for the shared-workspace handler tests: project 3 has
+    /// grants, and user 2 holds a viewer's permissions there.
+    struct ViewerOnProjectThree;
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for ViewerOnProjectThree {
+        async fn user_can_access_project(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(project_id == 3 && user_id == 2)
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(match (project_id, user_id) {
+                (3, 2) => Some(vec!["projects:read".into(), "sandboxes:read".into()]),
+                (3, _) => Some(Vec::new()),
+                _ => None,
+            })
+        }
+    }
+
+    /// A workspace of user 1 attached to project 3, with a preview password.
+    fn shared_workspace_row(id: &str) -> temps_entities::sandboxes::Model {
+        let now = Utc::now();
+        temps_entities::sandboxes::Model {
+            id: 42,
+            node_id: None,
+            public_id: id.to_string(),
+            user_id: Some(test_user().id),
+            agent_run_id: None,
+            name: "shared-app".to_string(),
+            status: "running".to_string(),
+            image: None,
+            work_dir: "/workspace".to_string(),
+            timeout_secs: 3000,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: Some("hash".to_string()),
+            preview_password_hint: Some("abcd".to_string()),
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "workspace".to_string(),
+            project_id: Some(3),
+            source_repo_url: None,
+        }
+    }
+
+    /// [`sandbox_router`] whose service asks [`ViewerOnProjectThree`] about
+    /// shared workspaces, authenticated as `auth`.
+    fn shared_router(db: sea_orm::DatabaseConnection, auth: AuthContext) -> axum::Router {
+        crate::handlers::configure_routes()
+            .with_state(shared_state(db))
+            .layer(axum::Extension(auth))
+    }
+
+    fn shared_state(db: sea_orm::DatabaseConnection) -> Arc<SandboxAppState> {
+        let service = Arc::new(
+            crate::services::sandbox_service::tests::preview_test_service_with_db(Arc::new(db)),
+        );
+        service.set_project_access(Arc::new(ViewerOnProjectThree));
+        let image_preparation =
+            crate::services::sandbox_service::tests::image_preparation_for(&service);
+        Arc::new(SandboxAppState {
+            sandbox_service: service,
+            snapshot_service: None,
+            project_access_checker: Some(Arc::new(ViewerOnProjectThree)),
+            audit_service: None,
+            sensitive_action_authorizer: Arc::new(AllowAll),
+            image_preparation,
+        })
+    }
+
+    /// Lifecycle responses (pause, resume, restart, extend, source) are
+    /// built from the row alone; the creator's preview password hint must
+    /// still stay out of them for anyone else, a shared collaborator
+    /// included.
+    #[tokio::test]
+    async fn only_the_creator_gets_the_preview_password_hint_in_a_response() {
+        let state = shared_state(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let row = shared_workspace_row("sbx_00000000000000b3");
+        let creator = SandboxCaller::User {
+            user_id: test_user().id,
+            credential_project: None,
+        };
+        let response = build_response(&state, row.clone(), creator).await;
+        assert_eq!(
+            response.sandbox.preview_password_hint.as_deref(),
+            Some("abcd")
+        );
+        for viewer in [
+            SandboxCaller::User {
+                user_id: 2,
+                credential_project: None,
+            },
+            SandboxCaller::DeploymentToken {
+                project_id: Some(3),
+            },
+        ] {
+            let response = build_response(&state, row.clone(), viewer).await;
+            assert_eq!(response.sandbox.preview_password_hint, None, "{viewer:?}");
+        }
+    }
+
+    /// A project member reads someone else's workspace over HTTP, marked as
+    /// shared, but a viewer's grant does not let them run commands or
+    /// destroy it; a user without a grant and a deployment token get
+    /// nothing.
+    #[tokio::test]
+    async fn a_project_viewer_reads_a_shared_workspace_but_cannot_exec_or_destroy(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000b2";
+        let mut viewer = test_user();
+        viewer.id = 2;
+        let viewer_session = || AuthContext::new_session(viewer.clone(), Role::User);
+        let with_row = || {
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![shared_workspace_row(ID)]])
+                .into_connection()
+        };
+        let get = || {
+            axum::http::Request::builder()
+                .uri(format!("/v1/sandboxes/{ID}"))
+                .body(axum::body::Body::empty())
+        };
+
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(get()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["sandbox"]["owner_user_id"], test_user().id);
+        assert_eq!(body["sandbox"]["access"]["shared"], true);
+        assert_eq!(
+            body["sandbox"]["access"]["actions"],
+            serde_json::json!(["read"])
+        );
+        assert!(
+            body["sandbox"].get("preview_password_hint").is_none(),
+            "the creator's password hint is not shown to others: {body}"
+        );
+
+        let exec = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{ID}/exec"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"cmd":["ls"]}"#))?;
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(exec)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/sandbox-action-not-granted"
+        );
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("sandboxes:exec")),
+            "{problem}"
+        );
+
+        let destroy = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{ID}/destroy"))
+            .body(axum::body::Body::empty())?;
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(destroy)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Someone without a grant on the project: not found, as for any
+        // sandbox that is not theirs.
+        let mut outsider = test_user();
+        outsider.id = 5;
+        let response = shared_router(with_row(), AuthContext::new_session(outsider, Role::User))
+            .oneshot(get()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // A deployment token of the workspace's own project.
+        let token = AuthContext::new_deployment_token(
+            3,
+            None,
+            None,
+            9,
+            "ci".into(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+        let response = shared_router(with_row(), token).oneshot(get()?).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    /// The actions a response reports are the ones the caller's credential
+    /// can actually perform: the creator's read-only API key reads its own
+    /// workspace but is not told it may run commands there.
+    #[tokio::test]
+    async fn a_read_only_key_reports_only_the_actions_it_can_perform(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000b4";
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![shared_workspace_row(ID)]])
+            .into_connection();
+        let read_only = AuthContext::new_api_key(
+            test_user(),
+            None,
+            Some(vec![Permission::SandboxesRead]),
+            "read-only".into(),
+            11,
+        );
+        let request = axum::http::Request::builder()
+            .uri(format!("/v1/sandboxes/{ID}"))
+            .body(axum::body::Body::empty())?;
+        let response = shared_router(db, read_only).oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["sandbox"]["access"]["shared"], false);
+        assert_eq!(
+            body["sandbox"]["access"]["actions"],
+            serde_json::json!(["read"])
+        );
+        Ok(())
+    }
+
+    /// A failed grant check is a 500 whose detail names the sandbox but
+    /// not the checker's own error, which stays in the server log.
+    #[tokio::test]
+    async fn a_failed_access_check_answers_without_the_checkers_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let response = Problem::from(SandboxError::AccessCheckFailed {
+            sandbox_id: "sbx_00000000000000b5".into(),
+            project_id: 3,
+            reason: "connection refused by an internal host".into(),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/project-access-check-failed"
+        );
+        let detail = problem["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("sbx_00000000000000b5"), "{problem}");
+        assert!(!detail.contains("internal host"), "{problem}");
+        Ok(())
     }
 
     /// Status and parsed Problem body of `POST /v1/sandboxes`.

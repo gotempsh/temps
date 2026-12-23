@@ -12,7 +12,7 @@ import {
 } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface DeploymentActionOptions {
   projectId: string
@@ -44,7 +44,7 @@ export async function cancelDeploymentAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target
@@ -55,7 +55,7 @@ export async function cancelDeploymentAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -81,7 +81,7 @@ export async function pauseDeploymentAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target
@@ -108,7 +108,7 @@ export async function resumeDeploymentAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target
@@ -134,7 +134,7 @@ export async function teardownDeploymentAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target
@@ -164,7 +164,7 @@ export async function teardownDeploymentAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

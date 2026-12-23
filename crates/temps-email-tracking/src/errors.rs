@@ -18,6 +18,13 @@ pub enum EmailTrackingError {
     #[error("SNS validation failed: {0}")]
     SnsValidation(String),
 
+    /// The signing certificate could not be fetched for a reason that may
+    /// pass (network error, timeout, a 5xx or 429 from AWS). The message is
+    /// not known to be forged, so the caller answers with a status SNS
+    /// retries rather than one it treats as permanent.
+    #[error("SNS signing certificate {url} is unavailable: {reason}")]
+    SnsCertUnavailable { url: String, reason: String },
+
     #[error("SNS notification for provider message {provider_message_id} matched multiple emails")]
     AmbiguousProviderMessage { provider_message_id: String },
 
@@ -57,6 +64,11 @@ impl From<EmailTrackingError> for Problem {
             EmailTrackingError::SnsValidation(_) => problemdetails::new(StatusCode::FORBIDDEN)
                 .with_title("SNS Validation Failed")
                 .with_detail(error.to_string()),
+            EmailTrackingError::SnsCertUnavailable { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("SNS Signing Certificate Unavailable")
+                    .with_detail(error.to_string())
+            }
             EmailTrackingError::AmbiguousProviderMessage { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Ambiguous Provider Message")

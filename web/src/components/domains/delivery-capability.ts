@@ -28,3 +28,36 @@ export function defaultDeliveryChoice(
   if (capability?.bunny_default_enabled) return 'bunny'
   return 'none'
 }
+
+/**
+ * Cloudflare DNS is connected and only the delivery profile is missing. A
+ * Cloudflare profile has nothing to configure, so the project form can
+ * offer to create it in place instead of sending the user away.
+ */
+export function onlyCloudflareProfileMissing(
+  capability: CloudflareProjectCapability | undefined
+): boolean {
+  return (
+    !!capability &&
+    !capability.configured &&
+    capability.setup_path === '/delivery-profiles'
+  )
+}
+
+/**
+ * The provider choice is locked while availability loads or failed to
+ * load, and while the Cloudflare profile is being created: creating it
+ * selects Cloudflare when it finishes, which must not overwrite a provider
+ * the user picked in the meantime.
+ */
+export function deliveryChoiceLocked(state: {
+  capabilityPending: boolean
+  capabilityError: boolean
+  creatingCloudflareProfile: boolean
+}): boolean {
+  return (
+    state.capabilityPending ||
+    state.capabilityError ||
+    state.creatingCloudflareProfile
+  )
+}

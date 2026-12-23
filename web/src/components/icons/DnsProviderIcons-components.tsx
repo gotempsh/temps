@@ -27,7 +27,11 @@ export function AwsRoute53Icon({ className }: IconProps) {
       xmlns="http://www.w3.org/2000/svg"
       aria-label="AWS"
     >
+      {/* The navy wordmark is unreadable on a dark surface; in dark mode it
+          follows the surrounding text colour, which every caller already sets
+          to contrast with its tile. */}
       <path
+        className="dark:fill-current"
         fill="#252F3E"
         d="m86 66 2 9c0 3 1 5 3 8v2l-1 3-7 4-2 1-3-1-4-5-3-6c-8 9-18 14-29 14-9 0-16-3-20-8-5-4-8-11-8-19s3-15 9-20c6-6 14-8 25-8a79 79 0 0 1 22 3v-7c0-8-2-13-5-16-3-4-8-5-16-5l-11 1a80 80 0 0 0-14 5h-2c-1 0-2-1-2-3v-5l1-3c0-1 1-2 3-2l12-5 16-2c12 0 20 3 26 8 5 6 8 14 8 25v32zM46 82l10-2c4-1 7-4 10-7l3-6 1-9v-4a84 84 0 0 0-19-2c-6 0-11 1-15 4-3 2-4 6-4 11s1 8 3 11c3 2 6 4 11 4zm80 10-4-1-2-3-23-78-1-4 2-2h10l4 1 2 4 17 66 15-66 2-4 4-1h8l4 1 2 4 16 67 17-67 2-4 4-1h9c2 0 3 1 3 2v2l-1 2-24 78-2 4-4 1h-9l-4-1-1-4-16-65-15 64-2 4-4 1h-9zm129 3a66 66 0 0 1-27-6l-3-3-1-2v-5c0-2 1-3 2-3h2l3 1a54 54 0 0 0 23 5c6 0 11-2 14-4 4-2 5-5 5-9l-2-7-10-5-15-5c-7-2-13-6-16-10a24 24 0 0 1 5-34l10-5a44 44 0 0 1 20-2 110 110 0 0 1 12 3l4 2 3 2 1 4v4c0 3-1 4-2 4l-4-2c-6-2-12-3-19-3-6 0-11 0-14 2s-4 5-4 9c0 3 1 5 3 7s5 4 11 6l14 4c7 3 12 6 15 10s5 9 5 14l-3 12-7 8c-3 3-7 5-11 6l-14 2z"
       />
@@ -139,6 +143,28 @@ export function DigitalOceanIcon({ className }: IconProps) {
       aria-label="DigitalOcean"
     >
       <path d="M12.04 0C5.408-.02.005 5.37.005 11.992h4.638c0-4.923 4.882-8.731 10.064-6.855a6.95 6.95 0 0 1 4.147 4.148c1.889 5.177-1.924 10.055-6.84 10.064v-4.61H7.391v4.623h4.61V24c7.86 0 13.967-7.588 11.397-15.83-1.115-3.59-3.985-6.446-7.575-7.575A12.8 12.8 0 0 0 12.039 0zM7.39 19.362H3.828v3.564H7.39zm-3.563 0v-2.978H.85v2.978z" />
+    </svg>
+  )
+}
+
+// PowerDNS — the six-dot mark from the official PowerDNS logo
+// (https://github.com/PowerDNS/pdns, website/docs.powerdns.com/website/img/favicon.png),
+// redrawn as vector circles with the logo's colour and proportions.
+export function PowerDnsIcon({ className }: IconProps) {
+  return (
+    <svg
+      className={className}
+      fill="#E66E00"
+      viewBox="0 0 96 96"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-label="PowerDNS"
+    >
+      <circle cx="14.5" cy="31.5" r="14.25" />
+      <circle cx="48" cy="31.5" r="14.25" />
+      <circle cx="81.5" cy="31.5" r="14.25" />
+      <circle cx="14.5" cy="64.5" r="14.25" />
+      <circle cx="48" cy="64.5" r="14.25" />
+      <circle cx="81.5" cy="64.5" r="14.25" />
     </svg>
   )
 }

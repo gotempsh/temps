@@ -54,6 +54,9 @@ beforeEach(() => {
   // Set default test environment variables
   process.env.TEMPS_API_URL = 'https://api.temps.test';
   process.env.TEMPS_TOKEN = 'test-token-12345';
+  // The client prefers TEMPS_API_TOKEN; one inherited from the shell or CI
+  // would otherwise replace the test token.
+  delete process.env.TEMPS_API_TOKEN;
 });
 
 // Restore original env after each test

@@ -7,12 +7,14 @@ use std::sync::Arc;
 use temps_core::{DBDateTime, UtcDateTime};
 use thiserror::Error;
 
+use crate::services::referrer_scope;
 use crate::types::{
     AggregationLevel, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
     EventCount, EventTimeline, EventTypeBreakdown, ProjectDashboardAnalytics,
-    PropertyBreakdownItem, PropertyBreakdownResponse, PropertyTimelineItem,
-    PropertyTimelineResponse, SessionEvent, UniqueCountsResponse,
+    PropertyBreakdownItem, PropertyBreakdownResponse, SessionEvent, UniqueCountsResponse,
 };
+
+mod property_timeline;
 
 #[derive(Debug, Error)]
 pub enum EventsError {
@@ -26,29 +28,188 @@ pub enum EventsError {
     Validation(String),
 }
 
-/// Cap on new `visitor` rows created per project per minute via the
-/// lookup-miss fallback below. Before ADR-040, `visitor_id` only ever came
-/// from a server-issued cookie, so row creation was bounded by real traffic.
-/// On the keyed path it's a client-supplied string, so an attacker within
-/// their ingest key's own request-rate budget can still mint one new
-/// `visitor` row per request forever by varying it — this bounds that
-/// growth independent of, and in addition to, the ingest key's rate limit.
-/// Keyed by `project_id` (bounded cardinality) rather than by key/IP, so it
-/// caps total storage growth per project regardless of how many ingest keys
-/// target it.
-const MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE: i32 = 120;
+#[cfg(test)]
+use super::visitor_creation_cap::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE;
+use super::visitor_creation_cap::{VisitorBudget, VisitorCreationCap};
+
+/// `crawler_name` recorded on events excluded because their IP belongs to a
+/// hosting/cloud/VPS network. A fixed value (never the ASN organization) so the
+/// column keeps a small, bounded set of values.
+pub const DATACENTER_CRAWLER_NAME: &str = "datacenter";
+
+/// Network attributes of the client IP behind an ingested event, taken from
+/// the (memory-cached) geolocation lookup the ingest handler already does.
+/// Drives datacenter exclusion and the project's IP, network and country
+/// filters without any extra lookup per event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientNetwork {
+    pub ip: Option<std::net::IpAddr>,
+    pub asn_number: Option<u32>,
+    /// ISO 3166-1 alpha-2 code.
+    pub country_code: Option<String>,
+    /// Whether the IP is on a hosting/cloud/VPS network. `None` when unknown
+    /// (no ASN database); only `Some(true)` can exclude an event.
+    pub is_hosting_provider: Option<bool>,
+}
 
 pub struct AnalyticsEventsService {
     db: Arc<DatabaseConnection>,
-    visitor_creation_limiter: temps_analytics::AnalyticsIngestRateLimiter,
+    /// Shared with Speed ingest, which also creates visitor rows.
+    visitor_creation_cap: VisitorCreationCap,
+    traffic_settings: Arc<crate::traffic_settings::ProjectAnalyticsSettingsService>,
+    traffic_filters: Arc<crate::traffic_settings::TrafficFilterService>,
+    referrer_excluded_page_views: Arc<crate::traffic_settings::ReferrerExcludedPageViews>,
+    /// Where `flag_exposure` events go for running experiments (ADR-126 D7),
+    /// set once when the insights plugin initialises.
+    exposure_sink: std::sync::OnceLock<Arc<dyn temps_core::flag_exposure::FlagExposureSink>>,
+    /// Test seam: runs after an event reads an existing visitor row and
+    /// before it writes it back, to land another event's write in that gap.
+    #[cfg(test)]
+    after_visitor_read: Option<VisitorReadHook>,
 }
+
+#[cfg(test)]
+type VisitorReadHook = Arc<
+    dyn Fn(i32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 impl AnalyticsEventsService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
+        let traffic_settings =
+            Arc::new(crate::traffic_settings::ProjectAnalyticsSettingsService::new(db.clone()));
+        let traffic_filters = Arc::new(crate::traffic_settings::TrafficFilterService::new(
+            db.clone(),
+        ));
+        Self::with_traffic_controls(
+            db,
+            traffic_settings,
+            traffic_filters,
+            Arc::new(crate::traffic_settings::ReferrerExcludedPageViews::new()),
+        )
+    }
+
+    /// Construct with shared traffic-settings and traffic-filter services, so
+    /// a change made through the console API invalidates the very caches
+    /// ingest reads.
+    pub fn with_traffic_controls(
+        db: Arc<DatabaseConnection>,
+        traffic_settings: Arc<crate::traffic_settings::ProjectAnalyticsSettingsService>,
+        traffic_filters: Arc<crate::traffic_settings::TrafficFilterService>,
+        referrer_excluded_page_views: Arc<crate::traffic_settings::ReferrerExcludedPageViews>,
+    ) -> Self {
         Self {
             db,
-            visitor_creation_limiter: temps_analytics::AnalyticsIngestRateLimiter::new(),
+            visitor_creation_cap: VisitorCreationCap::new(),
+            traffic_settings,
+            traffic_filters,
+            referrer_excluded_page_views,
+            exposure_sink: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_visitor_read: None,
         }
+    }
+
+    /// Count new visitor rows against `cap`, the budget the other ingest
+    /// paths that create visitor rows share, instead of a private one.
+    pub fn with_visitor_creation_cap(mut self, cap: VisitorCreationCap) -> Self {
+        self.visitor_creation_cap = cap;
+        self
+    }
+
+    /// Hand `flag_exposure` events to `sink` from now on. A second call is
+    /// ignored: one experiments service owns exposures for the process.
+    pub fn set_exposure_sink(&self, sink: Arc<dyn temps_core::flag_exposure::FlagExposureSink>) {
+        if self.exposure_sink.set(sink).is_err() {
+            tracing::warn!("flag exposure sink already set; keeping the first one");
+        }
+    }
+
+    /// Offer a stored event to the exposure sink when it is a person's
+    /// `flag_exposure`. One string comparison for every other event.
+    fn offer_exposure(&self, event: &temps_entities::events::Model) {
+        let Some(sink) = self.exposure_sink.get() else {
+            return;
+        };
+        if event.is_crawler {
+            return;
+        }
+        let Some(name) = event.event_name.as_deref() else {
+            return;
+        };
+        // An exposure stored without a visitor is still offered: the sink
+        // cannot record it, but counts it as lost when an experiment wanted
+        // it, so its results say their exposure counts are low.
+        if let Some((flag_key, variant)) =
+            temps_core::flag_exposure::exposure_fields(name, event.props.as_ref())
+        {
+            sink.offer(temps_core::flag_exposure::FlagExposure {
+                project_id: event.project_id,
+                visitor_id: event.visitor_id,
+                flag_key,
+                variant,
+                at: event.timestamp,
+            });
+        }
+    }
+
+    /// Why an event that is not a user-agent bot should be kept out of the
+    /// project's analytics, as the `crawler_name` to store it with, or `None`
+    /// to count it.
+    ///
+    /// The project's own rules are checked first, then the bundled spam list,
+    /// then datacenter networks, so the recorded reason is the most specific
+    /// one. Every lookup is an in-memory cache read; the settings cache is
+    /// only consulted when the spam list or the hosting verdict could apply.
+    ///
+    /// Every event is checked, whatever its user agent: event reports keep
+    /// bot-classified events, so a bot or a script on a hosting network must
+    /// carry the filter reason to be left out. Server-side events sent through
+    /// the authenticated ingest API record no client network, so the network
+    /// checks never apply to them.
+    async fn traffic_exclusion(
+        &self,
+        project_id: i32,
+        referrer_host: Option<&str>,
+        client: Option<&ClientNetwork>,
+    ) -> Option<&'static str> {
+        // One canonical form for both the user's rules and the spam list, so a
+        // fully qualified `spam.example.` cannot slip past either.
+        let referrer_host = referrer_host.map(crate::traffic_settings::canonical_referrer_host);
+        let referrer_host = referrer_host.as_deref();
+        let filters = self.traffic_filters.compiled(project_id).await;
+        if !filters.is_empty() {
+            let traffic = crate::traffic_settings::TrafficAttributes {
+                referrer_host,
+                ip: client.and_then(|c| c.ip),
+                asn_number: client.and_then(|c| c.asn_number),
+                country_code: client.and_then(|c| c.country_code.as_deref()),
+            };
+            if let Some(kind) = filters.matching_kind(&traffic) {
+                return Some(kind.crawler_name());
+            }
+        }
+
+        if let Some(host) = referrer_host {
+            if crate::traffic_settings::is_spam_referrer(host)
+                && self
+                    .traffic_settings
+                    .exclude_spam_referrers(project_id)
+                    .await
+            {
+                return Some(crate::traffic_settings::SPAM_REFERRER_CRAWLER_NAME);
+            }
+        }
+
+        if client.and_then(|c| c.is_hosting_provider) == Some(true)
+            && self
+                .traffic_settings
+                .exclude_datacenter_traffic(project_id)
+                .await
+        {
+            return Some(DATACENTER_CRAWLER_NAME);
+        }
+
+        None
     }
 
     /// Get custom event counts with filtering and aggregation level
@@ -69,6 +230,10 @@ impl AnalyticsEventsService {
             "timestamp >= $2".to_string(),
             "timestamp <= $3".to_string(),
             "event_name IS NOT NULL".to_string(),
+            // Traffic-filter exclusions. Not every bot verdict: this report
+            // never left those out, and events sent without a user agent
+            // (server-side ingestion) are stored as the bot `unknown`.
+            temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =
             vec![project_id.into(), start_date.into(), end_date.into()];
@@ -301,6 +466,10 @@ impl AnalyticsEventsService {
             "project_id = $1".to_string(),
             "timestamp >= $2".to_string(),
             "timestamp <= $3".to_string(),
+            // Traffic-filter exclusions. Not every bot verdict: this report
+            // never left those out, and events sent without a user agent
+            // (server-side ingestion) are stored as the bot `unknown`.
+            temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =
             vec![project_id.into(), start_date.into(), end_date.into()];
@@ -392,6 +561,8 @@ impl AnalyticsEventsService {
             "project_id = $1".to_string(),
             "timestamp >= $2".to_string(),
             "timestamp <= $3".to_string(),
+            // The same population as the event counts beside it.
+            temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =
             vec![project_id.into(), start_date.into(), end_date.into()];
@@ -525,7 +696,7 @@ impl AnalyticsEventsService {
             if is_referrer_column {
                 (
                     "events e LEFT JOIN ip_geolocations ig ON e.ip_geolocation_id = ig.id",
-                    format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                    format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
                 )
             } else {
                 (
@@ -536,7 +707,7 @@ impl AnalyticsEventsService {
         } else if is_referrer_column {
             (
                 "events e",
-                format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
             )
         } else {
             (
@@ -567,17 +738,14 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.{} IS NOT NULL", agg_field));
         }
 
-        // For referrer_hostname, filter out self-referrals (project's own domains)
-        // Skip this filter when drilling down from a channel (filter_channel is set)
-        // because the channel overview already counted these visitors
-        if is_referrer_column && filters.channel.is_none() {
-            conditions.push(
-                r#"(e.referrer_hostname IS NULL OR e.referrer_hostname NOT IN (
-                    SELECT domain FROM project_custom_domains WHERE project_id = $1
-                ))"#
-                .to_string(),
-            );
-        }
+        let exclude_self_referrals =
+            referrer_scope::excludes_self_referrals(is_referrer_column, &filters);
+        let site_hosts = referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            project_id,
+        )
+        .await?;
 
         let mut param_idx = 4;
         if environment_id.is_some() {
@@ -617,14 +785,22 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.channel = ${}", param_idx));
             param_idx += 1;
         }
+        if filters.custom_events_only {
+            conditions.push(format!(
+                "e.event_name IS NOT NULL AND e.event_name NOT IN {SYSTEM_EVENTS}"
+            ));
+        }
         if let Some(ref referrer) = filters.referrer {
             if referrer == "Direct" {
-                conditions.push("e.referrer_hostname IS NULL".to_string());
+                conditions.push("NULLIF(e.referrer_hostname, '') IS NULL".to_string());
             } else {
                 conditions.push(format!("e.referrer_hostname = ${}", param_idx));
-                let _ = param_idx;
+                param_idx += 1;
             }
         }
+        conditions.extend(
+            exclude_self_referrals.then(|| referrer_scope::pg_exclude_self_referrals(param_idx)),
+        );
 
         let sql_query = format!(
             r#"
@@ -703,6 +879,7 @@ impl AnalyticsEventsService {
                 params.push(referrer.into());
             }
         }
+        params.extend(exclude_self_referrals.then(|| sea_orm::Value::from(site_hosts)));
 
         let results = BreakdownResult::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -719,176 +896,12 @@ impl AnalyticsEventsService {
             items: results
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: r.value,
+                    value: referrer_scope::label_if_referrer(is_referrer_column, r.value),
                     count: r.count,
                     percentage: r.percentage,
                 })
                 .collect(),
             total,
-        })
-    }
-
-    /// Get property timeline: group by column over time using TimescaleDB time_bucket
-    /// Example: Channel distribution by hour, device types by day, etc.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_property_timeline(
-        &self,
-        start_date: UtcDateTime,
-        end_date: UtcDateTime,
-        project_id: i32,
-        environment_id: Option<i32>,
-        deployment_id: Option<i32>,
-        event_name: Option<String>,
-        group_by_column: crate::types::PropertyColumn,
-        aggregation_level: &str,
-        bucket_size: Option<String>,
-        include_crawlers: bool,
-    ) -> Result<PropertyTimelineResponse, EventsError> {
-        let group_by_str = group_by_column.as_str();
-
-        // Auto-detect bucket size based on date range
-        let duration_days = (end_date - start_date).num_days();
-        let bucket = bucket_size.unwrap_or_else(|| {
-            if duration_days <= 1 {
-                "1 hour".to_string()
-            } else if duration_days <= 7 {
-                "1 day".to_string()
-            } else if duration_days <= 60 {
-                "1 week".to_string()
-            } else {
-                "1 month".to_string()
-            }
-        });
-
-        // Determine aggregation
-        let (agg_field, agg_distinct) = match aggregation_level {
-            "sessions" => ("session_id", "DISTINCT"),
-            "visitors" => ("visitor_id", "DISTINCT"),
-            _ => ("*", ""),
-        };
-
-        // Check if we need to join with ip_geolocations
-        let is_geo_column = matches!(group_by_str, "country" | "region" | "city");
-        let is_referrer_column = group_by_str == "referrer_hostname";
-        let (from_clause, select_column) = if is_geo_column {
-            (
-                "events e LEFT JOIN ip_geolocations ig ON e.ip_geolocation_id = ig.id",
-                format!("COALESCE(ig.{}, 'Unknown')", group_by_str),
-            )
-        } else if is_referrer_column {
-            (
-                "events e",
-                format!("COALESCE(e.{}, 'Direct')", group_by_str),
-            )
-        } else {
-            ("events e", format!("e.{}", group_by_str))
-        };
-
-        let mut conditions = vec!["e.project_id = $1".to_string()];
-        conditions.push("e.timestamp >= $2".to_string());
-        conditions.push("e.timestamp <= $3".to_string());
-        // Exclude crawlers by default so this shares a denominator with the
-        // headline counts from `get_unique_counts`, which filters them too.
-        // Without it a "Bot" row appears in the device breakdown and every
-        // percentage is computed over a larger population than the
-        // visitor/page-view totals shown beside it. Callers that specifically
-        // want bot traffic opt in, mirroring `include_crawlers` on the visitors
-        // endpoint.
-        if !include_crawlers {
-            conditions.push("e.is_crawler = false".to_string());
-        }
-        // When counting DISTINCT visitors/sessions, discard NULL keys up front.
-        // `COUNT(DISTINCT x)` already ignores NULLs, so this changes no result —
-        // it just prunes rows before the sort/hash. Note this query has no
-        // HAVING clause, so unlike the breakdown the prune is not purely
-        // cosmetic: a (bucket, value) group whose rows all carry a NULL key
-        // used to emit count = 0 and now drops out entirely. That is the
-        // correct shape for a chart — a bucket with no identified visitors is
-        // absent rather than a spurious zero — but it IS a response change.
-        if !agg_distinct.is_empty() {
-            conditions.push(format!("e.{} IS NOT NULL", agg_field));
-        }
-
-        let mut param_idx = 4;
-        if environment_id.is_some() {
-            conditions.push(format!("e.environment_id = ${}", param_idx));
-            param_idx += 1;
-        }
-        if deployment_id.is_some() {
-            conditions.push(format!("e.deployment_id = ${}", param_idx));
-            param_idx += 1;
-        }
-        if event_name.is_some() {
-            conditions.push(format!(
-                "COALESCE(e.event_name, e.event_type) = ${}",
-                param_idx
-            ));
-            param_idx += 1;
-        }
-
-        // Pass bucket as a parameterized value ($N::interval) to prevent SQL injection
-        let bucket_param_idx = param_idx;
-
-        let sql_query = format!(
-            r#"
-            SELECT
-                time_bucket(${}::interval, e.timestamp) as bucket,
-                {} as value,
-                COUNT({} e.{}) as count
-            FROM {}
-            WHERE {}
-            GROUP BY bucket, {}
-            ORDER BY bucket ASC, count DESC
-            "#,
-            bucket_param_idx,
-            select_column,
-            agg_distinct,
-            agg_field,
-            from_clause,
-            conditions.join(" AND "),
-            select_column
-        );
-
-        #[derive(FromQueryResult)]
-        struct TimelineResult {
-            bucket: DBDateTime,
-            value: String,
-            count: i64,
-        }
-
-        let mut params: Vec<sea_orm::Value> =
-            vec![project_id.into(), start_date.into(), end_date.into()];
-        if let Some(env_id) = environment_id {
-            params.push(env_id.into());
-        }
-        if let Some(dep_id) = deployment_id {
-            params.push(dep_id.into());
-        }
-        if let Some(evt_name) = event_name {
-            params.push(evt_name.into());
-        }
-        let bucket_size_response = bucket.clone();
-        params.push(bucket.into());
-
-        let results = TimelineResult::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            &sql_query,
-            params,
-        ))
-        .all(self.db.as_ref())
-        .await?;
-
-        Ok(PropertyTimelineResponse {
-            property: group_by_str.to_string(),
-            bucket_size: bucket_size_response,
-            items: results
-                .into_iter()
-                .map(|r| PropertyTimelineItem {
-                    timestamp: r.bucket.to_rfc3339(),
-                    value: r.value,
-                    count: r.count,
-                })
-                .collect(),
         })
     }
 
@@ -950,6 +963,7 @@ WHERE project_id = $1
             "timestamp >= $2".to_string(),
             "timestamp <= $3".to_string(),
             "event_type = 'page_view'".to_string(),
+            temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =
             vec![project_id.into(), start_date.into(), end_date.into()];
@@ -1395,6 +1409,7 @@ WHERE project_id = $1
             "project_id = $1".to_string(),
             "timestamp >= $2::timestamp".to_string(),
             "timestamp <= $3::timestamp".to_string(),
+            temps_entities::events::not_excluded_by_traffic_filter(""),
         ];
         let mut values: Vec<sea_orm::Value> =
             vec![project_id.into(), start_date.into(), end_date.into()];
@@ -1480,6 +1495,9 @@ WHERE project_id = $1
         deployment_id: Option<i32>,
         session_id: Option<String>,
         visitor_id: Option<String>,
+        // The budget a `visitor` row created for `visitor_id` on a lookup
+        // miss is charged to.
+        visitor_budget: VisitorBudget,
         event_name: &str,
         event_data: serde_json::Value,
         request_path: &str,
@@ -1495,6 +1513,10 @@ WHERE project_id = $1
         language: Option<String>,
         page_title: Option<String>,
         ip_geolocation_id: Option<i32>,
+        // Network attributes of the client IP (address, ASN, country, hosting
+        // verdict), for datacenter exclusion and the project's traffic
+        // filters. `None` when there is no client IP on this path.
+        client_network: Option<ClientNetwork>,
         user_agent: Option<String>,
         referrer: Option<String>,
         // Performance metrics (web vitals) - optional
@@ -1555,8 +1577,49 @@ WHERE project_id = $1
         // event row (so analytics read filters on `is_crawler` work).
         let parsed_ua =
             crate::services::user_agent::ParsedUserAgent::from_user_agent(user_agent.as_deref());
-        let is_crawler = parsed_ua.is_bot();
-        let crawler_name = parsed_ua.crawler_name();
+        let ua_is_crawler = parsed_ua.is_bot();
+        // Traffic the project filters out (its own rules, known spam
+        // referrers, datacenter networks) is flagged through the same
+        // `is_crawler` column the UA detector uses, so every analytics read on
+        // both the Postgres and ClickHouse backends excludes it with no query
+        // changes.
+        //
+        // The filters apply to bot-classified events too: reports that keep
+        // bot events (the event reports keep UA-less server-side events) leave
+        // out only filter reasons, so excluded traffic must be recorded as
+        // such whatever its user agent.
+        let exclusion = self
+            .traffic_exclusion(
+                project_id,
+                referrer_hostname.as_deref(),
+                client_network.as_ref(),
+            )
+            .await;
+        let is_crawler = ua_is_crawler || exclusion.is_some();
+        // Speed samples from SDKs that send no referrer follow the page view
+        // they measure; see `ReferrerExcludedPageViews`.
+        if event_name == "page_view" {
+            if let Some(session) = session_id.as_deref() {
+                let excluded_by_referrer = exclusion.is_some_and(|reason| {
+                    reason == crate::traffic_settings::TrafficFilterKind::Referrer.crawler_name()
+                        || reason == crate::traffic_settings::SPAM_REFERRER_CRAWLER_NAME
+                });
+                self.referrer_excluded_page_views
+                    .note_page_view(project_id, session, request_path, excluded_by_referrer)
+                    .await;
+            }
+        }
+        // The event records why it is left out: the filter reason, if any.
+        let crawler_name = exclusion
+            .map(str::to_string)
+            .or_else(|| parsed_ua.crawler_name());
+        // The visitor keeps a bot's own name: a filter reason on a visitor can
+        // be undone by a later counted event, which must not show a bot.
+        let visitor_crawler_name = if ua_is_crawler {
+            parsed_ua.crawler_name()
+        } else {
+            crawler_name.clone()
+        };
 
         // Get visitor from visitor_id from visitors table
         // Convert visitor_id (String) to Option<i32> by looking up the visitor in the database
@@ -1572,153 +1635,216 @@ WHERE project_id = $1
             // impossible. On the keyed path it's a client-supplied string, so
             // omitting this filter would let any project's ingest key update
             // (and read-attribute) another project's visitor row.
-            let visitor_record = visitor::Entity::find()
-                .filter(visitor::Column::VisitorId.eq(visitor_id.clone()))
-                .filter(visitor::Column::ProjectId.eq(project_id))
-                .one(self.db.as_ref())
-                .await
-                .map_err(EventsError::Database)?;
+            //
+            // A miss the creation cap refuses reads the visitor once more:
+            // another path (this visitor's Speed sample, the proxy's own
+            // upsert) can create the row while this one is in flight, and an
+            // event that finds it links to it instead of recording unlinked.
+            let mut refused = false;
+            loop {
+                let visitor_record = visitor::Entity::find()
+                    .filter(visitor::Column::VisitorId.eq(visitor_id.clone()))
+                    .filter(visitor::Column::ProjectId.eq(project_id))
+                    .one(self.db.as_ref())
+                    .await
+                    .map_err(EventsError::Database)?;
 
-            let touched: Option<i32> = match visitor_record {
-                Some(v) => {
-                    // Keep `visitor.last_seen` fresh on every ingested event so
-                    // the "live visitors" list (which queries
-                    // `visitor.last_seen`) stays in sync with the
-                    // active-visitor badge (which queries `events.timestamp`).
-                    // Without this, only requests that traverse the proxy bump
-                    // `last_seen`, so JS-driven heartbeats/page_leave events
-                    // would tick the badge but leave the detail list empty.
-                    // `has_activity` is stamped on the first event per visitor.
-                    let mut active_visitor: visitor::ActiveModel = v.clone().into();
-                    active_visitor.last_seen = sea_orm::ActiveValue::Set(chrono::Utc::now());
-                    if !v.has_activity {
-                        active_visitor.has_activity = sea_orm::ActiveValue::Set(true);
-                    }
-                    // Flag the visitor as a crawler once any bot-UA event is seen.
-                    // Only escalate (false -> true), never clear it.
-                    if is_crawler && !v.is_crawler {
-                        active_visitor.is_crawler = sea_orm::ActiveValue::Set(true);
-                    }
-                    // Backfill first-touch attribution left NULL by a writer
-                    // that didn't have it -- specifically `session-replay/init`'s
-                    // lookup-miss upsert (issue #980), which only knows
-                    // visitor id/project/environment/user-agent and leaves
-                    // referrer/channel/UTM empty. Only ever fills a NULL,
-                    // never overwrites a value a previous writer already
-                    // recorded, matching "first_*" (first-touch) semantics.
-                    if v.first_referrer.is_none() {
-                        if let Some(ref r) = referrer {
-                            active_visitor.first_referrer =
-                                sea_orm::ActiveValue::Set(Some(r.clone()));
+                let touched: Option<i32> = match visitor_record {
+                    Some(v) => {
+                        // Keep `visitor.last_seen` fresh on every ingested event so
+                        // the "live visitors" list (which queries
+                        // `visitor.last_seen`) stays in sync with the
+                        // active-visitor badge (which queries `events.timestamp`).
+                        // Without this, only requests that traverse the proxy bump
+                        // `last_seen`, so JS-driven heartbeats/page_leave events
+                        // would tick the badge but leave the detail list empty.
+                        // `has_activity` is stamped on the first event per visitor.
+                        let mut active_visitor: visitor::ActiveModel = v.clone().into();
+                        active_visitor.last_seen = sea_orm::ActiveValue::Set(chrono::Utc::now());
+                        if !v.has_activity {
+                            active_visitor.has_activity = sea_orm::ActiveValue::Set(true);
                         }
-                    }
-                    if v.first_referrer_hostname.is_none() {
-                        if let Some(ref rh) = referrer_hostname {
-                            active_visitor.first_referrer_hostname =
-                                sea_orm::ActiveValue::Set(Some(rh.clone()));
+                        // A bot user agent flags the visitor for good. Traffic
+                        // filters (datacenter, spam referrer, user rules) judge one
+                        // request: they hide a visitor only while it has no counted
+                        // activity, and a visitor hidden that way reappears with
+                        // its first counted event -- after the rule is removed, or
+                        // when it returns from an allowed network. The filtered
+                        // event itself stays excluded either way.
+                        //
+                        // Concurrent events for one visitor read the same row, so
+                        // the filter-driven writes below are conditional updates
+                        // checked against the stored row, never writes of this
+                        // event's snapshot: a bot verdict another event stored in
+                        // between must not be cleared, and a counted event must
+                        // not be hidden behind.
+                        let flagged_by_filter = v.is_crawler
+                            && crate::traffic_settings::FilteredTrafficReason::from_crawler_name(
+                                v.crawler_name.as_deref(),
+                            ) != crate::traffic_settings::FilteredTrafficReason::Bot;
+                        if ua_is_crawler && (!v.is_crawler || flagged_by_filter) {
+                            // Replacing a filter reason with the bot's name keeps a
+                            // later counted event from un-hiding a real bot.
+                            active_visitor.is_crawler = sea_orm::ActiveValue::Set(true);
+                            active_visitor.crawler_name =
+                                sea_orm::ActiveValue::Set(visitor_crawler_name.clone());
+                        } else if let (Some(reason), false, false) =
+                            (exclusion, v.has_activity, v.is_crawler)
+                        {
+                            // A placeholder the proxy created before this first
+                            // event: no counted activity yet, so this is a first
+                            // visit like a lookup miss. Must run before the touch
+                            // below marks the row active.
+                            self.hide_inactive_visitor(v.id, reason).await;
                         }
-                    }
-                    if v.first_channel.is_none() {
-                        active_visitor.first_channel =
-                            sea_orm::ActiveValue::Set(Some(channel.to_string()));
-                    }
-                    if v.first_utm_source.is_none() {
-                        if let Some(ref s) = utm_source {
-                            active_visitor.first_utm_source =
-                                sea_orm::ActiveValue::Set(Some(s.clone()));
+                        // Backfill first-touch attribution left NULL by a writer
+                        // that didn't have it -- specifically `session-replay/init`'s
+                        // lookup-miss upsert (issue #980), which only knows
+                        // visitor id/project/environment/user-agent and leaves
+                        // referrer/channel/UTM empty. Only ever fills a NULL,
+                        // never overwrites a value a previous writer already
+                        // recorded, matching "first_*" (first-touch) semantics.
+                        if v.first_referrer.is_none() {
+                            if let Some(ref r) = referrer {
+                                active_visitor.first_referrer =
+                                    sea_orm::ActiveValue::Set(Some(r.clone()));
+                            }
                         }
-                    }
-                    if v.first_utm_medium.is_none() {
-                        if let Some(ref m) = utm_medium {
-                            active_visitor.first_utm_medium =
-                                sea_orm::ActiveValue::Set(Some(m.clone()));
+                        if v.first_referrer_hostname.is_none() {
+                            if let Some(ref rh) = referrer_hostname {
+                                active_visitor.first_referrer_hostname =
+                                    sea_orm::ActiveValue::Set(Some(rh.clone()));
+                            }
                         }
-                    }
-                    if v.first_utm_campaign.is_none() {
-                        if let Some(ref c) = utm_campaign {
-                            active_visitor.first_utm_campaign =
-                                sea_orm::ActiveValue::Set(Some(c.clone()));
+                        if v.first_channel.is_none() {
+                            active_visitor.first_channel =
+                                sea_orm::ActiveValue::Set(Some(channel.to_string()));
                         }
+                        if v.first_utm_source.is_none() {
+                            if let Some(ref s) = utm_source {
+                                active_visitor.first_utm_source =
+                                    sea_orm::ActiveValue::Set(Some(s.clone()));
+                            }
+                        }
+                        if v.first_utm_medium.is_none() {
+                            if let Some(ref m) = utm_medium {
+                                active_visitor.first_utm_medium =
+                                    sea_orm::ActiveValue::Set(Some(m.clone()));
+                            }
+                        }
+                        if v.first_utm_campaign.is_none() {
+                            if let Some(ref c) = utm_campaign {
+                                active_visitor.first_utm_campaign =
+                                    sea_orm::ActiveValue::Set(Some(c.clone()));
+                            }
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = &self.after_visitor_read {
+                            hook(v.id).await;
+                        }
+                        // The retention sweep can delete a visitor between the
+                        // read above and this write; see `touch_visitor`.
+                        let touched = self
+                            .touch_visitor(active_visitor, v.id, visitor_id, project_id)
+                            .await;
+                        // A Speed sample that arrived before the first page view
+                        // can create the row with no location (its address had no
+                        // geolocation yet); the first event that has one fills it.
+                        if touched.is_some() && v.ip_address_id.is_none() {
+                            if let Some(ip_id) = ip_geolocation_id {
+                                self.fill_missing_visitor_location(v.id, ip_id).await;
+                            }
+                        }
+                        // A counted event brings back a filter-hidden visitor. Also
+                        // tried after a first event, which may race an excluded
+                        // one hiding the row.
+                        if touched.is_some()
+                            && !is_crawler
+                            && (flagged_by_filter || !v.has_activity)
+                        {
+                            self.recover_filtered_visitor(v.id).await;
+                        }
+                        touched
                     }
-                    // The retention sweep can delete a visitor between the
-                    // read above and this write; see `touch_visitor`.
-                    self.touch_visitor(active_visitor, v.id, visitor_id, project_id)
-                        .await
-                }
-                None => None,
-            };
+                    None => None,
+                };
 
-            match touched {
-                Some(id) => Some(id),
-                None if !self
-                    .visitor_creation_limiter
-                    .check(project_id, Some(MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE))
-                    .await =>
-                {
-                    tracing::warn!(
-                        visitor_id = %visitor_id,
-                        project_id,
-                        "Refusing to create a new visitor row: project is over its \
-                         per-minute visitor-creation cap; event will record with \
-                         visitor_id=NULL"
-                    );
-                    None
-                }
-                None => {
-                    // The cookie decrypted to a valid UUID, but no row exists
-                    // for it yet. The proxy creates this row asynchronously
-                    // (`ProxyLogBatchWriter`, flushed every 500ms) -- a
-                    // brand-new visitor's very first pageview can race ahead
-                    // of that flush and land here first. Without this
-                    // fallback, the event keeps `visitor_id = NULL` forever
-                    // (no retry, no backfill exists), which silently drops it
-                    // from every `COUNT(DISTINCT visitor_id)` metric. `ON
-                    // CONFLICT` makes this idempotent with the proxy's own
-                    // upsert: whichever writer lands first creates the row,
-                    // the other just bumps `last_seen`.
-                    match self
-                        .upsert_visitor_on_miss(
-                            visitor_id,
+                break match touched {
+                    Some(id) => Some(id),
+                    None if refused => {
+                        tracing::warn!(
+                            visitor_id = %visitor_id,
                             project_id,
-                            // `visitor.environment_id` is NOT NULL; the proxy's
-                            // own upsert defaults to 0 for "no environment"
-                            // (see `TrackingEvent.environment_id: i32` in
-                            // temps-proxy), so mirror that here rather than
-                            // trying to insert NULL.
-                            environment_id.unwrap_or(0),
-                            user_agent.clone(),
-                            ip_geolocation_id,
-                            is_crawler,
-                            crawler_name.clone(),
-                            referrer.clone(),
-                            referrer_hostname.clone(),
-                            Some(channel.to_string()),
-                            utm_source.clone(),
-                            utm_medium.clone(),
-                            utm_campaign.clone(),
-                        )
-                        .await
+                            "Refusing to create a new visitor row: project is over its \
+                             per-minute visitor-creation cap; event will record with \
+                             visitor_id=NULL"
+                        );
+                        None
+                    }
+                    None if !self
+                        .visitor_creation_cap
+                        .allow_within(visitor_budget, project_id, visitor_id)
+                        .await =>
                     {
-                        Ok(id) => {
-                            tracing::info!(
-                                visitor_id = %visitor_id,
+                        refused = true;
+                        continue;
+                    }
+                    None => {
+                        // The cookie decrypted to a valid UUID, but no row exists
+                        // for it yet. The proxy creates this row asynchronously
+                        // (`ProxyLogBatchWriter`, flushed every 500ms) -- a
+                        // brand-new visitor's very first pageview can race ahead
+                        // of that flush and land here first. Without this
+                        // fallback, the event keeps `visitor_id = NULL` forever
+                        // (no retry, no backfill exists), which silently drops it
+                        // from every `COUNT(DISTINCT visitor_id)` metric. `ON
+                        // CONFLICT` makes this idempotent with the proxy's own
+                        // upsert: whichever writer lands first creates the row,
+                        // the other just bumps `last_seen`.
+                        match self
+                            .upsert_visitor_on_miss(
+                                visitor_id,
                                 project_id,
-                                visitor_row_id = id,
-                                "Created visitor row from event ingest (lookup miss -- proxy's async upsert hadn't landed yet)"
-                            );
-                            Some(id)
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                visitor_id = %visitor_id,
-                                project_id,
-                                error = %e,
-                                "Failed to upsert visitor on lookup miss; event will record with visitor_id=NULL"
-                            );
-                            None
+                                environment_id,
+                                user_agent.clone(),
+                                ip_geolocation_id,
+                                // A visitor whose first event is excluded (a bot,
+                                // or traffic a filter matched) starts out hidden
+                                // from visitor lists; a filter-hidden one
+                                // reappears with its first counted event (see
+                                // above).
+                                is_crawler,
+                                visitor_crawler_name.clone(),
+                                referrer.clone(),
+                                referrer_hostname.clone(),
+                                Some(channel.to_string()),
+                                utm_source.clone(),
+                                utm_medium.clone(),
+                                utm_campaign.clone(),
+                            )
+                            .await
+                        {
+                            Ok(id) => {
+                                tracing::debug!(
+                                    visitor_id = %visitor_id,
+                                    project_id,
+                                    visitor_row_id = id,
+                                    "Created visitor row from event ingest (lookup miss -- proxy's async upsert hadn't landed yet)"
+                                );
+                                Some(id)
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    visitor_id = %visitor_id,
+                                    project_id,
+                                    error = %e,
+                                    "Failed to upsert visitor on lookup miss; event will record with visitor_id=NULL"
+                                );
+                                None
+                            }
                         }
                     }
-                }
+                };
             }
         } else {
             None
@@ -1768,7 +1894,23 @@ WHERE project_id = $1
                     );
                 }
                 Ok(Some(ref session)) if session.visitor_id.is_some() => {
-                    // Row exists with visitor_id already populated — nothing to do.
+                    // Row exists with visitor_id already populated. Keep its
+                    // last_accessed_at following the session's events: keyed
+                    // (SDK) sessions never pass through the proxy, so nothing
+                    // else moves it after the first event.
+                    let now = chrono::Utc::now();
+                    if session_last_access_is_stale(session.last_accessed_at, now) {
+                        if let Err(e) = self.refresh_session_last_access(session_id_str, now).await
+                        {
+                            tracing::warn!(
+                                session_id = %session_id_str,
+                                project_id,
+                                error = %e,
+                                "Failed to refresh request_sessions.last_accessed_at; \
+                                 the event still records"
+                            );
+                        }
+                    }
                 }
                 Ok(maybe_session) => {
                     // Row is missing (None) OR exists with visitor_id = NULL.
@@ -1789,7 +1931,7 @@ WHERE project_id = $1
                         .await
                     {
                         Ok(()) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 session_id = %session_id_str,
                                 project_id,
                                 visitor_id = ?visitor_id_i32,
@@ -1872,6 +2014,7 @@ WHERE project_id = $1
         };
 
         let result = event.insert(self.db.as_ref()).await?;
+        self.offer_exposure(&result);
 
         // Enqueue for the ClickHouse fan-out worker. This is a separate
         // statement, not in the same transaction as the events insert,
@@ -1954,18 +2097,122 @@ WHERE project_id = $1
         }
     }
 
+    /// Hide a visitor that has no counted activity yet because its first event
+    /// was excluded. Conditional on the row still having no activity and no
+    /// verdict, so a counted event or a bot verdict stored meanwhile wins.
+    /// Failures are logged: the event itself is recorded either way.
+    async fn hide_inactive_visitor(&self, row_id: i32, reason: &'static str) {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::visitor;
+
+        let result = visitor::Entity::update_many()
+            .col_expr(visitor::Column::IsCrawler, Expr::value(true))
+            .col_expr(visitor::Column::CrawlerName, Expr::value(reason))
+            .filter(visitor::Column::Id.eq(row_id))
+            .filter(visitor::Column::HasActivity.eq(false))
+            .filter(visitor::Column::IsCrawler.eq(false))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                visitor_row_id = row_id,
+                reason,
+                error = %e,
+                "Could not hide a visitor whose first event was excluded"
+            );
+        }
+    }
+
+    /// Set a visitor's location if it has none. Conditional in the database,
+    /// not on the row read earlier: two first events can both read no
+    /// location, and the second must keep the one the first stored, like
+    /// the first-touch columns. Failures are logged; the event is recorded
+    /// either way.
+    async fn fill_missing_visitor_location(&self, row_id: i32, ip_address_id: i32) {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::visitor;
+
+        let result = visitor::Entity::update_many()
+            .col_expr(visitor::Column::IpAddressId, Expr::value(ip_address_id))
+            .filter(visitor::Column::Id.eq(row_id))
+            .filter(visitor::Column::IpAddressId.is_null())
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                visitor_row_id = row_id,
+                ip_address_id,
+                error = %e,
+                "Could not fill a visitor's missing location"
+            );
+        }
+    }
+
+    /// Show again a visitor hidden only by a traffic filter. Conditional on
+    /// the stored reason still being a filter reason, so a bot verdict stored
+    /// by a concurrent event is never cleared.
+    async fn recover_filtered_visitor(&self, row_id: i32) {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::visitor;
+
+        let result = visitor::Entity::update_many()
+            .col_expr(visitor::Column::IsCrawler, Expr::value(false))
+            .col_expr(
+                visitor::Column::CrawlerName,
+                Expr::value(Option::<String>::None),
+            )
+            .filter(visitor::Column::Id.eq(row_id))
+            .filter(visitor::Column::IsCrawler.eq(true))
+            .filter(
+                visitor::Column::CrawlerName.is_in(
+                    crate::traffic_settings::EXCLUSION_CRAWLER_NAMES
+                        .iter()
+                        .copied(),
+                ),
+            )
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            tracing::warn!(
+                visitor_row_id = row_id,
+                error = %e,
+                "Could not show a visitor hidden by a traffic filter again"
+            );
+        }
+    }
+
     /// Upsert a visitor row when an ingested event's cookie doesn't yet have a
     /// matching row in the `visitor` table. Mirrors the proxy's own
     /// `ProxyLogBatchWriter::upsert_visitor` upsert exactly (same columns,
     /// same `ON CONFLICT (visitor_id, project_id)` key) so whichever async
     /// writer -- the proxy's batch flush or this event -- lands first creates
-    /// the canonical row; the other just bumps `last_seen`.
+    /// the canonical row. The writers stamp different clocks (this one
+    /// processing time, the proxy the request's own time, flushed later), so
+    /// on conflict `first_seen` only moves earlier and `last_seen` only later
+    /// (#2459). The location fills only a NULL, and the first-touch
+    /// attribution is taken as a whole only when the row has none yet, as
+    /// session-replay init leaves it.
+    ///
+    /// Two first events for one visitor can both miss the lookup. The conflict
+    /// branch then reconciles the filter verdict as the lookup-hit path does
+    /// (`recover_filtered_visitor`, `hide_inactive_visitor`), in the same
+    /// statement: a counted event shows again a row only a filter hid, and an
+    /// excluded event hides a placeholder with no activity yet. A bot event
+    /// stores its verdict over a counted row or a filter reason, as on a
+    /// lookup hit, so a later counted event cannot show a real bot again; a
+    /// bot verdict is never changed. Every event stamps `has_activity`, as on a lookup
+    /// hit; the `SET` expressions all read the row as it was before this
+    /// event, so a placeholder a counted event already touched can no longer
+    /// be hidden by a later excluded one.
     #[allow(clippy::too_many_arguments)]
     async fn upsert_visitor_on_miss(
         &self,
         visitor_id: &str,
         project_id: i32,
-        environment_id: i32,
+        environment_id: Option<i32>,
         user_agent: Option<String>,
         ip_address_id: Option<i32>,
         is_crawler: bool,
@@ -1993,7 +2240,47 @@ WHERE project_id = $1
                 $10, $11, $12, $13, $14, $15
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen),
+                ip_address_id = COALESCE(visitor.ip_address_id, EXCLUDED.ip_address_id),
+                first_referrer = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer ELSE visitor.first_referrer END,
+                first_referrer_hostname = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer_hostname ELSE visitor.first_referrer_hostname END,
+                first_channel = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_channel ELSE visitor.first_channel END,
+                first_utm_source = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_source ELSE visitor.first_utm_source END,
+                first_utm_medium = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_medium ELSE visitor.first_utm_medium END,
+                first_utm_campaign = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_campaign ELSE visitor.first_utm_campaign END,
+                has_activity = true,
+                is_crawler = CASE
+                    WHEN EXCLUDED.is_crawler
+                         AND NOT COALESCE(EXCLUDED.crawler_name = ANY($16), false)
+                         AND (NOT visitor.is_crawler
+                              OR COALESCE(visitor.crawler_name = ANY($16), false))
+                         THEN true
+                    WHEN NOT EXCLUDED.is_crawler AND visitor.is_crawler
+                         AND visitor.crawler_name = ANY($16) THEN false
+                    WHEN EXCLUDED.is_crawler AND EXCLUDED.crawler_name = ANY($16)
+                         AND NOT visitor.is_crawler AND NOT visitor.has_activity THEN true
+                    ELSE visitor.is_crawler
+                END,
+                crawler_name = CASE
+                    WHEN EXCLUDED.is_crawler
+                         AND NOT COALESCE(EXCLUDED.crawler_name = ANY($16), false)
+                         AND (NOT visitor.is_crawler
+                              OR COALESCE(visitor.crawler_name = ANY($16), false))
+                         THEN EXCLUDED.crawler_name
+                    WHEN NOT EXCLUDED.is_crawler AND visitor.is_crawler
+                         AND visitor.crawler_name = ANY($16) THEN NULL
+                    WHEN EXCLUDED.is_crawler AND EXCLUDED.crawler_name = ANY($16)
+                         AND NOT visitor.is_crawler AND NOT visitor.has_activity
+                         THEN EXCLUDED.crawler_name
+                    ELSE visitor.crawler_name
+                END
             RETURNING id"#,
             [
                 visitor_id.to_string().into(),
@@ -2011,6 +2298,10 @@ WHERE project_id = $1
                 utm_source.into(),
                 utm_medium.into(),
                 utm_campaign.into(),
+                crate::traffic_settings::EXCLUSION_CRAWLER_NAMES
+                    .map(String::from)
+                    .to_vec()
+                    .into(),
             ],
         );
 
@@ -2085,6 +2376,70 @@ WHERE project_id = $1
         self.db.execute(stmt).await.map_err(EventsError::Database)?;
         Ok(())
     }
+
+    /// Moves an existing session row's `last_accessed_at` forward to `now` if
+    /// the stored value is still older than the refresh interval, and returns
+    /// whether it did. The caller's check uses the value it read earlier;
+    /// repeating it in the `WHERE` keeps concurrent events of one stale session
+    /// to a single write per interval (the row lock makes the later ones
+    /// re-check the committed value), and never moves the value backwards.
+    async fn refresh_session_last_access(
+        &self,
+        session_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, EventsError> {
+        use sea_orm::ConnectionTrait;
+
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"UPDATE request_sessions
+               SET last_accessed_at = $2
+               WHERE session_id = $1 AND last_accessed_at < $3"#,
+            [
+                session_id.to_string().into(),
+                now.into(),
+                session_last_access_refresh_threshold(now).into(),
+            ],
+        );
+
+        let result = self.db.execute(stmt).await.map_err(EventsError::Database)?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+/// How stale an existing session row's `last_accessed_at` may get before an
+/// ingested event of that session moves it forward.
+///
+/// The proxy moves `last_accessed_at` on the document responses it tracks, but
+/// keyed (SDK) sessions are not proxied, so without this a continuously active
+/// keyed session would keep the time of its first event for days. Page-flow
+/// analytics bound their reads by the session's `[started_at,
+/// last_accessed_at]` plus a day of slack (`ANALYTICS_ROW_CLOCK_SLACK_HOURS` in
+/// `temps-analytics`), so this interval must stay far below a day. It also
+/// caps the write rate at one small `UPDATE` per active session per interval,
+/// instead of one per event.
+const SESSION_LAST_ACCESS_REFRESH_SECONDS: i64 = 5 * 60;
+
+/// The `last_accessed_at` below which an event ingested at `now` moves a
+/// session row forward (see [`SESSION_LAST_ACCESS_REFRESH_SECONDS`]),
+/// saturated at the minimum timestamp.
+fn session_last_access_refresh_threshold(
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    now.checked_sub_signed(chrono::Duration::seconds(
+        SESSION_LAST_ACCESS_REFRESH_SECONDS,
+    ))
+    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+}
+
+/// Whether an event ingested at `now` should move a session row's
+/// `last_accessed_at` forward. The same threshold is repeated in the `UPDATE`
+/// of [`AnalyticsEventsService::refresh_session_last_access`].
+fn session_last_access_is_stale(
+    last_accessed_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    last_accessed_at < session_last_access_refresh_threshold(now)
 }
 
 /// Computes the percentage change between two visitor counts for the dashboard
@@ -2095,6 +2450,17 @@ WHERE project_id = $1
 /// Shared by both the Timescale (`events_service`) and ClickHouse
 /// (`clickhouse_backend`) `AnalyticsEvents` implementations so the two backends
 /// can't drift back into inconsistent trend semantics.
+/// Events the tracker records on its own, left out of a custom-event
+/// population, as a SQL list.
+pub(crate) const SYSTEM_EVENTS: &str = "('page_view', 'page_leave', 'heartbeat')";
+
+/// SQL for the stable id of a session column: the UUID of a
+/// `v2|<uuid>|<timestamp>` cookie, whose timestamp changes when the proxy
+/// reissues it, or the raw value of any other format.
+fn stable_session_key(column: &str) -> String {
+    format!("(CASE WHEN {column} LIKE 'v2|%' THEN split_part({column}, '|', 2) ELSE {column} END)")
+}
+
 pub(crate) fn calculate_trend_percentage(current: i64, previous: i64) -> Option<f64> {
     if previous > 0 {
         Some(((current - previous) as f64 / previous as f64) * 100.0)
@@ -2281,6 +2647,405 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
         .await
     }
 
+    async fn query_visitor_buckets(
+        &self,
+        q: crate::services::queries::VisitorBucketsSpec,
+    ) -> Result<Vec<crate::types::VisitorBucket>, EventsError> {
+        if q.bucket_secs <= 0 {
+            return Err(EventsError::Validation(format!(
+                "bucket_secs must be positive (got {})",
+                q.bucket_secs
+            )));
+        }
+        #[derive(FromQueryResult)]
+        struct Row {
+            bucket: i64,
+            visitors: i64,
+        }
+        // The bucket is computed in a subquery and only multiplied back
+        // outside it, so nothing is cast at the GROUP BY level.
+        let sql = r#"
+            SELECT b * $4 AS bucket, visitors FROM (
+                SELECT floor(extract(epoch FROM timestamp) / $4)::bigint AS b,
+                       COUNT(DISTINCT visitor_id)::bigint AS visitors
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND visitor_id IS NOT NULL
+                  AND ($5::int IS NULL OR environment_id = $5)
+                GROUP BY 1
+            ) s
+            ORDER BY 1
+        "#;
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.bucket_secs.into(),
+                q.scope.environment_id.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::types::VisitorBucket {
+                bucket_start_secs: r.bucket,
+                visitors: r.visitors,
+            })
+            .collect())
+    }
+
+    async fn query_event_page(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+    ) -> Result<Vec<crate::types::ExportEvent>, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            id: i64,
+            timestamp: UtcDateTime,
+            environment_id: Option<i32>,
+            session_id: Option<String>,
+            visitor_id: Option<i32>,
+            event_type: String,
+            event_name: Option<String>,
+            pathname: String,
+            page_title: Option<String>,
+            referrer_hostname: Option<String>,
+            channel: Option<String>,
+            utm_source: Option<String>,
+            utm_medium: Option<String>,
+            utm_campaign: Option<String>,
+            browser: Option<String>,
+            operating_system: Option<String>,
+            device_type: Option<String>,
+            country: Option<String>,
+            language: Option<String>,
+            properties: Option<String>,
+        }
+        // `(timestamp, id) > (after)` resumes after the previous page; the
+        // `(project_id, timestamp)` index keeps each page a range read.
+        let sql = format!(
+            r#"
+            SELECT e.id, e.timestamp, e.environment_id, e.session_id, e.visitor_id,
+                   e.event_type, e.event_name, e.pathname, e.page_title, e.referrer_hostname,
+                   e.channel, e.utm_source, e.utm_medium, e.utm_campaign, e.browser,
+                   e.operating_system, e.device_type, ig.country, e.language,
+                   e.props::text AS properties
+            FROM events e
+            LEFT JOIN ip_geolocations ig ON ig.id = e.ip_geolocation_id
+            WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+              AND ($4::int IS NULL OR e.environment_id = $4)
+              AND ($5::text IS NULL OR e.event_name = $5)
+              AND ($6 OR e.is_crawler = false)
+              AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+            ORDER BY e.timestamp, e.id
+            LIMIT {}
+            "#,
+            q.limit
+        );
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                crate::types::ExportEvent {
+                    id: r.id,
+                    timestamp: r.timestamp,
+                    environment_id: r.environment_id,
+                    session_id: r.session_id,
+                    visitor_id: r.visitor_id,
+                    event_type: r.event_type,
+                    event_name: r.event_name,
+                    pathname: r.pathname,
+                    page_title: r.page_title,
+                    referrer_hostname: r.referrer_hostname,
+                    channel: r.channel,
+                    utm_source: r.utm_source,
+                    utm_medium: r.utm_medium,
+                    utm_campaign: r.utm_campaign,
+                    browser: r.browser,
+                    operating_system: r.operating_system,
+                    device_type: r.device_type,
+                    country: r.country,
+                    language: r.language,
+                    properties: r.properties,
+                }
+                .normalized()
+            })
+            .collect())
+    }
+
+    async fn count_event_pages(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+        cap: u64,
+    ) -> Result<u64, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            n: i64,
+        }
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT COUNT(*)::bigint AS n FROM (
+                SELECT 1 FROM events e
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND ($5::text IS NULL OR e.event_name = $5)
+                  AND ($6 OR e.is_crawler = false)
+                  AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+                LIMIT $9
+            ) capped
+            "#,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
+                cap.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(0, |r| r.n.max(0) as u64))
+    }
+
+    async fn query_retention(
+        &self,
+        q: crate::services::queries::RetentionSpec,
+    ) -> Result<crate::types::RetentionMatrix, EventsError> {
+        use crate::services::queries::{
+            RetentionSplit, RETENTION_SAMPLE_MODULUS, RETENTION_SAMPLE_MULTIPLIER,
+        };
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            cohort: i32,
+            segment: Option<String>,
+            period: Option<i32>,
+            visitors: i64,
+        }
+        // The segment of each cohort visitor, or no row.
+        let segment = match &q.split {
+            None => "SELECT NULL::int AS visitor_id, NULL::text AS segment WHERE false".to_string(),
+            Some(RetentionSplit::FlagVariant { .. }) => r#"
+                SELECT DISTINCT ON (x.visitor_id) x.visitor_id, x.props ->> 'variant' AS segment
+                FROM events x JOIN cohort c ON c.visitor_id = x.visitor_id
+                WHERE x.project_id = $1 AND x.timestamp >= $2 AND x.timestamp < $5
+                  AND ($4::int IS NULL OR x.environment_id = $4)
+                  AND x.event_name = 'flag_exposure' AND x.props ->> 'flag_key' = $9
+                ORDER BY x.visitor_id, x.timestamp"#
+                .to_string(),
+            // The session is matched by its stable id: a `v2|<uuid>|<ts>`
+            // cookie is reissued with a new timestamp as the session goes
+            // on, so the raw strings of one session differ.
+            Some(RetentionSplit::ErrorInFirstSession) => format!(
+                r#"
+                SELECT b.visitor_id,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM error_events x
+                           WHERE x.project_id = $1 AND x.visitor_id = b.visitor_id
+                             AND x.timestamp >= b.first_event
+                             AND x.timestamp <= b.last_event + INTERVAL '5 minutes'
+                       ) THEN 'error_in_first_session' ELSE 'no_error_in_first_session' END
+                           AS segment
+                FROM (
+                    SELECT c.visitor_id, MIN(e.timestamp) AS first_event,
+                           MAX(e.timestamp) AS last_event
+                    FROM cohort c
+                    JOIN events e ON e.project_id = $1 AND e.visitor_id = c.visitor_id
+                                 AND {session_key_e} = {session_key_c}
+                    WHERE e.timestamp >= c.first_at - INTERVAL '1 day'
+                      AND e.timestamp < c.first_at + INTERVAL '1 day'
+                    GROUP BY c.visitor_id
+                ) b"#,
+                session_key_e = stable_session_key("e.session_id"),
+                session_key_c = stable_session_key("c.session_id"),
+            ),
+        };
+        // A split reads at most `split_visitor_cap` visitors, in the hash
+        // order the ClickHouse backend also uses. The cap is a validated
+        // integer, so it is inlined.
+        let sample = match q.sample_limit() {
+            Some(cap) => format!(
+                "SELECT * FROM firsts \
+                 ORDER BY (visitor_id::bigint * {RETENTION_SAMPLE_MULTIPLIER}) \
+                          % {RETENTION_SAMPLE_MODULUS}, visitor_id \
+                 LIMIT {cap}"
+            ),
+            None => "SELECT * FROM firsts".to_string(),
+        };
+        // Cohort and period are computed in CTEs, so the final GROUP BY
+        // only sees plain integers. The row with cohort -1 counts every
+        // cohort visitor before sampling.
+        let sql = format!(
+            r#"
+            WITH firsts AS (
+                SELECT DISTINCT ON (visitor_id) visitor_id, timestamp AS first_at, session_id
+                FROM events
+                WHERE project_id = $1 AND timestamp >= $2 AND timestamp < $3
+                  AND is_crawler = false AND visitor_id IS NOT NULL
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND (($7::text IS NULL AND event_type = 'page_view') OR event_name = $7::text)
+                ORDER BY visitor_id, timestamp
+            ), sampled AS ({sample}
+            ), cohort AS (
+                SELECT visitor_id, first_at, session_id,
+                       floor(extract(epoch FROM (first_at - $2)) / 604800)::int AS cohort
+                FROM sampled
+            ), seg AS ({segment}
+            ), returns AS (
+                SELECT DISTINCT c.visitor_id, c.cohort,
+                       floor(extract(epoch FROM (e.timestamp - $2)) / 604800)::int - c.cohort
+                           AS period
+                FROM events e JOIN cohort c ON c.visitor_id = e.visitor_id
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $5
+                  AND e.timestamp >= c.first_at AND e.is_crawler = false
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND (($8::text IS NULL AND e.event_type = 'page_view') OR e.event_name = $8::text)
+            )
+            SELECT c.cohort, s.segment, NULL::int AS period, COUNT(*)::bigint AS visitors
+            FROM cohort c LEFT JOIN seg s ON s.visitor_id = c.visitor_id
+            GROUP BY c.cohort, s.segment
+            UNION ALL
+            SELECT r.cohort, s.segment, r.period, COUNT(*)::bigint AS visitors
+            FROM returns r LEFT JOIN seg s ON s.visitor_id = r.visitor_id
+            WHERE r.period BETWEEN 0 AND $6
+            GROUP BY r.cohort, s.segment, r.period
+            UNION ALL
+            SELECT -1, NULL::text, NULL::int, COUNT(*)::bigint FROM firsts
+            "#
+        );
+        let flag_key = match &q.split {
+            Some(RetentionSplit::FlagVariant { flag_key }) => Some(flag_key.clone()),
+            _ => None,
+        };
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.cohort_end().into(),
+                q.scope.environment_id.into(),
+                q.read_end().into(),
+                (q.periods as i32).into(),
+                q.start_event.clone().into(),
+                q.return_event.clone().into(),
+                flag_key.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        let mut matrix = crate::types::RetentionMatrix::default();
+        for row in rows {
+            if row.cohort < 0 {
+                matrix.visitors_total = row.visitors;
+                continue;
+            }
+            let cohort = row.cohort as u32;
+            match row.period {
+                None => matrix.sizes.push(crate::types::RetentionCohortSize {
+                    cohort,
+                    segment: row.segment,
+                    visitors: row.visitors,
+                }),
+                Some(period) => matrix.cells.push(crate::types::RetentionCell {
+                    cohort,
+                    segment: row.segment,
+                    period: period.max(0) as u32,
+                    visitors: row.visitors,
+                }),
+            }
+        }
+        matrix.sampled = q
+            .sample_limit()
+            .is_some_and(|cap| matrix.visitors_total > i64::from(cap));
+        Ok(matrix.sorted())
+    }
+
+    async fn query_session_bounce(
+        &self,
+        q: crate::services::queries::SessionBounceSpec,
+    ) -> Result<crate::types::SessionBounceCounts, EventsError> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            sessions: i64,
+            bounced_sessions: i64,
+        }
+        let sql = r#"
+            SELECT COUNT(*)::bigint AS sessions,
+                   COUNT(*) FILTER (WHERE page_views = 1)::bigint AS bounced_sessions
+            FROM (
+                SELECT CASE WHEN session_id LIKE 'v2|%' THEN split_part(session_id, '|', 2)
+                            ELSE session_id END AS session_key,
+                       COUNT(*) AS page_views
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND session_id IS NOT NULL
+                  AND session_id <> ''
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND ($5::int IS NULL OR deployment_id = $5)
+                GROUP BY 1
+            ) s
+        "#;
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.scope.environment_id.into(),
+                q.scope.deployment_id.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(
+            crate::types::SessionBounceCounts {
+                sessions: 0,
+                bounced_sessions: 0,
+            },
+            |r| crate::types::SessionBounceCounts {
+                sessions: r.sessions,
+                bounced_sessions: r.bounced_sessions,
+            },
+        ))
+    }
+
     async fn query_aggregated_buckets(
         &self,
         q: crate::services::queries::AggregatedBucketsSpec,
@@ -2360,7 +3125,7 @@ fn resolve_site_hostname(site_hostname: Option<&str>, event_data: &serde_json::V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use sea_orm::{Database, DatabaseConnection, DbErr};
@@ -2379,7 +3144,7 @@ mod tests {
             id,
             visitor_id: "visitor-uuid".to_string(),
             project_id: 7,
-            environment_id: 1,
+            environment_id: Some(1),
             first_seen: now,
             last_seen: now,
             user_agent: None,
@@ -2394,6 +3159,10 @@ mod tests {
             first_utm_source: None,
             first_utm_medium: None,
             first_utm_campaign: None,
+            user_id: None,
+            identity_source: None,
+            identified_at: None,
+            trait_sources: None,
         }
     }
 
@@ -2586,12 +3355,6 @@ mod tests {
         );
     }
 
-    #[allow(dead_code)]
-    async fn create_test_events(_db: &DatabaseConnection) {
-        // This test would require the events table schema
-        // For now, this is a template for future tests
-    }
-
     #[tokio::test]
     async fn test_unique_counts_rejects_unknown_metric() {
         let db = setup_test_db().await.unwrap();
@@ -2767,9 +3530,9 @@ mod tests {
     #[tokio::test]
     async fn test_ip_geolocation_integration() {
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::ip_geolocations;
         use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3124,8 +3887,8 @@ mod tests {
     #[tokio::test]
     async fn test_hourly_visits_gap_filling() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{deployments, environments, events, projects, visitor};
+        use temps_test_utils::TestDatabase;
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3189,7 +3952,7 @@ mod tests {
         let visitor1 = visitor::ActiveModel {
             visitor_id: Set("visitor1".to_string()),
             project_id: Set(1),
-            environment_id: Set(1),
+            environment_id: Set(Some(1)),
             first_seen: Set(base_time),
             last_seen: Set(base_time),
             ..Default::default()
@@ -3201,7 +3964,7 @@ mod tests {
         let visitor2 = visitor::ActiveModel {
             visitor_id: Set("visitor2".to_string()),
             project_id: Set(1),
-            environment_id: Set(1),
+            environment_id: Set(Some(1)),
             first_seen: Set(base_time),
             last_seen: Set(base_time),
             ..Default::default()
@@ -3344,8 +4107,8 @@ mod tests {
     #[tokio::test]
     async fn test_active_visitors_count_counts_identified_visitors_not_sessions() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
         use temps_entities::{deployments, environments, events, projects, visitor};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3415,7 +4178,7 @@ mod tests {
         let visitor1 = visitor::ActiveModel {
             visitor_id: Set("visitor1".to_string()),
             project_id: Set(1),
-            environment_id: Set(1),
+            environment_id: Set(Some(1)),
             first_seen: Set(now),
             last_seen: Set(now),
             ..Default::default()
@@ -3427,7 +4190,7 @@ mod tests {
         let bot_visitor = visitor::ActiveModel {
             visitor_id: Set("bot-visitor".to_string()),
             project_id: Set(1),
-            environment_id: Set(1),
+            environment_id: Set(Some(1)),
             first_seen: Set(now),
             last_seen: Set(now),
             ..Default::default()
@@ -3509,14 +4272,384 @@ mod tests {
     /// Verifies that `record_event` persists the bot/crawler classification
     /// derived from the User-Agent: a bot UA sets `is_crawler = true` with a
     /// `crawler_name`, while a real browser UA leaves `is_crawler = false`.
+    /// Two first events for one visitor can both miss the lookup; the one
+    /// that loses the insert lands in the upsert's conflict branch. Seed the
+    /// row the winner wrote, run the loser's upsert, and check the verdict.
+    /// Traffic filters store excluded events with `is_crawler = true`; the
+    /// event-count report, the event-type breakdown and the timeline leave
+    /// them out like every other report.
+    #[tokio::test]
+    async fn test_get_events_count_leaves_out_excluded_events() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{
+            environments, events, projects, source_type::SourceType, upstream_config::UpstreamList,
+        };
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("events-count".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("events-count".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test project");
+        let environment = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".to_string()),
+            slug: Set("production".to_string()),
+            subdomain: Set("events-count".to_string()),
+            host: Set(String::new()),
+            upstreams: Set(UpstreamList::new()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test environment");
+
+        // A counted event, one an IP rule excluded, and one sent server-side
+        // through the API: no user agent, so stored as the bot `unknown`,
+        // which is not a filter exclusion and must still count.
+        for (session, crawler_name) in [
+            ("counted", None),
+            ("excluded", Some("rule:ip")),
+            ("server-side", Some("unknown")),
+        ] {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(Some(environment.id)),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set("custom".to_string()),
+                event_name: Set(Some("signup".to_string())),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(now),
+                is_crawler: Set(crawler_name.is_some()),
+                crawler_name: Set(crawler_name.map(str::to_string)),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("Failed to insert test event");
+        }
+
+        // The same three cases as page views, for the visit reports.
+        for (session, crawler_name) in [
+            ("counted", None),
+            ("excluded", Some("rule:referrer")),
+            ("server-side", Some("unknown")),
+        ] {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(Some(environment.id)),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set("page_view".to_string()),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(now),
+                is_crawler: Set(crawler_name.is_some()),
+                crawler_name: Set(crawler_name.map(str::to_string)),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("Failed to insert test page view");
+        }
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let counts = service
+            .get_events_count(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                project.id,
+                None,
+                None,
+                Some(true),
+                AggregationLevel::Events,
+            )
+            .await
+            .expect("get_events_count failed");
+        let signups: Vec<(i64, f64)> = counts
+            .iter()
+            .filter(|count| count.event_name == "signup")
+            .map(|count| (count.count, count.percentage))
+            .collect();
+        assert_eq!(
+            signups,
+            vec![(2, 100.0)],
+            "the excluded signup was counted, or the server-side one was not"
+        );
+
+        let breakdown = service
+            .get_event_type_breakdown(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                project.id,
+                None,
+                AggregationLevel::Events,
+            )
+            .await
+            .expect("get_event_type_breakdown failed");
+        let customs: Vec<i64> = breakdown
+            .iter()
+            .filter(|row| row.event_type == "custom")
+            .map(|row| row.count)
+            .collect();
+        assert_eq!(
+            customs,
+            vec![2],
+            "the excluded event was in the breakdown, or the server-side one was not"
+        );
+
+        let timeline = service
+            .get_events_timeline(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                project.id,
+                None,
+                Some("signup".to_string()),
+                Some("hour".to_string()),
+                AggregationLevel::Events,
+            )
+            .await
+            .expect("get_events_timeline failed");
+        assert_eq!(
+            timeline.iter().map(|bucket| bucket.count).sum::<i64>(),
+            2,
+            "the excluded signup was on the timeline, or the server-side one was not"
+        );
+
+        let hourly = service
+            .get_hourly_visits(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                project.id,
+                None,
+                AggregationLevel::Events,
+            )
+            .await
+            .expect("get_hourly_visits failed");
+        assert_eq!(
+            hourly.iter().map(|bucket| bucket.count).sum::<i64>(),
+            2,
+            "the excluded page view was in the hourly visits"
+        );
+
+        let buckets = service
+            .get_aggregated_buckets(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                project.id,
+                None,
+                None,
+                AggregationLevel::Events,
+                "1 hour".to_string(),
+            )
+            .await
+            .expect("get_aggregated_buckets failed");
+        assert_eq!(
+            buckets.total, 4,
+            "an excluded event was in the aggregated buckets"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upsert_on_miss_reconciles_a_concurrent_first_events_verdict() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::{
+            environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
+        };
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("upsert-race".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("upsert-race".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test project");
+        let environment = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".to_string()),
+            slug: Set("production".to_string()),
+            subdomain: Set("upsert-race".to_string()),
+            host: Set(String::new()),
+            upstreams: Set(UpstreamList::new()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test environment");
+        let service = AnalyticsEventsService::new(db.clone());
+
+        // (visitor, row the winner wrote, verdicts of the events that lost
+        // the insert, in order, expected verdict)
+        type Verdict = (bool, Option<&'static str>);
+        type Case = (&'static str, (Verdict, bool), &'static [Verdict], Verdict);
+        let cases: [Case; 8] = [
+            (
+                "race-filter-then-counted",
+                ((true, Some("rule:referrer")), true),
+                &[(false, None)],
+                (false, None),
+            ),
+            (
+                "race-bot-then-counted",
+                ((true, Some("Googlebot")), true),
+                &[(false, None)],
+                (true, Some("Googlebot")),
+            ),
+            (
+                "race-placeholder-then-excluded",
+                ((false, None), false),
+                &[(true, Some("rule:asn"))],
+                (true, Some("rule:asn")),
+            ),
+            (
+                "race-counted-then-excluded",
+                ((false, None), true),
+                &[(true, Some("rule:asn"))],
+                (false, None),
+            ),
+            // The proxy's placeholder lands between both lookups and both
+            // inserts: the counted event must mark it active, or the excluded
+            // event that follows would hide a visitor with counted activity.
+            (
+                "race-placeholder-then-counted-then-excluded",
+                ((false, None), false),
+                &[(false, None), (true, Some("rule:referrer"))],
+                (false, None),
+            ),
+            // A bot event replaces a filter reason, as on a lookup hit, so a
+            // counted event after it cannot show the bot again.
+            (
+                "race-filter-then-bot",
+                ((true, Some("rule:referrer")), true),
+                &[(true, Some("Googlebot"))],
+                (true, Some("Googlebot")),
+            ),
+            (
+                "race-filter-then-bot-then-counted",
+                ((true, Some("rule:ip")), true),
+                &[(true, Some("Googlebot")), (false, None)],
+                (true, Some("Googlebot")),
+            ),
+            (
+                "race-counted-then-bot",
+                ((false, None), true),
+                &[(true, Some("Googlebot"))],
+                (true, Some("Googlebot")),
+            ),
+        ];
+        for (visitor_id, ((is_crawler, crawler_name), has_activity), losers, expected) in cases {
+            let row = visitor::ActiveModel {
+                visitor_id: Set(visitor_id.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(Some(environment.id)),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(is_crawler),
+                crawler_name: Set(crawler_name.map(String::from)),
+                has_activity: Set(has_activity),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("Failed to seed the winner's visitor row");
+
+            for (loser_is_crawler, loser_crawler_name) in losers {
+                let id = service
+                    .upsert_visitor_on_miss(
+                        visitor_id,
+                        project.id,
+                        Some(environment.id),
+                        None,
+                        None,
+                        *loser_is_crawler,
+                        loser_crawler_name.map(String::from),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("the losing upsert must succeed");
+                assert_eq!(
+                    id, row.id,
+                    "{visitor_id}: the conflict returns the winner's row"
+                );
+            }
+
+            let stored = visitor::Entity::find_by_id(row.id)
+                .one(db.as_ref())
+                .await
+                .expect("visitor query")
+                .expect("visitor row");
+            assert_eq!(
+                (stored.is_crawler, stored.crawler_name.as_deref()),
+                expected,
+                "{visitor_id}"
+            );
+            assert!(
+                stored.has_activity,
+                "{visitor_id}: an event that lost the insert still marks activity"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_record_event_persists_crawler_flag() {
-        use sea_orm::{ActiveModelTrait, Set};
-        use temps_database::test_utils::TestDatabase;
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
         use temps_entities::{
             deployments, environments, projects, source_type::SourceType,
             upstream_config::UpstreamList,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3618,11 +4751,13 @@ mod tests {
                 Some(deployment.id),
                 Some("bot-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/bot-test",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -3659,11 +4794,13 @@ mod tests {
                 Some(deployment.id),
                 Some("human-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/blog/human-test",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -3692,6 +4829,690 @@ mod tests {
             "real browser UA should have no crawler name"
         );
 
+        // ── Datacenter traffic ──────────────────────────────────────────
+        // A real browser UA from a hosting-network IP is flagged through the
+        // same `is_crawler` column, with the fixed "datacenter" reason.
+        #[allow(clippy::too_many_arguments)]
+        async fn record(
+            service: &AnalyticsEventsService,
+            project_id: i32,
+            environment_id: i32,
+            deployment_id: i32,
+            session: &str,
+            user_agent: &str,
+            client_network: Option<ClientNetwork>,
+            referrer: Option<&str>,
+        ) -> temps_entities::events::Model {
+            service
+                .record_event(
+                    project_id,
+                    Some(environment_id),
+                    Some(deployment_id),
+                    Some(session.to_string()),
+                    None,
+                    VisitorBudget::Client,
+                    "page_view",
+                    serde_json::json!({}),
+                    "/blog/datacenter-test",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    client_network,
+                    Some(user_agent.to_string()),
+                    referrer.map(str::to_string),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("Failed to record datacenter test event")
+        }
+
+        let settings =
+            Arc::new(crate::traffic_settings::ProjectAnalyticsSettingsService::new(db.clone()));
+        let filters = Arc::new(crate::traffic_settings::TrafficFilterService::new(
+            db.clone(),
+        ));
+        let referrer_excluded_views =
+            Arc::new(crate::traffic_settings::ReferrerExcludedPageViews::new());
+        let service = AnalyticsEventsService::with_traffic_controls(
+            db.clone(),
+            settings.clone(),
+            filters.clone(),
+            referrer_excluded_views.clone(),
+        );
+        let (p, e, d) = (project.id, environment.id, deployment.id);
+        let hosting = |is_hosting: bool| {
+            Some(ClientNetwork {
+                is_hosting_provider: Some(is_hosting),
+                ..Default::default()
+            })
+        };
+
+        let dc = record(
+            &service,
+            p,
+            e,
+            d,
+            "dc-session",
+            human_ua,
+            hosting(true),
+            None,
+        )
+        .await;
+        assert!(dc.is_crawler, "hosting IP must be excluded by default");
+        assert_eq!(dc.crawler_name.as_deref(), Some(DATACENTER_CRAWLER_NAME));
+
+        let residential = record(
+            &service,
+            p,
+            e,
+            d,
+            "isp-session",
+            human_ua,
+            hosting(false),
+            None,
+        )
+        .await;
+        assert!(!residential.is_crawler, "a non-hosting IP is a visitor");
+
+        let unknown = record(&service, p, e, d, "unknown-session", human_ua, None, None).await;
+        assert!(
+            !unknown.is_crawler,
+            "an unknown hosting verdict (no ASN database) must not exclude"
+        );
+
+        let bot_on_dc = record(
+            &service,
+            p,
+            e,
+            d,
+            "bot-dc-session",
+            bot_ua,
+            hosting(true),
+            None,
+        )
+        .await;
+        assert_eq!(
+            bot_on_dc.crawler_name.as_deref(),
+            Some("datacenter"),
+            "a bot on a hosting network is left out of the event reports, \
+             which keep bot events, like any other datacenter traffic"
+        );
+        // Nor does it depend on there being a user agent: a script posting to
+        // the public endpoint from a hosting network is excluded too.
+        let script_on_dc = record(
+            &service,
+            p,
+            e,
+            d,
+            "script-on-dc-session",
+            "",
+            hosting(true),
+            None,
+        )
+        .await;
+        assert_eq!(script_on_dc.crawler_name.as_deref(), Some("datacenter"));
+
+        // The project opts out: datacenter traffic is counted again.
+        settings
+            .update(
+                p,
+                crate::traffic_settings::ProjectAnalyticsSettingsPatch {
+                    exclude_datacenter_traffic: Some(false),
+                    exclude_spam_referrers: None,
+                },
+            )
+            .await
+            .expect("Failed to opt the project out of datacenter exclusion");
+        let opted_out = record(
+            &service,
+            p,
+            e,
+            d,
+            "dc-optout-session",
+            human_ua,
+            hosting(true),
+            None,
+        )
+        .await;
+        assert!(
+            !opted_out.is_crawler,
+            "with exclusion off, hosting traffic is counted"
+        );
+
+        // ── Bundled referrer-spam list ──────────────────────────────────
+        // `0-0.fr` is on the bundled list; a subdomain matches too.
+        let spam = record(
+            &service,
+            p,
+            e,
+            d,
+            "spam-session",
+            human_ua,
+            None,
+            Some("https://www.0-0.fr/landing"),
+        )
+        .await;
+        assert!(
+            spam.is_crawler,
+            "a listed spam referrer is excluded by default"
+        );
+        assert_eq!(
+            spam.crawler_name.as_deref(),
+            Some(crate::traffic_settings::SPAM_REFERRER_CRAWLER_NAME)
+        );
+        let real_referral = record(
+            &service,
+            p,
+            e,
+            d,
+            "referral-session",
+            human_ua,
+            None,
+            Some("https://news.example-referrer.test/post"),
+        )
+        .await;
+        assert!(!real_referral.is_crawler, "an ordinary referrer is counted");
+
+        // ── Project rules ───────────────────────────────────────────────
+        use crate::traffic_settings::{NewTrafficFilter, TrafficFilterKind};
+        for (kind, value) in [
+            (TrafficFilterKind::Referrer, "example-referrer.test"),
+            (TrafficFilterKind::Ip, "203.0.113.0/24"),
+            (TrafficFilterKind::Asn, "64500"),
+        ] {
+            filters
+                .create(
+                    p,
+                    NewTrafficFilter {
+                        kind,
+                        value: value.to_string(),
+                        note: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap_or_else(|err| panic!("Failed to create {kind} rule {value}: {err}"));
+        }
+
+        let banned_referrer = record(
+            &service,
+            p,
+            e,
+            d,
+            "rule-referrer-session",
+            human_ua,
+            None,
+            Some("https://news.example-referrer.test/post"),
+        )
+        .await;
+        assert_eq!(
+            banned_referrer.crawler_name.as_deref(),
+            Some("rule:referrer"),
+            "a referrer rule covers subdomains and takes effect immediately"
+        );
+
+        let banned_ip = record(
+            &service,
+            p,
+            e,
+            d,
+            "rule-ip-session",
+            human_ua,
+            Some(ClientNetwork {
+                ip: Some("203.0.113.42".parse().expect("test IP")),
+                // A rule outranks the datacenter verdict as the reason.
+                is_hosting_provider: Some(true),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(banned_ip.crawler_name.as_deref(), Some("rule:ip"));
+
+        let banned_asn = record(
+            &service,
+            p,
+            e,
+            d,
+            "rule-asn-session",
+            human_ua,
+            Some(ClientNetwork {
+                asn_number: Some(64500),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(banned_asn.crawler_name.as_deref(), Some("rule:asn"));
+
+        let other_network = record(
+            &service,
+            p,
+            e,
+            d,
+            "other-asn-session",
+            human_ua,
+            Some(ClientNetwork {
+                ip: Some("198.51.100.1".parse().expect("test IP")),
+                asn_number: Some(64501),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert!(
+            !other_network.is_crawler,
+            "traffic no rule matches is counted"
+        );
+
+        // The summary reflects what was just recorded.
+        let summary = filters
+            .filtered_traffic(p, 1)
+            .await
+            .expect("Failed to summarise filtered traffic");
+        let count = |reason| {
+            summary
+                .filtered
+                .iter()
+                .find(|c| c.reason == reason)
+                .map(|c| c.events)
+                .unwrap_or(0)
+        };
+        use crate::traffic_settings::FilteredTrafficReason as R;
+        assert!(count(R::Datacenter) >= 1);
+        assert_eq!(count(R::SpamReferrer), 1);
+        assert_eq!(count(R::ReferrerRule), 1);
+        assert_eq!(count(R::IpRule), 1);
+        assert_eq!(count(R::AsnRule), 1);
+        assert!(summary.counted_events >= 1);
+
+        // ── Rules apply whatever the user agent ─────────────────────────
+        // Event reports keep bot-classified events (UA-less server-side
+        // events are stored as the bot `unknown`) and leave out only filter
+        // reasons, so an excluded source must be recorded as such even when
+        // it sends no user agent or a bot's.
+        let banned_ip_without_ua = record(
+            &service,
+            p,
+            e,
+            d,
+            "rule-ip-no-ua-session",
+            "",
+            Some(ClientNetwork {
+                ip: Some("203.0.113.42".parse().expect("test IP")),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(
+            banned_ip_without_ua.crawler_name.as_deref(),
+            Some("rule:ip"),
+            "a UA-less event from an excluded IP must carry the rule"
+        );
+        let banned_asn_bot = record(
+            &service,
+            p,
+            e,
+            d,
+            "rule-asn-bot-session",
+            bot_ua,
+            Some(ClientNetwork {
+                asn_number: Some(64500),
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(banned_asn_bot.crawler_name.as_deref(), Some("rule:asn"));
+        // Server-side events from the authenticated ingest API carry no client
+        // network, so they stay the counted bot `unknown`.
+        let server_side = record(&service, p, e, d, "server-side-session", "", None, None).await;
+        assert_eq!(server_side.crawler_name.as_deref(), Some("unknown"));
+        // The visitor of a bot from an excluded IP keeps the bot's name: a
+        // filter reason could be undone by a later counted event.
+        service
+            .record_event(
+                p,
+                Some(e),
+                Some(d),
+                Some("rule-ip-bot-visitor-session".to_string()),
+                Some("bot-from-banned-ip".to_string()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                "/blog/datacenter-test",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ClientNetwork {
+                    ip: Some("203.0.113.43".parse().expect("test IP")),
+                    ..Default::default()
+                }),
+                Some(bot_ua.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to record a bot event from an excluded IP");
+        let bot_visitor = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::VisitorId.eq("bot-from-banned-ip"))
+            .one(db.as_ref())
+            .await
+            .expect("Failed to read the bot visitor")
+            .expect("the bot visitor must exist");
+        assert_eq!(
+            (bot_visitor.is_crawler, bot_visitor.crawler_name.as_deref()),
+            (true, Some("claudebot"))
+        );
+
+        // A page view a referrer rule excluded is noted for Speed samples
+        // from SDKs that send no referrer; the session's next counted view of
+        // the same page replaces it.
+        let from_excluded_referrer = record(
+            &service,
+            p,
+            e,
+            d,
+            "speed-follow-session",
+            human_ua,
+            None,
+            Some("https://news.example-referrer.test/post"),
+        )
+        .await;
+        assert_eq!(
+            from_excluded_referrer.crawler_name.as_deref(),
+            Some("rule:referrer")
+        );
+        assert!(referrer_excluded_views.contains(
+            p,
+            "speed-follow-session",
+            "/blog/datacenter-test"
+        ));
+        record(
+            &service,
+            p,
+            e,
+            d,
+            "speed-follow-session",
+            human_ua,
+            None,
+            Some("https://search.example/"),
+        )
+        .await;
+        assert!(!referrer_excluded_views.contains(
+            p,
+            "speed-follow-session",
+            "/blog/datacenter-test"
+        ));
+
+        // A fully qualified referrer host (trailing root dot) is the same
+        // host to the spam list.
+        let fqdn_spam = record(
+            &service,
+            p,
+            e,
+            d,
+            "fqdn-spam-session",
+            human_ua,
+            None,
+            Some("https://www.0-0.fr./landing"),
+        )
+        .await;
+        assert_eq!(
+            fqdn_spam.crawler_name.as_deref(),
+            Some(crate::traffic_settings::SPAM_REFERRER_CRAWLER_NAME)
+        );
+
+        // ── Filters never escalate an existing human visitor ────────────
+        // One request from an excluded network (a VPN, say) is excluded on
+        // its own, but must not hide the visitor from visitor lists for good.
+        let visit_as = |visitor: &'static str,
+                        session: &'static str,
+                        user_agent: &'static str,
+                        client: Option<ClientNetwork>| {
+            service.record_event(
+                p,
+                Some(e),
+                Some(d),
+                Some(session.to_string()),
+                Some(visitor.to_string()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                "/blog/returning",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                client,
+                Some(user_agent.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let visit = |session: &'static str, client: Option<ClientNetwork>| {
+            visit_as("returning-visitor-0001", session, human_ua, client)
+        };
+        let load_visitor = |id: i32| {
+            let db = db.clone();
+            async move {
+                <temps_entities::visitor::Entity as sea_orm::EntityTrait>::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("Failed to load the visitor")
+                    .expect("the visitor exists")
+            }
+        };
+        let first = visit("returning-session-1", None)
+            .await
+            .expect("Failed to record the visitor's first event");
+        assert!(!first.is_crawler);
+        // Arrives once from the network the AS64500 rule excludes.
+        let over_vpn = visit(
+            "returning-session-2",
+            Some(ClientNetwork {
+                asn_number: Some(64500),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("Failed to record the visitor's filtered event");
+        assert_eq!(over_vpn.crawler_name.as_deref(), Some("rule:asn"));
+        assert_eq!(over_vpn.visitor_id, first.visitor_id);
+        let visitor_id = first.visitor_id.expect("the event has a visitor");
+        let visitor =
+            <temps_entities::visitor::Entity as sea_orm::EntityTrait>::find_by_id(visitor_id)
+                .one(db.as_ref())
+                .await
+                .expect("Failed to load the visitor")
+                .expect("the visitor exists");
+        assert!(
+            !visitor.is_crawler,
+            "a filtered event must not flag an existing human visitor"
+        );
+
+        // ── A visitor first seen through a filter recovers ──────────────
+        // Its first event comes from the excluded network, so the visitor
+        // row starts out hidden; its first counted event brings it back.
+        let excluded_network = || {
+            Some(ClientNetwork {
+                asn_number: Some(64500),
+                ..Default::default()
+            })
+        };
+        let filtered_first = visit_as(
+            "filtered-first-visitor",
+            "filtered-first-session-1",
+            human_ua,
+            excluded_network(),
+        )
+        .await
+        .expect("Failed to record the filtered first event");
+        let filtered_first_id = filtered_first.visitor_id.expect("the event has a visitor");
+        let hidden = load_visitor(filtered_first_id).await;
+        assert!(
+            hidden.is_crawler,
+            "a filtered first event hides the new visitor"
+        );
+        assert_eq!(hidden.crawler_name.as_deref(), Some("rule:asn"));
+        let counted = visit_as(
+            "filtered-first-visitor",
+            "filtered-first-session-2",
+            human_ua,
+            None,
+        )
+        .await
+        .expect("Failed to record the counted event");
+        assert!(!counted.is_crawler);
+        let recovered = load_visitor(filtered_first_id).await;
+        assert!(
+            !recovered.is_crawler,
+            "a counted event must bring back a visitor hidden only by a filter"
+        );
+        assert_eq!(recovered.crawler_name, None);
+
+        // ── ...but a bot stays hidden ───────────────────────────────────
+        // Filtered first, then seen with a bot user agent: the bot verdict
+        // replaces the filter reason, so a later browser-looking event from
+        // the same id does not un-hide it.
+        let bot_visitor = visit_as(
+            "filtered-then-bot-visitor",
+            "filtered-then-bot-session-1",
+            human_ua,
+            excluded_network(),
+        )
+        .await
+        .expect("Failed to record the filtered first event");
+        let bot_visitor_id = bot_visitor.visitor_id.expect("the event has a visitor");
+        visit_as(
+            "filtered-then-bot-visitor",
+            "filtered-then-bot-session-2",
+            bot_ua,
+            None,
+        )
+        .await
+        .expect("Failed to record the bot event");
+        visit_as(
+            "filtered-then-bot-visitor",
+            "filtered-then-bot-session-3",
+            human_ua,
+            None,
+        )
+        .await
+        .expect("Failed to record the browser-looking event");
+        let bot = load_visitor(bot_visitor_id).await;
+        assert!(bot.is_crawler, "a visitor seen as a bot stays hidden");
+        assert_eq!(bot.crawler_name.as_deref(), Some("claudebot"));
+
+        // ── Recovery never clears a bot verdict stored meanwhile ────────
+        // Two events for one filter-hidden visitor read the same row: a bot
+        // event stores its verdict, then the counted event's recovery runs
+        // with its stale snapshot. The conditional update must leave the bot.
+        let raced = visit_as(
+            "recovery-race-visitor",
+            "recovery-race-session-1",
+            human_ua,
+            excluded_network(),
+        )
+        .await
+        .expect("Failed to record the filtered first event");
+        let raced_id = raced.visitor_id.expect("the event has a visitor");
+        visit_as(
+            "recovery-race-visitor",
+            "recovery-race-session-2",
+            bot_ua,
+            None,
+        )
+        .await
+        .expect("Failed to record the bot event");
+        service.recover_filtered_visitor(raced_id).await;
+        let still_bot = load_visitor(raced_id).await;
+        assert!(
+            still_bot.is_crawler,
+            "a stale recovery must not un-hide a bot"
+        );
+        assert_eq!(still_bot.crawler_name.as_deref(), Some("claudebot"));
+
+        // ── A proxy placeholder is a first visit ────────────────────────
+        // The proxy can create the visitor row (no activity, no verdict)
+        // before the first ingested event. An excluded first event hides it
+        // like a lookup miss would; a counted event shows it again.
+        let placeholder = temps_entities::visitor::ActiveModel {
+            visitor_id: Set("proxy-placeholder-visitor".to_string()),
+            project_id: Set(p),
+            environment_id: Set(Some(e)),
+            first_seen: Set(chrono::Utc::now()),
+            last_seen: Set(chrono::Utc::now()),
+            user_agent: Set(Some(human_ua.to_string())),
+            is_crawler: Set(false),
+            has_activity: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert the proxy placeholder");
+        let excluded_first = visit_as(
+            "proxy-placeholder-visitor",
+            "proxy-placeholder-session-1",
+            human_ua,
+            excluded_network(),
+        )
+        .await
+        .expect("Failed to record the excluded first event");
+        assert_eq!(excluded_first.visitor_id, Some(placeholder.id));
+        let hidden_placeholder = load_visitor(placeholder.id).await;
+        assert!(
+            hidden_placeholder.is_crawler,
+            "an excluded first event hides a placeholder with no activity"
+        );
+        assert_eq!(hidden_placeholder.crawler_name.as_deref(), Some("rule:asn"));
+        assert!(hidden_placeholder.has_activity);
+        visit_as(
+            "proxy-placeholder-visitor",
+            "proxy-placeholder-session-2",
+            human_ua,
+            None,
+        )
+        .await
+        .expect("Failed to record the counted event");
+        assert!(
+            !load_visitor(placeholder.id).await.is_crawler,
+            "a counted event shows the placeholder visitor again"
+        );
+
         println!("✅ record_event crawler-flag persistence test passed!");
     }
 
@@ -3706,11 +5527,11 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_classifies_self_referral_as_direct() {
         use sea_orm::{ActiveModelTrait, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             deployments, environments, projects, source_type::SourceType,
             upstream_config::UpstreamList,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -3813,11 +5634,13 @@ mod tests {
                 Some(deployment.id),
                 Some("self-ref-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
                 "",
                 Some("temps.example"),
+                None,
                 None,
                 None,
                 None,
@@ -3858,11 +5681,13 @@ mod tests {
                 Some(deployment.id),
                 Some("ext-ref-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
                 "",
                 Some("temps.example"),
+                None,
                 None,
                 None,
                 None,
@@ -3905,11 +5730,11 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_creates_visitor_on_lookup_miss() {
         use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             deployments, environments, projects, source_type::SourceType,
             upstream_config::UpstreamList, visitor,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4025,11 +5850,13 @@ mod tests {
                 Some(deployment.id),
                 Some("race-session".to_string()),
                 Some(fresh_visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "?utm_source=newsletter&utm_medium=email&utm_campaign=launch",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -4090,11 +5917,13 @@ mod tests {
                 Some(deployment.id),
                 Some("race-session".to_string()),
                 Some(fresh_visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -4115,6 +5944,50 @@ mod tests {
             .expect("Failed to record second event");
 
         assert_eq!(second_event.visitor_id, event.visitor_id);
+        assert_eq!(visitor_row.environment_id, Some(environment.id));
+
+        // An event with no resolved environment stores NULL, not the old `0`
+        // sentinel every reader had to treat as absent (#2029).
+        let envless_visitor_uuid = uuid::Uuid::new_v4().to_string();
+        service
+            .record_event(
+                project.id,
+                None,
+                None,
+                Some("envless-session".to_string()),
+                Some(envless_visitor_uuid.clone()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                "/",
+                "",
+                None, // site_hostname
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(human_ua.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to record an event with no environment");
+        let envless_row = visitor::Entity::find()
+            .filter(visitor::Column::VisitorId.eq(envless_visitor_uuid))
+            .one(db.as_ref())
+            .await
+            .expect("query visitor")
+            .expect("record_event must create the visitor row on lookup miss");
+        assert_eq!(envless_row.environment_id, None);
 
         println!("✅ record_event visitor-race regression test passed!");
     }
@@ -4130,10 +6003,10 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_backfills_attribution_on_existing_null_visitor() {
         use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4202,7 +6075,7 @@ mod tests {
         visitor::ActiveModel {
             visitor_id: Set(visitor_uuid.clone()),
             project_id: Set(project.id),
-            environment_id: Set(environment.id),
+            environment_id: Set(Some(environment.id)),
             first_seen: Set(chrono::Utc::now()),
             last_seen: Set(chrono::Utc::now()),
             has_activity: Set(false),
@@ -4219,11 +6092,13 @@ mod tests {
                 None,
                 Some("backfill-session".to_string()),
                 Some(visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "?utm_source=newsletter&utm_medium=email&utm_campaign=launch",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -4280,10 +6155,12 @@ mod tests {
                 None,
                 Some("backfill-session-2".to_string()),
                 Some(visitor_uuid.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/pricing",
                 "?utm_source=twitter&utm_medium=social&utm_campaign=other",
+                None,
                 None,
                 None,
                 None,
@@ -4333,10 +6210,10 @@ mod tests {
         use sea_orm::{
             ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set,
         };
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4409,10 +6286,12 @@ mod tests {
                     None,
                     Some(uuid::Uuid::new_v4().to_string()),
                     Some(uuid::Uuid::new_v4().to_string()),
+                    VisitorBudget::Client,
                     "page_view",
                     serde_json::json!({}),
                     "/",
                     "",
+                    None,
                     None,
                     None,
                     None,
@@ -4454,10 +6333,12 @@ mod tests {
                 None,
                 Some(uuid::Uuid::new_v4().to_string()),
                 Some(uuid::Uuid::new_v4().to_string()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "",
+                None,
                 None,
                 None,
                 None,
@@ -4494,10 +6375,136 @@ mod tests {
         );
     }
 
+    /// A first page view and its Speed sample race the same new visitor. The
+    /// sample's ingest takes the project's last creation slot and creates the
+    /// row while the page view's lookup is in flight; the cap then refuses the
+    /// page view. The event must link to the row that now exists, not record
+    /// with `visitor_id = NULL`.
+    #[tokio::test]
+    async fn a_refused_event_links_the_visitor_another_path_created_meanwhile() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{projects, source_type::SourceType, visitor};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-race-test".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-race-test".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test project");
+
+        // The Speed path used up the minute's budget (a clone shares it,
+        // without the hook, so filling it lands no row).
+        let budget = VisitorCreationCap::new();
+        let mut n = 0;
+        while budget
+            .allow(project.id, &format!("speed-visitor-{n}"))
+            .await
+        {
+            n += 1;
+        }
+        let hook_db = db.clone();
+        let cap = budget.clone().with_refusal_hook(move |project_id| {
+            let db = hook_db.clone();
+            async move {
+                // The Speed sample's upsert lands in the gap.
+                let now = chrono::Utc::now();
+                visitor::ActiveModel {
+                    visitor_id: Set("raced-visitor".to_string()),
+                    project_id: Set(project_id),
+                    first_seen: Set(now),
+                    last_seen: Set(now),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("the other path's visitor row");
+            }
+        });
+        assert!(
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq("raced-visitor"))
+                .one(db.as_ref())
+                .await
+                .expect("query")
+                .is_none(),
+            "the row appears only once the event's lookup has missed"
+        );
+        let service = AnalyticsEventsService::new(db.clone()).with_visitor_creation_cap(cap);
+
+        let event = service
+            .record_event(
+                project.id,
+                None,
+                None,
+                Some("raced-session".to_string()),
+                Some("raced-visitor".to_string()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                "/",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("records");
+
+        let raced = visitor::Entity::find()
+            .filter(visitor::Column::ProjectId.eq(project.id))
+            .filter(visitor::Column::VisitorId.eq("raced-visitor"))
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("the other path's row");
+        assert_eq!(event.visitor_id, Some(raced.id));
+        let touched = visitor::Entity::find_by_id(raced.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("row");
+        assert!(touched.has_activity, "the linked event counts as activity");
+    }
+
     /// Regression test: `record_event` must self-heal the `request_sessions`
     /// table when the proxy's async `ProxyLogBatchWriter` hasn't flushed the
     /// session row yet (timing miss), or when it created one with
-    /// `visitor_id = NULL` due to a prior FK-cache failure.
+    /// `visitor_id = NULL` due to a prior FK-cache failure, and must keep an
+    /// existing row's `last_accessed_at` following the session's events
+    /// (throttled by `SESSION_LAST_ACCESS_REFRESH_SECONDS`).
     ///
     /// Without this fix:
     ///  - `get_visitor_sessions_by_id` (LEFT JOIN on rs.id, decoded into a
@@ -4506,11 +6513,11 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_creates_session_on_lookup_miss() {
         use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             deployments, environments, projects, request_sessions, source_type::SourceType,
             upstream_config::UpstreamList,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4627,11 +6634,13 @@ mod tests {
                 Some(deployment.id),
                 Some(fresh_session_id.clone()),
                 Some(fresh_visitor_id.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "?utm_source=newsletter&utm_medium=email&utm_campaign=launch",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -4716,11 +6725,13 @@ mod tests {
                 Some(deployment.id),
                 Some(null_session_id.clone()),
                 Some(null_visitor_id.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/about",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -4761,7 +6772,178 @@ mod tests {
             "orphaned request_sessions.visitor_id must be backfilled by record_event"
         );
 
+        // ── Case (c): a complete row keeps following the session's events ────
+        // A keyed (SDK) session is never proxied, so only event ingest can move
+        // its last_accessed_at. Age the row created in case (a) by three days.
+        let aged = chrono::Utc::now() - chrono::Duration::days(3);
+        request_sessions::ActiveModel {
+            id: Set(created_session.id),
+            last_accessed_at: Set(aged),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .expect("Failed to age the request_sessions row");
+
+        let record_on_fresh_session = |path: &'static str| {
+            service.record_event(
+                project.id,
+                Some(environment.id),
+                Some(deployment.id),
+                Some(fresh_session_id.clone()),
+                Some(fresh_visitor_id.clone()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                path,
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let before_refresh = chrono::Utc::now();
+        record_on_fresh_session("/later")
+            .await
+            .expect("record_event must succeed for a session with a stale row");
+        let refreshed = request_sessions::Entity::find()
+            .filter(request_sessions::Column::SessionId.eq(fresh_session_id.clone()))
+            .one(db.as_ref())
+            .await
+            .expect("query refreshed session")
+            .expect("refreshed request_sessions row must still exist");
+        assert!(
+            refreshed.last_accessed_at >= before_refresh,
+            "a stale last_accessed_at ({aged}) must move to the event's time, got {}",
+            refreshed.last_accessed_at
+        );
+        assert_eq!(
+            refreshed.started_at, created_session.started_at,
+            "refreshing last_accessed_at must leave started_at alone"
+        );
+
+        // ── Case (d): a recently refreshed row is not written again ──────────
+        record_on_fresh_session("/later/again")
+            .await
+            .expect("record_event must succeed for a recently refreshed session");
+        let unchanged = request_sessions::Entity::find()
+            .filter(request_sessions::Column::SessionId.eq(fresh_session_id.clone()))
+            .one(db.as_ref())
+            .await
+            .expect("query recently refreshed session")
+            .expect("request_sessions row must still exist");
+        assert_eq!(
+            unchanged.last_accessed_at, refreshed.last_accessed_at,
+            "an event within the refresh interval must not rewrite last_accessed_at"
+        );
+
+        // ── Case (e): concurrent events of one stale session write once ──────
+        // Each of them read the stale row before any refresh landed, so each
+        // passed the caller's check; the UPDATE's own threshold must stop all
+        // but the first, whatever timestamps they carry.
+        request_sessions::ActiveModel {
+            id: Set(created_session.id),
+            last_accessed_at: Set(aged),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .expect("Failed to age the request_sessions row again");
+        let race_base = chrono::Utc::now();
+        assert!(session_last_access_is_stale(aged, race_base));
+        let racers = tokio::join!(
+            service.refresh_session_last_access(&fresh_session_id, race_base),
+            service.refresh_session_last_access(
+                &fresh_session_id,
+                race_base + chrono::Duration::milliseconds(1)
+            ),
+            service.refresh_session_last_access(
+                &fresh_session_id,
+                race_base + chrono::Duration::milliseconds(2)
+            ),
+            service.refresh_session_last_access(
+                &fresh_session_id,
+                race_base + chrono::Duration::milliseconds(3)
+            ),
+        );
+        let writes = [racers.0, racers.1, racers.2, racers.3]
+            .into_iter()
+            .map(|r| r.expect("concurrent refresh must not fail"))
+            .filter(|wrote| *wrote)
+            .count();
+        assert_eq!(
+            writes, 1,
+            "concurrent refreshes of one stale session must write exactly once"
+        );
+
+        // A later refresh still inside the interval of the stored value is a
+        // no-op even though its timestamp is newer; one past it writes again.
+        let stored = request_sessions::Entity::find()
+            .filter(request_sessions::Column::SessionId.eq(fresh_session_id.clone()))
+            .one(db.as_ref())
+            .await
+            .expect("query raced session")
+            .expect("request_sessions row must still exist")
+            .last_accessed_at;
+        let interval = chrono::Duration::seconds(SESSION_LAST_ACCESS_REFRESH_SECONDS);
+        assert!(
+            !service
+                .refresh_session_last_access(&fresh_session_id, stored + interval)
+                .await
+                .expect("refresh at the interval edge"),
+            "a refresh exactly one interval after the stored value must not write"
+        );
+        assert!(
+            service
+                .refresh_session_last_access(
+                    &fresh_session_id,
+                    stored + interval + chrono::Duration::seconds(1)
+                )
+                .await
+                .expect("refresh past the interval"),
+            "a refresh past the interval must write"
+        );
+
         println!("✅ record_event session-race regression test passed!");
+    }
+
+    #[test]
+    fn test_session_last_access_is_stale_boundaries() {
+        let now = chrono::Utc::now();
+        let interval = chrono::Duration::seconds(SESSION_LAST_ACCESS_REFRESH_SECONDS);
+        assert!(!session_last_access_is_stale(now, now));
+        assert!(!session_last_access_is_stale(now - interval, now));
+        assert!(session_last_access_is_stale(
+            now - interval - chrono::Duration::seconds(1),
+            now
+        ));
+        assert!(session_last_access_is_stale(
+            now - chrono::Duration::days(3),
+            now
+        ));
+        // A row stamped ahead of this node's clock is left alone.
+        assert!(!session_last_access_is_stale(
+            now + chrono::Duration::minutes(10),
+            now
+        ));
+        assert!(
+            interval < chrono::Duration::hours(1),
+            "the refresh interval must stay far below the analytics row clock slack (a day)"
+        );
     }
 
     /// Regression test for the dashboard "visitors in last 24h" trend badge showing
@@ -4777,8 +6959,8 @@ mod tests {
     async fn test_dashboard_projects_analytics_survives_empty_continuous_aggregate() {
         use chrono::Duration;
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{deployments, environments, events, projects, visitor};
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4865,7 +7047,7 @@ mod tests {
             visitor::ActiveModel {
                 visitor_id: Set(visitor_id.to_string()),
                 project_id: Set(project_id),
-                environment_id: Set(environment_id),
+                environment_id: Set(Some(environment_id)),
                 first_seen: Set(seen_at),
                 last_seen: Set(seen_at),
                 ..Default::default()
@@ -5094,11 +7276,11 @@ mod tests {
     #[tokio::test]
     async fn test_property_breakdown_excludes_zero_visitor_referrers() {
         use sea_orm::{ActiveModelTrait, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             deployments, environments, projects, source_type::SourceType,
             upstream_config::UpstreamList, visitor,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -5196,7 +7378,7 @@ mod tests {
         visitor::ActiveModel {
             visitor_id: Set(visitor_uuid.clone()),
             project_id: Set(project.id),
-            environment_id: Set(environment.id),
+            environment_id: Set(Some(environment.id)),
             first_seen: Set(chrono::Utc::now()),
             last_seen: Set(chrono::Utc::now()),
             has_activity: Set(false),
@@ -5214,11 +7396,13 @@ mod tests {
                 Some(deployment.id),
                 Some("real-visitor-session".to_string()),
                 Some(visitor_uuid),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -5251,11 +7435,13 @@ mod tests {
                 Some(deployment.id),
                 Some("spam-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "",
                 None, // site_hostname
+                None,
                 None,
                 None,
                 None,
@@ -5318,11 +7504,11 @@ mod tests {
     #[tokio::test]
     async fn test_property_breakdown_excludes_crawlers() {
         use sea_orm::{ActiveModelTrait, Set};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{
             deployments, environments, projects, source_type::SourceType,
             upstream_config::UpstreamList,
         };
+        use temps_test_utils::TestDatabase;
 
         let test_db: TestDatabase = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -5425,11 +7611,13 @@ mod tests {
                 Some(deployment.id),
                 Some("human-session".to_string()),
                 Some(human_visitor.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "",
                 Some("temps.example"),
+                None,
                 None,
                 None,
                 None,
@@ -5459,11 +7647,13 @@ mod tests {
                 Some(deployment.id),
                 Some("bot-session".to_string()),
                 Some(bot_visitor.clone()),
+                VisitorBudget::Client,
                 "page_view",
                 serde_json::json!({}),
                 "/",
                 "",
                 Some("temps.example"),
+                None,
                 None,
                 None,
                 None,
@@ -5494,11 +7684,13 @@ mod tests {
                 Some(deployment.id),
                 Some("api-only-session".to_string()),
                 None,
+                VisitorBudget::Client,
                 "api_request",
                 serde_json::json!({}),
                 "/v1/orders",
                 "",
                 Some("temps.example"),
+                None,
                 None,
                 None,
                 None,
@@ -5599,5 +7791,1353 @@ mod tests {
         );
 
         println!("✅ property breakdown crawler-exclusion test passed!");
+    }
+
+    /// The retention seed shared with `ch_retention_matches_the_timescale_definition`:
+    /// (visitor, event name, days after the first cohort's start, crawler,
+    /// flag variant). Visitor 1 returns in weeks 1 and 2, visitor 2 never
+    /// returns, visitor 3 joins in week 1 and returns the week after; the
+    /// crawler is left out.
+    /// Events both backends export: `(session, seconds after start, name,
+    /// crawler, properties)`. Two share a timestamp, one is a crawler and
+    /// one falls before the range.
+    pub(crate) const EVENT_PAGE_SEED: [(&str, i64, &str, bool, Option<&str>); 6] = [
+        ("s-1", 10, "page_view", false, None),
+        ("s-2", 20, "signup", false, Some(r#"{"plan":"pro"}"#)),
+        ("s-3", 20, "page_view", false, None),
+        ("s-4", 30, "page_view", true, None),
+        ("s-5", 40, "page_view", false, None),
+        ("s-6", -10, "page_view", false, None),
+    ];
+
+    /// Read every page of `spec` two events at a time, as an export does.
+    pub(crate) async fn all_event_pages(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        spec: crate::services::queries::EventPageSpec,
+    ) -> Vec<crate::types::ExportEvent> {
+        let mut out: Vec<crate::types::ExportEvent> = Vec::new();
+        let mut after = None;
+        loop {
+            let page = events
+                .query_event_page(crate::services::queries::EventPageSpec {
+                    after,
+                    limit: 2,
+                    ..spec.clone()
+                })
+                .await
+                .expect("event page");
+            let done = page.len() < 2;
+            after = page.last().map(|e| (e.timestamp, e.id));
+            out.extend(page);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    /// What both backends must export for [`EVENT_PAGE_SEED`]: every event,
+    /// then page views only.
+    pub(crate) fn assert_event_page_expectations(
+        all: &[crate::types::ExportEvent],
+        page_views: &[crate::types::ExportEvent],
+    ) {
+        let sessions = |events: &[crate::types::ExportEvent]| {
+            events
+                .iter()
+                .map(|e| e.session_id.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sessions(all), ["s-1", "s-2", "s-3", "s-5"]);
+        assert_eq!(sessions(page_views), ["s-1", "s-3", "s-5"]);
+        assert_eq!(all[1].event_name.as_deref(), Some("signup"));
+        assert_eq!(all[1].properties.as_deref(), Some(r#"{"plan":"pro"}"#));
+        assert_eq!(all[0].properties, None);
+        assert_eq!(all[0].pathname, "/");
+        assert!(all[1].id < all[2].id, "ties are ordered by id");
+    }
+
+    /// What both backends must count for [`EVENT_PAGE_SEED`]: four events,
+    /// three page views, and never more than the cap.
+    pub(crate) async fn assert_event_count_expectations(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        all: crate::services::queries::EventPageSpec,
+        page_views: crate::services::queries::EventPageSpec,
+    ) {
+        assert_eq!(
+            events
+                .count_event_pages(all.clone(), 100)
+                .await
+                .expect("count"),
+            4
+        );
+        assert_eq!(events.count_event_pages(all, 3).await.expect("count"), 3);
+        assert_eq!(
+            events
+                .count_event_pages(page_views, 100)
+                .await
+                .expect("count"),
+            3
+        );
+    }
+
+    pub(crate) const RETENTION_SEED: [(u8, &str, i64, bool, Option<&str>); 9] = [
+        (1, "page_view", 1, false, None),
+        (1, "flag_exposure", 1, false, Some("test")),
+        (1, "page_view", 8, false, None),
+        (1, "page_view", 15, false, None),
+        (2, "page_view", 2, false, None),
+        (2, "flag_exposure", 2, false, Some("control")),
+        (3, "page_view", 9, false, None),
+        (3, "page_view", 16, false, None),
+        (4, "page_view", 1, true, None),
+    ];
+
+    /// What both backends must return for [`RETENTION_SEED`] over 2 cohorts
+    /// and 2 periods, unsplit and split by the `checkout` flag.
+    pub(crate) fn assert_retention_expectations(
+        plain: &crate::types::RetentionMatrix,
+        split: &crate::types::RetentionMatrix,
+    ) {
+        use crate::types::{RetentionCell, RetentionCohortSize};
+        let size = |cohort, segment: Option<&str>, visitors| RetentionCohortSize {
+            cohort,
+            segment: segment.map(str::to_string),
+            visitors,
+        };
+        let cell = |cohort, segment: Option<&str>, period, visitors| RetentionCell {
+            cohort,
+            segment: segment.map(str::to_string),
+            period,
+            visitors,
+        };
+        assert_eq!((plain.visitors_total, plain.sampled), (3, false));
+        assert_eq!((split.visitors_total, split.sampled), (3, false));
+        assert_eq!(plain.sizes, vec![size(0, None, 2), size(1, None, 1)]);
+        assert_eq!(
+            plain.cells,
+            vec![
+                cell(0, None, 0, 2),
+                cell(0, None, 1, 1),
+                cell(0, None, 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+        assert_eq!(
+            split.sizes,
+            vec![
+                size(0, Some("control"), 1),
+                size(0, Some("test"), 1),
+                size(1, None, 1),
+            ]
+        );
+        assert_eq!(
+            split.cells,
+            vec![
+                cell(0, Some("control"), 0, 1),
+                cell(0, Some("test"), 0, 1),
+                cell(0, Some("test"), 1, 1),
+                cell(0, Some("test"), 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+    }
+
+    /// One visitor of two environments, reported on production (1): its
+    /// first exposure to the `checkout` flag was in staging (2), variant
+    /// `a`, and its production exposure came after, variant `b`.
+    /// `(environment, minutes after the cohort's start + 1 day, event, variant)`.
+    pub(crate) const RETENTION_ENVIRONMENT_SEED: [(u8, i64, &str, Option<&str>); 3] = [
+        (1, 0, "page_view", None),
+        (2, 1, "flag_exposure", Some("a")),
+        (1, 2, "flag_exposure", Some("b")),
+    ];
+
+    /// What both backends return for [`RETENTION_ENVIRONMENT_SEED`] split by
+    /// the flag on production: the production variant, never staging's.
+    pub(crate) fn assert_retention_reads_one_environment(split: &crate::types::RetentionMatrix) {
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(sizes, vec![(0, Some("b"), 1)], "{split:?}");
+    }
+
+    /// The seed of `assert_retention_expectations` split with a cap of 2
+    /// of its 3 cohort visitors: a sample of exactly 2, reported as such.
+    pub(crate) fn assert_sampled_retention(sampled: &crate::types::RetentionMatrix) {
+        assert_eq!((sampled.visitors_total, sampled.sampled), (3, true));
+        let read: i64 = sampled.sizes.iter().map(|s| s.visitors).sum();
+        assert_eq!(read, 2, "{sampled:?}");
+        for cell in &sampled.cells {
+            let size = sampled
+                .sizes
+                .iter()
+                .find(|s| s.cohort == cell.cohort && s.segment == cell.segment)
+                .map_or(0, |s| s.visitors);
+            assert!(cell.visitors <= size, "{sampled:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn event_pages_resume_after_the_last_event_without_gaps() {
+        use crate::services::queries::{AnalyticsScope, EventPageSpec};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::hours(1);
+        let project = projects::ActiveModel {
+            name: Set("event-pages".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("event-pages".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        for (session, secs, name, crawler, props) in EVENT_PAGE_SEED {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(props.map(|p| serde_json::from_str(p).expect("props"))),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/?token=secret".to_string()),
+                timestamp: Set(start + chrono::Duration::seconds(secs)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |event_name: Option<&str>| EventPageSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            end: now,
+            event_name: event_name.map(str::to_string),
+            include_crawlers: false,
+            after: None,
+            limit: 2,
+        };
+        let all = all_event_pages(&service, spec(None)).await;
+        let page_views = all_event_pages(&service, spec(Some("page_view"))).await;
+        assert_event_page_expectations(&all, &page_views);
+        assert_event_count_expectations(&service, spec(None), spec(Some("page_view"))).await;
+
+        let with_crawlers = all_event_pages(
+            &service,
+            EventPageSpec {
+                include_crawlers: true,
+                ..spec(None)
+            },
+        )
+        .await;
+        assert_eq!(with_crawlers.len(), 5);
+        let too_long = service
+            .query_event_page(EventPageSpec {
+                start: now - chrono::Duration::days(367),
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_long, Err(EventsError::Validation(m)) if m.contains("366 days")));
+        let too_big = service
+            .query_event_page(EventPageSpec {
+                limit: 5_001,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_big, Err(EventsError::Validation(_))));
+    }
+
+    #[tokio::test]
+    async fn retention_counts_weekly_cohorts_and_their_returns() {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec, RetentionSplit};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType, visitor};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::days(21);
+        let project = projects::ActiveModel {
+            name: Set("retention".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("retention".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let mut ids = std::collections::HashMap::new();
+        for key in 1..=4u8 {
+            let row = visitor::ActiveModel {
+                visitor_id: Set(format!("retention-{key}")),
+                project_id: Set(project.id),
+                first_seen: Set(start),
+                last_seen: Set(now),
+                is_crawler: Set(key == 4),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            ids.insert(key, row.id);
+        }
+        for (key, name, days, crawler, variant) in RETENTION_SEED {
+            let at = start
+                + chrono::Duration::days(days)
+                + chrono::Duration::minutes(i64::from(variant.is_some()));
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(format!("s-{key}-{days}"))),
+                visitor_id: Set(ids.get(&key).copied()),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(variant.map(
+                    |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+                )),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(at),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |split| RetentionSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split,
+            end: now,
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        };
+        let plain = service
+            .query_retention(spec(None))
+            .await
+            .expect("retention");
+        let split = service
+            .query_retention(spec(Some(RetentionSplit::FlagVariant {
+                flag_key: "checkout".into(),
+            })))
+            .await
+            .expect("split retention");
+        assert_retention_expectations(&plain, &split);
+        let sampled = service
+            .query_retention(RetentionSpec {
+                split_visitor_cap: 2,
+                ..spec(Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }))
+            })
+            .await
+            .expect("sampled split");
+        assert_sampled_retention(&sampled);
+
+        // The error split reads PostgreSQL error events: nobody here had one.
+        let errors = service
+            .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
+            .await
+            .expect("error split");
+        assert!(errors
+            .sizes
+            .iter()
+            .all(|s| s.segment.as_deref() == Some("no_error_in_first_session")));
+        let invalid = service
+            .query_retention(RetentionSpec {
+                cohorts: 13,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(invalid, Err(EventsError::Validation(m)) if m.contains("cohorts")));
+    }
+
+    /// Seeds a project with a production (returned first) and a staging
+    /// environment, and one visitor.
+    pub(crate) async fn retention_project(
+        db: &sea_orm::DatabaseConnection,
+        slug: &str,
+    ) -> (i32, i32, i32, i32) {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{
+            environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
+        };
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set(slug.to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set(slug.to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("project");
+        let mut envs = Vec::new();
+        for name in ["production", "staging"] {
+            let env = environments::ActiveModel {
+                name: Set(name.to_string()),
+                slug: Set(format!("{slug}-{name}")),
+                subdomain: Set(format!("{slug}-{name}")),
+                host: Set("site.example".to_string()),
+                upstreams: Set(UpstreamList::default()),
+                project_id: Set(project.id),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("environment");
+            envs.push(env.id);
+        }
+        let visitor = visitor::ActiveModel {
+            visitor_id: Set(format!("{slug}-visitor")),
+            project_id: Set(project.id),
+            first_seen: Set(now - chrono::Duration::days(30)),
+            last_seen: Set(now),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("visitor");
+        (project.id, envs[0], envs[1], visitor.id)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one argument per event column the scenarios vary"
+    )]
+    pub(crate) async fn retention_event(
+        db: &sea_orm::DatabaseConnection,
+        project_id: i32,
+        environment_id: i32,
+        visitor_id: i32,
+        session_id: &str,
+        name: &str,
+        variant: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
+        temps_entities::events::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(Some(environment_id)),
+            session_id: Set(Some(session_id.to_string())),
+            visitor_id: Set(Some(visitor_id)),
+            event_type: Set(if name == "page_view" {
+                "page_view"
+            } else {
+                "custom"
+            }
+            .to_string()),
+            event_name: Set(Some(name.to_string())),
+            props: Set(variant.map(
+                |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+            )),
+            page_path: Set("/".to_string()),
+            hostname: Set("site.example".to_string()),
+            pathname: Set("/".to_string()),
+            href: Set("https://site.example/".to_string()),
+            timestamp: Set(at),
+            is_crawler: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("event");
+    }
+
+    fn retention_spec(
+        project_id: i32,
+        environment_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+        split: crate::services::queries::RetentionSplit,
+    ) -> crate::services::queries::RetentionSpec {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec};
+        RetentionSpec {
+            scope: AnalyticsScope {
+                environment_id: Some(environment_id),
+                ..AnalyticsScope::project(project_id)
+            },
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split: Some(split),
+            end: chrono::Utc::now(),
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        }
+    }
+
+    /// Events by name for a custom-event breakdown: the tracker's own events
+    /// and two custom ones.
+    pub(crate) const CUSTOM_EVENT_SEED: [&str; 7] = [
+        "page_view",
+        "page_view",
+        "page_view",
+        "page_leave",
+        "heartbeat",
+        "signup",
+        "signup",
+    ];
+
+    /// What both backends return for [`CUSTOM_EVENT_SEED`] grouped by event
+    /// name with `custom_events_only`: the custom events alone, as the whole.
+    pub(crate) fn assert_custom_events_only(breakdown: &crate::types::PropertyBreakdownResponse) {
+        let items: Vec<_> = breakdown
+            .items
+            .iter()
+            .map(|i| (i.value.as_str(), i.count, i.percentage.round() as i64))
+            .collect();
+        assert_eq!(items, vec![("signup", 2, 100)], "{breakdown:?}");
+    }
+
+    pub(crate) fn custom_events_spec(
+        project_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+    ) -> crate::services::queries::PropertyBreakdownSpec {
+        use crate::services::queries::{AnalyticsScope, PropertyBreakdownSpec, TimeRange};
+        PropertyBreakdownSpec::new(
+            TimeRange {
+                start,
+                end: chrono::Utc::now(),
+            },
+            AnalyticsScope::project(project_id),
+            None,
+            crate::types::PropertyColumn::EventName,
+            "events",
+            Some(20),
+            Some(crate::types::PropertyBreakdownFilters {
+                custom_events_only: true,
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// Same seed and expectation as
+    /// `ch_custom_event_breakdown_leaves_out_the_tracker_s_events`.
+    #[tokio::test]
+    async fn a_custom_event_breakdown_leaves_out_the_tracker_s_events() {
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "custom-events-breakdown").await;
+        let start = chrono::Utc::now() - chrono::Duration::hours(3);
+        let at = start + chrono::Duration::hours(1);
+        for name in CUSTOM_EVENT_SEED {
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                "s-1",
+                name,
+                None,
+                at,
+            )
+            .await;
+        }
+        // An event without a name is no custom event either.
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "UPDATE events SET event_name = NULL \
+             WHERE id = (SELECT id FROM events WHERE project_id = $1 AND event_name = 'heartbeat')",
+            [project.into()],
+        ))
+        .await
+        .expect("unnamed event");
+        let breakdown = AnalyticsEventsService::new(db.clone())
+            .query_property_breakdown(custom_events_spec(project, start))
+            .await
+            .expect("breakdown");
+        assert_custom_events_only(&breakdown);
+    }
+
+    /// Same seed and expectation as
+    /// `ch_retention_split_reads_one_environment` in the ClickHouse backend.
+    #[tokio::test]
+    async fn a_retention_flag_split_reads_exposures_of_the_report_environment() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, staging, visitor) =
+            retention_project(db.as_ref(), "retention-environment").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        for (env, minutes, name, variant) in RETENTION_ENVIRONMENT_SEED {
+            let at = start + chrono::Duration::days(1) + chrono::Duration::minutes(minutes);
+            let env = if env == 1 { production } else { staging };
+            retention_event(db.as_ref(), project, env, visitor, "s-1", name, variant, at).await;
+        }
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                },
+            ))
+            .await
+            .expect("split retention");
+        assert_retention_reads_one_environment(&split);
+    }
+
+    #[tokio::test]
+    async fn an_error_later_in_a_session_whose_cookie_was_reissued_counts_as_first_session() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "retention-session").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        let first = start + chrono::Duration::days(1);
+        let later = first + chrono::Duration::minutes(10);
+        // One session: the proxy reissued its cookie between the two events,
+        // so only the timestamp part of the raw id differs.
+        let uuid = "0b9a3c0e-2f1d-4a57-9d1e-5c7f00000001";
+        for (at, ts) in [(first, 1_000), (later, 1_600)] {
+            let session = format!("v2|{uuid}|{ts}");
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                &session,
+                "page_view",
+                None,
+                at,
+            )
+            .await;
+        }
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "WITH g AS ( \
+                 INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, \
+                                           ignore_user_count, ignore_forever, resolved_in_next_release, \
+                                           issue_type, project_id, created_at, updated_at) \
+                 VALUES ('TypeError', 'TypeError', $2, $2, 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+                 RETURNING id \
+             ) \
+             INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, timestamp, \
+                                       exception_type, exception_value, data, source, created_at) \
+             SELECT g.id, $1, $3, 'fp', $2, 'TypeError', 'boom', '{}'::jsonb, 'custom', now() FROM g",
+            [project.into(), later.into(), visitor.into()],
+        ))
+        .await
+        .expect("error event");
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::ErrorInFirstSession,
+            ))
+            .await
+            .expect("error split");
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![(0, Some("error_in_first_session"), 1)],
+            "{split:?}"
+        );
+    }
+
+    /// Same seed and expectations as `ch_session_bounce_matches_the_timescale_definition`
+    /// in the ClickHouse backend: the two implementations must agree.
+    #[tokio::test]
+    async fn session_bounce_counts_one_page_sessions_and_skips_crawlers() {
+        use crate::services::queries::{AnalyticsScope, SessionBounceSpec, TimeRange};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("bounce".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("bounce".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        // (session, event type, minutes ago, crawler)
+        let seed = [
+            ("v2|s1|a", "page_view", 50, false),
+            ("v2|s1|b", "page_view", 40, false),
+            ("s2", "page_view", 30, false),
+            ("s3", "page_view", 20, false),
+            ("s3", "click", 19, false),
+            ("s4", "page_view", 10, true),
+            ("s5", "page_view", 300, false),
+        ];
+        for (session, event_type, minutes_ago, crawler) in seed {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(event_type.to_string()),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(now - chrono::Duration::minutes(minutes_ago)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let counts = service
+            .query_session_bounce(SessionBounceSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+            })
+            .await
+            .expect("bounce");
+        assert_eq!(
+            counts,
+            crate::types::SessionBounceCounts {
+                sessions: 3,
+                bounced_sessions: 2
+            }
+        );
+        // Same assertions as the ClickHouse test. The seed above has no
+        // visitors, so give the three human sessions one each.
+        for (index, pattern) in ["v2|s1|%", "s2", "s3"].iter().enumerate() {
+            let visitor = temps_entities::visitor::ActiveModel {
+                visitor_id: Set(format!("bounce-visitor-{index}")),
+                project_id: Set(project.id),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(false),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            sea_orm::ConnectionTrait::execute(
+                service.db.as_ref(),
+                Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE events SET visitor_id = $1 WHERE project_id = $2 AND session_id LIKE $3",
+                    [visitor.id.into(), project.id.into(), pattern.to_string().into()],
+                ))
+                .await
+                .expect("set visitor");
+        }
+        let buckets = |bucket_secs| {
+            service.query_visitor_buckets(crate::services::queries::VisitorBucketsSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+                bucket_secs,
+            })
+        };
+        // One ten-year bucket holds the whole range.
+        let whole = buckets(315_360_000).await.expect("buckets");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].visitors, 3);
+        let hours = buckets(3_600).await.expect("hour buckets");
+        assert!(hours
+            .iter()
+            .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
+    }
+
+    /// One offered exposure: project, visitor, flag key, variant.
+    type Offered = (i32, Option<i32>, String, String);
+
+    /// Collects what ingest offers, as owned values.
+    #[derive(Default)]
+    struct CollectingSink(std::sync::Mutex<Vec<Offered>>);
+
+    impl temps_core::flag_exposure::FlagExposureSink for CollectingSink {
+        fn offer(&self, exposure: temps_core::flag_exposure::FlagExposure<'_>) {
+            self.0.lock().unwrap().push((
+                exposure.project_id,
+                exposure.visitor_id,
+                exposure.flag_key.to_string(),
+                exposure.variant.to_string(),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_persons_flag_exposure_reaches_the_exposure_sink() {
+        // A human's exposure with both fields reaches the sink, with or
+        // without a visitor (the sink counts the latter as lost); a bot's,
+        // an incomplete one or another event does not.
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("exposure-sink".to_string()),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("exposure-sink".to_string()),
+            is_deleted: Set(false),
+            is_public_repo: Set(false),
+            source_type: Set(SourceType::Git),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let sink = Arc::new(CollectingSink::default());
+        service.set_exposure_sink(sink.clone());
+        let human = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        let bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let visitor = uuid::Uuid::new_v4().to_string();
+        let mut recorded = Vec::new();
+        for (name, data, agent, visitor) in [
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "page_view",
+                serde_json::json!({}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout"}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                bot,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "control"}),
+                human,
+                None,
+            ),
+        ] {
+            let event = service
+                .record_event(
+                    project.id,
+                    None,
+                    None,
+                    Some("exposure-session".to_string()),
+                    visitor,
+                    VisitorBudget::Client,
+                    name,
+                    data,
+                    "/",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(agent.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("record event");
+            recorded.push(event);
+        }
+        let visitor_id = recorded[0].visitor_id.expect("visitor resolved");
+        let anonymous = recorded[4].visitor_id;
+        assert_eq!(
+            anonymous, None,
+            "an event sent without a visitor is stored without one"
+        );
+        assert_eq!(
+            sink.0.lock().unwrap().clone(),
+            vec![
+                (
+                    project.id,
+                    Some(visitor_id),
+                    "checkout".to_string(),
+                    "test".to_string()
+                ),
+                (
+                    project.id,
+                    anonymous,
+                    "checkout".to_string(),
+                    "control".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// #2459: the visitor row's writers stamp different clocks. When this
+    /// writer's upsert lands on a row another writer stamped later, it must
+    /// not move `last_seen` back; and a row session-replay init created
+    /// without location or attribution gets them from this event.
+    #[tokio::test]
+    async fn the_on_miss_upsert_widens_seen_times_and_fills_a_bare_row() {
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-clock".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-clock".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ip = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        )
+        .get_or_create_ip("127.0.0.1")
+        .await
+        .expect("mock geolocation");
+
+        // As session-replay init leaves it: no location, no attribution, and
+        // stamped by a clock ahead of this writer's.
+        let ahead = (Utc::now() + chrono::Duration::seconds(30)).trunc_subsecs(6);
+        let row = visitor::ActiveModel {
+            visitor_id: Set("visitor-clock-uuid".to_string()),
+            project_id: Set(project.id),
+            first_seen: Set(ahead),
+            last_seen: Set(ahead),
+            is_crawler: Set(false),
+            has_activity: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let before = Utc::now();
+        let id = service
+            .upsert_visitor_on_miss(
+                "visitor-clock-uuid",
+                project.id,
+                None,
+                None,
+                Some(ip.id),
+                false,
+                None,
+                Some("https://search.example.com/".to_string()),
+                Some("search.example.com".to_string()),
+                Some("Organic Search".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("upsert");
+        assert_eq!(id, row.id);
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(stored.last_seen, ahead, "last_seen must not move backwards");
+        assert!(stored.first_seen >= before.trunc_subsecs(6) && stored.first_seen < ahead);
+        assert_eq!(stored.ip_address_id, Some(ip.id));
+        assert_eq!(stored.first_channel.as_deref(), Some("Organic Search"));
+        assert_eq!(
+            stored.first_referrer_hostname.as_deref(),
+            Some("search.example.com")
+        );
+        assert!(stored.has_activity);
+    }
+
+    /// A Speed sample that beats the first page view creates the visitor row
+    /// with no location when its address had none yet. The first event with
+    /// a location fills it; a location already stored is kept.
+    #[tokio::test]
+    async fn record_event_fills_a_missing_visitor_location_and_keeps_a_stored_one() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-location".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-location".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ips = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        );
+        let first_ip = ips.get_or_create_ip("127.0.0.1").await.expect("first ip");
+        let later_ip = ips.get_or_create_ip("127.0.0.2").await.expect("later ip");
+        assert_ne!(first_ip.id, later_ip.id);
+
+        let insert_visitor = |visitor_id: &'static str, ip_address_id: Option<i32>| {
+            let db = db.clone();
+            async move {
+                visitor::ActiveModel {
+                    visitor_id: Set(visitor_id.to_string()),
+                    project_id: Set(project.id),
+                    ip_address_id: Set(ip_address_id),
+                    first_seen: Set(Utc::now()),
+                    last_seen: Set(Utc::now()),
+                    is_crawler: Set(false),
+                    has_activity: Set(false),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("visitor")
+            }
+        };
+        let unlocated = insert_visitor("visitor-without-location", None).await;
+        let located = insert_visitor("visitor-with-location", Some(first_ip.id)).await;
+
+        let service = AnalyticsEventsService::new(db.clone());
+        for visitor_id in ["visitor-without-location", "visitor-with-location"] {
+            service
+                .record_event(
+                    project.id,
+                    None,
+                    None,
+                    Some(format!("{visitor_id}-session")),
+                    Some(visitor_id.to_string()),
+                    VisitorBudget::Client,
+                    "page_view",
+                    serde_json::json!({}),
+                    "/",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(later_ip.id),
+                    None,
+                    Some("Mozilla/5.0".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("record_event");
+        }
+
+        let stored = |id: i32| {
+            let db = db.clone();
+            async move {
+                visitor::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("visitor row")
+            }
+        };
+        assert_eq!(stored(unlocated.id).await.ip_address_id, Some(later_ip.id));
+        assert_eq!(stored(located.id).await.ip_address_id, Some(first_ip.id));
+
+        // Two first events both read the row without a location; the first
+        // fills it, and the second, writing from its stale read, keeps it.
+        let raced = insert_visitor("visitor-raced", None).await;
+        service
+            .fill_missing_visitor_location(raced.id, first_ip.id)
+            .await;
+        service
+            .fill_missing_visitor_location(raced.id, later_ip.id)
+            .await;
+        assert_eq!(stored(raced.id).await.ip_address_id, Some(first_ip.id));
+        assert_eq!(
+            stored(unlocated.id).await.ip_address_id,
+            Some(later_ip.id),
+            "another visitor's row is untouched"
+        );
+    }
+
+    /// Two events read the same visitor with no location. The one that
+    /// writes first keeps its location; the other, holding the stale empty
+    /// read, must not replace it.
+    #[tokio::test]
+    async fn a_concurrent_event_does_not_replace_the_first_filled_location() {
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-location-race".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-location-race".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ips = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        );
+        let first_ip = ips.get_or_create_ip("127.0.0.1").await.expect("first ip");
+        let later_ip = ips.get_or_create_ip("127.0.0.2").await.expect("later ip");
+        assert_ne!(first_ip.id, later_ip.id);
+
+        let row = visitor::ActiveModel {
+            visitor_id: Set("speed-created-visitor".to_string()),
+            project_id: Set(project.id),
+            ip_address_id: Set(None),
+            first_seen: Set(Utc::now()),
+            last_seen: Set(Utc::now()),
+            is_crawler: Set(false),
+            has_activity: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        // The other event's fill lands after this event read the empty row.
+        let other_event = db.clone();
+        let first_location = first_ip.id;
+        let mut service = AnalyticsEventsService::new(db.clone());
+        service.after_visitor_read = Some(Arc::new(move |row_id| {
+            let db = other_event.clone();
+            Box::pin(async move {
+                visitor::Entity::update_many()
+                    .col_expr(visitor::Column::IpAddressId, Expr::value(first_location))
+                    .filter(visitor::Column::Id.eq(row_id))
+                    .exec(db.as_ref())
+                    .await
+                    .expect("other event's fill");
+            })
+        }));
+
+        service
+            .record_event(
+                project.id,
+                None,
+                None,
+                Some("speed-created-visitor-session".to_string()),
+                Some("speed-created-visitor".to_string()),
+                VisitorBudget::Client,
+                "page_view",
+                serde_json::json!({}),
+                "/",
+                "",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(later_ip.id),
+                None,
+                Some("Mozilla/5.0".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("record_event");
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(
+            stored.ip_address_id,
+            Some(first_ip.id),
+            "the location written first is kept"
+        );
+        assert!(stored.has_activity, "the event still refreshed the visitor");
     }
 }

@@ -16,10 +16,12 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
+
 use crate::error::LogAggregatorError;
 use crate::store::{
-    decode_cursor, encode_cursor, LogAccessScope, LogLineKey, LogLineRecord, LogLineStore,
-    LogQuery, LogSelection, LogSourceKind, MAX_PAGE_SIZE,
+    cursor_window, decode_cursor, encode_cursor_with_window, CursorWindow, LogAccessScope,
+    LogLineKey, LogLineRecord, LogLineStore, LogQuery, LogSelection, LogSourceKind, MAX_PAGE_SIZE,
 };
 use crate::types::{
     ContextLine, ContextRequest, ContextResponse, LogSearchFilter, LogSearchLine, LogSearchResult,
@@ -101,7 +103,16 @@ impl LogSearchService {
         let next_cursor = page
             .next_cursor
             .as_ref()
-            .map(|key| encode_cursor(key, &scope_hash))
+            .map(|key| {
+                encode_cursor_with_window(
+                    key,
+                    &scope_hash,
+                    CursorWindow {
+                        start: filter.start_time,
+                        end: filter.end_time,
+                    },
+                )
+            })
             .transpose()?;
 
         // The filter dropdowns need the FULL set of containers/nodes for the
@@ -183,6 +194,39 @@ impl LogSearchService {
     }
 }
 
+/// How far back a project search looks when the caller gives no start.
+///
+/// Documented on `SearchLogsRequest::start_time` and in the CLI's
+/// `--start-time` help; keep all three in step.
+pub const DEFAULT_SEARCH_WINDOW: Duration = Duration::hours(1);
+
+/// Resolve the `[start, end]` window of a project search.
+///
+/// An explicit bound always wins. A bound the caller omitted comes from the
+/// cursor when one is given, so "the next page of the last hour" stays the
+/// hour the first page searched instead of an hour that has since moved on
+/// with the clock. Only a first page (no cursor) defaults from `now`.
+///
+/// An explicit bound that differs from the cursor's is not an error here: it
+/// changes the filter, so the cursor's scope hash no longer matches and
+/// [`decode_cursor`] rejects it with "re-run the search".
+pub fn resolve_search_window(
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
+    cursor: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), LogAggregatorError> {
+    let from_cursor = match cursor {
+        Some(raw) => cursor_window(raw)?,
+        None => None,
+    };
+    let start = start_time
+        .or(from_cursor.map(|w| w.start))
+        .unwrap_or(now - DEFAULT_SEARCH_WINDOW);
+    let end = end_time.or(from_cursor.map(|w| w.end)).unwrap_or(now);
+    Ok((start, end))
+}
+
 /// Convert a store record into the wire line shape.
 pub(crate) fn to_search_line(record: &LogLineRecord) -> LogSearchLine {
     LogSearchLine {
@@ -218,6 +262,7 @@ fn filter_scope_hash(filter: &LogSearchFilter) -> Result<String, LogAggregatorEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::encode_cursor;
     use crate::types::LogLevel;
     use chrono::{Duration, Utc};
 
@@ -258,6 +303,93 @@ mod tests {
         let narrowed_hash = filter_scope_hash(&narrowed).unwrap();
         assert_ne!(hash, narrowed_hash);
         assert!(decode_cursor(&cursor, &narrowed_hash).is_err());
+    }
+
+    fn ts(raw: &str) -> DateTime<Utc> {
+        raw.parse().unwrap()
+    }
+
+    #[test]
+    fn a_first_page_defaults_to_the_last_hour() {
+        let now = ts("2026-11-30T12:00:00Z");
+        assert_eq!(
+            resolve_search_window(None, None, None, now).unwrap(),
+            (ts("2026-11-30T11:00:00Z"), now)
+        );
+    }
+
+    #[test]
+    fn a_continuation_without_bounds_keeps_the_first_pages_window() {
+        // Page 1 at 12:00 with the default window.
+        let first_now = ts("2026-11-30T12:00:00Z");
+        let (start, end) = resolve_search_window(None, None, None, first_now).unwrap();
+        let mut page1 = filter();
+        page1.start_time = start;
+        page1.end_time = end;
+        let hash = filter_scope_hash(&page1).unwrap();
+        let key = LogLineKey {
+            timestamp: ts("2026-11-30T11:30:00Z"),
+            container_id: "container-1".into(),
+            line_id: 7,
+        };
+        let cursor = encode_cursor_with_window(&key, &hash, CursorWindow { start, end }).unwrap();
+
+        // Page 2 five minutes later, bounds omitted: same window, same filter,
+        // so the cursor validates. Re-resolving from the clock would have
+        // moved the window to 11:05..12:05 and rejected it.
+        let later = first_now + Duration::minutes(5);
+        let (start2, end2) = resolve_search_window(None, None, Some(&cursor), later).unwrap();
+        assert_eq!((start2, end2), (start, end));
+        let mut page2 = page1.clone();
+        page2.start_time = start2;
+        page2.end_time = end2;
+        page2.cursor = Some(cursor.clone());
+        assert_eq!(
+            decode_cursor(&cursor, &filter_scope_hash(&page2).unwrap()).unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn an_explicit_bound_wins_over_the_cursors() {
+        let window = CursorWindow {
+            start: ts("2026-11-30T11:00:00Z"),
+            end: ts("2026-11-30T12:00:00Z"),
+        };
+        let key = LogLineKey {
+            timestamp: ts("2026-11-30T11:30:00Z"),
+            container_id: "c".into(),
+            line_id: 1,
+        };
+        let cursor = encode_cursor_with_window(&key, "h", window).unwrap();
+        let explicit = ts("2026-11-30T10:00:00Z");
+        assert_eq!(
+            resolve_search_window(Some(explicit), None, Some(&cursor), Utc::now()).unwrap(),
+            (explicit, window.end)
+        );
+    }
+
+    #[test]
+    fn a_cursor_without_a_window_falls_back_to_the_default() {
+        let key = LogLineKey {
+            timestamp: ts("2026-11-30T11:30:00Z"),
+            container_id: "c".into(),
+            line_id: 1,
+        };
+        let cursor = encode_cursor(&key, "h").unwrap();
+        let now = ts("2026-11-30T12:00:00Z");
+        assert_eq!(
+            resolve_search_window(None, None, Some(&cursor), now).unwrap(),
+            (now - DEFAULT_SEARCH_WINDOW, now)
+        );
+    }
+
+    #[test]
+    fn a_malformed_cursor_is_rejected_while_resolving_the_window() {
+        assert!(matches!(
+            resolve_search_window(None, None, Some("not-base64!!"), Utc::now()),
+            Err(LogAggregatorError::InvalidCursor { .. })
+        ));
     }
 
     #[test]

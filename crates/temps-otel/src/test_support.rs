@@ -6,6 +6,12 @@
 //! Provides an in-memory storage backend for unit and integration tests,
 //! plus helpers to construct protobuf trace trees and OtelService instances.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test support: an in-memory store whose lock is never poisoned"
+)]
+
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -92,6 +98,12 @@ pub struct MockOtelStorage {
     /// case where the backend recording the failure is itself the thing that
     /// is down.
     pub fail_record_ingest_error: Arc<Mutex<Option<String>>>,
+    /// Attribute keys `query_spans` refuses to filter on, as a Cloud-served
+    /// window does for a key outside the project's Cloud attribute
+    /// allowlist: an attribute filter on one fails with
+    /// `CloudUnsupportedTraceFilter::Attribute`, a request path filter with
+    /// `CloudUnsupportedTraceFilter::RequestPath`.
+    pub refuse_span_filter_keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockOtelStorage {
@@ -306,6 +318,14 @@ impl MockOtelStorage {
                         p99_ms: percentile(&durations, 0.99),
                     },
                     last_seen,
+                    query.apdex_threshold_ms.map(|threshold_ms| ApdexCounts {
+                        threshold_ms,
+                        satisfied: durations.iter().filter(|d| **d <= threshold_ms).count() as i64,
+                        tolerating: durations
+                            .iter()
+                            .filter(|d| **d > threshold_ms && **d <= threshold_ms * 4.0)
+                            .count() as i64,
+                    }),
                 )
             })
             .collect();
@@ -536,7 +556,7 @@ impl OtelStorage for MockOtelStorage {
     async fn archive_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64> {
         if let Some(msg) = self.fail_archive_logs.lock().unwrap().as_ref() {
             return Err(OtelError::S3 {
-                project_id: records.first().map(|r| r.project_id).unwrap_or(0),
+                project_id: records.first().and_then(|r| r.project_id).unwrap_or(0),
                 reason: msg.clone(),
             });
         }
@@ -618,6 +638,32 @@ impl OtelStorage for MockOtelStorage {
     }
 
     async fn query_spans(&self, query: TraceQuery) -> StorageResult<Vec<SpanRecord>> {
+        {
+            let refused = self.refuse_span_filter_keys.lock().unwrap();
+            let attribute = query
+                .attributes
+                .iter()
+                .flat_map(|attributes| attributes.keys())
+                .find(|key| refused.contains(key))
+                .map(|key| crate::error::CloudUnsupportedTraceFilter::Attribute {
+                    key: key.clone(),
+                });
+            let path = query
+                .attribute_path
+                .as_ref()
+                .filter(|wanted| refused.contains(&wanted.key))
+                .map(
+                    |wanted| crate::error::CloudUnsupportedTraceFilter::RequestPath {
+                        key: wanted.key.clone(),
+                    },
+                );
+            if let Some(filter) = attribute.or(path) {
+                return Err(OtelError::TraceFilterUnavailableInCloud {
+                    project_id: query.project_id,
+                    filter,
+                });
+            }
+        }
         let spans = self.spans.lock().unwrap();
         let filtered: Vec<SpanRecord> = spans
             .iter()
@@ -648,6 +694,13 @@ impl OtelStorage for MockOtelStorage {
                     .min_duration_ms
                     .map(|min| s.duration_ms >= min)
                     .unwrap_or(true)
+            })
+            .filter(|s| {
+                query.attribute_path.as_ref().is_none_or(|wanted| {
+                    s.attributes
+                        .get(&wanted.key)
+                        .is_some_and(|value| wanted.matches(value))
+                })
             })
             .take(query.limit.unwrap_or(100) as usize)
             .cloned()
@@ -680,7 +733,10 @@ impl OtelStorage for MockOtelStorage {
         let logs = self.logs.lock().unwrap();
         let filtered: Vec<LogRecord> = logs
             .iter()
-            .filter(|l| l.project_id == query.project_id)
+            .filter(|l| match query.workload {
+                Some(workload) => l.workload == Some(workload),
+                None => l.project_id == Some(query.project_id),
+            })
             .filter(|l| {
                 query
                     .severity
@@ -699,6 +755,14 @@ impl OtelStorage for MockOtelStorage {
             .cloned()
             .collect();
         Ok(filtered)
+    }
+
+    async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
+        let query = LogQuery {
+            limit: Some(u64::MAX),
+            ..query
+        };
+        Ok(self.query_logs(query).await?.len() as u64)
     }
 
     async fn record_trace_refs(&self, trace_ids: &[String], project_id: i32) -> StorageResult<u64> {
@@ -867,6 +931,14 @@ impl OtelStorage for MockOtelStorage {
                     continue;
                 }
             }
+            // The time window, as the real backends apply it to span starts.
+            if query
+                .start_time
+                .is_some_and(|start| span.start_time < start)
+                || query.end_time.is_some_and(|end| span.start_time > end)
+            {
+                continue;
+            }
             trace_map
                 .entry(span.trace_id.clone())
                 .or_insert_with(|| (vec![], 0))
@@ -922,8 +994,17 @@ impl OtelStorage for MockOtelStorage {
             })
             .collect();
 
-        // Sort by start_time descending
-        summaries.sort_by_key(|s| std::cmp::Reverse(s.start_time));
+        // Sort as asked: start time (the default) or duration, descending
+        // unless ascending is asked for.
+        match query.sort_by {
+            TraceSortField::StartTime => summaries.sort_by_key(|s| s.start_time),
+            TraceSortField::Duration => {
+                summaries.sort_by(|a, b| a.duration_ms.total_cmp(&b.duration_ms))
+            }
+        }
+        if query.sort_order == SortOrder::Desc {
+            summaries.reverse();
+        }
 
         // Apply pagination
         let offset = query.offset.unwrap_or(0) as usize;

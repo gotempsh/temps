@@ -28,6 +28,7 @@ import {
   success,
   info,
   error,
+  cancelled,
 } from '../../ui/output.js'
 import { isTTY } from '../../utils/tty.js'
 
@@ -622,7 +623,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

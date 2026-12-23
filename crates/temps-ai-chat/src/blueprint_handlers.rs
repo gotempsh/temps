@@ -467,7 +467,7 @@ pub async fn list_blueprint_versions(
     )
     .await?
     .application;
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let (versions, total) = workspaces(&state)?
         .blueprints()

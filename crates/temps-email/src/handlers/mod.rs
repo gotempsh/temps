@@ -6,6 +6,7 @@
 mod audit;
 mod domains;
 mod emails;
+mod project_domains;
 mod providers;
 pub mod tracking;
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(providers::routes())
         .merge(domains::routes())
+        .merge(project_domains::routes())
         .merge(emails::routes())
         .merge(validation::routes())
         .merge(tracking::routes())
@@ -60,6 +62,8 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
         domains::list_email_domain_projects,
         domains::authorize_email_domain_project,
         domains::revoke_email_domain_project,
+        project_domains::create_project_email_domain,
+        project_domains::verify_project_email_domain,
         // Emails
         emails::send_email,
         emails::list_emails,
@@ -96,6 +100,7 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
             // Domain types
             types::ImportEmailDomainRequest,
             types::CreateEmailDomainRequest,
+            types::CreateProjectEmailDomainRequest,
             types::EmailDomainResponse,
             types::DnsRecordResponse,
             types::EmailDomainWithDnsResponse,

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::address_record::DomainAddressRecordService;
 use crate::{CertificateRepository, DomainService, TlsService};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -22,45 +23,8 @@ pub struct DomainAppState {
     /// domain) — challenges with MFA step-up when the acting user has one
     /// enrolled. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
-}
-
-pub fn create_domain_app_state(
-    tls_service: Arc<TlsService>,
-    repository: Arc<dyn CertificateRepository>,
-    domain_service: Arc<DomainService>,
-    audit_service: Arc<dyn AuditLogger>,
-    telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
-    sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
-) -> Arc<DomainAppState> {
-    Arc::new(DomainAppState {
-        tls_service,
-        repository,
-        domain_service,
-        dns_provider_service: None,
-        audit_service,
-        telemetry,
-        sensitive_action_authorizer,
-    })
-}
-
-pub fn create_domain_app_state_with_dns(
-    tls_service: Arc<TlsService>,
-    repository: Arc<dyn CertificateRepository>,
-    domain_service: Arc<DomainService>,
-    dns_provider_service: Arc<DnsProviderService>,
-    audit_service: Arc<dyn AuditLogger>,
-    telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
-    sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
-) -> Arc<DomainAppState> {
-    Arc::new(DomainAppState {
-        tls_service,
-        repository,
-        domain_service,
-        dns_provider_service: Some(dns_provider_service),
-        audit_service,
-        telemetry,
-        sensitive_action_authorizer,
-    })
+    /// Plans and writes the A/AAAA record an HTTP-01 challenge needs.
+    pub address_records: Arc<DomainAddressRecordService>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -80,28 +44,53 @@ pub struct DomainResponse {
     pub id: i32,
     pub domain: String,
     pub status: String,
-    pub expiration_time: Option<i64>,
-    pub last_renewed: Option<i64>,
+    pub expiration_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_renewed: Option<chrono::DateTime<chrono::Utc>>,
     pub dns_challenge_token: Option<String>,
     pub dns_challenge_value: Option<String>,
     pub last_error: Option<String>,
     pub last_error_type: Option<String>,
     pub is_wildcard: bool,
     pub verification_method: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     /// The PEM-encoded certificate chain (can be displayed in browser or downloaded)
     pub certificate: Option<String>,
-    /// On-demand TLS negative-cache deadline (epoch millis), when this hostname's
+    /// On-demand TLS negative-cache deadline (ISO 8601, UTC), when this hostname's
     /// on-demand HTTP-01 issuance is in backoff after a failure (ADR-018 §4).
     /// `None` means no active backoff.
-    pub on_demand_backoff_until: Option<i64>,
+    pub on_demand_backoff_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the last certificate attempt failed, when it did: the CA could not
+    /// reach the host (`unreachable`), DNS has no usable record
+    /// (`dns_lookup`), something other than this server answered
+    /// (`upstream_answered`), a rate limit (`rate_limited`), ... `last_error`
+    /// keeps the full text. `None` when the domain has not failed since this
+    /// was recorded.
+    #[serde(default)]
+    pub failure_cause: Option<crate::CertFailureCause>,
+    /// Set when this domain duplicates another of the same name (they differ
+    /// only in case, from before names were stored lowercase): the name it
+    /// duplicates, the one that is used. A duplicate is never served,
+    /// renewed or issued for; delete it by id. `None` for a domain in use.
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    /// The id of the domain this one duplicates, while it exists.
+    #[serde(default)]
+    pub duplicate_of_id: Option<i32>,
+    /// When this domain was set aside as a duplicate.
+    #[serde(default)]
+    pub superseded_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The spelling this domain had before it was stored lowercase, when it
+    /// had another.
+    #[serde(default)]
+    pub original_domain: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct DomainChallengeResponse {
     pub domain: String,
-    /// Array of TXT records to add to DNS. For wildcards, multiple records are required.
+    /// Array of TXT records to add to DNS. For wildcards, multiple records are
+    /// required. Empty for an HTTP-01 challenge, which needs none.
     pub txt_records: Vec<TxtRecord>,
     pub status: String,
 }
@@ -131,31 +120,57 @@ pub enum ProvisionResponse {
     #[serde(rename = "error")]
     Error(DomainError),
     #[serde(rename = "complete")]
-    Complete(DomainResponse),
+    Complete(Box<DomainResponse>),
     #[serde(rename = "pending")]
     Pending(DomainChallengeResponse),
 }
 
 impl From<temps_entities::domains::Model> for DomainResponse {
     fn from(domain: temps_entities::domains::Model) -> Self {
+        // While an HTTP-01 challenge is pending these columns hold its
+        // validation and order URLs (see
+        // `CertificateRepository::save_http_challenge`), not an error. A
+        // failure recorded later keeps the status but writes its own type
+        // (`challenge_request`), and stays visible.
+        let holds_challenge_urls = domain.status.starts_with("pending_")
+            && domain
+                .last_error_type
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("https://") || kind.starts_with("http://"));
+        let duplicate_of = domain
+            .superseded_at
+            .map(|_| temps_entities::domains::normalize_name(&domain.domain));
+        let (last_error, last_error_type) = if holds_challenge_urls {
+            (None, None)
+        } else {
+            (domain.last_error, domain.last_error_type)
+        };
         Self {
             id: domain.id,
             domain: domain.domain,
             status: domain.status,
-            expiration_time: domain.expiration_time.map(|dt| dt.timestamp_millis()),
-            last_renewed: domain.last_renewed.map(|dt| dt.timestamp_millis()),
+            expiration_time: domain.expiration_time,
+            last_renewed: domain.last_renewed,
             dns_challenge_token: domain.dns_challenge_token,
             dns_challenge_value: domain.dns_challenge_value,
-            last_error: domain.last_error,
-            last_error_type: domain.last_error_type,
+            last_error,
+            last_error_type,
             is_wildcard: domain.is_wildcard,
             verification_method: domain.verification_method,
-            created_at: domain.created_at.timestamp_millis(),
-            updated_at: domain.updated_at.timestamp_millis(),
+            created_at: domain.created_at,
+            updated_at: domain.updated_at,
             certificate: domain.certificate,
-            on_demand_backoff_until: domain
-                .on_demand_backoff_until
-                .map(|dt| dt.timestamp_millis()),
+            on_demand_backoff_until: domain.on_demand_backoff_until,
+            failure_cause: domain
+                .failure_cause
+                .as_deref()
+                .map(crate::CertFailureCause::from_stored),
+            duplicate_of,
+            duplicate_of_id: domain
+                .superseded_by_id
+                .filter(|_| domain.superseded_at.is_some()),
+            superseded_at: domain.superseded_at,
+            original_domain: domain.original_domain,
         }
     }
 }
@@ -185,20 +200,26 @@ impl From<crate::tls::models::Certificate> for DomainResponse {
             id: 0, // Certificate model doesn't have ID, will need to get from database
             domain: cert.domain.clone(),
             status,
-            expiration_time: Some(cert.expiration_time.timestamp_millis()),
-            last_renewed: cert.last_renewed.map(|dt| dt.timestamp_millis()),
+            expiration_time: Some(cert.expiration_time),
+            last_renewed: cert.last_renewed,
             dns_challenge_token: None, // Will be populated by challenge methods
             dns_challenge_value: None, // Will be populated by challenge methods
             last_error,
             last_error_type,
             is_wildcard: cert.is_wildcard,
             verification_method: cert.verification_method,
-            created_at: chrono::Utc::now().timestamp_millis(),
-            updated_at: chrono::Utc::now().timestamp_millis(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
             certificate: Some(cert.certificate_pem),
             // The `Certificate` model carries no on-demand backoff state; that
             // lives on the `domains` row, surfaced via the other `From` impl.
             on_demand_backoff_until: None,
+            failure_cause: None,
+            // Certificates are read from live rows only.
+            duplicate_of: None,
+            duplicate_of_id: None,
+            superseded_at: None,
+            original_domain: None,
         }
     }
 }
@@ -224,9 +245,9 @@ pub struct AcmeOrderResponse {
     pub certificate_url: Option<String>,
     pub error: Option<String>,
     pub error_type: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub expires_at: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Live challenge validation status fetched from Let's Encrypt
     #[serde(skip_serializing_if = "Option::is_none")]
     pub challenge_validation: Option<ChallengeValidationStatus>,
@@ -355,9 +376,9 @@ impl From<crate::tls::models::AcmeOrder> for AcmeOrderResponse {
             certificate_url: order.certificate_url,
             error: order.error,
             error_type: order.error_type,
-            created_at: order.created_at.timestamp_millis(),
-            updated_at: order.updated_at.timestamp_millis(),
-            expires_at: order.expires_at.map(|dt| dt.timestamp_millis()),
+            created_at: order.created_at,
+            updated_at: order.updated_at,
+            expires_at: order.expires_at,
             challenge_validation: None, // Will be populated by fetching from Let's Encrypt
         }
     }
@@ -433,12 +454,18 @@ pub struct OnDemandCertAttemptResponse {
     /// Full `Display` chain of the error (all `source()` levels), when failed.
     pub error_chain: Option<String>,
     /// Coarse error category for UI labelling: `"rate_limited"`, `"dns_failure"`,
-    /// `"acme_order_expired"`, `"challenge_mismatch"`, `"timeout"`, `"internal"`.
+    /// `"acme_order_expired"`, `"unreachable"` (the CA could not connect to the
+    /// host on port 80), `"challenge_mismatch"` (something answered on port 80,
+    /// but not with the challenge token; attempts recorded before
+    /// `"unreachable"` existed also used it when the CA could not connect),
+    /// `"timeout"`, `"invalid_contact"` (the CA refused the saved ACME contact
+    /// email; set a deliverable one in the Let's Encrypt settings or rerun
+    /// setup with `--email`), `"internal"`.
     pub error_category: Option<String>,
     /// End-to-end issuance duration in milliseconds (0/None for skipped).
     pub duration_ms: Option<i32>,
-    /// When the attempt was recorded (epoch millis).
-    pub created_at: i64,
+    /// When the attempt was recorded (ISO 8601, UTC).
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<temps_entities::on_demand_cert_attempts::Model> for OnDemandCertAttemptResponse {
@@ -454,7 +481,7 @@ impl From<temps_entities::on_demand_cert_attempts::Model> for OnDemandCertAttemp
             error_chain: m.error_chain,
             error_category: m.error_category,
             duration_ms: m.duration_ms,
-            created_at: m.created_at.timestamp_millis(),
+            created_at: m.created_at,
         }
     }
 }
@@ -469,10 +496,10 @@ pub struct OnDemandCertRow {
     /// `on_demand_pending`, `on_demand_issuing`, `active`, `on_demand_failed`,
     /// etc. `None` when no `domains` row exists yet for this hostname.
     pub status: Option<String>,
-    /// Certificate expiration (epoch millis), when an active cert exists.
-    pub expiration_time: Option<i64>,
-    /// On-demand negative-cache deadline (epoch millis), when in backoff.
-    pub backoff_until: Option<i64>,
+    /// Certificate expiration (ISO 8601, UTC), when an active cert exists.
+    pub expiration_time: Option<chrono::DateTime<chrono::Utc>>,
+    /// On-demand negative-cache deadline (ISO 8601, UTC), when in backoff.
+    pub backoff_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The audit record for the attempt this row represents (newest first in
     /// the list).
     pub attempt: OnDemandCertAttemptResponse,
@@ -496,8 +523,8 @@ pub struct CertStatusResponse {
     pub hostname: String,
     /// Current cert lifecycle status from the `domains` row, when one exists.
     pub status: Option<String>,
-    /// On-demand negative-cache deadline (epoch millis), when in backoff.
-    pub backoff_until: Option<i64>,
+    /// On-demand negative-cache deadline (ISO 8601, UTC), when in backoff.
+    pub backoff_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The most recent on-demand issuance attempt for this hostname, if any.
     pub last_attempt: Option<OnDemandCertAttemptResponse>,
 }
@@ -515,8 +542,8 @@ pub struct RenewalAttemptResponse {
     pub outcome: String,
     pub error: Option<String>,
     pub error_type: Option<String>,
-    /// When the attempt was recorded (epoch millis).
-    pub created_at: i64,
+    /// When the attempt was recorded (ISO 8601, UTC).
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl From<temps_entities::renewal_attempts::Model> for RenewalAttemptResponse {
@@ -528,7 +555,7 @@ impl From<temps_entities::renewal_attempts::Model> for RenewalAttemptResponse {
             outcome: m.outcome,
             error: m.error,
             error_type: m.error_type,
-            created_at: m.created_at.timestamp_millis(),
+            created_at: m.created_at,
         }
     }
 }
@@ -571,5 +598,85 @@ mod tests {
         let value = serde_json::to_value(&response).unwrap();
         assert!(value["order"].is_null());
         assert!(value["reason"].is_string());
+    }
+}
+
+#[cfg(test)]
+mod failure_cause_response_tests {
+    use super::*;
+    use crate::CertFailureCause;
+
+    fn row(failure_cause: Option<&str>) -> temps_entities::domains::Model {
+        let now = chrono::Utc::now();
+        temps_entities::domains::Model {
+            id: 7,
+            domain: "app.example.com".to_string(),
+            certificate: None,
+            private_key: None,
+            expiration_time: None,
+            last_renewed: None,
+            status: "failed".to_string(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: Some("Connection refused".to_string()),
+            last_error_type: Some("challenge_invalidated".to_string()),
+            is_wildcard: false,
+            verification_method: "http-01".to_string(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: failure_cause.map(str::to_string),
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn the_response_carries_the_stored_cause() {
+        let response = DomainResponse::from(row(Some("unreachable")));
+        assert_eq!(response.failure_cause, Some(CertFailureCause::Unreachable));
+        let json = serde_json::to_value(&response).expect("serializes");
+        assert_eq!(json["failure_cause"], "unreachable");
+    }
+
+    #[test]
+    fn a_domain_without_a_recorded_cause_has_none() {
+        let response = DomainResponse::from(row(None));
+        assert_eq!(response.failure_cause, None);
+        assert!(serde_json::to_value(&response).expect("serializes")["failure_cause"].is_null());
+    }
+
+    #[test]
+    fn a_pending_challenge_shows_its_errors_but_not_its_urls() {
+        let pending = |error: &str, kind: &str| temps_entities::domains::Model {
+            status: "pending_http".to_string(),
+            last_error: Some(error.to_string()),
+            last_error_type: Some(kind.to_string()),
+            ..row(None)
+        };
+        let started = DomainResponse::from(pending(
+            "https://acme.example.test/chall/1",
+            "https://acme.example.test/order/1",
+        ));
+        assert_eq!(started.last_error, None);
+        assert_eq!(started.last_error_type, None);
+
+        let failed = DomainResponse::from(pending("Rate limit reached", "challenge_request"));
+        assert_eq!(failed.last_error.as_deref(), Some("Rate limit reached"));
+        assert_eq!(failed.last_error_type.as_deref(), Some("challenge_request"));
+
+        let settled = DomainResponse::from(row(None));
+        assert_eq!(settled.last_error.as_deref(), Some("Connection refused"));
+    }
+
+    #[test]
+    fn a_cause_written_by_a_newer_temps_reads_as_unknown() {
+        let response = DomainResponse::from(row(Some("written_by_a_newer_temps")));
+        assert_eq!(response.failure_cause, Some(CertFailureCause::Unknown));
     }
 }

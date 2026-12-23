@@ -66,7 +66,7 @@ The managed environment domain row is the environment's identity, and it is
 kept for the life of the environment whatever happens to addressing. Changing
 `preview_domain`, adding or removing a tunnel, or adding custom domains never
 deletes or renames it; only renaming or deleting the environment does, as
-today. What changes is how that label is *served*: under the preview domain
+today. What changes is how that label is _served_: under the preview domain
 (D2) and, when the preview domain cannot be reached, under a tunnel's zone
 (D3).
 
@@ -74,12 +74,12 @@ today. What changes is how that label is *served*: under the preview domain
 
 The control plane classifies `preview_domain`, from facts it already has:
 
-| Status | Meaning | Source |
-|---|---|---|
-| `local_only` | `localhost`, `localho.st` or a name under them | `is_local_only` |
+| Status       | Meaning                                                                           | Source             |
+| ------------ | --------------------------------------------------------------------------------- | ------------------ |
+| `local_only` | `localhost`, `localho.st` or a name under them                                    | `is_local_only`    |
 | `unresolved` | a probe label under it (`temps-probe-<random>.<preview_domain>`) does not resolve | DNS, as ADR 064 D7 |
-| `no_way_in` | it resolves, but to no address a listener of this install serves publicly | ADR 064 ways in |
-| `usable` | it resolves to a public way in of this install | ADR 064 ways in |
+| `no_way_in`  | it resolves, but to no address a listener of this install serves publicly         | ADR 064 ways in    |
+| `usable`     | it resolves to a public way in of this install                                    | ADR 064 ways in    |
 
 The status is shown next to the setting, and it is the "valid preview domain"
 every later decision refers to. It is recomputed when the setting, the nodes'
@@ -127,6 +127,108 @@ domain:
 Self-hosted installs that turn nothing on keep exactly today's behaviour: the
 label under `localho.st`, nothing published.
 
+### D4 amendment — Up and Reachable are two statuses (2026-12-05)
+
+A reported install served its console over HTTPS on a port of its own and
+its apps on a host that only resolves locally. Every app was drawn Down
+while answering: the managed monitor took the scheme and listener for its
+probe from the visitor's address, and was sent to a TLS listener with no
+certificate for that host.
+
+**Up** says the app answers. **Reachable** says visitors can get to it
+(ADR 064 D3). Neither is derived from the other, and no surface merges them
+into one colour.
+
+- A managed monitor of an app this machine runs asks this machine's own
+  proxy: the local HTTP listener, the environment's generated host as
+  `Host`, signed with the probe credential, following only the proxy's own
+  marked redirect to the local TLS listener. Nothing about the probe is read
+  from the primary address or the console URL. The proxy lets a signed probe
+  past its HTTP to HTTPS redirect, and past the answer it gives while a
+  certificate is being issued, since a certificate is a visitor's concern. DNS, the console URL, certificates and CDNs cannot make a managed
+  monitor Down. This replaces "the uptime monitor" in the list of surfaces
+  that use the primary address, and the two paragraphs below about a managed
+  monitor probing a broken way in.
+- A way in that was set up and broke is a **reachability** outage. It is
+  announced three ways, all read from what reachability last judged, never
+  by resolving a name per row:
+  - `GET /monitors-health/projects` carries `reachable` (state, how many of
+    how many, the reason) beside the uptime status;
+  - a row is written to `reachability_transitions` only when an address
+    changes between reachable and not reachable, kept 90 days (the newest
+    row of an address is always kept). A break counts once seen twice, 30
+    seconds apart. An address that was reachable and stops being so raises
+    one `address_unreachable` alarm per environment (the D5 episode rule),
+    closed when every such address is reachable again, or when the
+    environment is deleted (nothing judges a deleted environment again; a
+    judgment made before the deletion that arrives after it is dropped).
+    The alarm store closes it only while the environment is still gone, so
+    a deletion heard after the environment was restored closes nothing. An
+    alarm whose deletion was missed is closed at the next start, and those
+    of a project's environments once the project is deleted, a bounded
+    batch at a time.
+    An address already
+    broken when first observed raises none. An address that was recorded as
+    reachable had a way in: a generated host whose DNS record goes away is
+    a break, not an address to forget. The alarm follows the recorded
+    state, so one that failed to open or was lost to a restart is set
+    right by the next judgment, and one held back by the alarm cooldown by
+    the first judgment the cooldown allows. Judgments of an environment
+    are taken one at a time, and one made from an older reading of its
+    addresses than the last one taken is dropped. A recorded address is
+    forgotten only by a judgment that read the addresses after the last
+    one was written, and the address kept for the lists is never replaced
+    by one judged from an older reading;
+  - a public status page counts it when the component says so:
+    `status_page_monitors.counts_unreachable`, on for managed monitors
+    already on a page at upgrade and for new ones, off when the operator
+    turns it off. The component shows an outage while the environment has
+    an address recorded as not reachable and none recorded as reachable;
+    with one address broken and another still working, the alarm is raised
+    and the component stays up. It changes the component's current status
+    only, not its uptime history.
+- Reachability judges the certificate of an address whose TLS ends at this
+  Temps (the control plane's proxy or a worker's direct ingress), from what
+  is stored and with no network: the certificate the proxy would serve for
+  the name, exact or the one-label wildcard (with both stored the proxy
+  may answer with either, so an address is called broken only when neither
+  is valid). A worker's direct ingress is judged by what it is sent: the
+  certificate named exactly like the address, while its row serves, and
+  never a wildcard, whose key is not given to a worker. It issues none on
+  demand and does not send plain HTTP on to HTTPS, so its generated host
+  is an HTTPS address only where generated hosts are linked over HTTPS.
+  None, or an expired one, is
+  not reachable; one being issued, or a custom domain added in the last 15
+  minutes that has none yet, is checking (a generated host with none counts
+  as being issued only when on-demand TLS admits its name, a direct
+  subdomain of its zone, by the function the proxy's gate asks); one that
+  expires within 7 days
+  after a failed renewal stays reachable with a warning. A certificate
+  Temps does not serve is not judged: a tunnel host, an address behind a CDN
+  or a reverse proxy in front, a private address. Nor is a generated host
+  that visitors open over plain HTTP: one whose environment never
+  redirects to HTTPS, or, on an install whose console URL is plain HTTP,
+  one that inherits the proxy's default and has no certificate stored (with
+  one stored the proxy sends visitors on to HTTPS, and it is judged). With
+  no console URL set the proxy sends every app on to HTTPS, so its
+  generated hosts are judged like any HTTPS address. An
+  address behind a sign-in that this Temps serves is judged like a public
+  one. When what is stored cannot be read, the address is one Temps cannot
+  tell about, neither broken nor recovered.
+  Where reachability already asks an address over HTTPS, a certificate the
+  handshake refuses is not reachable.
+- An address that only opens on this computer is not an outage. Lists say
+  "This computer only", and the Domains row is shown before any domain is
+  added.
+- One case keeps the earlier behaviour: an app whose containers run on a
+  worker and that has a public primary address (a custom domain, a tunnel
+  host, or its generated host when that is the reachable one) is still
+  asked at that address, because the control plane cannot ask a worker's app through its
+  own proxy (ADR 096). The same holds for a check during which the address
+  could not be told. It ends when the worker's runtime health is the Up
+  signal for such apps.
+- A monitor created by hand is unchanged, `no_address` included.
+
 ### D4. One primary address per environment
 
 Reachability (ADR 064 D3) names one **primary address** per environment: the
@@ -173,6 +275,28 @@ no longer resolves.
 A monitor whose check path was set by the user keeps that path on the new
 address. A monitor created by hand with an explicit URL is not changed.
 
+### D5 amendment — solution first, one recommended action (2026-11-08)
+
+The console nudge is a compact neutral row: “Make production reachable”.
+Show one recommended action, preserving the planner's server-side preference
+order. When a configured tunnel covers a suggested hostname, offer an editable
+single DNS label and a zone picker only when there are multiple zones. Prefer
+the configured environment-host tunnel, then stable connector order. “Add
+domain” uses the existing per-address `existing_tunnel` plan/run, not the
+installation-wide `tunnel_environment_hosts` switch. Never silently confirm a
+plan that changes an existing routing choice; link to its review page instead.
+Show progress and the verified live URL inline, with a link to the durable run
+for waiting, conflict, verification and recovery.
+
+Other ways and the technical reason live behind a quiet disclosure. With no
+safe one-step action, link to the environment's Make it reachable page. Render
+once per environment view, only for a deployed web service, and allow “Not now”
+per environment in browser storage where no server preference exists. The
+existing reachability links remain available after dismissal. Health status
+labels and dots are outside this amendment: worker-side health checks own
+that behavior. Deploy summaries, server-generated logs and notifications
+use the same short, solution-first vocabulary.
+
 ### D5. Warn when a deploy produces an app nobody can open
 
 A successful deployment of a hosted environment carries a **reachability
@@ -204,6 +328,7 @@ table):
    tunnel that could carry it (D3), the preview domain, a custom domain, and
    public ingress on a worker (with the exact `temps agent ingress` command)
    when no node takes public traffic.
+
 2. **The deployment and project APIs.** A `reachability_warning` field
    (`null` when there is none) with the message and the fixes, so the console
    and `temps deploy` print the same words.
@@ -274,10 +399,10 @@ reachable". It is done when the preview domain is `usable` or a tunnel has
 
 ## Phases
 
-| Phase | Scope |
-|---|---|
-| 1 | D2 preview-domain status; D4 primary address in the header, open button, deployment page and API ordering; the monitor's `no_address` state; D5 warning in the log, the API, the console and notifications; the checklist step |
-| 2 | D3 tunnel environment hosts: `environment_hosts` and `generated_by_connector_id` columns, generation, publication, renames, withdrawal, and the one-click fix from the D5 warning |
+| Phase | Scope                                                                                                                                                                                                                          |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1     | D2 preview-domain status; D4 primary address in the header, open button, deployment page and API ordering; the monitor's `no_address` state; D5 warning in the log, the API, the console and notifications; the checklist step |
+| 2     | D3 tunnel environment hosts: `environment_hosts` and `generated_by_connector_id` columns, generation, publication, renames, withdrawal, and the one-click fix from the D5 warning                                              |
 
 ## Open questions
 
@@ -299,7 +424,7 @@ or the code reads it a particular way, the choice is listed here.
 ### Phase 1
 
 - **Only a sure answer warns.** The D5 warning and the D4 `no_address` state
-  are set only when reachability settles on "not reachable" *and* no way in
+  are set only when reachability settles on "not reachable" _and_ no way in
   was ever set up for any address. Each verdict carries that as a flag
   (`nothing_set_up`, internal, not in the API), set only for a local-only
   host, an audience routing does not serve, nothing deployed, and the

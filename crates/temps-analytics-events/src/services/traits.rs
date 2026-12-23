@@ -18,14 +18,16 @@ use async_trait::async_trait;
 
 use crate::services::events_service::EventsError;
 use crate::services::queries::{
-    ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
-    EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, SessionEventsSpec, UniqueCountsSpec,
+    ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventPageSpec,
+    EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec,
+    PropertyBreakdownSpec, PropertyTimelineSpec, RetentionSpec, SessionBounceSpec,
+    SessionEventsSpec, UniqueCountsSpec, VisitorBucketsSpec,
 };
 use crate::types::{
     AggregatedBucketsResponse, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
-    EventCount, EventTimeline, EventTypeBreakdown, PropertyBreakdownResponse,
-    PropertyTimelineResponse, UniqueCountsResponse,
+    EventCount, EventTimeline, EventTypeBreakdown, ExportEvent, PropertyBreakdownResponse,
+    PropertyTimelineResponse, RetentionMatrix, SessionBounceCounts, UniqueCountsResponse,
+    VisitorBucket,
 };
 
 /// Read-side analytics queries. Implementations must produce identical
@@ -97,4 +99,31 @@ pub trait AnalyticsEvents: Send + Sync {
         &self,
         q: AggregatedBucketsSpec,
     ) -> Result<AggregatedBucketsResponse, EventsError>;
+
+    /// Sessions with page views in `[start, end)` and those that viewed
+    /// exactly one page, for bounce rate comparisons.
+    async fn query_session_bounce(
+        &self,
+        q: SessionBounceSpec,
+    ) -> Result<SessionBounceCounts, EventsError>;
+
+    /// Distinct page-view visitors per epoch-aligned bucket, oldest first.
+    async fn query_visitor_buckets(
+        &self,
+        q: VisitorBucketsSpec,
+    ) -> Result<Vec<VisitorBucket>, EventsError>;
+
+    /// Weekly retention cohorts (ADR-126 D10); see [`RetentionSpec`].
+    async fn query_retention(&self, q: RetentionSpec) -> Result<RetentionMatrix, EventsError>;
+
+    /// One page of raw events in `(timestamp, id)` order, for export
+    /// (ADR-126 D10); see [`EventPageSpec`]. Rows come back through
+    /// [`ExportEvent::normalized`], so both backends print the same CSV.
+    async fn query_event_page(&self, q: EventPageSpec) -> Result<Vec<ExportEvent>, EventsError>;
+
+    /// How many events [`query_event_page`](Self::query_event_page) would
+    /// export for `q` from its start or `after` cursor (ignoring `limit`),
+    /// counting no further than `cap`: an export asks for `max_rows + 1` to
+    /// know whether `max_rows` cuts it.
+    async fn count_event_pages(&self, q: EventPageSpec, cap: u64) -> Result<u64, EventsError>;
 }

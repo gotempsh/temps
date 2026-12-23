@@ -247,14 +247,16 @@ Temps invokes your endpoints using **GET** requests by default.
 
 Temps automatically handles cron authentication for you:
 
-1. A `CRON_SECRET` environment variable is injected into your container on every deployment
+1. A `CRON_SECRET` environment variable is injected into your container on every deployment. It is a secret of that deployment's own, used only to authenticate its crons: it is not a Temps API token and grants no API access. Deployments made by older Temps versions got the deployment token as `CRON_SECRET` and keep it, so their crons keep working; redeploy to replace it with a secret of the deployment's own
 2. The cron scheduler sends an `Authorization` header when invoking your endpoints:
 
 ```
 Authorization: Bearer <CRON_SECRET>
 ```
 
-You don't need to configure anything. The secret is generated per project/environment and stays stable across redeployments.
+You don't need to configure anything. The scheduler sends the value the environment's current deployment was started with, so creating, restricting, deactivating or deleting a deployment token does not break the crons of a running app. The exception is a deployment for which Temps recorded no variables, such as a rollback or promotion made by an older Temps version: its crons get the environment's existing deployment token while that token is active, and nothing otherwise, so a token change can make them fail with 401 until you redeploy (see [Troubleshooting](#troubleshooting)). Crons never cause a token to be created. Each deployment gets its own value; crons switch to it when the new deployment starts serving. Read the variable instead of copying its value.
+
+Temps sets `CRON_SECRET` itself: a project variable with that name is replaced.
 
 **Verify in your endpoint:**
 
@@ -321,6 +323,27 @@ async def cleanup_cron(authorization: str = Header(None)):
 <Note>
 **Security**: Always validate the `Authorization` header in your cron endpoints to prevent unauthorized invocations.
 </Note>
+
+---
+
+## Start a Durable Workflow on a Schedule {{ anchor: true, id: 'workflow-crons' }}
+
+Instead of calling an endpoint, a cron can start a run of a durable workflow defined with a Temps workflows SDK (`@temps-sdk/workflows`). The run survives restarts and deploys and retries its own steps, so the cron does not need to.
+
+```yaml
+# .temps.yaml
+cron:
+  - workflow: send-digest          # the workflow's name in your code
+    input: { "period": "weekly" }  # optional, given to every run
+    schedule: "0 8 * * 1"
+    concurrency_policy: forbid     # allow | forbid (default) | replace
+    starting_deadline_seconds: 600 # optional: skip a run that starts this late
+```
+
+- Starts use an idempotency key per cron occurrence: retrying a start returns the same run while it is retained. Scheduling is best effort: the scheduler advances the due time before dispatch, so a crash in that gap can skip an occurrence. Once started, the workflow run is durable.
+- `forbid` skips an occurrence while the previous run is still active; `replace` cancels the active run (and its child runs) first; `allow` overlaps them.
+- The execution history shows each run's id and settles it as **Success** or **Failed** when the run finishes. A skipped or refused occurrence says why (for example `StartRefused` when the workflow name is invalid or the environment's active-run quota is reached).
+- `path`, `command`, `retry_limit`, `timeout_seconds` and `ttl_seconds_after_finished` do not apply to a workflow cron and are refused. Give two schedules of one workflow different `name`s.
 
 ---
 
@@ -640,6 +663,7 @@ For long-running tasks, consider:
     - Verify your endpoint reads `process.env.CRON_SECRET` (Node.js) or `os.environ['CRON_SECRET']` (Python)
     - Check that your auth check compares against `Bearer ${process.env.CRON_SECRET}`
     - Redeploy your application if the secret was not injected (older deployments before this feature may not have it)
+    - Redeploy once if the app was last deployed, rolled back or promoted by an older Temps version that did not record the secret, or recorded none because the deployment token was deactivated. The server log then says it cannot read the `CRON_SECRET` the deployment was started with
   </Property>
   <Property name="Timeout errors">
     **Cause:** Job takes longer than 5-minute default timeout.

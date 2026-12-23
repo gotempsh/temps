@@ -103,6 +103,9 @@ pub(crate) mod fixtures {
             services,
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: MigrationSummary {
                 headline: "test".to_string(),

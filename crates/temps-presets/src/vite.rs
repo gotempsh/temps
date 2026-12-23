@@ -90,10 +90,8 @@ COPY . .
         );
 
         // Add build variables if present
-        if let Some(vars) = config.build_vars {
-            for var in vars {
-                dockerfile.push_str(&format!("ARG {}\n", var));
-            }
+        for var in config.arg_names() {
+            dockerfile.push_str(&format!("ARG {}\n", var));
         }
 
         dockerfile.push_str(&format!(
@@ -187,7 +185,7 @@ fn workspace_dockerfile(
         format!("cd /app && pnpm --filter './{relative}...' --if-present run build")
     });
     let mut dockerfile = format!("FROM node:22 AS builder\nWORKDIR /app\nRUN corepack enable\nCOPY . .\nENV CI=true\nRUN {install}\nWORKDIR /app/{relative}\n");
-    for variable in config.build_vars.into_iter().flatten() {
+    for variable in config.arg_names() {
         dockerfile.push_str(&format!("ARG {variable}\n"));
     }
     let mut warnings = Vec::new();

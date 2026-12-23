@@ -26,13 +26,9 @@ use crate::handlers::types::{
 /// Stored import session
 #[derive(Debug, Clone)]
 struct ImportSession {
-    #[allow(dead_code)]
-    session_id: String,
     user_id: i32,
     plan: ImportPlan,
     validation: ValidationReport,
-    #[allow(dead_code)]
-    repository_id: Option<i32>,
     git_provider_connection_id: Option<i32>,
     repo_owner: Option<String>,
     repo_name: Option<String>,
@@ -172,6 +168,116 @@ pub struct ImportOrchestrator {
 }
 
 /// Implementation of ImportServiceProvider for ImportOrchestrator
+/// How an execution is reported.
+///
+/// A started import only counts as completed when the application is actually
+/// running. Everything else is reported as failed so the user is never told a
+/// migration succeeded while the app is down — the created resources are
+/// listed in the steps either way. An import asked not to start is neither:
+/// there is no application to verify.
+fn execution_status(
+    dry_run: bool,
+    start: bool,
+    success: bool,
+    operational: bool,
+) -> ImportExecutionStatus {
+    match (success, dry_run, start) {
+        (false, _, _) => ImportExecutionStatus::Failed,
+        (true, true, _) => ImportExecutionStatus::Completed,
+        (true, false, false) => ImportExecutionStatus::ImportedNotStarted,
+        (true, false, true) if operational => ImportExecutionStatus::Completed,
+        (true, false, true) => ImportExecutionStatus::Failed,
+    }
+}
+
+/// What a deployment of the imported project would run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeSource {
+    /// A repository the project is linked to
+    LinkedRepository,
+    /// A repository temps cannot clone until it is connected
+    UnlinkedRepository,
+    /// A pre-built image
+    Image,
+}
+
+impl CodeSource {
+    fn of(plan: &ImportPlan, repository_selected: bool) -> Self {
+        match &plan.deployment.git {
+            _ if repository_selected => Self::LinkedRepository,
+            Some(git) if git.is_public => Self::LinkedRepository,
+            Some(_) => Self::UnlinkedRepository,
+            None => Self::Image,
+        }
+    }
+}
+
+/// The closing step of an import that was asked not to start: what state the
+/// project is in, and what to do to start it.
+fn not_started_step(
+    plan: &ImportPlan,
+    copies_secrets: bool,
+    code_source: CodeSource,
+    project_slug: Option<&str>,
+    previous_steps: &[temps_import_types::StepResult],
+) -> temps_import_types::StepResult {
+    let mut message = String::from(
+        "Imported and not started, as requested: no application container is running and nothing was deployed.",
+    );
+    let failed = previous_steps.iter().filter(|step| !step.success).count();
+    if failed > 0 {
+        message.push_str(&format!(
+            " {failed} step(s) above did not succeed; resolve them before starting."
+        ));
+    }
+    let missing_secrets = if copies_secrets {
+        0
+    } else {
+        plan.deployment
+            .env_vars
+            .iter()
+            .filter(|variable| variable.is_secret)
+            .count()
+    };
+    if missing_secrets > 0 {
+        message.push_str(&format!(
+            " {missing_secrets} secret variable(s) were not copied; add them before starting."
+        ));
+    }
+    if !plan.services.is_empty() {
+        message.push_str(
+            " Copied data is a snapshot taken now; the source keeps changing until you switch over.",
+        );
+    }
+    let project = project_slug.unwrap_or(plan.project.slug.as_str());
+    let stop_first =
+        " To start it, stop the old copy if it is a bot, queue consumer or scheduler, then";
+    match code_source {
+        CodeSource::LinkedRepository => {
+            message.push_str(&format!("{stop_first} press Deploy on the project page."))
+        }
+        CodeSource::UnlinkedRepository => message.push_str(&format!(
+            "{stop_first} connect its Git repository on the project page and press Deploy."
+        )),
+        CodeSource::Image => message.push_str(&format!(
+            "{stop_first} run: temps deploy:image --project {project} --image {}.",
+            plan.deployment.image
+        )),
+    }
+    message.push_str(
+        " Automatic deploys are off for this project, so a Git push does not start it; turn them on in its settings once it should.",
+    );
+    temps_import_types::StepResult {
+        step_id: "start-application".to_string(),
+        step_title: "Start the imported application".to_string(),
+        success: true,
+        skipped: true,
+        message,
+        created_resources: vec![],
+        duration_seconds: 0.0,
+    }
+}
+
 impl temps_import_types::ImportServiceProvider for ImportOrchestrator {
     fn db(&self) -> &DatabaseConnection {
         &self.db
@@ -498,19 +604,26 @@ impl ImportOrchestrator {
             (None, None, None)
         };
 
-        // Run validations
-        let validation = importer.validate(&snapshot, &plan);
+        // Last, so it counts what the final plan copies.
+        plan.announce_start(importer.copies_secret_values());
+
+        // Run validations. The names check is the importer-independent one:
+        // execution may create services before the project, so a name project
+        // creation would refuse must stop the import here, not halfway.
+        let mut validation = importer.validate(&snapshot, &plan);
+        validation.add_result(env_key_check::check_env_var_keys(
+            &plan,
+            importer.copies_secret_values(),
+        ));
 
         // Generate session ID
         let session_id = Uuid::new_v4().to_string();
 
         // Store session in memory (will be replaced with database storage later)
         let session = ImportSession {
-            session_id: session_id.clone(),
             user_id,
             plan: plan.clone(),
             validation: validation.clone(),
-            repository_id,
             git_provider_connection_id,
             repo_owner,
             repo_name,
@@ -553,10 +666,11 @@ impl ImportOrchestrator {
         directory: String,
         main_branch: String,
         dry_run: bool,
+        start: bool,
     ) -> ImportServiceResult<ExecuteImportResponse> {
         info!(
-            "Executing import for session: {} (dry_run: {})",
-            session_id, dry_run
+            "Executing import for session: {} (dry_run: {}, start: {})",
+            session_id, dry_run, start
         );
 
         // Retrieve session from memory
@@ -600,6 +714,7 @@ impl ImportOrchestrator {
             session_id: session_id.clone(),
             user_id,
             dry_run,
+            start_application: start,
             project_name,
             preset,
             directory,
@@ -611,6 +726,7 @@ impl ImportOrchestrator {
             metadata: std::collections::HashMap::new(),
         };
 
+        let code_source = CodeSource::of(&session.plan, context.repo_name.is_some());
         let mut plan = session.plan.clone();
         let mut pre_steps: Vec<temps_import_types::StepResult> = Vec::new();
 
@@ -729,11 +845,11 @@ impl ImportOrchestrator {
             outcome.step_results.extend(populate_steps);
         }
 
-        // Phase 4 (real runs only): actually deploy the imported project and
-        // verify it answers. Creating rows is not a migration — until the app
+        // Phase 4 (real runs that start the application): actually deploy the
+        // imported project and verify it answers. Creating rows is not a migration — until the app
         // has been built, started, and responded, nothing has moved.
         let mut operational = false;
-        if !dry_run && outcome.success {
+        if !dry_run && start && outcome.success {
             if let (Some(project_id), Some(environment_id)) =
                 (outcome.project_id, outcome.environment_id)
             {
@@ -773,22 +889,32 @@ impl ImportOrchestrator {
         let mut step_results = pre_steps;
         step_results.extend(outcome.step_results);
 
-        // An import only counts as completed when the application is actually
-        // running. Everything else is reported as failed so the user is never
-        // told a migration succeeded while the app is down — the created
-        // resources are listed in the steps either way.
-        let status = if outcome.success && (dry_run || operational) {
-            ImportExecutionStatus::Completed
-        } else {
-            ImportExecutionStatus::Failed
-        };
+        let status = execution_status(dry_run, start, outcome.success, operational);
+        if status == ImportExecutionStatus::ImportedNotStarted {
+            let project_slug = match outcome.project_id {
+                Some(project_id) => self.project_slug(project_id).await,
+                None => None,
+            };
+            step_results.push(not_started_step(
+                &plan,
+                importer.copies_secret_values(),
+                code_source,
+                project_slug.as_deref(),
+                &step_results,
+            ));
+        }
 
         // A completed real import has no further use for its source
         // credentials — evict it now rather than waiting out SESSION_TTL.
         // Failed real runs and dry runs are left in place: a failure may be
         // worth retrying against the same reviewed plan, and a dry run is
         // explicitly a rehearsal for a real execute call that follows.
-        if !dry_run && status == ImportExecutionStatus::Completed {
+        if !dry_run
+            && matches!(
+                status,
+                ImportExecutionStatus::Completed | ImportExecutionStatus::ImportedNotStarted
+            )
+        {
             match self.sessions_write() {
                 Ok(mut sessions) => {
                     sessions.remove(&session_id);
@@ -808,6 +934,15 @@ impl ImportOrchestrator {
             deployment_id: outcome.deployment_id,
             step_results,
         })
+    }
+
+    async fn project_slug(&self, project_id: i32) -> Option<String> {
+        temps_entities::projects::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await
+            .ok()
+            .flatten()
+            .map(|project| project.slug)
     }
 
     /// The address the imported app should answer on, used for the post-deploy
@@ -899,22 +1034,17 @@ impl ImportOrchestrator {
     }
 }
 
+mod env_key_check;
+
+#[cfg(test)]
+mod execute_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use temps_import_types::plan::*;
     use temps_import_types::validation::*;
-    use temps_import_types::{
-        ImportSelector, ImportSource, ImportValidationRule, WorkloadDescriptor, WorkloadId,
-        WorkloadImporter, WorkloadSnapshot,
-    };
-
-    #[allow(dead_code)]
-    fn create_test_db() -> Arc<DatabaseConnection> {
-        // For unit tests, we create a mock database
-        use sea_orm::{DatabaseBackend, MockDatabase};
-        Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection())
-    }
+    use temps_import_types::ImportSource;
 
     // NOTE: Unit tests for ImportOrchestrator are limited because it now requires
     // fully initialized services (ProjectService, DeploymentService, GitProviderManager).
@@ -966,7 +1096,111 @@ mod tests {
         assert!(scope.creates_services && scope.creates_domains);
     }
 
-    fn create_test_plan() -> temps_import_types::ImportPlan {
+    #[test]
+    fn execution_status_never_calls_an_unstarted_import_running_or_failed() {
+        use ImportExecutionStatus::*;
+        // (dry_run, start, success, operational)
+        for (inputs, expected) in [
+            ((false, false, true, false), ImportedNotStarted),
+            ((false, false, false, false), Failed),
+            ((false, true, true, true), Completed),
+            ((false, true, true, false), Failed),
+            ((true, true, true, false), Completed),
+            ((true, false, true, false), Completed),
+            ((true, false, false, false), Failed),
+        ] {
+            let (dry_run, start, success, operational) = inputs;
+            assert_eq!(
+                execution_status(dry_run, start, success, operational),
+                expected,
+                "{inputs:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ImportedNotStarted).unwrap(),
+            "imported-not-started"
+        );
+        // Existing values keep their spelling.
+        assert_eq!(serde_json::to_value(InProgress).unwrap(), "inprogress");
+    }
+
+    fn step(success: bool) -> temps_import_types::StepResult {
+        temps_import_types::StepResult {
+            step_id: "s".to_string(),
+            step_title: "s".to_string(),
+            success,
+            skipped: false,
+            message: String::new(),
+            created_resources: vec![],
+            duration_seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_not_started_step_says_how_to_start_an_image() {
+        let plan = create_test_plan();
+        let step = not_started_step(
+            &plan,
+            true,
+            CodeSource::of(&plan, false),
+            Some("shop-2"),
+            &[step(true)],
+        );
+        assert!(step.success && step.skipped);
+        assert!(step
+            .message
+            .contains("temps deploy:image --project shop-2 --image nginx:latest"));
+        assert!(step.message.contains("Automatic deploys are off"));
+        assert!(!step.message.contains("did not succeed"));
+        assert!(!step.message.contains("secret"));
+    }
+
+    #[test]
+    fn the_not_started_step_says_how_to_start_a_repository() {
+        let mut plan = create_test_plan();
+        plan.deployment.git = Some(GitSourcePlan {
+            owner: "acme".to_string(),
+            repo: "shop".to_string(),
+            branch: "main".to_string(),
+            clone_url: None,
+            is_public: false,
+        });
+        let message = |plan: &ImportPlan, selected: bool| {
+            not_started_step(plan, true, CodeSource::of(plan, selected), None, &[]).message
+        };
+        // Private and not connected: Deploy alone would fail.
+        assert!(message(&plan, false).contains("connect its Git repository"));
+        assert!(!message(&plan, true).contains("connect its Git repository"));
+        assert!(message(&plan, true).contains("press Deploy"));
+        if let Some(git) = plan.deployment.git.as_mut() {
+            git.is_public = true;
+        }
+        assert!(!message(&plan, false).contains("connect its Git repository"));
+    }
+
+    #[test]
+    fn the_not_started_step_reports_failed_steps_and_missing_secrets() {
+        let mut plan = create_test_plan();
+        plan.deployment.env_vars = vec![EnvironmentVariable {
+            key: "BOT_TOKEN".to_string(),
+            value: "s3cret".to_string(),
+            is_secret: true,
+            source_description: None,
+        }];
+        let message = not_started_step(
+            &plan,
+            false,
+            CodeSource::Image,
+            None,
+            &[step(true), step(false)],
+        )
+        .message;
+        assert!(message.contains("1 step(s) above did not succeed"));
+        assert!(message.contains("1 secret variable(s) were not copied"));
+        assert!(!message.contains("s3cret"));
+    }
+
+    pub(super) fn create_test_plan() -> temps_import_types::ImportPlan {
         temps_import_types::ImportPlan {
             version: "1.0".to_string(),
             source: "docker".to_string(),
@@ -1014,6 +1248,9 @@ mod tests {
             services: vec![],
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: temps_import_types::MigrationSummary {
                 headline: "Test import".to_string(),
@@ -1055,11 +1292,9 @@ mod tests {
 
     fn test_session(user_id: i32) -> ImportSession {
         ImportSession {
-            session_id: "sess-1".to_string(),
             user_id,
             plan: create_test_plan(),
             validation: create_test_validation(true),
-            repository_id: None,
             git_provider_connection_id: None,
             repo_owner: None,
             repo_name: None,
@@ -1096,11 +1331,9 @@ mod tests {
     #[test]
     fn prune_expired_sessions_drops_only_stale_entries() {
         let mut fresh = test_session(1);
-        fresh.session_id = "fresh".to_string();
         fresh.created_at = chrono::Utc::now();
 
         let mut stale = test_session(1);
-        stale.session_id = "stale".to_string();
         stale.created_at = chrono::Utc::now() - (SESSION_TTL + chrono::Duration::minutes(1));
 
         let lock = std::sync::RwLock::new(HashMap::from([
@@ -1261,30 +1494,41 @@ mod tests {
             .contains("hunter2"));
     }
 
-    // Tests commented out - they require full service initialization which is complex in unit tests.
-    // These should be converted to integration tests with proper database and service setup.
+    /// Siblings stay in the response for information, so their secrets are
+    /// masked like the imported application's, and nothing the plan says about
+    /// them or about starting carries a value.
+    #[test]
+    fn mask_plan_secrets_covers_everything_the_response_says_about_siblings() {
+        let variables = vec![EnvironmentVariable {
+            key: "BOT_TOKEN".to_string(),
+            value: "hunter2".to_string(),
+            is_secret: true,
+            source_description: None,
+        }];
+        let mut plan = create_test_plan();
+        plan.deployment.env_vars = variables.clone();
+        let mut sibling = plan.deployment.clone();
+        sibling.env_vars = variables;
+        plan.additional_deployments = vec![sibling];
+        plan.leave_out_workloads([temps_import_types::SiblingWorkload::import_again(
+            "worker", "app-2",
+        )]);
+        plan.leave_out_domains([temps_import_types::ExcludedDomain::of_workload(
+            "worker.example.com",
+            "worker",
+        )]);
+        plan.announce_start(true);
 
-    /*
-    #[tokio::test]
-    async fn test_list_sources_returns_empty_when_no_importers_registered() {
-        // Requires full orchestrator with services
+        let masked = mask_plan_secrets(&plan);
+        assert!(!serde_json::to_string(&masked).unwrap().contains("hunter2"));
+        assert_eq!(
+            masked.additional_deployments[0].env_vars[0].value,
+            MASKED_SECRET
+        );
+        assert_eq!(masked.not_imported, plan.not_imported);
+        assert_eq!(masked.excluded_domains, plan.excluded_domains);
+        assert_eq!(masked.start_notice, plan.start_notice);
     }
-
-    #[tokio::test]
-    async fn test_execute_import_returns_error_for_nonexistent_session() {
-        // Requires full orchestrator with services
-    }
-
-    #[tokio::test]
-    async fn test_execute_import_dry_run_returns_completed_status() {
-        // Requires full orchestrator with services
-    }
-
-    #[tokio::test]
-    async fn test_get_status_returns_error_for_nonexistent_session() {
-        // Requires full orchestrator with services
-    }
-    */
 
     // Basic test that doesn't require full orchestrator - just tests data structures
     #[tokio::test]
@@ -1326,6 +1570,7 @@ mod tests {
             session_id: "test-session".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "test-project".to_string(),
             preset: "nodejs".to_string(),
             directory: ".".to_string(),
@@ -1350,11 +1595,9 @@ mod tests {
     async fn test_import_session_stores_git_provider_connection_id() {
         // Arrange & Act
         let session = ImportSession {
-            session_id: "test-session".to_string(),
             user_id: 1,
             plan: create_test_plan(),
             validation: create_test_validation(true),
-            repository_id: Some(10),
             git_provider_connection_id: Some(42),
             repo_owner: Some("test-owner".to_string()),
             repo_name: Some("test-repo".to_string()),
@@ -1364,378 +1607,10 @@ mod tests {
 
         // Assert
         assert_eq!(session.git_provider_connection_id, Some(42));
-        assert_eq!(session.repository_id, Some(10));
         assert_eq!(session.repo_owner, Some("test-owner".to_string()));
         assert_eq!(session.repo_name, Some("test-repo".to_string()));
         assert_eq!(session.user_id, 1);
     }
-
-    // NOTE: The following tests require full orchestrator initialization with real services,
-    // which have complex dependencies. They should be rewritten as integration tests.
-    /*
-    #[tokio::test]
-    async fn test_execute_import_delegates_to_importer() {
-        // Arrange
-        let db = create_test_db();
-        let git_provider_manager = Arc::new(create_mock_git_provider_manager());
-        let project_service = Arc::new(create_mock_project_service_for_orchestrator());
-        let deployment_service = Arc::new(create_mock_deployment_service());
-
-        let mut orchestrator = ImportOrchestrator::new(
-            db.clone(),
-            git_provider_manager,
-            project_service,
-            deployment_service,
-        );
-
-        // Register a mock importer
-        let mock_importer = Arc::new(MockWorkloadImporter::new());
-        orchestrator.register_importer(mock_importer.clone());
-
-        // Create a session
-        let session_id = "test-execute-session".to_string();
-        let plan = create_test_plan();
-        let validation = create_test_validation(true);
-        let session = ImportSession {
-            session_id: session_id.clone(),
-            user_id: 1,
-            plan: plan.clone(),
-            validation,
-            created_at: chrono::Utc::now(),
-        };
-
-        {
-            let mut sessions = orchestrator.sessions.write().unwrap();
-            sessions.insert(session_id.clone(), session);
-        }
-
-        // Act
-        let result = orchestrator.execute_import(
-            1,
-            session_id.clone(),
-            "test-project".to_string(),
-            "nodejs".to_string(),
-            ".".to_string(),
-            "main".to_string(),
-            false,
-        ).await;
-
-        // Assert
-        assert!(result.is_ok(), "Execute should delegate to importer successfully");
-        let response = result.unwrap();
-        assert_eq!(response.session_id, session_id);
-        assert_eq!(response.status, ImportExecutionStatus::Completed);
-    }
-
-    #[tokio::test]
-    async fn test_execute_import_validates_session_ownership() {
-        // Arrange
-        let db = create_test_db();
-        let git_provider_manager = Arc::new(create_mock_git_provider_manager());
-        let project_service = Arc::new(create_mock_project_service_for_orchestrator());
-        let deployment_service = Arc::new(create_mock_deployment_service());
-
-        let orchestrator = ImportOrchestrator::new(
-            db.clone(),
-            git_provider_manager,
-            project_service,
-            deployment_service,
-        );
-
-        // Create a session owned by user 1
-        let session_id = "ownership-test-session".to_string();
-        let plan = create_test_plan();
-        let validation = create_test_validation(true);
-        let session = ImportSession {
-            session_id: session_id.clone(),
-            user_id: 1,
-            plan: plan.clone(),
-            validation,
-            created_at: chrono::Utc::now(),
-        };
-
-        {
-            let mut sessions = orchestrator.sessions.write().unwrap();
-            sessions.insert(session_id.clone(), session);
-        }
-
-        // Act - Try to execute as user 2
-        let result = orchestrator.execute_import(
-            2, // Different user
-            session_id.clone(),
-            "test-project".to_string(),
-            "nodejs".to_string(),
-            ".".to_string(),
-            "main".to_string(),
-            false,
-        ).await;
-
-        // Assert
-        assert!(result.is_err(), "Should reject session access by wrong user");
-        match result {
-            Err(ImportServiceError::SessionNotFound(_)) => {
-                // Expected error
-            }
-            _ => panic!("Should return SessionNotFound error"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_execute_import_rejects_invalid_validation() {
-        // Arrange
-        let db = create_test_db();
-        let git_provider_manager = Arc::new(create_mock_git_provider_manager());
-        let project_service = Arc::new(create_mock_project_service_for_orchestrator());
-        let deployment_service = Arc::new(create_mock_deployment_service());
-
-        let orchestrator = ImportOrchestrator::new(
-            db.clone(),
-            git_provider_manager,
-            project_service,
-            deployment_service,
-        );
-
-        // Create a session with failed validation
-        let session_id = "invalid-validation-session".to_string();
-        let plan = create_test_plan();
-        let validation = create_test_validation(false); // Failed validation
-        let session = ImportSession {
-            session_id: session_id.clone(),
-            user_id: 1,
-            plan: plan.clone(),
-            validation,
-            created_at: chrono::Utc::now(),
-        };
-
-        {
-            let mut sessions = orchestrator.sessions.write().unwrap();
-            sessions.insert(session_id.clone(), session);
-        }
-
-        // Act
-        let result = orchestrator.execute_import(
-            1,
-            session_id.clone(),
-            "test-project".to_string(),
-            "nodejs".to_string(),
-            ".".to_string(),
-            "main".to_string(),
-            false,
-        ).await;
-
-        // Assert
-        assert!(result.is_err(), "Should reject execution with failed validation");
-        match result {
-            Err(ImportServiceError::ValidationFailed) => {
-                // Expected error
-            }
-            _ => panic!("Should return ValidationFailed error"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_orchestrator_implements_service_provider_trait() {
-        // Arrange
-        let db = create_test_db();
-        let git_provider_manager = Arc::new(create_mock_git_provider_manager());
-        let project_service = Arc::new(create_mock_project_service_for_orchestrator());
-        let deployment_service = Arc::new(create_mock_deployment_service());
-
-        let orchestrator = ImportOrchestrator::new(
-            db.clone(),
-            git_provider_manager.clone(),
-            project_service.clone(),
-            deployment_service.clone(),
-        );
-
-        // Act & Assert - Test that orchestrator implements ImportServiceProvider
-        let service_provider: &dyn temps_import_types::ImportServiceProvider = &orchestrator;
-
-        // Verify db access
-        let _ = service_provider.db();
-
-        // Verify service access
-        let _ = service_provider.project_service();
-        let _ = service_provider.deployment_service();
-        let _ = service_provider.git_provider_manager();
-    }
-    */
-
-    // Mock implementations for testing (kept for potential future integration tests)
-
-    /// Mock Git Provider Manager
-    #[allow(dead_code)]
-    struct MockGitProviderManager;
-
-    #[allow(dead_code)]
-    fn create_mock_git_provider_manager() -> MockGitProviderManager {
-        MockGitProviderManager
-    }
-
-    /// Mock Project Service for orchestrator tests
-    #[allow(dead_code)]
-    struct MockProjectServiceForOrchestrator;
-
-    #[allow(dead_code)]
-    fn create_mock_project_service_for_orchestrator() -> MockProjectServiceForOrchestrator {
-        MockProjectServiceForOrchestrator
-    }
-
-    /// Mock Deployment Service
-    #[allow(dead_code)]
-    struct MockDeploymentService;
-
-    #[allow(dead_code)]
-    fn create_mock_deployment_service() -> MockDeploymentService {
-        MockDeploymentService
-    }
-
-    /// Mock Workload Importer for testing
-    #[allow(dead_code)]
-    struct MockWorkloadImporter {
-        source: ImportSource,
-    }
-
-    #[allow(dead_code)]
-    impl MockWorkloadImporter {
-        fn new() -> Self {
-            Self {
-                source: ImportSource::Docker,
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl WorkloadImporter for MockWorkloadImporter {
-        fn source(&self) -> ImportSource {
-            self.source
-        }
-
-        fn name(&self) -> &str {
-            "Mock Importer"
-        }
-
-        fn version(&self) -> &str {
-            "1.0.0-test"
-        }
-
-        async fn health_check(&self) -> temps_import_types::ImportResult<bool> {
-            Ok(true)
-        }
-
-        async fn discover(
-            &self,
-            _credentials: &ImportCredentials,
-            _selector: ImportSelector,
-        ) -> temps_import_types::ImportResult<Vec<WorkloadDescriptor>> {
-            Ok(vec![])
-        }
-
-        async fn describe(
-            &self,
-            _credentials: &ImportCredentials,
-            _workload_id: &WorkloadId,
-        ) -> temps_import_types::ImportResult<WorkloadSnapshot> {
-            Err(temps_import_types::ImportError::Internal(
-                "Mock importer".to_string(),
-            ))
-        }
-
-        fn generate_plan(
-            &self,
-            _snapshot: WorkloadSnapshot,
-        ) -> temps_import_types::ImportResult<ImportPlan> {
-            Ok(create_test_plan())
-        }
-
-        fn validation_rules(&self) -> Vec<Box<dyn ImportValidationRule>> {
-            vec![]
-        }
-
-        async fn execute(
-            &self,
-            context: temps_import_types::ImportContext,
-            _plan: ImportPlan,
-            _services: &dyn temps_import_types::ImportServiceProvider,
-        ) -> temps_import_types::ImportResult<temps_import_types::ImportOutcome> {
-            // Mock successful execution
-            Ok(temps_import_types::ImportOutcome {
-                session_id: context.session_id,
-                success: true,
-                project_id: Some(1),
-                environment_id: Some(1),
-                deployment_id: Some(1),
-                warnings: vec![],
-                errors: vec![],
-                created_resources: vec![],
-                step_results: vec![],
-                duration_seconds: 0.1,
-            })
-        }
-
-        fn capabilities(&self) -> temps_import_types::ImporterCapabilities {
-            temps_import_types::ImporterCapabilities::default()
-        }
-    }
-
-    /*
-    #[tokio::test]
-    async fn test_get_status_returns_session_details() {
-        // Arrange
-        let orchestrator = create_test_orchestrator();
-
-        // Create a fake session with validation results
-        let session_id = Uuid::new_v4().to_string();
-        let validation = temps_import_types::ValidationReport {
-            results: vec![
-                temps_import_types::ValidationResult {
-                    rule_id: "test.warning".to_string(),
-                    rule_name: "Test Warning".to_string(),
-                    level: temps_import_types::ValidationLevel::Warning,
-                    passed: true,
-                    message: "This is a warning".to_string(),
-                    remediation: None,
-                    affected_resources: vec![],
-                },
-            ],
-            overall_status: ValidationStatus::PassedWithWarnings,
-            summary: ValidationSummary {
-                total_count: 1,
-                passed_count: 1,
-                failed_count: 0,
-                error_count: 0,
-                info_count: 0,
-                warning_count: 1,
-                critical_count: 0,
-            },
-        };
-
-        let session = ImportSession {
-            session_id: session_id.clone(),
-            user_id: 1,
-            plan: create_test_plan(),
-            validation,
-            created_at: chrono::Utc::now(),
-        };
-
-        {
-            let mut sessions = orchestrator.sessions.write().unwrap();
-            sessions.insert(session_id.clone(), session.clone());
-        }
-
-        // Act
-        let result = orchestrator.get_status(1, &session_id).await;
-
-        // Assert
-        assert!(result.is_ok(), "Should return status for existing session");
-        let status = result.unwrap();
-        assert_eq!(status.session_id, session_id);
-        assert!(status.plan.is_some(), "Should include plan");
-        assert!(status.validation.is_some(), "Should include validation");
-        assert_eq!(status.warnings.len(), 1, "Should extract warnings from validation");
-        assert_eq!(status.warnings[0], "This is a warning");
-    }
-    */
 
     // -----------------------------------------------------------------------
     // Fix #16 — ImportCredentials base_url SSRF validation

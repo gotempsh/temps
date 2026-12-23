@@ -6,8 +6,9 @@
 //! Flow for each inbound webhook:
 //!   1. Look up integration by path token.
 //!   2. Verify provider name in URL matches integration.provider.
-//!   3. Decrypt signing secret, pass raw body + headers to provider
-//!      adapter for signature verification + normalization.
+//!   3. Decrypt signing secret (refusing an integration that has none yet),
+//!      pass raw body + headers to provider adapter for signature
+//!      verification + normalization.
 //!   4. In one transaction: insert normalized event (idempotent on the
 //!      unique index), upsert subscription + customer state, then flip
 //!      integration to `active` on first event.
@@ -102,7 +103,7 @@ impl RevenueIngestionService {
             .await?;
 
         let events = provider
-            .verify_and_parse(&headers, &body, &signing_secret)
+            .verify_and_parse(&headers, &body, signing_secret.expose())
             .map_err(|source| RevenueError::Provider {
                 integration_id: integration.id,
                 source,
@@ -767,5 +768,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RevenueError::IntegrationNotFoundByToken));
+    }
+
+    #[tokio::test]
+    async fn an_integration_without_a_secret_refuses_before_verifying_or_writing() {
+        // Correctly formed and fresh, signed with the empty key. Only the
+        // lookup is mocked, so any later statement would be a database error.
+        let payload = r#"{"id":"evt_1","type":"customer.created","created":1,"data":{"object":{"id":"cus_1"}}}"#;
+        for stored in [
+            String::new(),
+            make_encryption().encrypt_string("").unwrap(),
+            make_encryption().encrypt_string("  ").unwrap(),
+        ] {
+            let mut integration = sample_integration("stripe", "pending");
+            integration.webhook_signing_secret_encrypted = stored;
+            let svc = build_service(integration);
+            let err = svc
+                .ingest(
+                    "stripe",
+                    "token123",
+                    signed_headers("", payload),
+                    bytes::Bytes::from(payload),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RevenueError::SigningSecretMissing { integration_id: 1 }
+                ),
+                "got {err:?}"
+            );
+            // Not even the header is looked at.
+            let mut integration = sample_integration("stripe", "pending");
+            integration.webhook_signing_secret_encrypted = String::new();
+            let err = build_service(integration)
+                .ingest("stripe", "token123", HeaderMap::new(), bytes::Bytes::new())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RevenueError::SigningSecretMissing { .. }));
+        }
+    }
+
+    fn signed_headers(secret: &str, payload: &str) -> HeaderMap {
+        use hmac::{KeyInit, Mac};
+        let ts = Utc::now().timestamp();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{ts}.{payload}").as_bytes());
+        let signature = hex::encode(mac.finalize().into_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "stripe-signature",
+            format!("t={ts},v1={signature}").parse().unwrap(),
+        );
+        headers
     }
 }

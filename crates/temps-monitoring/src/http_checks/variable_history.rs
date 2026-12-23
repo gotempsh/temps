@@ -58,7 +58,7 @@ impl HttpChecksService {
                 id: env_var_id,
             });
         }
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let query = env_var_history::Entity::find()
             .filter(env_var_history::Column::ProjectId.eq(project_id))
@@ -70,7 +70,7 @@ impl HttpChecksService {
             .await
             .map_err(|e| db_error(project_id, "count variable history", e))?;
         let items = query
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await
             .map_err(|e| db_error(project_id, "list variable history", e))?
             .into_iter()

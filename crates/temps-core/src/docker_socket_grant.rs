@@ -63,6 +63,10 @@ impl DockerSocketGrant {
     /// Read the grant from this process's environment. Call once at startup
     /// and inject the result; re-reading per deploy would let a later
     /// `set_var` (tests, embedders) change container privileges at runtime.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "documented host-level operator policy: TEMPS_DOCKER_SOCKET_PROJECTS (docs/reference/environment-variables.md, ADR 079)"
+    )]
     pub fn from_env() -> Self {
         Self::parse(std::env::var(DOCKER_SOCKET_PROJECTS_ENV).ok().as_deref())
     }
@@ -211,7 +215,7 @@ pub fn reserved_slug_reason(slug: &str) -> String {
 /// with `DeploymentsCreate` on it could otherwise deploy an image and command
 /// of their choosing into a container that gets `/var/run/docker.sock` — host
 /// root by a route that never touches the slug.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeployCaller {
     /// An ordinary principal holding `DeploymentsCreate`. The fail-closed
     /// default, so a deploy path that never considered this cannot be the one

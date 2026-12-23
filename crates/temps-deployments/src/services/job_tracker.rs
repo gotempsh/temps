@@ -1,15 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::workflow::JobStatus as CoreJobStatus;
+use crate::workflow::WorkflowError;
+use crate::workflow_executor::JobTracker;
 use async_trait::async_trait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::sync::Arc;
-use temps_core::{JobStatus as CoreJobStatus, JobTracker, WorkflowError};
 use temps_database::DbConnection;
+use temps_deployment_logs::LogService;
 use temps_entities::{
     deployment_jobs, prelude::DeploymentJobs, types::JobStatus as EntityJobStatus,
 };
-use temps_logs::LogService;
 use tracing::{debug, warn};
 
 /// Tracks job execution status in the deployment_jobs table
@@ -69,7 +71,7 @@ impl DeploymentJobTracker {
         });
     }
 
-    /// Convert temps_core::JobStatus to temps_entities::types::JobStatus
+    /// Convert crate::workflow::JobStatus to temps_entities::types::JobStatus
     fn convert_status(status: CoreJobStatus) -> EntityJobStatus {
         match status {
             CoreJobStatus::Pending => EntityJobStatus::Pending,
@@ -316,15 +318,124 @@ impl JobTracker for DeploymentJobTracker {
     }
 }
 
+/// Deployment states in which no job of the deployment will ever run.
+/// A running deployment is not among them: its executor still runs its
+/// `Pending` rows, so closing them would cut its workflow short.
+const ENDED_DEPLOYMENT_STATES: [&str; 3] = ["cancelled", "failed", "stopped"];
+
+/// Close the job rows still `Pending` of a deployment that has ended without
+/// running them (cancelled while it was being planned, denied admission),
+/// recording `reason` on each. Nothing else will close them, and the stages
+/// view polls a `Pending` row until it ends. The deployment's state is
+/// checked in the same statement, so the rows of a deployment that is (or
+/// becomes) running are never touched. Returns how many rows were closed.
+pub(crate) async fn close_pending_jobs_of_ended_deployment(
+    db: &DbConnection,
+    deployment_id: i32,
+    reason: &str,
+) -> Result<u64, sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, Query};
+    use temps_entities::deployments;
+
+    let ended = Query::select()
+        .column(deployments::Column::Id)
+        .from(deployments::Entity)
+        .and_where(deployments::Column::Id.eq(deployment_id))
+        .and_where(deployments::Column::State.is_in(ENDED_DEPLOYMENT_STATES))
+        .to_owned();
+    let closed = deployment_jobs::Entity::update_many()
+        .col_expr(
+            deployment_jobs::Column::Status,
+            Expr::value(EntityJobStatus::Cancelled),
+        )
+        .col_expr(
+            deployment_jobs::Column::ErrorMessage,
+            Expr::value(reason.to_string()),
+        )
+        .col_expr(
+            deployment_jobs::Column::FinishedAt,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+        .filter(deployment_jobs::Column::Status.eq(EntityJobStatus::Pending))
+        .filter(deployment_jobs::Column::DeploymentId.in_subquery(ended))
+        .exec(db)
+        .await?
+        .rows_affected;
+    if closed > 0 {
+        debug!(
+            deployment_id,
+            closed, reason, "Closed the pending jobs of a deployment that ended without them"
+        );
+    }
+    Ok(closed)
+}
+
+/// Close every unfinished job row of a deployment that has ended and has no
+/// executor left to finish them: a rollback or promotion that stopped between
+/// creating its rows and running them. A `Running` row of a failed deployment
+/// becomes `Failure`; rows that never ran, and every unfinished row of a
+/// cancelled or stopped deployment, become `Cancelled`. Finished rows, and the
+/// rows of a deployment that has not ended, are left as they are.
+pub(crate) async fn close_unfinished_jobs_of_ended_deployment(
+    db: &DbConnection,
+    deployment_id: i32,
+    reason: &str,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, Query};
+    use temps_entities::deployments;
+
+    let steps = [
+        (
+            EntityJobStatus::Failure,
+            vec![EntityJobStatus::Running],
+            vec!["failed"],
+        ),
+        (
+            EntityJobStatus::Cancelled,
+            vec![
+                EntityJobStatus::Pending,
+                EntityJobStatus::Waiting,
+                EntityJobStatus::Running,
+            ],
+            ENDED_DEPLOYMENT_STATES.to_vec(),
+        ),
+    ];
+    for (closed_as, unfinished, states) in steps {
+        let ended = Query::select()
+            .column(deployments::Column::Id)
+            .from(deployments::Entity)
+            .and_where(deployments::Column::Id.eq(deployment_id))
+            .and_where(deployments::Column::State.is_in(states))
+            .to_owned();
+        deployment_jobs::Entity::update_many()
+            .col_expr(deployment_jobs::Column::Status, Expr::value(closed_as))
+            .col_expr(
+                deployment_jobs::Column::ErrorMessage,
+                Expr::value(reason.to_string()),
+            )
+            .col_expr(
+                deployment_jobs::Column::FinishedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_jobs::Column::Status.is_in(unfinished))
+            .filter(deployment_jobs::Column::DeploymentId.in_subquery(ended))
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
     use std::time::Duration;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{
         deployments, environments, preset::Preset, projects, upstream_config::UpstreamList,
     };
+    use temps_test_utils::TestDatabase;
 
     /// Polls `check` every 10ms until it returns `Some`, up to `timeout`.
     ///
@@ -334,7 +445,7 @@ mod tests {
     /// (an upload landing in a mock archive, a local file disappearing)
     /// can't rely on those effects being visible the instant the tracker
     /// call returns. This gives the spawned task a bounded window to run
-    /// instead, mirroring the polling pattern `temps-logs`' own tests use
+    /// instead, mirroring the polling pattern `temps-deployment-logs`' own tests use
     /// for tail-stream convergence.
     async fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -351,7 +462,7 @@ mod tests {
 
     /// A `LogService` with no archive backend configured, matching the
     /// default (filesystem-only) production behavior. None of these tests
-    /// exercise archival directly -- that's covered in `temps-logs`'
+    /// exercise archival directly -- that's covered in `temps-deployment-logs`'
     /// `file_logs` tests -- they only need a real `LogService` to satisfy
     /// `DeploymentJobTracker::new`'s constructor.
     fn test_log_service() -> Arc<LogService> {
@@ -885,7 +996,7 @@ mod tests {
 
     /// Records every `upload_log` call so tests can assert the
     /// completion-hook wiring (not `LogService`'s own archival logic, which
-    /// is covered by `temps-logs`' own tests) actually fires exactly once
+    /// is covered by `temps-deployment-logs`' own tests) actually fires exactly once
     /// per terminal transition, with the right key.
     #[derive(Default)]
     struct RecordingArchive {
@@ -893,12 +1004,12 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl temps_logs::LogArchiveStorage for RecordingArchive {
+    impl temps_deployment_logs::LogArchiveStorage for RecordingArchive {
         async fn upload_log(
             &self,
             key: &str,
             _data: Vec<u8>,
-        ) -> Result<(), temps_logs::LogArchiveStorageError> {
+        ) -> Result<(), temps_deployment_logs::LogArchiveStorageError> {
             self.uploaded_keys
                 .lock()
                 .expect("recording archive lock poisoned")
@@ -909,8 +1020,8 @@ mod tests {
         async fn download_log(
             &self,
             key: &str,
-        ) -> Result<Vec<u8>, temps_logs::LogArchiveStorageError> {
-            Err(temps_logs::LogArchiveStorageError::NotFound {
+        ) -> Result<Vec<u8>, temps_deployment_logs::LogArchiveStorageError> {
+            Err(temps_deployment_logs::LogArchiveStorageError::NotFound {
                 bucket: "recording-archive".to_string(),
                 key: key.to_string(),
             })
@@ -931,7 +1042,7 @@ mod tests {
         let archive = std::sync::Arc::new(RecordingArchive::default());
         let log_service = std::sync::Arc::new(LogService::with_archive(
             temp_dir.path().to_path_buf(),
-            Some(archive.clone() as std::sync::Arc<dyn temps_logs::LogArchiveStorage>),
+            Some(archive.clone() as std::sync::Arc<dyn temps_deployment_logs::LogArchiveStorage>),
         ));
 
         // `create_test_job`'s log_id ("test-log-build") deliberately has no
@@ -940,7 +1051,7 @@ mod tests {
         // (always `{project}/{env}/{date-path}/deployment-{id}-job-{job}.log`,
         // see `workflow_planner.rs`) and would exercise the dormant
         // `LogService` path-resolution quirk documented on
-        // `realistic_log_id` in `temps-logs`' `file_logs.rs` tests. Give
+        // `realistic_log_id` in `temps-deployment-logs`' `file_logs.rs` tests. Give
         // this job a realistic log_id instead so the test exercises what
         // production actually does.
         let job = DeploymentJobs::find_by_id(job_id)
@@ -1016,7 +1127,7 @@ mod tests {
         let archive = std::sync::Arc::new(RecordingArchive::default());
         let log_service = std::sync::Arc::new(LogService::with_archive(
             temp_dir.path().to_path_buf(),
-            Some(archive.clone() as std::sync::Arc<dyn temps_logs::LogArchiveStorage>),
+            Some(archive.clone() as std::sync::Arc<dyn temps_deployment_logs::LogArchiveStorage>),
         ));
 
         let tracker = DeploymentJobTracker::new(db.clone(), deployment_id, log_service);

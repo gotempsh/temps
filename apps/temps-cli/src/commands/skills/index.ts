@@ -23,8 +23,9 @@ import {
   colors,
   success,
   info,
-  warning,
   truncate,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 
 // --- Types ---
@@ -385,8 +386,10 @@ async function importAction(source: string, options: ImportOptions): Promise<voi
         let uploadUrl: string
         if (isProject) {
           const pid = await resolveProjectId(options.project!)
+          // api-coverage: POST /projects/{x}/skills/upload
           uploadUrl = `/projects/${pid}/skills/upload`
         } else {
+          // api-coverage: POST /settings/skills/upload
           uploadUrl = '/settings/skills/upload'
         }
 
@@ -547,9 +550,11 @@ async function listAction(options: ListOptions): Promise<void> {
 
     if (isProject) {
       const pid = await resolveProjectId(options.project!)
+      // api-coverage: GET /projects/{project_id}/skills
       url = '/projects/{project_id}/skills'
       pathParams = { project_id: pid }
     } else {
+      // api-coverage: GET /settings/skills
       url = '/settings/skills'
     }
 
@@ -639,8 +644,10 @@ async function createAction(options: CreateOptions): Promise<void> {
       let uploadUrl: string
       if (isProject) {
         const pid = await resolveProjectId(options.project!)
+        // api-coverage: POST /projects/{x}/skills/upload
         uploadUrl = `/projects/${pid}/skills/upload`
       } else {
+        // api-coverage: POST /settings/skills/upload
         uploadUrl = '/settings/skills/upload'
       }
 
@@ -659,7 +666,7 @@ async function createAction(options: CreateOptions): Promise<void> {
 
   // Simple content-based skill (JSON)
   if (!options.content) {
-    warning('Provide --content with skill markdown text, @file, @directory, or @archive.tar.gz')
+    failure('Provide --content with skill markdown text, @file, @directory, or @archive.tar.gz')
     return
   }
 
@@ -671,9 +678,11 @@ async function createAction(options: CreateOptions): Promise<void> {
 
     if (isProject) {
       const pid = await resolveProjectId(options.project!)
+      // api-coverage: POST /projects/{project_id}/skills
       url = '/projects/{project_id}/skills'
       pathParams = { project_id: pid }
     } else {
+      // api-coverage: POST /settings/skills
       url = '/settings/skills'
     }
 
@@ -712,7 +721,7 @@ async function updateAction(
   if (content) body.content = content
 
   if (Object.keys(body).length === 0) {
-    warning(
+    failure(
       'No fields to update. Provide at least one of --name, --content, or --description',
     )
     return
@@ -724,14 +733,17 @@ async function updateAction(
 
     if (isProject) {
       const pid = await resolveProjectId(options.project!)
+      // api-coverage: PATCH /projects/{project_id}/skills/{slug}
       url = '/projects/{project_id}/skills/{slug}'
       pathParams = { project_id: pid, slug }
     } else {
+      // api-coverage: PATCH /settings/skills/{slug}
       url = '/settings/skills/{slug}'
       pathParams = { slug }
     }
 
-    const { data, error } = await client.put({ url, path: pathParams, body })
+    // PATCH is the partial update; PUT is its deprecated alias.
+    const { data, error } = await client.patch({ url, path: pathParams, body })
     if (error) throw new Error(getErrorMessage(error))
     return data as SkillDefinition
   })
@@ -754,7 +766,7 @@ async function deleteAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -767,9 +779,11 @@ async function deleteAction(
 
     if (isProject) {
       const pid = await resolveProjectId(options.project!)
+      // api-coverage: DELETE /projects/{project_id}/skills/{slug}
       url = '/projects/{project_id}/skills/{slug}'
       pathParams = { project_id: pid, slug }
     } else {
+      // api-coverage: DELETE /settings/skills/{slug}
       url = '/settings/skills/{slug}'
       pathParams = { slug }
     }

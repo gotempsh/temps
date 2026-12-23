@@ -11,9 +11,19 @@ import {
   type RequestResult,
   type ServerSentEventsResult,
   type TDataShape,
+  urlSearchParamsBodySerializer,
 } from "./client";
 import { client } from "./client.gen";
 import type {
+  AcceptBlueprintVersionData,
+  AcceptBlueprintVersionErrors,
+  AcceptBlueprintVersionResponses,
+  AccessCapabilityData,
+  AccessCapabilityErrors,
+  AccessCapabilityResponses,
+  AckNodeStateData,
+  AckNodeStateErrors,
+  AckNodeStateResponses,
   AcknowledgeAlarmData,
   AcknowledgeAlarmErrors,
   AcknowledgeAlarmResponses,
@@ -47,24 +57,75 @@ import type {
   AddManagedDomainData,
   AddManagedDomainErrors,
   AddManagedDomainResponses,
+  AddProjectToGroupData,
+  AddProjectToGroupErrors,
+  AddProjectToGroupResponses,
   AddProviderModelData,
   AddProviderModelErrors,
   AddProviderModelResponses,
   AddSessionReplayEventsData,
   AddSessionReplayEventsErrors,
   AddSessionReplayEventsResponses,
+  AddStatusPageDomainData,
+  AddStatusPageDomainErrors,
+  AddStatusPageDomainResponses,
   AddTeamMemberData,
   AddTeamMemberErrors,
   AddTeamMemberResponses,
+  AdminApproveNodeLabelsData,
+  AdminApproveNodeLabelsErrors,
+  AdminApproveNodeLabelsResponses,
+  AdminAttachEnvironmentVolumeData,
+  AdminAttachEnvironmentVolumeErrors,
+  AdminAttachEnvironmentVolumeResponses,
+  AdminCheckNodePublicIngressData,
+  AdminCheckNodePublicIngressErrors,
+  AdminCheckNodePublicIngressResponses,
+  AdminCreateEnvironmentVolumeData,
+  AdminCreateEnvironmentVolumeErrors,
+  AdminCreateEnvironmentVolumeResponses,
+  AdminDeleteEnvironmentVolumeData,
+  AdminDeleteEnvironmentVolumeErrors,
+  AdminDeleteEnvironmentVolumeResponses,
+  AdminDetachEnvironmentVolumeData,
+  AdminDetachEnvironmentVolumeErrors,
+  AdminDetachEnvironmentVolumeResponses,
   AdminDrainNodeData,
   AdminDrainNodeErrors,
   AdminDrainNodeResponses,
   AdminDrainStatusData,
   AdminDrainStatusErrors,
   AdminDrainStatusResponses,
+  AdminEnvironmentPinningRecommendationData,
+  AdminEnvironmentPinningRecommendationErrors,
+  AdminEnvironmentPinningRecommendationResponses,
+  AdminEnvironmentVolumeStatusData,
+  AdminEnvironmentVolumeStatusErrors,
+  AdminEnvironmentVolumeStatusResponses,
+  AdminExplainEnvironmentPlacementData,
+  AdminExplainEnvironmentPlacementErrors,
+  AdminExplainEnvironmentPlacementResponses,
+  AdminGetEnvironmentWorkloadIsolationData,
+  AdminGetEnvironmentWorkloadIsolationErrors,
+  AdminGetEnvironmentWorkloadIsolationResponses,
+  AdminGetEnvironmentWorkloadModeData,
+  AdminGetEnvironmentWorkloadModeErrors,
+  AdminGetEnvironmentWorkloadModeResponses,
+  AdminGetNodeBuildLimitsData,
+  AdminGetNodeBuildLimitsErrors,
+  AdminGetNodeBuildLimitsResponses,
   AdminGetNodeData,
   AdminGetNodeErrors,
+  AdminGetNodePublicIngressSettingsData,
+  AdminGetNodePublicIngressSettingsErrors,
+  AdminGetNodePublicIngressSettingsResponses,
+  AdminGetNodeResourcesData,
+  AdminGetNodeResourcesErrors,
+  AdminGetNodeResourcesResponses,
   AdminGetNodeResponses,
+  AdminListEnvironmentVolumesData,
+  AdminListEnvironmentVolumesErrors,
+  AdminListEnvironmentVolumesResponses,
   AdminListNodeContainersData,
   AdminListNodeContainersErrors,
   AdminListNodeContainersResponses,
@@ -74,18 +135,78 @@ import type {
   AdminRemoveNodeData,
   AdminRemoveNodeErrors,
   AdminRemoveNodeResponses,
+  AdminSetEnvironmentWorkloadIsolationData,
+  AdminSetEnvironmentWorkloadIsolationErrors,
+  AdminSetEnvironmentWorkloadIsolationResponses,
+  AdminSetEnvironmentWorkloadModeData,
+  AdminSetEnvironmentWorkloadModeErrors,
+  AdminSetEnvironmentWorkloadModeResponses,
+  AdminSetNodeBuildLimitsData,
+  AdminSetNodeBuildLimitsErrors,
+  AdminSetNodeBuildLimitsResponses,
   AdminSetNodePublicIngressData,
   AdminSetNodePublicIngressErrors,
   AdminSetNodePublicIngressResponses,
+  AdminSetNodeResourcesData,
+  AdminSetNodeResourcesErrors,
+  AdminSetNodeResourcesResponses,
   AdminUndrainNodeData,
   AdminUndrainNodeErrors,
   AdminUndrainNodeResponses,
+  AdminUpdateNodePublicIngressLeaseData,
+  AdminUpdateNodePublicIngressLeaseErrors,
+  AdminUpdateNodePublicIngressLeaseResponses,
+  AdminUpdateNodePublicIngressSettingsData,
+  AdminUpdateNodePublicIngressSettingsErrors,
+  AdminUpdateNodePublicIngressSettingsResponses,
   AggregateApiTrafficData,
   AggregateApiTrafficErrors,
   AggregateApiTrafficResponses,
+  AppendAttachmentChunkData,
+  AppendAttachmentChunkErrors,
+  AppendAttachmentChunkResponses,
+  AppendCiBuildLogsData,
+  AppendCiBuildLogsErrors,
+  AppendCiBuildLogsResponses,
+  AppGetWorkflowRunData,
+  AppGetWorkflowRunErrors,
+  AppGetWorkflowRunResponses,
+  ApplyDomainDeliveryBindingData,
+  ApplyDomainDeliveryBindingErrors,
+  ApplyDomainDeliveryBindingResponses,
+  ApplyEnvironmentReachabilityData,
+  ApplyEnvironmentReachabilityErrors,
+  ApplyEnvironmentReachabilityResponses,
   ApplyHostnameModeData,
   ApplyHostnameModeErrors,
   ApplyHostnameModeResponses,
+  ApplyInboundSetupData,
+  ApplyInboundSetupErrors,
+  ApplyInboundSetupResponses,
+  ApplyServiceHealthcheckData,
+  ApplyServiceHealthcheckErrors,
+  ApplyServiceHealthcheckResponses,
+  ApproveSandboxServiceData,
+  ApproveSandboxServiceErrors,
+  ApproveSandboxServiceResponses,
+  ApproveServiceGrantData,
+  ApproveServiceGrantErrors,
+  ApproveServiceGrantResponses,
+  ApproveShieldProposalData,
+  ApproveShieldProposalErrors,
+  ApproveShieldProposalResponses,
+  AppSendGrantedEventData,
+  AppSendGrantedEventErrors,
+  AppSendGrantedEventResponses,
+  AppSendWorkflowEventData,
+  AppSendWorkflowEventErrors,
+  AppSendWorkflowEventResponses,
+  AppStartGrantedWorkflowData,
+  AppStartGrantedWorkflowErrors,
+  AppStartGrantedWorkflowResponses,
+  AppStartWorkflowRunData,
+  AppStartWorkflowRunErrors,
+  AppStartWorkflowRunResponses,
   ArchiveApplicationData,
   ArchiveApplicationErrors,
   ArchiveApplicationResponses,
@@ -98,9 +219,19 @@ import type {
   ArchiveUserConversationData,
   ArchiveUserConversationErrors,
   ArchiveUserConversationResponses,
+  AssembleArtifactBundleData,
+  AssembleArtifactBundleErrors,
+  AssembleArtifactBundleResponses,
+  AssembleDebugFilesData,
+  AssembleDebugFilesErrors,
+  AssembleDebugFilesResponses,
   AssignRoleData,
   AssignRoleErrors,
   AssignRoleResponses,
+  AttachApplicationWorkspaceTerminalData,
+  AttachApplicationWorkspaceTerminalErrors,
+  AttachGlobalWorkspaceTerminalData,
+  AttachGlobalWorkspaceTerminalErrors,
   AttachScheduleServicesData,
   AttachScheduleServicesErrors,
   AttachScheduleServicesResponses,
@@ -113,6 +244,9 @@ import type {
   BindApplicationGitConnectionData,
   BindApplicationGitConnectionErrors,
   BindApplicationGitConnectionResponses,
+  BindBlueprintComponentData,
+  BindBlueprintComponentErrors,
+  BindBlueprintComponentResponses,
   BlobCopyData,
   BlobCopyErrors,
   BlobCopyResponses,
@@ -128,6 +262,9 @@ import type {
   BlobEnableData,
   BlobEnableErrors,
   BlobEnableResponses,
+  BlobGetSettingsData,
+  BlobGetSettingsErrors,
+  BlobGetSettingsResponses,
   BlobHeadData,
   BlobHeadErrors,
   BlobHeadResponses,
@@ -143,13 +280,37 @@ import type {
   BlobUpdateData,
   BlobUpdateErrors,
   BlobUpdateResponses,
+  BlobUpdateSettingsData,
+  BlobUpdateSettingsErrors,
+  BlobUpdateSettingsResponses,
+  BulkUpdateErrorGroupsData,
+  BulkUpdateErrorGroupsErrors,
+  BulkUpdateErrorGroupsResponses,
+  BulkUpdateProjectAlarmsData,
+  BulkUpdateProjectAlarmsErrors,
+  BulkUpdateProjectAlarmsResponses,
+  BulkUpdateSystemAlarmsData,
+  BulkUpdateSystemAlarmsErrors,
+  BulkUpdateSystemAlarmsResponses,
+  CancelAiProviderLoginData,
+  CancelAiProviderLoginErrors,
+  CancelAiProviderLoginResponses,
+  CancelAttachmentUploadData,
+  CancelAttachmentUploadErrors,
+  CancelAttachmentUploadResponses,
   CancelBackupData,
   CancelBackupErrors,
   CancelBackupResponses,
+  CancelBatchData,
+  CancelBatchErrors,
+  CancelBatchResponses,
   CancelBulkActivationJobData,
   CancelBulkActivationJobErrors,
   CancelBulkActivationJobResponses,
   CancelData,
+  CancelDataImportData,
+  CancelDataImportErrors,
+  CancelDataImportResponses,
   CancelDeploymentData,
   CancelDeploymentErrors,
   CancelDeploymentResponses,
@@ -157,16 +318,31 @@ import type {
   CancelDomainOrderErrors,
   CancelDomainOrderResponses,
   CancelErrors,
+  CancelGoalData,
+  CancelGoalErrors,
+  CancelGoalResponses,
   CancelPgUpgradeData,
   CancelPgUpgradeErrors,
   CancelPgUpgradeResponses,
   CancelResponses,
+  CancelRestoreRunData,
+  CancelRestoreRunErrors,
+  CancelRestoreRunResponses,
   CancelRunData,
   CancelRunErrors,
   CancelRunResponses,
   CancelScheduleRunData,
   CancelScheduleRunErrors,
   CancelScheduleRunResponses,
+  CancelStatusPageMaintenanceData,
+  CancelStatusPageMaintenanceErrors,
+  CancelStatusPageMaintenanceResponses,
+  CancelWorkflowRunData,
+  CancelWorkflowRunErrors,
+  CancelWorkflowRunResponses,
+  ChangeChatPluginWatchData,
+  ChangeChatPluginWatchErrors,
+  ChangeChatPluginWatchResponses,
   ChangePasswordSelfData,
   ChangePasswordSelfErrors,
   ChangePasswordSelfResponses,
@@ -179,9 +355,17 @@ import type {
   ChatCompletionsData,
   ChatCompletionsErrors,
   ChatCompletionsResponses,
+  CheckAccessProviderData,
+  CheckAccessProviderErrors,
+  CheckAccessProviderResponses,
   CheckAnalyticsHasEventsData,
   CheckAnalyticsHasEventsErrors,
   CheckAnalyticsHasEventsResponses,
+  CheckCiBuildLeaseData,
+  CheckCiBuildLeaseErrors,
+  CheckCiBuildLeaseResponses,
+  CheckCloudflareTokenData,
+  CheckCloudflareTokenResponses,
   CheckCommitExistsData,
   CheckCommitExistsErrors,
   CheckCommitExistsResponses,
@@ -201,10 +385,17 @@ import type {
   CheckProviderDeletionSafetyErrors,
   CheckProviderDeletionSafetyResponses,
   ChunkUploadOptionsData,
+  ChunkUploadOptionsErrors,
   ChunkUploadOptionsResponses,
+  ClaimCiBuildData,
+  ClaimCiBuildErrors,
+  ClaimCiBuildResponses,
   CleanupExpiredBackupsData,
   CleanupExpiredBackupsErrors,
   CleanupExpiredBackupsResponses,
+  ClearGroupRepositoryData,
+  ClearGroupRepositoryErrors,
+  ClearGroupRepositoryResponses,
   ClearPreviewPasswordData,
   ClearPreviewPasswordErrors,
   ClearPreviewPasswordResponses,
@@ -226,9 +417,24 @@ import type {
   CliLogoutData,
   CliLogoutErrors,
   CliLogoutResponses,
+  CloseAutofixIncidentData,
+  CloseAutofixIncidentErrors,
+  CloseAutofixIncidentResponses,
+  CloseWorkflowDevData,
+  CloseWorkflowDevErrors,
+  CloseWorkflowDevResponses,
   ClusterDnsStatusData,
   ClusterDnsStatusErrors,
   ClusterDnsStatusResponses,
+  ClusterNetworkGetData,
+  ClusterNetworkGetErrors,
+  ClusterNetworkGetResponses,
+  ClusterNetworkIdChangeData,
+  ClusterNetworkIdChangeErrors,
+  ClusterNetworkIdChangeResponses,
+  ClusterNetworkUpdateData,
+  ClusterNetworkUpdateErrors,
+  ClusterNetworkUpdateResponses,
   CmdData,
   CmdErrors,
   CmdKillData,
@@ -238,18 +444,78 @@ import type {
   CmdLogsErrors,
   CmdLogsResponses,
   CmdResponses,
+  CommitRepositoryFilesData,
+  CommitRepositoryFilesErrors,
+  CommitRepositoryFilesResponses,
+  CompactConversationData,
+  CompactConversationErrors,
+  CompactConversationResponses,
+  ComparePageSpeedConversionData,
+  ComparePageSpeedConversionErrors,
+  ComparePageSpeedConversionResponses,
+  CompleteAttachmentUploadData,
+  CompleteAttachmentUploadErrors,
+  CompleteAttachmentUploadResponses,
+  CompleteCiBuildData,
+  CompleteCiBuildErrors,
+  CompleteCiBuildResponses,
+  CompleteConnectionReauthorizationData,
+  CompleteConnectionReauthorizationErrors,
+  CompleteConnectionReauthorizationResponses,
+  ConfigureWorkflowDevData,
+  ConfigureWorkflowDevErrors,
+  ConfigureWorkflowDevResponses,
   ConfirmPendingActionData,
   ConfirmPendingActionErrors,
   ConfirmPendingActionResponses,
   ConfirmUserPendingActionData,
   ConfirmUserPendingActionErrors,
   ConfirmUserPendingActionResponses,
+  ConnectChatSandboxProjectData,
+  ConnectChatSandboxProjectErrors,
+  ConnectChatSandboxProjectResponses,
+  ConnectChatSandboxServiceData,
+  ConnectChatSandboxServiceErrors,
+  ConnectChatSandboxServiceResponses,
   ContainerMetricsGetHistoryData,
   ContainerMetricsGetHistoryErrors,
   ContainerMetricsGetHistoryResponses,
   ControlApplicationWorkspaceData,
   ControlApplicationWorkspaceErrors,
   ControlApplicationWorkspaceResponses,
+  CountTokensData,
+  CountTokensErrors,
+  CountTokensResponses,
+  CreateAccessBundleData,
+  CreateAccessBundleErrors,
+  CreateAccessBundleGeneralData,
+  CreateAccessBundleGeneralErrors,
+  CreateAccessBundleGeneralResponses,
+  CreateAccessBundleResponses,
+  CreateAccessProviderData,
+  CreateAccessProviderErrors,
+  CreateAccessProviderResponses,
+  CreateAccessServiceData,
+  CreateAccessServiceErrors,
+  CreateAccessServiceGeneralData,
+  CreateAccessServiceGeneralErrors,
+  CreateAccessServiceGeneralResponses,
+  CreateAccessServiceResponses,
+  CreateAccessSessionData,
+  CreateAccessSessionErrors,
+  CreateAccessSessionGeneralData,
+  CreateAccessSessionGeneralErrors,
+  CreateAccessSessionGeneralResponses,
+  CreateAccessSessionResponses,
+  CreateAccessVaultData,
+  CreateAccessVaultErrors,
+  CreateAccessVaultGeneralData,
+  CreateAccessVaultGeneralErrors,
+  CreateAccessVaultGeneralResponses,
+  CreateAccessVaultResponses,
+  CreateAddressRecordData,
+  CreateAddressRecordErrors,
+  CreateAddressRecordResponses,
   CreateAgentData,
   CreateAgentErrors,
   CreateAgentResponses,
@@ -259,6 +525,9 @@ import type {
   CreateAlertRuleData,
   CreateAlertRuleErrors,
   CreateAlertRuleResponses,
+  CreateAnalyticsGoalData,
+  CreateAnalyticsGoalErrors,
+  CreateAnalyticsGoalResponses,
   CreateAnalyticsIngestKeyData,
   CreateAnalyticsIngestKeyErrors,
   CreateAnalyticsIngestKeyResponses,
@@ -277,9 +546,15 @@ import type {
   CreateApplicationProjectErrors,
   CreateApplicationProjectResponses,
   CreateApplicationResponses,
+  CreateAssistantConversationData,
+  CreateAssistantConversationErrors,
+  CreateAssistantConversationResponses,
   CreateBackupScheduleData,
   CreateBackupScheduleErrors,
   CreateBackupScheduleResponses,
+  CreateBatchData,
+  CreateBatchErrors,
+  CreateBatchResponses,
   CreateBitbucketProviderData,
   CreateBitbucketProviderErrors,
   CreateBitbucketProviderResponses,
@@ -292,12 +567,24 @@ import type {
   CreateConversationData,
   CreateConversationErrors,
   CreateConversationResponses,
+  CreateCronMonitorData,
+  CreateCronMonitorErrors,
+  CreateCronMonitorResponses,
   CreateCustomDomainData,
   CreateCustomDomainErrors,
   CreateCustomDomainResponses,
   CreateDashboardData,
   CreateDashboardErrors,
   CreateDashboardResponses,
+  CreateDatabaseBackupData,
+  CreateDatabaseBackupErrors,
+  CreateDatabaseBackupResponses,
+  CreateDatabaseBackupScheduleData,
+  CreateDatabaseBackupScheduleErrors,
+  CreateDatabaseBackupScheduleResponses,
+  CreateDeliveryProfileData,
+  CreateDeliveryProfileErrors,
+  CreateDeliveryProfileResponses,
   CreateDeploymentTokenData,
   CreateDeploymentTokenErrors,
   CreateDeploymentTokenResponses,
@@ -310,6 +597,9 @@ import type {
   CreateDsnData,
   CreateDsnErrors,
   CreateDsnResponses,
+  CreateEdgeRuleData,
+  CreateEdgeRuleErrors,
+  CreateEdgeRuleResponses,
   CreateEmailDomainData,
   CreateEmailDomainErrors,
   CreateEmailDomainResponses,
@@ -322,6 +612,21 @@ import type {
   CreateEnvironmentVariableData,
   CreateEnvironmentVariableErrors,
   CreateEnvironmentVariableResponses,
+  CreateErrorGroupCommentData,
+  CreateErrorGroupCommentErrors,
+  CreateErrorGroupCommentResponses,
+  CreateErrorGroupIssueData,
+  CreateErrorGroupIssueErrors,
+  CreateErrorGroupIssueResponses,
+  CreateErrorInboundFilterData,
+  CreateErrorInboundFilterErrors,
+  CreateErrorInboundFilterResponses,
+  CreateErrorSavedSearchData,
+  CreateErrorSavedSearchErrors,
+  CreateErrorSavedSearchResponses,
+  CreateExperimentData,
+  CreateExperimentErrors,
+  CreateExperimentResponses,
   CreateFacetData,
   CreateFacetErrors,
   CreateFacetResponses,
@@ -361,15 +666,39 @@ import type {
   CreateGlobalWorkspacePreviewLinkData,
   CreateGlobalWorkspacePreviewLinkErrors,
   CreateGlobalWorkspacePreviewLinkResponses,
+  CreateGroupEnvVarData,
+  CreateGroupEnvVarErrors,
+  CreateGroupEnvVarResponses,
+  CreateGroupRouteData,
+  CreateGroupRouteErrors,
+  CreateGroupRouteResponses,
   CreateHttpCheckData,
   CreateHttpCheckErrors,
   CreateHttpCheckResponses,
+  CreateInboundAddressData,
+  CreateInboundAddressErrors,
+  CreateInboundAddressResponses,
   CreateIncidentData,
   CreateIncidentErrors,
   CreateIncidentResponses,
+  CreateIngressConnectorData,
+  CreateIngressConnectorErrors,
+  CreateIngressConnectorResponses,
+  CreateIngressLoginGrantData,
+  CreateIngressLoginGrantErrors,
+  CreateIngressLoginGrantResponses,
+  CreateInternalAccessGrantData,
+  CreateInternalAccessGrantErrors,
+  CreateInternalAccessGrantResponses,
+  CreateInternalAccessSandboxGrantData,
+  CreateInternalAccessSandboxGrantErrors,
+  CreateInternalAccessSandboxGrantResponses,
   CreateIpAccessControlData,
   CreateIpAccessControlErrors,
   CreateIpAccessControlResponses,
+  CreateLogIngestKeyData,
+  CreateLogIngestKeyErrors,
+  CreateLogIngestKeyResponses,
   CreateMcpData,
   CreateMcpErrors,
   CreateMcpResponses,
@@ -396,13 +725,22 @@ import type {
   CreatePlanData,
   CreatePlanErrors,
   CreatePlanResponses,
+  CreatePlatformShieldEntryData,
+  CreatePlatformShieldEntryErrors,
+  CreatePlatformShieldEntryResponses,
   CreatePrData,
   CreatePrErrors,
   CreateProjectData,
+  CreateProjectEmailDomainData,
+  CreateProjectEmailDomainErrors,
+  CreateProjectEmailDomainResponses,
   CreateProjectErrors,
   CreateProjectFromTemplateData,
   CreateProjectFromTemplateErrors,
   CreateProjectFromTemplateResponses,
+  CreateProjectGroupData,
+  CreateProjectGroupErrors,
+  CreateProjectGroupResponses,
   CreateProjectReleaseData,
   CreateProjectReleaseErrors,
   CreateProjectReleaseResponses,
@@ -410,6 +748,9 @@ import type {
   CreateProjectSecretData,
   CreateProjectSecretErrors,
   CreateProjectSecretResponses,
+  CreateProjectShieldEntryData,
+  CreateProjectShieldEntryErrors,
+  CreateProjectShieldEntryResponses,
   CreateProviderKeyData,
   CreateProviderKeyErrors,
   CreateProviderKeyResponses,
@@ -417,18 +758,46 @@ import type {
   CreateReleaseData,
   CreateReleaseErrors,
   CreateReleaseResponses,
+  CreateRepositoryData,
+  CreateRepositoryErrors,
+  CreateRepositoryResponses,
+  CreateResponseData,
+  CreateResponseErrors,
+  CreateResponseJsonData,
+  CreateResponseJsonErrors,
+  CreateResponseJsonResponses,
+  CreateResponseResponses,
+  CreateResponseStreamData,
+  CreateResponseStreamErrors,
+  CreateResponseStreamResponse,
+  CreateResponseStreamResponses,
   CreateRouteData,
   CreateRouteErrors,
   CreateRouteResponses,
+  CreateRuleData,
+  CreateRuleErrors,
+  CreateRuleResponses,
   CreateS3SourceData,
   CreateS3SourceErrors,
   CreateS3SourceResponses,
   CreateSandboxData,
   CreateSandboxErrors,
+  CreateSandboxPreviewSessionData,
+  CreateSandboxPreviewSessionErrors,
+  CreateSandboxPreviewSessionResponses,
   CreateSandboxResponses,
+  CreateSavedInsightData,
+  CreateSavedInsightErrors,
+  CreateSavedInsightResponses,
+  CreateSavedSearchData,
+  CreateSavedSearchErrors,
+  CreateSavedSearchResponses,
   CreateServiceData,
   CreateServiceErrors,
   CreateServiceResponses,
+  CreateShieldTokenData,
+  CreateShieldTokenErrors,
+  CreateShieldTokenResponses,
   CreateSkillData,
   CreateSkillErrors,
   CreateSkillResponses,
@@ -438,21 +807,48 @@ import type {
   CreateSnapshotData,
   CreateSnapshotErrors,
   CreateSnapshotResponses,
+  CreateStatusPageData,
+  CreateStatusPageErrors,
+  CreateStatusPageMaintenanceData,
+  CreateStatusPageMaintenanceErrors,
+  CreateStatusPageMaintenanceResponses,
+  CreateStatusPageResponses,
+  CreateStatusPageWebhookData,
+  CreateStatusPageWebhookErrors,
+  CreateStatusPageWebhookResponses,
+  CreateSurveyData,
+  CreateSurveyErrors,
+  CreateSurveyResponses,
+  CreateTargetMonitorData,
+  CreateTargetMonitorErrors,
+  CreateTargetMonitorResponses,
   CreateTeamData,
   CreateTeamErrors,
   CreateTeamResponses,
+  CreateTelegramProviderData,
+  CreateTelegramProviderErrors,
+  CreateTelegramProviderResponses,
   CreateThreadArtifactData,
   CreateThreadArtifactErrors,
   CreateThreadArtifactResponses,
+  CreateTrafficFilterData,
+  CreateTrafficFilterErrors,
+  CreateTrafficFilterResponses,
   CreateUserData,
   CreateUserErrors,
   CreateUserResponses,
+  CreateVaultLinkData,
+  CreateVaultLinkErrors,
+  CreateVaultLinkResponses,
   CreateWebhookData,
   CreateWebhookErrors,
   CreateWebhookProviderData,
   CreateWebhookProviderErrors,
   CreateWebhookProviderResponses,
   CreateWebhookResponses,
+  CreateWorkflowGrantData,
+  CreateWorkflowGrantErrors,
+  CreateWorkflowGrantResponses,
   DeactivateApiKeyData,
   DeactivateApiKeyErrors,
   DeactivateApiKeyResponses,
@@ -465,6 +861,21 @@ import type {
   DeauthorizeDiscoveredRouteCertData,
   DeauthorizeDiscoveredRouteCertErrors,
   DeauthorizeDiscoveredRouteCertResponses,
+  DecideReachabilityConflictData,
+  DecideReachabilityConflictErrors,
+  DecideReachabilityConflictResponses,
+  DeleteAccessBundleGeneralData,
+  DeleteAccessBundleGeneralErrors,
+  DeleteAccessBundleGeneralResponses,
+  DeleteAccessProviderData,
+  DeleteAccessProviderErrors,
+  DeleteAccessProviderResponses,
+  DeleteAccessServiceGeneralData,
+  DeleteAccessServiceGeneralErrors,
+  DeleteAccessServiceGeneralResponses,
+  DeleteAccessVaultGeneralData,
+  DeleteAccessVaultGeneralErrors,
+  DeleteAccessVaultGeneralResponses,
   DeleteAgentData,
   DeleteAgentErrors,
   DeleteAgentResponses,
@@ -474,6 +885,12 @@ import type {
   DeleteAlertRuleData,
   DeleteAlertRuleErrors,
   DeleteAlertRuleResponses,
+  DeleteAnalyticsGoalData,
+  DeleteAnalyticsGoalErrors,
+  DeleteAnalyticsGoalResponses,
+  DeleteAnalyticsPersonData,
+  DeleteAnalyticsPersonErrors,
+  DeleteAnalyticsPersonResponses,
   DeleteApiKeyData,
   DeleteApiKeyErrors,
   DeleteApiKeyResponses,
@@ -486,21 +903,42 @@ import type {
   DeleteConnectionData,
   DeleteConnectionErrors,
   DeleteConnectionResponses,
+  DeleteCronMonitorData,
+  DeleteCronMonitorErrors,
+  DeleteCronMonitorResponses,
   DeleteCustomDomainData,
   DeleteCustomDomainErrors,
   DeleteCustomDomainResponses,
   DeleteDashboardData,
   DeleteDashboardErrors,
   DeleteDashboardResponses,
+  DeleteDatabaseBackupData,
+  DeleteDatabaseBackupErrors,
+  DeleteDatabaseBackupResponses,
+  DeleteDatabaseBackupScheduleData,
+  DeleteDatabaseBackupScheduleErrors,
+  DeleteDatabaseBackupScheduleResponses,
+  DeleteDeliveryProfileData,
+  DeleteDeliveryProfileErrors,
+  DeleteDeliveryProfileResponses,
   DeleteDeploymentTokenData,
   DeleteDeploymentTokenErrors,
   DeleteDeploymentTokenResponses,
   DeleteDnsProviderData,
   DeleteDnsProviderErrors,
   DeleteDnsProviderResponses,
+  DeleteDomainByIdData,
+  DeleteDomainByIdErrors,
+  DeleteDomainByIdResponses,
   DeleteDomainData,
+  DeleteDomainDeliveryBindingData,
+  DeleteDomainDeliveryBindingErrors,
+  DeleteDomainDeliveryBindingResponses,
   DeleteDomainErrors,
   DeleteDomainResponses,
+  DeleteEdgeRuleData,
+  DeleteEdgeRuleErrors,
+  DeleteEdgeRuleResponses,
   DeleteEmailDomainData,
   DeleteEmailDomainErrors,
   DeleteEmailDomainResponses,
@@ -512,16 +950,37 @@ import type {
   DeleteEnvironmentDomainErrors,
   DeleteEnvironmentDomainResponses,
   DeleteEnvironmentErrors,
+  DeleteEnvironmentIpAccessData,
+  DeleteEnvironmentIpAccessErrors,
+  DeleteEnvironmentIpAccessResponses,
   DeleteEnvironmentResponses,
   DeleteEnvironmentVariableData,
   DeleteEnvironmentVariableErrors,
   DeleteEnvironmentVariableResponses,
+  DeleteErrorAttachmentData,
+  DeleteErrorAttachmentErrors,
+  DeleteErrorAttachmentResponses,
+  DeleteErrorGroupCommentData,
+  DeleteErrorGroupCommentErrors,
+  DeleteErrorGroupCommentResponses,
+  DeleteErrorInboundFilterData,
+  DeleteErrorInboundFilterErrors,
+  DeleteErrorInboundFilterResponses,
+  DeleteErrorSavedSearchData,
+  DeleteErrorSavedSearchErrors,
+  DeleteErrorSavedSearchResponses,
+  DeleteExperimentData,
+  DeleteExperimentErrors,
+  DeleteExperimentResponses,
   DeleteExternalImageData,
   DeleteExternalImageErrors,
   DeleteExternalImageResponses,
   DeleteFacetData,
   DeleteFacetErrors,
   DeleteFacetResponses,
+  DeleteFileData,
+  DeleteFileErrors,
+  DeleteFileResponses,
   DeleteFunnelData,
   DeleteFunnelErrors,
   DeleteFunnelResponses,
@@ -534,9 +993,30 @@ import type {
   DeleteGlobalSkillData,
   DeleteGlobalSkillErrors,
   DeleteGlobalSkillResponses,
+  DeleteGroupEnvVarData,
+  DeleteGroupEnvVarErrors,
+  DeleteGroupEnvVarResponses,
+  DeleteGroupRouteData,
+  DeleteGroupRouteErrors,
+  DeleteGroupRouteResponses,
   DeleteHttpCheckData,
   DeleteHttpCheckErrors,
   DeleteHttpCheckResponses,
+  DeleteInboundAddressData,
+  DeleteInboundAddressErrors,
+  DeleteInboundAddressResponses,
+  DeleteInboundDomainData,
+  DeleteInboundDomainErrors,
+  DeleteInboundDomainResponses,
+  DeleteIngressConnectorData,
+  DeleteIngressConnectorErrors,
+  DeleteIngressConnectorResponses,
+  DeleteInternalAccessGrantData,
+  DeleteInternalAccessGrantErrors,
+  DeleteInternalAccessGrantResponses,
+  DeleteInternalAccessSandboxGrantData,
+  DeleteInternalAccessSandboxGrantErrors,
+  DeleteInternalAccessSandboxGrantResponses,
   DeleteIpAccessControlData,
   DeleteIpAccessControlErrors,
   DeleteIpAccessControlResponses,
@@ -556,15 +1036,36 @@ import type {
   DeleteOidcProviderResponses,
   DeleteOidcRoleMappingData,
   DeleteOidcRoleMappingResponses,
+  DeletePlatformShieldEntryData,
+  DeletePlatformShieldEntryErrors,
+  DeletePlatformShieldEntryResponses,
   DeletePreferencesData,
   DeletePreferencesErrors,
   DeletePreferencesResponses,
+  DeletePrivateIngressData,
+  DeletePrivateIngressErrors,
+  DeletePrivateIngressResponses,
+  DeleteProguardMappingData,
+  DeleteProguardMappingErrors,
+  DeleteProguardMappingResponses,
   DeleteProjectData,
   DeleteProjectErrors,
+  DeleteProjectFeedbackData,
+  DeleteProjectFeedbackErrors,
+  DeleteProjectFeedbackResponses,
+  DeleteProjectGroupData,
+  DeleteProjectGroupErrors,
+  DeleteProjectGroupResponses,
+  DeleteProjectIpAccessData,
+  DeleteProjectIpAccessErrors,
+  DeleteProjectIpAccessResponses,
   DeleteProjectResponses,
   DeleteProjectSecretData,
   DeleteProjectSecretErrors,
   DeleteProjectSecretResponses,
+  DeleteProjectShieldEntryData,
+  DeleteProjectShieldEntryErrors,
+  DeleteProjectShieldEntryResponses,
   DeleteProviderKeyData,
   DeleteProviderKeyErrors,
   DeleteProviderKeyResponses,
@@ -583,9 +1084,18 @@ import type {
   DeleteRouteData,
   DeleteRouteErrors,
   DeleteRouteResponses,
+  DeleteRuleData,
+  DeleteRuleErrors,
+  DeleteRuleResponses,
   DeleteS3SourceData,
   DeleteS3SourceErrors,
   DeleteS3SourceResponses,
+  DeleteSavedInsightData,
+  DeleteSavedInsightErrors,
+  DeleteSavedInsightResponses,
+  DeleteSavedSearchData,
+  DeleteSavedSearchErrors,
+  DeleteSavedSearchResponses,
   DeleteScanData,
   DeleteScanErrors,
   DeleteScanResponses,
@@ -610,15 +1120,36 @@ import type {
   DeleteStaticBundleData,
   DeleteStaticBundleErrors,
   DeleteStaticBundleResponses,
+  DeleteStatusPageData,
+  DeleteStatusPageErrors,
+  DeleteStatusPageResponses,
+  DeleteStatusPageSubscriberData,
+  DeleteStatusPageSubscriberErrors,
+  DeleteStatusPageSubscriberResponses,
+  DeleteStatusPageWebhookData,
+  DeleteStatusPageWebhookErrors,
+  DeleteStatusPageWebhookResponses,
+  DeleteSurveyData,
+  DeleteSurveyErrors,
+  DeleteSurveyResponses,
   DeleteTeamData,
   DeleteTeamErrors,
   DeleteTeamResponses,
+  DeleteTrafficFilterData,
+  DeleteTrafficFilterErrors,
+  DeleteTrafficFilterResponses,
   DeleteUserData,
   DeleteUserErrors,
   DeleteUserResponses,
+  DeleteVaultLinkData,
+  DeleteVaultLinkErrors,
+  DeleteVaultLinkResponses,
   DeleteWebhookData,
   DeleteWebhookErrors,
   DeleteWebhookResponses,
+  DeleteWorkflowRunData,
+  DeleteWorkflowRunErrors,
+  DeleteWorkflowRunResponses,
   DeployApplicationWorkspaceProjectData,
   DeployApplicationWorkspaceProjectErrors,
   DeployApplicationWorkspaceProjectResponses,
@@ -658,38 +1189,74 @@ import type {
   DetectPublicPresetsData,
   DetectPublicPresetsErrors,
   DetectPublicPresetsResponses,
+  DetectSecretCredentialData,
+  DetectSecretCredentialErrors,
+  DetectSecretCredentialResponses,
+  DiagnoseWorkflowRunData,
+  DiagnoseWorkflowRunErrors,
+  DiagnoseWorkflowRunResponses,
   DisableBackupScheduleData,
   DisableBackupScheduleErrors,
   DisableBackupScheduleResponses,
   DisableMfaData,
   DisableMfaErrors,
   DisableMfaResponses,
+  DiscardSecretData,
+  DiscardSecretErrors,
+  DiscardSecretResponses,
   DisconnectApplicationGitConnectionData,
   DisconnectApplicationGitConnectionErrors,
   DisconnectApplicationGitConnectionResponses,
+  DisconnectChatSandboxProjectData,
+  DisconnectChatSandboxProjectErrors,
+  DisconnectChatSandboxProjectResponses,
+  DisconnectChatSandboxServiceData,
+  DisconnectChatSandboxServiceErrors,
+  DisconnectChatSandboxServiceResponses,
   DisconnectCloudData,
   DisconnectCloudResponses,
+  DiscoverProviderModelsData,
+  DiscoverProviderModelsErrors,
+  DiscoverProviderModelsResponses,
   DiscoverWorkloadsData,
   DiscoverWorkloadsErrors,
   DiscoverWorkloadsResponses,
+  DismissEnvironmentVariableSecretSuggestionData,
+  DismissEnvironmentVariableSecretSuggestionErrors,
+  DismissEnvironmentVariableSecretSuggestionResponses,
+  DnsTrafficData,
+  DnsTrafficErrors,
+  DnsTrafficResponses,
   DomainData,
   DomainErrors,
   DomainResponses,
   DownloadApplicationWorkspaceFileData,
   DownloadApplicationWorkspaceFileErrors,
   DownloadApplicationWorkspaceFileResponses,
+  DownloadAutofixPatchData,
+  DownloadAutofixPatchErrors,
+  DownloadAutofixPatchResponses,
+  DownloadDatabaseBackupData,
+  DownloadDatabaseBackupErrors,
+  DownloadDatabaseBackupResponses,
   DownloadGlobalSkillArchiveData,
   DownloadGlobalSkillArchiveErrors,
   DownloadGlobalSkillArchiveResponses,
   DownloadGlobalWorkspaceFileData,
   DownloadGlobalWorkspaceFileErrors,
   DownloadGlobalWorkspaceFileResponses,
+  DownloadInboundAttachmentData,
+  DownloadInboundAttachmentErrors,
+  DownloadInboundAttachmentResponses,
   DownloadObjectData,
   DownloadObjectErrors,
   DownloadObjectResponses,
   DownloadSkillArchiveData,
   DownloadSkillArchiveErrors,
   DownloadSkillArchiveResponses,
+  DuplicateExperimentData,
+  DuplicateExperimentErrors,
+  DuplicateExperimentResponses,
   EmailStatusData,
   EmailStatusErrors,
   EmailStatusResponses,
@@ -699,6 +1266,9 @@ import type {
   EnableBackupScheduleData,
   EnableBackupScheduleErrors,
   EnableBackupScheduleResponses,
+  EndAgentSessionData,
+  EndAgentSessionErrors,
+  EndAgentSessionResponses,
   EnrichVisitorData,
   EnrichVisitorErrors,
   EnrichVisitorResponses,
@@ -710,6 +1280,18 @@ import type {
   EstimateBulkActivationData,
   EstimateBulkActivationErrors,
   EstimateBulkActivationResponses,
+  EvaluateEdgeRulesData,
+  EvaluateEdgeRulesErrors,
+  EvaluateEdgeRulesResponses,
+  EvaluateFlagData,
+  EvaluateFlagErrors,
+  EvaluateFlagResponses,
+  EvaluatePublicFlagsData,
+  EvaluatePublicFlagsErrors,
+  EvaluatePublicFlagsResponses,
+  EvictNodeSandboxesData,
+  EvictNodeSandboxesErrors,
+  EvictNodeSandboxesResponses,
   ExecData,
   ExecDetachedData,
   ExecDetachedErrors,
@@ -722,9 +1304,30 @@ import type {
   ExecuteImportData,
   ExecuteImportErrors,
   ExecuteImportResponses,
+  ExplainFunnelDropOffData,
+  ExplainFunnelDropOffErrors,
+  ExplainFunnelDropOffResponses,
+  ExplainWhatChangedData,
+  ExplainWhatChangedErrors,
+  ExplainWhatChangedResponses,
+  ExportBreakdownCsvData,
+  ExportBreakdownCsvErrors,
+  ExportBreakdownCsvResponses,
+  ExportEventsCsvData,
+  ExportEventsCsvErrors,
+  ExportEventsCsvResponses,
+  ExportFunnelCsvData,
+  ExportFunnelCsvErrors,
+  ExportFunnelCsvResponses,
+  ExportStatusPageSubscribersData,
+  ExportStatusPageSubscribersErrors,
+  ExportStatusPageSubscribersResponses,
   ExtendTimeoutData,
   ExtendTimeoutErrors,
   ExtendTimeoutResponses,
+  ExternalServiceBackupPreflightData,
+  ExternalServiceBackupPreflightErrors,
+  ExternalServiceBackupPreflightResponses,
   ExternalServiceEnablePgStatStatementsData,
   ExternalServiceEnablePgStatStatementsErrors,
   ExternalServiceEnablePgStatStatementsResponses,
@@ -761,6 +1364,12 @@ import type {
   FacetGlobalLogsData,
   FacetGlobalLogsErrors,
   FacetGlobalLogsResponses,
+  FailCiBuildData,
+  FailCiBuildErrors,
+  FailCiBuildResponses,
+  FileContentData,
+  FileContentErrors,
+  FileContentResponses,
   FinalizeOrderData,
   FinalizeOrderErrors,
   FinalizeOrderResponses,
@@ -770,6 +1379,9 @@ import type {
   FindConversationData,
   FindConversationErrors,
   FindConversationResponses,
+  GeneralAccessCapabilityData,
+  GeneralAccessCapabilityErrors,
+  GeneralAccessCapabilityResponses,
   GenerateJoinTokenData,
   GenerateJoinTokenErrors,
   GenerateJoinTokenResponses,
@@ -779,6 +1391,24 @@ import type {
   GetAccessInfoData,
   GetAccessInfoErrors,
   GetAccessInfoResponses,
+  GetAccessServiceData,
+  GetAccessServiceErrors,
+  GetAccessServiceGeneralData,
+  GetAccessServiceGeneralErrors,
+  GetAccessServiceGeneralResponses,
+  GetAccessServiceResponses,
+  GetAccessSessionData,
+  GetAccessSessionErrors,
+  GetAccessSessionGeneralData,
+  GetAccessSessionGeneralErrors,
+  GetAccessSessionGeneralResponses,
+  GetAccessSessionResponses,
+  GetAccessVaultData,
+  GetAccessVaultErrors,
+  GetAccessVaultGeneralData,
+  GetAccessVaultGeneralErrors,
+  GetAccessVaultGeneralResponses,
+  GetAccessVaultResponses,
   GetActiveVisitorsData,
   GetActiveVisitorsErrors,
   GetActiveVisitorsResponses,
@@ -786,12 +1416,19 @@ import type {
   GetActivityGraphErrors,
   GetActivityGraphResponses,
   GetActivityStatusData,
+  GetActivityStatusErrors,
   GetActivityStatusResponses,
+  GetAddressRecordPlanData,
+  GetAddressRecordPlanErrors,
+  GetAddressRecordPlanResponses,
   GetAdminGateData,
   GetAdminGateErrors,
   GetAdminGateResponses,
   GetAgentData,
   GetAgentErrors,
+  GetAgentProxyData,
+  GetAgentProxyErrors,
+  GetAgentProxyResponses,
   GetAgentResponses,
   GetAggregatedBucketsData,
   GetAggregatedBucketsErrors,
@@ -805,12 +1442,18 @@ import type {
   GetAiAgentTimelineData,
   GetAiAgentTimelineErrors,
   GetAiAgentTimelineResponses,
-  GetAiDataAccessData,
-  GetAiDataAccessErrors,
-  GetAiDataAccessResponses,
+  GetAiHarnessStatusData,
+  GetAiHarnessStatusErrors,
+  GetAiHarnessStatusResponses,
   GetAiPageBreakdownData,
   GetAiPageBreakdownErrors,
   GetAiPageBreakdownResponses,
+  GetAiProviderHarnessUpdateData,
+  GetAiProviderHarnessUpdateErrors,
+  GetAiProviderHarnessUpdateResponses,
+  GetAiProviderLoginData,
+  GetAiProviderLoginErrors,
+  GetAiProviderLoginResponses,
   GetAiProviderStatusData,
   GetAiProviderStatusErrors,
   GetAiProviderStatusResponses,
@@ -832,6 +1475,36 @@ import type {
   GetAnalyticsEventsCountData,
   GetAnalyticsEventsCountErrors,
   GetAnalyticsEventsCountResponses,
+  GetAnalyticsGoalBreakdownData,
+  GetAnalyticsGoalBreakdownErrors,
+  GetAnalyticsGoalBreakdownResponses,
+  GetAnalyticsGoalData,
+  GetAnalyticsGoalErrors,
+  GetAnalyticsGoalResponses,
+  GetAnalyticsGoalStatsData,
+  GetAnalyticsGoalStatsErrors,
+  GetAnalyticsGoalStatsResponses,
+  GetAnalyticsIdentitySettingsData,
+  GetAnalyticsIdentitySettingsErrors,
+  GetAnalyticsIdentitySettingsResponses,
+  GetAnalyticsIngestKeyData,
+  GetAnalyticsIngestKeyEndpointData,
+  GetAnalyticsIngestKeyEndpointErrors,
+  GetAnalyticsIngestKeyEndpointResponses,
+  GetAnalyticsIngestKeyErrors,
+  GetAnalyticsIngestKeyResponses,
+  GetAnalyticsOverviewSummaryData,
+  GetAnalyticsOverviewSummaryErrors,
+  GetAnalyticsOverviewSummaryResponses,
+  GetAnalyticsPersonData,
+  GetAnalyticsPersonDeletionData,
+  GetAnalyticsPersonDeletionErrors,
+  GetAnalyticsPersonDeletionResponses,
+  GetAnalyticsPersonErrors,
+  GetAnalyticsPersonResponses,
+  GetAnalyticsPersonTimelineData,
+  GetAnalyticsPersonTimelineErrors,
+  GetAnalyticsPersonTimelineResponses,
   GetAnalyticsProjectsData,
   GetAnalyticsProjectsErrors,
   GetAnalyticsProjectsResponses,
@@ -883,12 +1556,21 @@ import type {
   GetAuditLogData,
   GetAuditLogErrors,
   GetAuditLogResponses,
+  GetAutofixCapabilityData,
+  GetAutofixCapabilityErrors,
+  GetAutofixCapabilityResponses,
+  GetAutofixIncidentData,
+  GetAutofixIncidentErrors,
+  GetAutofixIncidentResponses,
   GetBackupData,
   GetBackupErrors,
   GetBackupResponses,
   GetBackupScheduleData,
   GetBackupScheduleErrors,
   GetBackupScheduleResponses,
+  GetBlueprintData,
+  GetBlueprintErrors,
+  GetBlueprintResponses,
   GetBranchesByRepositoryIdData,
   GetBranchesByRepositoryIdErrors,
   GetBranchesByRepositoryIdResponses,
@@ -901,12 +1583,42 @@ import type {
   GetBulkActivationJobData,
   GetBulkActivationJobErrors,
   GetBulkActivationJobResponses,
+  GetCertificateMethodsData,
+  GetCertificateMethodsErrors,
+  GetCertificateMethodsResponses,
+  GetCertificateSettingsData,
+  GetCertificateSettingsErrors,
+  GetCertificateSettingsResponses,
   GetChallengeTokenData,
   GetChallengeTokenErrors,
   GetChallengeTokenResponses,
+  GetChangeImpactData,
+  GetChangeImpactErrors,
+  GetChangeImpactResponses,
   GetChatReadinessData,
   GetChatReadinessErrors,
   GetChatReadinessResponses,
+  GetChatSandboxChangesData,
+  GetChatSandboxChangesErrors,
+  GetChatSandboxChangesResponses,
+  GetChatSandboxData,
+  GetChatSandboxDiffData,
+  GetChatSandboxDiffErrors,
+  GetChatSandboxDiffResponses,
+  GetChatSandboxErrors,
+  GetChatSandboxResponses,
+  GetChatSuggestionModeData,
+  GetChatSuggestionModeErrors,
+  GetChatSuggestionModeResponses,
+  GetChatWorkspaceData,
+  GetChatWorkspaceErrors,
+  GetChatWorkspaceResponses,
+  GetCiBuildContextData,
+  GetCiBuildContextErrors,
+  GetCiBuildContextResponses,
+  GetCiBuilderData,
+  GetCiBuilderErrors,
+  GetCiBuilderResponses,
   GetCliStatusData,
   GetCliStatusErrors,
   GetCliStatusResponses,
@@ -917,6 +1629,8 @@ import type {
   GetCloudBackfillStatusResponses,
   GetCloudCapabilityData,
   GetCloudCapabilityResponses,
+  GetCloudflareProjectCapabilityData,
+  GetCloudflareProjectCapabilityResponses,
   GetCloudStatusData,
   GetCloudStatusResponses,
   GetCloudTelemetryStatusData,
@@ -931,9 +1645,21 @@ import type {
   GetCmdData,
   GetCmdErrors,
   GetCmdResponses,
+  GetComposePlacementData,
+  GetComposePlacementErrors,
+  GetComposePlacementResponses,
   GetComposeSecurityData,
   GetComposeSecurityErrors,
   GetComposeSecurityResponses,
+  GetComposeStatusData,
+  GetComposeStatusErrors,
+  GetComposeStatusResponses,
+  GetConnectionData,
+  GetConnectionErrors,
+  GetConnectionResponses,
+  GetConnectorEnvironmentHostsData,
+  GetConnectorEnvironmentHostsErrors,
+  GetConnectorEnvironmentHostsResponses,
   GetContainerDetailData,
   GetContainerDetailErrors,
   GetContainerDetailResponses,
@@ -947,6 +1673,12 @@ import type {
   GetContainerMetricsData,
   GetContainerMetricsErrors,
   GetContainerMetricsResponses,
+  GetContainerSecurityData,
+  GetContainerSecurityErrors,
+  GetContainerSecurityResponses,
+  GetControlPlaneReachData,
+  GetControlPlaneReachErrors,
+  GetControlPlaneReachResponses,
   GetConversationData,
   GetConversationDetailData,
   GetConversationDetailErrors,
@@ -962,6 +1694,9 @@ import type {
   GetCronExecutionsData,
   GetCronExecutionsErrors,
   GetCronExecutionsResponses,
+  GetCronMonitorData,
+  GetCronMonitorErrors,
+  GetCronMonitorResponses,
   GetCrossProjectTraceSiblingsData,
   GetCrossProjectTraceSiblingsErrors,
   GetCrossProjectTraceSiblingsResponses,
@@ -983,8 +1718,26 @@ import type {
   GetDashboardProjectsAnalyticsErrors,
   GetDashboardProjectsAnalyticsResponses,
   GetDashboardResponses,
+  GetDatabaseBackupData,
+  GetDatabaseBackupErrors,
+  GetDatabaseBackupResponses,
+  GetDatabaseRestoreData,
+  GetDatabaseRestoreErrors,
+  GetDatabaseRestoreResponses,
+  GetDataImportAvailabilityData,
+  GetDataImportAvailabilityErrors,
+  GetDataImportAvailabilityResponses,
+  GetDataImportData,
+  GetDataImportErrors,
+  GetDataImportResponses,
+  GetDeliveryCapabilitiesData,
+  GetDeliveryCapabilitiesErrors,
+  GetDeliveryCapabilitiesResponses,
   GetDeliveryData,
   GetDeliveryErrors,
+  GetDeliveryProfileData,
+  GetDeliveryProfileErrors,
+  GetDeliveryProfileResponses,
   GetDeliveryResponses,
   GetDeploymentByUploadRequestIdData,
   GetDeploymentByUploadRequestIdErrors,
@@ -994,6 +1747,9 @@ import type {
   GetDeploymentContainerLogContentResponses,
   GetDeploymentData,
   GetDeploymentErrors,
+  GetDeploymentImpactData,
+  GetDeploymentImpactErrors,
+  GetDeploymentImpactResponses,
   GetDeploymentJobLogsData,
   GetDeploymentJobLogsErrors,
   GetDeploymentJobLogsResponses,
@@ -1006,6 +1762,9 @@ import type {
   GetDeploymentOperationStatusData,
   GetDeploymentOperationStatusErrors,
   GetDeploymentOperationStatusResponses,
+  GetDeploymentRegressionsData,
+  GetDeploymentRegressionsErrors,
+  GetDeploymentRegressionsResponses,
   GetDeploymentResponses,
   GetDeploymentTokenData,
   GetDeploymentTokenErrors,
@@ -1037,6 +1796,18 @@ import type {
   GetDomainOrderErrors,
   GetDomainOrderResponses,
   GetDomainResponses,
+  GetDsnForwardingData,
+  GetDsnForwardingErrors,
+  GetDsnForwardingResponses,
+  GetEdgeRuleData,
+  GetEdgeRuleErrors,
+  GetEdgeRuleResponses,
+  GetEffectivePolicyData,
+  GetEffectivePolicyErrors,
+  GetEffectivePolicyResponses,
+  GetEgressRecordingData,
+  GetEgressRecordingErrors,
+  GetEgressRecordingResponses,
   GetEmailData,
   GetEmailErrors,
   GetEmailEventsData,
@@ -1068,26 +1839,68 @@ import type {
   GetEnvironmentDomainsData,
   GetEnvironmentDomainsErrors,
   GetEnvironmentDomainsResponses,
+  GetEnvironmentEgressRecordingData,
+  GetEnvironmentEgressRecordingErrors,
+  GetEnvironmentEgressRecordingResponses,
   GetEnvironmentErrors,
+  GetEnvironmentIpAccessData,
+  GetEnvironmentIpAccessErrors,
+  GetEnvironmentIpAccessResponses,
+  GetEnvironmentReachabilityData,
+  GetEnvironmentReachabilityErrors,
+  GetEnvironmentReachabilityResponses,
   GetEnvironmentResponses,
   GetEnvironmentsData,
   GetEnvironmentsErrors,
   GetEnvironmentsResponses,
+  GetEnvironmentVariableData,
+  GetEnvironmentVariableErrors,
+  GetEnvironmentVariableResponses,
   GetEnvironmentVariablesData,
   GetEnvironmentVariablesErrors,
   GetEnvironmentVariablesResponses,
   GetEnvironmentVariableValueData,
   GetEnvironmentVariableValueErrors,
   GetEnvironmentVariableValueResponses,
+  GetErrorAttachmentContentData,
+  GetErrorAttachmentContentErrors,
+  GetErrorAttachmentContentResponses,
+  GetErrorAttachmentUsageData,
+  GetErrorAttachmentUsageErrors,
+  GetErrorAttachmentUsageResponses,
+  GetErrorAutoResolveData,
+  GetErrorAutoResolveErrors,
+  GetErrorAutoResolveResponses,
   GetErrorDashboardStatsData,
   GetErrorDashboardStatsErrors,
   GetErrorDashboardStatsResponses,
+  GetErrorEventBySdkIdData,
+  GetErrorEventBySdkIdErrors,
+  GetErrorEventBySdkIdResponses,
   GetErrorEventData,
   GetErrorEventErrors,
   GetErrorEventResponses,
   GetErrorGroupData,
   GetErrorGroupErrors,
   GetErrorGroupResponses,
+  GetErrorGroupSuspectCommitsData,
+  GetErrorGroupSuspectCommitsErrors,
+  GetErrorGroupSuspectCommitsResponses,
+  GetErrorInboundFilterData,
+  GetErrorInboundFilterErrors,
+  GetErrorInboundFilterResponses,
+  GetErrorIngestStatusData,
+  GetErrorIngestStatusErrors,
+  GetErrorIngestStatusResponses,
+  GetErrorIssueTemplateData,
+  GetErrorIssueTemplateErrors,
+  GetErrorIssueTemplateResponses,
+  GetErrorSavedSearchData,
+  GetErrorSavedSearchErrors,
+  GetErrorSavedSearchResponses,
+  GetErrorSourceControlData,
+  GetErrorSourceControlErrors,
+  GetErrorSourceControlResponses,
   GetErrorStatsData,
   GetErrorStatsErrors,
   GetErrorStatsResponses,
@@ -1100,6 +1913,9 @@ import type {
   GetEventEntriesData,
   GetEventEntriesErrors,
   GetEventEntriesResponses,
+  GetEventPropertiesData,
+  GetEventPropertiesErrors,
+  GetEventPropertiesResponses,
   GetEventsCountData,
   GetEventsCountErrors,
   GetEventsCountResponses,
@@ -1112,6 +1928,15 @@ import type {
   GetEventVisitorsData,
   GetEventVisitorsErrors,
   GetEventVisitorsResponses,
+  GetExperimentData,
+  GetExperimentErrors,
+  GetExperimentResponses,
+  GetExperimentResultsData,
+  GetExperimentResultsErrors,
+  GetExperimentResultsResponses,
+  GetExperimentSafetySettingsData,
+  GetExperimentSafetySettingsErrors,
+  GetExperimentSafetySettingsResponses,
   GetExternalImageData,
   GetExternalImageErrors,
   GetExternalImageResponses,
@@ -1127,15 +1952,21 @@ import type {
   GetFileData,
   GetFileErrors,
   GetFileResponses,
+  GetFilteredTrafficData,
+  GetFilteredTrafficErrors,
+  GetFilteredTrafficResponses,
   GetFlagData,
   GetFlagErrors,
   GetFlagResponses,
   GetFlagSnapshotData,
   GetFlagSnapshotErrors,
   GetFlagSnapshotResponses,
+  GetFunnelData,
+  GetFunnelErrors,
   GetFunnelMetricsData,
   GetFunnelMetricsErrors,
   GetFunnelMetricsResponses,
+  GetFunnelResponses,
   GetGenaiTraceData,
   GetGenaiTraceErrors,
   GetGenaiTraceResponses,
@@ -1184,23 +2015,59 @@ import type {
   GetGroupedPageMetricsData,
   GetGroupedPageMetricsErrors,
   GetGroupedPageMetricsResponses,
+  GetGroupEnvVarData,
+  GetGroupEnvVarErrors,
+  GetGroupEnvVarResponses,
+  GetGroupRepositoryData,
+  GetGroupRepositoryErrors,
+  GetGroupRepositoryResponses,
+  GetHealthcheckDefaultsData,
+  GetHealthcheckDefaultsErrors,
+  GetHealthcheckDefaultsResponses,
   GetHealthData,
   GetHealthErrors,
   GetHealthResponses,
+  GetHostFactsData,
+  GetHostFactsErrors,
+  GetHostFactsResponses,
   GetHourlyVisitsData,
   GetHourlyVisitsErrors,
   GetHourlyVisitsResponses,
   GetHttpChallengeDebugData,
   GetHttpChallengeDebugErrors,
   GetHttpChallengeDebugResponses,
+  GetHttpCheckData,
+  GetHttpCheckErrors,
+  GetHttpCheckResponses,
   GetHttpChecksCapabilitiesData,
   GetHttpChecksCapabilitiesErrors,
   GetHttpChecksCapabilitiesResponses,
+  GetIdenticalBuildsData,
+  GetIdenticalBuildsErrors,
+  GetIdenticalBuildsResponses,
   GetImportStatusData,
   GetImportStatusErrors,
   GetImportStatusResponses,
+  GetInboundCapabilityData,
+  GetInboundCapabilityErrors,
+  GetInboundCapabilityResponses,
+  GetInboundDomainData,
+  GetInboundDomainErrors,
+  GetInboundDomainResponses,
+  GetInboundHealthData,
+  GetInboundHealthErrors,
+  GetInboundHealthResponses,
+  GetInboundMessageData,
+  GetInboundMessageErrors,
+  GetInboundMessageResponses,
+  GetInboundStatsData,
+  GetInboundStatsErrors,
+  GetInboundStatsResponses,
   GetIncidentData,
   GetIncidentErrors,
+  GetIncidentImpactData,
+  GetIncidentImpactErrors,
+  GetIncidentImpactResponses,
   GetIncidentResponses,
   GetIncidentUpdatesData,
   GetIncidentUpdatesErrors,
@@ -1208,6 +2075,30 @@ import type {
   GetIngestErrorsData,
   GetIngestErrorsErrors,
   GetIngestErrorsResponses,
+  GetIngressConnectorData,
+  GetIngressConnectorErrors,
+  GetIngressConnectorLinksData,
+  GetIngressConnectorLinksErrors,
+  GetIngressConnectorLinksResponses,
+  GetIngressConnectorResponses,
+  GetIngressHostnameData,
+  GetIngressHostnameErrors,
+  GetIngressHostnameResponses,
+  GetIngressSettingsData,
+  GetIngressSettingsErrors,
+  GetIngressSettingsResponses,
+  GetInheritedEnvVarsData,
+  GetInheritedEnvVarsErrors,
+  GetInheritedEnvVarsResponses,
+  GetInsightsCapabilitiesData,
+  GetInsightsCapabilitiesErrors,
+  GetInsightsCapabilitiesResponses,
+  GetInstantiationData,
+  GetInstantiationErrors,
+  GetInstantiationResponses,
+  GetInvocationKeyData,
+  GetInvocationKeyErrors,
+  GetInvocationKeyResponses,
   GetIpAccessControlData,
   GetIpAccessControlErrors,
   GetIpAccessControlResponses,
@@ -1229,33 +2120,66 @@ import type {
   GetLatestScansPerEnvironmentData,
   GetLatestScansPerEnvironmentErrors,
   GetLatestScansPerEnvironmentResponses,
+  GetLimitsOverviewData,
+  GetLimitsOverviewErrors,
+  GetLimitsOverviewResponses,
   GetLiveVisitorsListData,
   GetLiveVisitorsListErrors,
   GetLiveVisitorsListResponses,
   GetLogContextData,
   GetLogContextErrors,
   GetLogContextResponses,
+  GetManagedCaCertificateData,
+  GetManagedCaCertificateErrors,
+  GetManagedCaCertificateResponses,
   GetMcpData,
   GetMcpErrors,
   GetMcpResponses,
   GetMetricsOverTimeData,
   GetMetricsOverTimeErrors,
   GetMetricsOverTimeResponses,
+  GetModelCatalogData,
+  GetModelCatalogErrors,
+  GetModelCatalogResponses,
   GetMonitorData,
   GetMonitorErrors,
+  GetMonitorProbeLocationsData,
+  GetMonitorProbeLocationsErrors,
+  GetMonitorProbeLocationsResponses,
   GetMonitorResponses,
+  GetMyProjectAccessData,
+  GetMyProjectAccessErrors,
+  GetMyProjectAccessResponses,
+  GetNotificationDeliveryCoverageData,
+  GetNotificationDeliveryCoverageErrors,
+  GetNotificationDeliveryCoverageResponses,
   GetNotificationProviderData,
   GetNotificationProviderErrors,
   GetNotificationProviderResponses,
   GetNotificationRouteData,
   GetNotificationRouteErrors,
   GetNotificationRouteResponses,
+  GetOidcProviderData,
+  GetOidcProviderErrors,
+  GetOidcProviderResponses,
+  GetOnboardingData,
+  GetOnboardingErrors,
+  GetOnboardingResponses,
   GetOnDemandCertStatusData,
   GetOnDemandCertStatusErrors,
   GetOnDemandCertStatusResponses,
+  GetOperationBreakdownData,
+  GetOperationBreakdownErrors,
+  GetOperationBreakdownResponses,
+  GetOperationTrendData,
+  GetOperationTrendErrors,
+  GetOperationTrendResponses,
   GetOrCreateDsnData,
   GetOrCreateDsnErrors,
   GetOrCreateDsnResponses,
+  GetPageBackendData,
+  GetPageBackendErrors,
+  GetPageBackendResponses,
   GetPageFlowData,
   GetPageFlowErrors,
   GetPageFlowResponses,
@@ -1277,9 +2201,15 @@ import type {
   GetPendingActionData,
   GetPendingActionErrors,
   GetPendingActionResponses,
+  GetPerformanceIssueStatusData,
+  GetPerformanceIssueStatusErrors,
+  GetPerformanceIssueStatusResponses,
   GetPerformanceMetricsData,
   GetPerformanceMetricsErrors,
   GetPerformanceMetricsResponses,
+  GetPerformanceThresholdsData,
+  GetPerformanceThresholdsErrors,
+  GetPerformanceThresholdsResponses,
   GetPgUpgradeData,
   GetPgUpgradeErrors,
   GetPgUpgradeLogsData,
@@ -1298,12 +2228,24 @@ import type {
   GetPlatformInfoData,
   GetPlatformInfoErrors,
   GetPlatformInfoResponses,
+  GetPlatformShieldEntryData,
+  GetPlatformShieldEntryErrors,
+  GetPlatformShieldEntryResponses,
+  GetPlatformVersionData,
+  GetPlatformVersionErrors,
+  GetPlatformVersionResponses,
+  GetPluginAiToolsData,
+  GetPluginAiToolsErrors,
+  GetPluginAiToolsResponses,
   GetPostgresWalHealthData,
   GetPostgresWalHealthErrors,
   GetPostgresWalHealthResponses,
   GetPreferencesData,
   GetPreferencesErrors,
   GetPreferencesResponses,
+  GetPreviewDomainStatusData,
+  GetPreviewDomainStatusErrors,
+  GetPreviewDomainStatusResponses,
   GetPreviewGatewayLogsData,
   GetPreviewGatewayLogsErrors,
   GetPreviewGatewayLogsResponses,
@@ -1315,25 +2257,76 @@ import type {
   GetPricingData,
   GetPricingErrors,
   GetPricingResponses,
+  GetPrivateIngressData,
+  GetPrivateIngressErrors,
+  GetPrivateIngressResponses,
   GetPrivateIpData,
   GetPrivateIpErrors,
   GetPrivateIpResponses,
+  GetProjectAccessData,
+  GetProjectAccessErrors,
+  GetProjectAccessResponses,
+  GetProjectAiUsageData,
+  GetProjectAiUsageErrors,
+  GetProjectAiUsageResponses,
   GetProjectAlarmsSummaryData,
   GetProjectAlarmsSummaryErrors,
   GetProjectAlarmsSummaryResponses,
+  GetProjectAnalyticsSettingsData,
+  GetProjectAnalyticsSettingsErrors,
+  GetProjectAnalyticsSettingsResponses,
   GetProjectBySlugData,
   GetProjectBySlugErrors,
   GetProjectBySlugResponses,
   GetProjectCloudTelemetryData,
   GetProjectCloudTelemetryErrors,
   GetProjectCloudTelemetryResponses,
+  GetProjectComposeValidationData,
+  GetProjectComposeValidationErrors,
+  GetProjectComposeValidationResponses,
   GetProjectData,
+  GetProjectDeliverySettingsData,
+  GetProjectDeliverySettingsErrors,
+  GetProjectDeliverySettingsResponses,
   GetProjectDeploymentsData,
   GetProjectDeploymentsErrors,
   GetProjectDeploymentsResponses,
   GetProjectErrors,
+  GetProjectFeedbackData,
+  GetProjectFeedbackErrors,
+  GetProjectFeedbackResponses,
+  GetProjectGroupBySlugData,
+  GetProjectGroupBySlugErrors,
+  GetProjectGroupBySlugResponses,
+  GetProjectGroupData,
+  GetProjectGroupErrors,
+  GetProjectGroupMembershipData,
+  GetProjectGroupMembershipErrors,
+  GetProjectGroupMembershipResponses,
+  GetProjectGroupResponses,
+  GetProjectIngestSetupData,
+  GetProjectIngestSetupErrors,
+  GetProjectIngestSetupResponses,
+  GetProjectIngestStatusData,
+  GetProjectIngestStatusErrors,
+  GetProjectIngestStatusResponses,
+  GetProjectIpAccessData,
+  GetProjectIpAccessErrors,
+  GetProjectIpAccessResponses,
+  GetProjectLimitsData,
+  GetProjectLimitsErrors,
+  GetProjectLimitsResponses,
+  GetProjectPostgresLoginData,
+  GetProjectPostgresLoginErrors,
+  GetProjectPostgresLoginResponses,
   GetProjectResponses,
+  GetProjectRuntimeHealthData,
+  GetProjectRuntimeHealthErrors,
+  GetProjectRuntimeHealthResponses,
   GetProjectsData,
+  GetProjectSecretData,
+  GetProjectSecretErrors,
+  GetProjectSecretResponses,
   GetProjectsErrors,
   GetProjectServiceEnvironmentVariablesData,
   GetProjectServiceEnvironmentVariablesErrors,
@@ -1347,6 +2340,9 @@ import type {
   GetProjectsHealthData,
   GetProjectsHealthErrors,
   GetProjectsHealthResponses,
+  GetProjectShieldEntryData,
+  GetProjectShieldEntryErrors,
+  GetProjectShieldEntryResponses,
   GetProjectsMonitorHealthData,
   GetProjectsMonitorHealthErrors,
   GetProjectsMonitorHealthResponses,
@@ -1384,36 +2380,66 @@ import type {
   GetProxyLogsData,
   GetProxyLogsErrors,
   GetProxyLogsResponses,
+  GetPublicBranchData,
+  GetPublicBranchErrors,
   GetPublicBranchesData,
   GetPublicBranchesErrors,
   GetPublicBranchesResponses,
+  GetPublicBranchResponses,
   GetPublicComposePreviewData,
   GetPublicComposePreviewErrors,
   GetPublicComposePreviewResponses,
   GetPublicComposeServicesData,
   GetPublicComposeServicesErrors,
   GetPublicComposeServicesResponses,
+  GetPublicIngressStatusData,
+  GetPublicIngressStatusErrors,
+  GetPublicIngressStatusResponses,
   GetPublicIpData,
   GetPublicIpErrors,
   GetPublicIpResponses,
   GetPublicRepositoryData,
   GetPublicRepositoryErrors,
   GetPublicRepositoryResponses,
+  GetPublicStatusPageData,
+  GetPublicStatusPageErrors,
+  GetPublicStatusPageFeedData,
+  GetPublicStatusPageFeedErrors,
+  GetPublicStatusPageFeedResponses,
+  GetPublicStatusPageJsonData,
+  GetPublicStatusPageJsonErrors,
+  GetPublicStatusPageJsonResponses,
+  GetPublicStatusPageResponses,
   GetQueryContainerInfoData,
   GetQueryContainerInfoErrors,
   GetQueryContainerInfoResponses,
   GetQuotaData,
   GetQuotaErrors,
   GetQuotaResponses,
+  GetReachabilityChoicesData,
+  GetReachabilityChoicesErrors,
+  GetReachabilityChoicesResponses,
+  GetReachabilityRunData,
+  GetReachabilityRunErrors,
+  GetReachabilityRunResponses,
   GetRecentActivityData,
   GetRecentActivityErrors,
   GetRecentActivityResponses,
+  GetRecordOwnershipData,
+  GetRecordOwnershipErrors,
+  GetRecordOwnershipResponses,
+  GetReleaseHealthSeriesData,
+  GetReleaseHealthSeriesErrors,
+  GetReleaseHealthSeriesResponses,
   GetRemoteExternalImageData,
   GetRemoteExternalImageErrors,
   GetRemoteExternalImageResponses,
+  GetRepositoryBranchData,
+  GetRepositoryBranchErrors,
   GetRepositoryBranchesData,
   GetRepositoryBranchesErrors,
   GetRepositoryBranchesResponses,
+  GetRepositoryBranchResponses,
   GetRepositoryByIdData,
   GetRepositoryByIdErrors,
   GetRepositoryByIdResponses,
@@ -1447,30 +2473,66 @@ import type {
   GetRestoreCapabilitiesData,
   GetRestoreCapabilitiesErrors,
   GetRestoreCapabilitiesResponses,
+  GetRestoredDatabasesData,
+  GetRestoredDatabasesErrors,
+  GetRestoredDatabasesResponses,
   GetRestoreRunData,
   GetRestoreRunErrors,
   GetRestoreRunResponses,
+  GetRetentionData,
+  GetRetentionErrors,
+  GetRetentionResponses,
+  GetRoundTripData,
+  GetRoundTripErrors,
+  GetRoundTripResponses,
   GetRouteData,
   GetRouteErrors,
   GetRouteResponses,
+  GetRuleData,
+  GetRuleErrors,
+  GetRuleResponses,
   GetRunData,
   GetRunErrors,
+  GetRunJournalData,
+  GetRunJournalErrors,
+  GetRunJournalResponses,
   GetRunResponses,
+  GetRuntimeHealthData,
+  GetRuntimeHealthErrors,
+  GetRuntimeHealthResponses,
   GetRunWithLogsData,
   GetRunWithLogsErrors,
   GetRunWithLogsResponses,
-  GetS3CredentialsData,
-  GetS3CredentialsErrors,
-  GetS3CredentialsResponses,
   GetS3SourceData,
   GetS3SourceErrors,
   GetS3SourceResponses,
+  GetSandboxCreationBySandboxData,
+  GetSandboxCreationBySandboxErrors,
+  GetSandboxCreationBySandboxResponses,
+  GetSandboxCreationData,
+  GetSandboxCreationErrors,
+  GetSandboxCreationResponses,
   GetSandboxData,
   GetSandboxErrors,
+  GetSandboxImagePreparationData,
+  GetSandboxImagePreparationErrors,
+  GetSandboxImagePreparationResponses,
+  GetSandboxPlacementData,
+  GetSandboxPlacementErrors,
+  GetSandboxPlacementResponses,
+  GetSandboxResourceDefaultsData,
+  GetSandboxResourceDefaultsErrors,
+  GetSandboxResourceDefaultsResponses,
   GetSandboxResponses,
   GetSandboxStatusData,
   GetSandboxStatusErrors,
   GetSandboxStatusResponses,
+  GetSavedInsightData,
+  GetSavedInsightErrors,
+  GetSavedInsightResponses,
+  GetSavedSearchData,
+  GetSavedSearchErrors,
+  GetSavedSearchResponses,
   GetScanByDeploymentData,
   GetScanByDeploymentErrors,
   GetScanByDeploymentResponses,
@@ -1483,6 +2545,9 @@ import type {
   GetServiceBySlugData,
   GetServiceBySlugErrors,
   GetServiceBySlugResponses,
+  GetServiceClusterDnsData,
+  GetServiceClusterDnsErrors,
+  GetServiceClusterDnsResponses,
   GetServiceData,
   GetServiceEnvironmentVariableData,
   GetServiceEnvironmentVariableErrors,
@@ -1491,9 +2556,15 @@ import type {
   GetServiceEnvironmentVariablesErrors,
   GetServiceEnvironmentVariablesResponses,
   GetServiceErrors,
+  GetServiceHealthcheckData,
+  GetServiceHealthcheckErrors,
+  GetServiceHealthcheckResponses,
   GetServiceHealthStatusData,
   GetServiceHealthStatusErrors,
   GetServiceHealthStatusResponses,
+  GetServiceLogIngestionData,
+  GetServiceLogIngestionErrors,
+  GetServiceLogIngestionResponses,
   GetServicePreviewEnvironmentVariableNamesData,
   GetServicePreviewEnvironmentVariableNamesErrors,
   GetServicePreviewEnvironmentVariableNamesResponses,
@@ -1507,6 +2578,9 @@ import type {
   GetServiceStatsData,
   GetServiceStatsErrors,
   GetServiceStatsResponses,
+  GetServiceTlsData,
+  GetServiceTlsErrors,
+  GetServiceTlsResponses,
   GetServiceTypeParametersData,
   GetServiceTypeParametersErrors,
   GetServiceTypeParametersResponses,
@@ -1531,6 +2605,12 @@ import type {
   GetSettingsData,
   GetSettingsErrors,
   GetSettingsResponses,
+  GetShieldSettingsData,
+  GetShieldSettingsErrors,
+  GetShieldSettingsResponses,
+  GetShieldSummaryData,
+  GetShieldSummaryErrors,
+  GetShieldSummaryResponses,
   GetSkillData,
   GetSkillErrors,
   GetSkillResponses,
@@ -1540,12 +2620,39 @@ import type {
   GetSnapshotData,
   GetSnapshotErrors,
   GetSnapshotResponses,
+  GetSourceDeploymentByUploadRequestIdData,
+  GetSourceDeploymentByUploadRequestIdErrors,
+  GetSourceDeploymentByUploadRequestIdResponses,
   GetStaticBundleData,
   GetStaticBundleErrors,
   GetStaticBundleResponses,
   GetStatusOverviewData,
   GetStatusOverviewErrors,
   GetStatusOverviewResponses,
+  GetStatusPageData,
+  GetStatusPageErrors,
+  GetStatusPageMaintenanceData,
+  GetStatusPageMaintenanceErrors,
+  GetStatusPageMaintenanceResponses,
+  GetStatusPagePasswordData,
+  GetStatusPagePasswordErrors,
+  GetStatusPagePasswordResponses,
+  GetStatusPageResponses,
+  GetStatusPageSubscriptionsData,
+  GetStatusPageSubscriptionsErrors,
+  GetStatusPageSubscriptionsResponses,
+  GetStatusPageWebhookData,
+  GetStatusPageWebhookErrors,
+  GetStatusPageWebhookResponses,
+  GetSuggestionDefaultData,
+  GetSuggestionDefaultErrors,
+  GetSuggestionDefaultResponses,
+  GetSurveyData,
+  GetSurveyErrors,
+  GetSurveyResponses,
+  GetSurveyResultsData,
+  GetSurveyResultsErrors,
+  GetSurveyResultsResponses,
   GetSystemAlarmsSummaryData,
   GetSystemAlarmsSummaryErrors,
   GetSystemAlarmsSummaryResponses,
@@ -1554,7 +2661,13 @@ import type {
   GetTagsByRepositoryIdResponses,
   GetTeamData,
   GetTeamErrors,
+  GetTeamMemberData,
+  GetTeamMemberErrors,
+  GetTeamMemberResponses,
   GetTeamResponses,
+  GetTelemetrySettingsData,
+  GetTelemetrySettingsErrors,
+  GetTelemetrySettingsResponses,
   GetTimeBucketStatsData,
   GetTimeBucketStatsErrors,
   GetTimeBucketStatsResponses,
@@ -1585,6 +2698,9 @@ import type {
   GetUptimeHistoryData,
   GetUptimeHistoryErrors,
   GetUptimeHistoryResponses,
+  GetUsageByProjectData,
+  GetUsageByProjectErrors,
+  GetUsageByProjectResponses,
   GetUsageByProviderData,
   GetUsageByProviderErrors,
   GetUsageByProviderResponses,
@@ -1609,9 +2725,18 @@ import type {
   GetUserConversationDiagnosticsResponses,
   GetUserConversationErrors,
   GetUserConversationResponses,
+  GetUserConversationUsageData,
+  GetUserConversationUsageErrors,
+  GetUserConversationUsageResponses,
+  GetUserData,
+  GetUserErrors,
   GetUserPendingActionData,
   GetUserPendingActionErrors,
   GetUserPendingActionResponses,
+  GetUserResponses,
+  GetVaultEligibilityData,
+  GetVaultEligibilityErrors,
+  GetVaultEligibilityResponses,
   GetVisibleCustomDomainByHostnameData,
   GetVisibleCustomDomainByHostnameErrors,
   GetVisibleCustomDomainByHostnameResponses,
@@ -1645,6 +2770,24 @@ import type {
   GetWebhookData,
   GetWebhookErrors,
   GetWebhookResponses,
+  GetWorkflowCredentialData,
+  GetWorkflowCredentialErrors,
+  GetWorkflowCredentialResponses,
+  GetWorkflowRunData,
+  GetWorkflowRunErrors,
+  GetWorkflowRunResponses,
+  GetWorkflowSettingsData,
+  GetWorkflowSettingsErrors,
+  GetWorkflowSettingsResponses,
+  GetWorkflowsOverviewData,
+  GetWorkflowsOverviewErrors,
+  GetWorkflowsOverviewResponses,
+  GetWorkloadModeData,
+  GetWorkloadModeErrors,
+  GetWorkloadModeResponses,
+  GetWorkloadPendingChangesData,
+  GetWorkloadPendingChangesErrors,
+  GetWorkloadPendingChangesResponses,
   GetWorkspaceActivityData,
   GetWorkspaceActivityErrors,
   GetWorkspaceActivityResponses,
@@ -1666,6 +2809,9 @@ import type {
   GlobalLogHistogramData,
   GlobalLogHistogramErrors,
   GlobalLogHistogramResponses,
+  GrantDirectAccessData,
+  GrantDirectAccessErrors,
+  GrantDirectAccessResponses,
   GrantProjectAccessData,
   GrantProjectAccessErrors,
   GrantProjectAccessResponses,
@@ -1683,6 +2829,15 @@ import type {
   HasTracesData,
   HasTracesErrors,
   HasTracesResponses,
+  HeartbeatRunData,
+  HeartbeatRunErrors,
+  HeartbeatRunResponses,
+  IdentifyVisitorData,
+  IdentifyVisitorErrors,
+  IdentifyVisitorForTokenData,
+  IdentifyVisitorForTokenErrors,
+  IdentifyVisitorForTokenResponses,
+  IdentifyVisitorResponses,
   ImportApplicationWorkspaceGitData,
   ImportApplicationWorkspaceGitErrors,
   ImportApplicationWorkspaceGitResponses,
@@ -1695,6 +2850,12 @@ import type {
   ImportLocalAiProviderCredentialData,
   ImportLocalAiProviderCredentialErrors,
   ImportLocalAiProviderCredentialResponses,
+  ImportManagedRecordData,
+  ImportManagedRecordErrors,
+  ImportManagedRecordResponses,
+  ImportProjectServicesData,
+  ImportProjectServicesErrors,
+  ImportProjectServicesResponses,
   ImportTraefikAcmeJsonData,
   ImportTraefikAcmeJsonErrors,
   ImportTraefikAcmeJsonResponses,
@@ -1710,6 +2871,12 @@ import type {
   IngestMetricsData,
   IngestMetricsErrors,
   IngestMetricsResponses,
+  IngestNelReportsData,
+  IngestNelReportsErrors,
+  IngestNelReportsResponses,
+  IngestSecurityReportsData,
+  IngestSecurityReportsErrors,
+  IngestSecurityReportsResponses,
   IngestSentryEnvelopeData,
   IngestSentryEnvelopeErrors,
   IngestSentryEnvelopeResponses,
@@ -1731,9 +2898,18 @@ import type {
   InspectDropArchiveData,
   InspectDropArchiveErrors,
   InspectDropArchiveResponses,
+  InstantiateTemplateData,
+  InstantiateTemplateErrors,
+  InstantiateTemplateResponses,
+  IssueAgentKeyData,
+  IssueAgentKeyErrors,
+  IssueAgentKeyResponses,
   IssueRuntimeCredentialsData,
   IssueRuntimeCredentialsErrors,
   IssueRuntimeCredentialsResponses,
+  IssueWorkflowCredentialData,
+  IssueWorkflowCredentialErrors,
+  IssueWorkflowCredentialResponses,
   JobLogsData,
   JobLogsErrors,
   JobLogsResponses,
@@ -1758,6 +2934,9 @@ import type {
   KvGetData,
   KvGetErrors,
   KvGetResponses,
+  KvGetSettingsData,
+  KvGetSettingsErrors,
+  KvGetSettingsResponses,
   KvIncrData,
   KvIncrErrors,
   KvIncrResponses,
@@ -1776,27 +2955,75 @@ import type {
   KvUpdateData,
   KvUpdateErrors,
   KvUpdateResponses,
+  KvUpdateSettingsData,
+  KvUpdateSettingsErrors,
+  KvUpdateSettingsResponses,
   LatestRunForSourceData,
   LatestRunForSourceErrors,
   LatestRunForSourceResponses,
+  LeaveChatWorkspaceData,
+  LeaveChatWorkspaceErrors,
+  LeaveChatWorkspaceResponses,
   LinkApplicationProjectData,
   LinkApplicationProjectErrors,
   LinkApplicationProjectResponses,
+  LinkChatSandboxData,
+  LinkChatSandboxErrors,
+  LinkChatSandboxResponses,
   LinkCustomDomainToCertificateData,
   LinkCustomDomainToCertificateErrors,
   LinkCustomDomainToCertificateResponses,
+  LinkErrorGroupIssueData,
+  LinkErrorGroupIssueErrors,
+  LinkErrorGroupIssueResponses,
   LinkServiceToProjectData,
   LinkServiceToProjectErrors,
   LinkServiceToProjectResponses,
+  ListAccessBundlesData,
+  ListAccessBundlesErrors,
+  ListAccessBundlesGeneralData,
+  ListAccessBundlesGeneralErrors,
+  ListAccessBundlesGeneralResponses,
+  ListAccessBundlesResponses,
+  ListAccessProvidersData,
+  ListAccessProvidersErrors,
+  ListAccessProvidersResponses,
+  ListAccessServicesData,
+  ListAccessServicesErrors,
+  ListAccessServicesGeneralData,
+  ListAccessServicesGeneralErrors,
+  ListAccessServicesGeneralResponses,
+  ListAccessServicesResponses,
+  ListAccessSessionsData,
+  ListAccessSessionsErrors,
+  ListAccessSessionsGeneralData,
+  ListAccessSessionsGeneralErrors,
+  ListAccessSessionsGeneralResponses,
+  ListAccessSessionsResponses,
+  ListAccessVaultsData,
+  ListAccessVaultsErrors,
+  ListAccessVaultsGeneralData,
+  ListAccessVaultsGeneralErrors,
+  ListAccessVaultsGeneralResponses,
+  ListAccessVaultsResponses,
+  ListAgentKeysData,
+  ListAgentKeysErrors,
+  ListAgentKeysResponses,
   ListAgentRunsData,
   ListAgentRunsErrors,
   ListAgentRunsResponses,
   ListAgentsData,
   ListAgentsErrors,
   ListAgentsResponses,
+  ListAiCostByCustomerData,
+  ListAiCostByCustomerErrors,
+  ListAiCostByCustomerResponses,
   ListAiProvidersData,
   ListAiProvidersErrors,
   ListAiProvidersResponses,
+  ListAlertRuleFiresData,
+  ListAlertRuleFiresErrors,
+  ListAlertRuleFiresResponses,
   ListAlertRulesData,
   ListAlertRulesErrors,
   ListAlertRulesResponses,
@@ -1809,9 +3036,18 @@ import type {
   ListAllRunsData,
   ListAllRunsErrors,
   ListAllRunsResponses,
+  ListAllWorkflowRunsData,
+  ListAllWorkflowRunsErrors,
+  ListAllWorkflowRunsResponses,
+  ListAnalyticsGoalsData,
+  ListAnalyticsGoalsErrors,
+  ListAnalyticsGoalsResponses,
   ListAnalyticsIngestKeysData,
   ListAnalyticsIngestKeysErrors,
   ListAnalyticsIngestKeysResponses,
+  ListAnalyticsPersonDeletionsData,
+  ListAnalyticsPersonDeletionsErrors,
+  ListAnalyticsPersonDeletionsResponses,
   ListApiKeysData,
   ListApiKeysErrors,
   ListApiKeysResponses,
@@ -1827,6 +3063,12 @@ import type {
   ListAuditLogsData,
   ListAuditLogsErrors,
   ListAuditLogsResponses,
+  ListAutofixIncidentEventsData,
+  ListAutofixIncidentEventsErrors,
+  ListAutofixIncidentEventsResponses,
+  ListAutofixIncidentsData,
+  ListAutofixIncidentsErrors,
+  ListAutofixIncidentsResponses,
   ListAvailableContainersData,
   ListAvailableContainersErrors,
   ListAvailableContainersResponses,
@@ -1842,6 +3084,27 @@ import type {
   ListBackupsForScheduleData,
   ListBackupsForScheduleErrors,
   ListBackupsForScheduleResponses,
+  ListBlueprintVersionsData,
+  ListBlueprintVersionsErrors,
+  ListBlueprintVersionsResponses,
+  ListChatOperationsData,
+  ListChatOperationsErrors,
+  ListChatOperationsResponses,
+  ListChatPluginWatchesData,
+  ListChatPluginWatchesErrors,
+  ListChatPluginWatchesResponses,
+  ListChatResourcesData,
+  ListChatResourcesErrors,
+  ListChatResourcesResponses,
+  ListChatSandboxFilesData,
+  ListChatSandboxFilesErrors,
+  ListChatSandboxFilesResponses,
+  ListClientOutcomesData,
+  ListClientOutcomesErrors,
+  ListClientOutcomesResponses,
+  ListCodingAgentsData,
+  ListCodingAgentsErrors,
+  ListCodingAgentsResponses,
   ListCommitsByRepositoryIdData,
   ListCommitsByRepositoryIdErrors,
   ListCommitsByRepositoryIdResponses,
@@ -1860,33 +3123,78 @@ import type {
   ListConversationsData,
   ListConversationsErrors,
   ListConversationsResponses,
+  ListCronMonitorRunsData,
+  ListCronMonitorRunsErrors,
+  ListCronMonitorRunsResponses,
+  ListCronMonitorsData,
+  ListCronMonitorsErrors,
+  ListCronMonitorsResponses,
   ListCustomDomainsForProjectData,
   ListCustomDomainsForProjectErrors,
   ListCustomDomainsForProjectResponses,
   ListDashboardsData,
   ListDashboardsErrors,
   ListDashboardsResponses,
+  ListDatabaseBackupSchedulesData,
+  ListDatabaseBackupSchedulesErrors,
+  ListDatabaseBackupSchedulesResponses,
+  ListDatabaseBackupsData,
+  ListDatabaseBackupsErrors,
+  ListDatabaseBackupsResponses,
+  ListDatabaseRestoresData,
+  ListDatabaseRestoresErrors,
+  ListDatabaseRestoresResponses,
+  ListDataImportsData,
+  ListDataImportsErrors,
+  ListDataImportsResponses,
   ListDeliveriesData,
   ListDeliveriesErrors,
   ListDeliveriesResponses,
+  ListDeliveryProfilesData,
+  ListDeliveryProfilesErrors,
+  ListDeliveryProfilesResponses,
   ListDeploymentContainerLogsData,
   ListDeploymentContainerLogsErrors,
   ListDeploymentContainerLogsResponses,
+  ListDeploymentImpactsData,
+  ListDeploymentImpactsErrors,
+  ListDeploymentImpactsResponses,
   ListDeploymentTokensData,
   ListDeploymentTokensErrors,
   ListDeploymentTokensResponses,
+  ListDirData,
+  ListDirErrors,
+  ListDirResponses,
   ListDiscoverableDomainsData,
   ListDiscoverableDomainsErrors,
   ListDiscoverableDomainsResponses,
   ListDnsProvidersData,
   ListDnsProvidersErrors,
   ListDnsProvidersResponses,
+  ListDnsQueriesData,
+  ListDnsQueriesErrors,
+  ListDnsQueriesResponses,
+  ListDnsRecordsData,
+  ListDnsRecordsErrors,
+  ListDnsRecordsResponses,
+  ListDnsResolversData,
+  ListDnsResolversErrors,
+  ListDnsResolversResponses,
+  ListDomainDeliveryBindingsData,
+  ListDomainDeliveryBindingsErrors,
+  ListDomainDeliveryBindingsResponses,
   ListDomainsData,
   ListDomainsErrors,
   ListDomainsResponses,
   ListDsnsData,
   ListDsnsErrors,
   ListDsnsResponses,
+  ListEdgeRulesData,
+  ListEdgeRulesErrors,
+  ListEdgeRulesResponses,
+  ListEgressRecordsData,
+  ListEgressRecordsErrors,
+  ListEgressRecordsResponses,
   ListEmailDomainProjectsData,
   ListEmailDomainProjectsErrors,
   ListEmailDomainProjectsResponses,
@@ -1905,16 +3213,43 @@ import type {
   ListEntitiesData,
   ListEntitiesErrors,
   ListEntitiesResponses,
+  ListEnvironmentEgressRecordsData,
+  ListEnvironmentEgressRecordsErrors,
+  ListEnvironmentEgressRecordsResponses,
+  ListErrorEventAttachmentsData,
+  ListErrorEventAttachmentsErrors,
+  ListErrorEventAttachmentsResponses,
   ListErrorEventsData,
   ListErrorEventsErrors,
   ListErrorEventsResponses,
+  ListErrorGroupActivityData,
+  ListErrorGroupActivityErrors,
+  ListErrorGroupActivityResponses,
+  ListErrorGroupFingerprintsData,
+  ListErrorGroupFingerprintsErrors,
+  ListErrorGroupFingerprintsResponses,
+  ListErrorGroupIssuesData,
+  ListErrorGroupIssuesErrors,
+  ListErrorGroupIssuesResponses,
   ListErrorGroupsData,
   ListErrorGroupsErrors,
   ListErrorGroupsResponses,
+  ListErrorInboundFiltersData,
+  ListErrorInboundFiltersErrors,
+  ListErrorInboundFiltersResponses,
+  ListErrorOwnershipRulesData,
+  ListErrorOwnershipRulesErrors,
+  ListErrorOwnershipRulesResponses,
+  ListErrorSavedSearchesData,
+  ListErrorSavedSearchesErrors,
+  ListErrorSavedSearchesResponses,
   ListEventsData,
   ListEventsResponses,
   ListEventTypesData,
   ListEventTypesResponses,
+  ListExperimentsData,
+  ListExperimentsErrors,
+  ListExperimentsResponses,
   ListExternalImagesData,
   ListExternalImagesErrors,
   ListExternalImagesResponses,
@@ -1924,9 +3259,15 @@ import type {
   ListFacetsData,
   ListFacetsErrors,
   ListFacetsResponses,
+  ListFeedbackAttachmentsData,
+  ListFeedbackAttachmentsErrors,
+  ListFeedbackAttachmentsResponses,
   ListFlagsData,
   ListFlagsErrors,
   ListFlagsResponses,
+  ListForwardingStatusData,
+  ListForwardingStatusErrors,
+  ListForwardingStatusResponses,
   ListFunnelsData,
   ListFunnelsErrors,
   ListFunnelsResponses,
@@ -1942,18 +3283,51 @@ import type {
   ListGlobalSkillsData,
   ListGlobalSkillsErrors,
   ListGlobalSkillsResponses,
+  ListGoalsData,
+  ListGoalsErrors,
+  ListGoalsResponses,
+  ListGroupEnvVarsData,
+  ListGroupEnvVarsErrors,
+  ListGroupEnvVarsResponses,
+  ListGroupRoutesData,
+  ListGroupRoutesErrors,
+  ListGroupRoutesResponses,
   ListHttpCheckPresetsData,
   ListHttpCheckPresetsErrors,
   ListHttpCheckPresetsResponses,
   ListHttpChecksData,
   ListHttpChecksErrors,
   ListHttpChecksResponses,
+  ListInboundAddressesData,
+  ListInboundAddressesErrors,
+  ListInboundAddressesResponses,
+  ListInboundDomainsData,
+  ListInboundDomainsErrors,
+  ListInboundDomainsResponses,
+  ListInboundMessagesData,
+  ListInboundMessagesErrors,
+  ListInboundMessagesResponses,
   ListIncidentsData,
   ListIncidentsErrors,
   ListIncidentsResponses,
+  ListIngressConnectorsData,
+  ListIngressConnectorsResponses,
+  ListIngressHostnamesData,
+  ListIngressHostnamesResponses,
+  ListIngressProvidersData,
+  ListIngressProvidersResponses,
   ListInsightsData,
   ListInsightsErrors,
   ListInsightsResponses,
+  ListInstantiationsData,
+  ListInstantiationsErrors,
+  ListInstantiationsResponses,
+  ListInternalAccessGrantsData,
+  ListInternalAccessGrantsErrors,
+  ListInternalAccessGrantsResponses,
+  ListInternalAccessSandboxGrantsData,
+  ListInternalAccessSandboxGrantsErrors,
+  ListInternalAccessSandboxGrantsResponses,
   ListIpAccessControlData,
   ListIpAccessControlErrors,
   ListIpAccessControlResponses,
@@ -1963,6 +3337,9 @@ import type {
   ListKnownAiAgentsData,
   ListKnownAiAgentsErrors,
   ListKnownAiAgentsResponses,
+  ListLogIngestKeysData,
+  ListLogIngestKeysErrors,
+  ListLogIngestKeysResponses,
   ListManagedDomainsData,
   ListManagedDomainsErrors,
   ListManagedDomainsResponses,
@@ -1981,12 +3358,21 @@ import type {
   ListMetricNamesData,
   ListMetricNamesErrors,
   ListMetricNamesResponses,
+  ListModelCatalogEntriesData,
+  ListModelCatalogEntriesErrors,
+  ListModelCatalogEntriesResponses,
   ListModelsData,
   ListModelsErrors,
   ListModelsResponses,
   ListMonitorsData,
   ListMonitorsErrors,
   ListMonitorsResponses,
+  ListNodeModesData,
+  ListNodeModesErrors,
+  ListNodeModesResponses,
+  ListNodeSandboxesData,
+  ListNodeSandboxesErrors,
+  ListNodeSandboxesResponses,
   ListNotificationProvidersData,
   ListNotificationProvidersErrors,
   ListNotificationProvidersResponses,
@@ -2003,6 +3389,9 @@ import type {
   ListOnDemandCertsData,
   ListOnDemandCertsErrors,
   ListOnDemandCertsResponses,
+  ListOperationsData,
+  ListOperationsErrors,
+  ListOperationsResponses,
   ListOrdersData,
   ListOrdersErrors,
   ListOrdersResponses,
@@ -2015,15 +3404,36 @@ import type {
   ListPgUpgradesData,
   ListPgUpgradesErrors,
   ListPgUpgradesResponses,
+  ListPlatformShieldEntriesData,
+  ListPlatformShieldEntriesErrors,
+  ListPlatformShieldEntriesResponses,
   ListPresetsData,
   ListPresetsErrors,
   ListPresetsResponses,
+  ListPrimaryEndpointsData,
+  ListPrimaryEndpointsErrors,
+  ListPrimaryEndpointsResponses,
+  ListProguardMappingsData,
+  ListProguardMappingsErrors,
+  ListProguardMappingsResponses,
   ListProjectAccessData,
   ListProjectAccessErrors,
   ListProjectAccessResponses,
   ListProjectAlarmsData,
   ListProjectAlarmsErrors,
   ListProjectAlarmsResponses,
+  ListProjectDatabasesData,
+  ListProjectDatabasesErrors,
+  ListProjectDatabasesResponses,
+  ListProjectFeedbackData,
+  ListProjectFeedbackErrors,
+  ListProjectFeedbackResponses,
+  ListProjectGroupsData,
+  ListProjectGroupsErrors,
+  ListProjectGroupsResponses,
+  ListProjectPeopleData,
+  ListProjectPeopleErrors,
+  ListProjectPeopleResponses,
   ListProjectScansData,
   ListProjectScansErrors,
   ListProjectScansResponses,
@@ -2033,6 +3443,9 @@ import type {
   ListProjectServicesData,
   ListProjectServicesErrors,
   ListProjectServicesResponses,
+  ListProjectShieldEntriesData,
+  ListProjectShieldEntriesErrors,
+  ListProjectShieldEntriesResponses,
   ListProjectTemplatesData,
   ListProjectTemplatesErrors,
   ListProjectTemplatesResponses,
@@ -2047,9 +3460,14 @@ import type {
   ListProviderZonesResponses,
   ListPublicProvidersData,
   ListPublicProvidersResponses,
+  ListReachabilityRunsData,
+  ListReachabilityRunsResponses,
   ListReleaseFilesData,
   ListReleaseFilesErrors,
   ListReleaseFilesResponses,
+  ListReleaseHealthData,
+  ListReleaseHealthErrors,
+  ListReleaseHealthResponses,
   ListReleasesData,
   ListReleasesErrors,
   ListReleasesResponses,
@@ -2074,12 +3492,27 @@ import type {
   ListRoutesData,
   ListRoutesErrors,
   ListRoutesResponses,
+  ListRulesData,
+  ListRulesErrors,
+  ListRulesResponses,
   ListS3SourcesData,
   ListS3SourcesErrors,
   ListS3SourcesResponses,
   ListSandboxesData,
   ListSandboxesErrors,
   ListSandboxesResponses,
+  ListSandboxInternalAddressesData,
+  ListSandboxInternalAddressesErrors,
+  ListSandboxInternalAddressesResponses,
+  ListSandboxServicesData,
+  ListSandboxServicesErrors,
+  ListSandboxServicesResponses,
+  ListSavedInsightsData,
+  ListSavedInsightsErrors,
+  ListSavedInsightsResponses,
+  ListSavedSearchesData,
+  ListSavedSearchesErrors,
+  ListSavedSearchesResponses,
   ListScheduleRunJobsData,
   ListScheduleRunJobsErrors,
   ListScheduleRunJobsResponses,
@@ -2089,9 +3522,18 @@ import type {
   ListScheduleServicesData,
   ListScheduleServicesErrors,
   ListScheduleServicesResponses,
+  ListSecretHistoryData,
+  ListSecretHistoryErrors,
+  ListSecretHistoryResponses,
+  ListSecretRequestsData,
+  ListSecretRequestsErrors,
+  ListSecretRequestsResponses,
   ListSecretsData,
   ListSecretsErrors,
   ListSecretsResponses,
+  ListServiceGrantsData,
+  ListServiceGrantsErrors,
+  ListServiceGrantsResponses,
   ListServiceHealthStatusesData,
   ListServiceHealthStatusesErrors,
   ListServiceHealthStatusesResponses,
@@ -2104,6 +3546,15 @@ import type {
   ListServicesData,
   ListServicesErrors,
   ListServicesResponses,
+  ListShieldEventsData,
+  ListShieldEventsErrors,
+  ListShieldEventsResponses,
+  ListShieldProposalsData,
+  ListShieldProposalsErrors,
+  ListShieldProposalsResponses,
+  ListShieldTokensData,
+  ListShieldTokensErrors,
+  ListShieldTokensResponses,
   ListSkillsData,
   ListSkillsErrors,
   ListSkillsResponses,
@@ -2125,6 +3576,27 @@ import type {
   ListStaticBundlesData,
   ListStaticBundlesErrors,
   ListStaticBundlesResponses,
+  ListStatusPageDomainsData,
+  ListStatusPageDomainsErrors,
+  ListStatusPageDomainsResponses,
+  ListStatusPageMaintenancesData,
+  ListStatusPageMaintenancesErrors,
+  ListStatusPageMaintenancesResponses,
+  ListStatusPagesData,
+  ListStatusPagesErrors,
+  ListStatusPagesResponses,
+  ListStatusPageSubscribersData,
+  ListStatusPageSubscribersErrors,
+  ListStatusPageSubscribersResponses,
+  ListStatusPageWebhooksData,
+  ListStatusPageWebhooksErrors,
+  ListStatusPageWebhooksResponses,
+  ListSurveyResponsesData,
+  ListSurveyResponsesErrors,
+  ListSurveyResponsesResponses,
+  ListSurveysData,
+  ListSurveysErrors,
+  ListSurveysResponses,
   ListSyncedRepositoriesData,
   ListSyncedRepositoriesErrors,
   ListSyncedRepositoriesResponses,
@@ -2140,12 +3612,24 @@ import type {
   ListTeamsData,
   ListTeamsErrors,
   ListTeamsResponses,
+  ListTelemetryReleasesData,
+  ListTelemetryReleasesErrors,
+  ListTelemetryReleasesResponses,
   ListThreadArtifactsData,
   ListThreadArtifactsErrors,
   ListThreadArtifactsResponses,
   ListTraefikDiscoveredRoutesData,
   ListTraefikDiscoveredRoutesErrors,
   ListTraefikDiscoveredRoutesResponses,
+  ListTrafficFiltersData,
+  ListTrafficFiltersErrors,
+  ListTrafficFiltersResponses,
+  ListUnpricedModelsData,
+  ListUnpricedModelsErrors,
+  ListUnpricedModelsResponses,
+  ListUnroutedMailData,
+  ListUnroutedMailErrors,
+  ListUnroutedMailResponses,
   ListUserPendingActionsData,
   ListUserPendingActionsErrors,
   ListUserPendingActionsResponses,
@@ -2155,11 +3639,35 @@ import type {
   ListVariableHistoryData,
   ListVariableHistoryErrors,
   ListVariableHistoryResponses,
+  ListVaultAccessEventsData,
+  ListVaultAccessEventsErrors,
+  ListVaultAccessEventsResponses,
+  ListVaultLinksData,
+  ListVaultLinksErrors,
+  ListVaultLinksResponses,
   ListWebhooksData,
   ListWebhooksErrors,
   ListWebhooksResponses,
+  ListWorkflowDefinitionsData,
+  ListWorkflowDefinitionsErrors,
+  ListWorkflowDefinitionsResponses,
+  ListWorkflowGrantsData,
+  ListWorkflowGrantsErrors,
+  ListWorkflowGrantsResponses,
+  ListWorkflowProjectKeysData,
+  ListWorkflowProjectKeysErrors,
+  ListWorkflowProjectKeysResponses,
+  ListWorkflowRunsData,
+  ListWorkflowRunsErrors,
+  ListWorkflowRunsResponses,
+  ListWorkflowStepsData,
+  ListWorkflowStepsErrors,
+  ListWorkflowStepsResponses,
   LoginData,
   LoginErrors,
+  LogIngestBudgetData,
+  LogIngestBudgetErrors,
+  LogIngestBudgetResponses,
   LoginResponses,
   LogoutData,
   LogoutErrors,
@@ -2167,12 +3675,30 @@ import type {
   LookupDnsARecordsData,
   LookupDnsARecordsErrors,
   LookupDnsARecordsResponses,
+  LookupProjectUserData,
+  LookupProjectUserErrors,
+  LookupProjectUserResponses,
+  LookupShieldClientData,
+  LookupShieldClientErrors,
+  LookupShieldClientResponses,
+  MergeErrorGroupsData,
+  MergeErrorGroupsErrors,
+  MergeErrorGroupsResponses,
+  MeshEnrollData,
+  MeshEnrollErrors,
+  MeshEnrollResponses,
+  MigrateS3ServiceData,
+  MigrateS3ServiceErrors,
+  MigrateS3ServiceResponses,
   MintEnrollmentTokenData,
   MintEnrollmentTokenErrors,
   MintEnrollmentTokenResponses,
   MkdirData,
   MkdirErrors,
   MkdirResponses,
+  MoveComposeStackData,
+  MoveComposeStackErrors,
+  MoveComposeStackResponses,
   NodeCapabilityGetData,
   NodeCapabilityGetErrors,
   NodeCapabilityGetResponses,
@@ -2182,25 +3708,94 @@ import type {
   NodeHeartbeatData,
   NodeHeartbeatErrors,
   NodeHeartbeatResponses,
+  NodeInstanceEnvData,
+  NodeInstanceEnvErrors,
+  NodeInstanceEnvResponses,
+  NodeMetricsCreateAlertRuleData,
+  NodeMetricsCreateAlertRuleErrors,
+  NodeMetricsCreateAlertRuleResponses,
+  NodeMetricsDeleteAlertRuleData,
+  NodeMetricsDeleteAlertRuleErrors,
+  NodeMetricsDeleteAlertRuleResponses,
+  NodeMetricsGetAlertRuleData,
+  NodeMetricsGetAlertRuleErrors,
+  NodeMetricsGetAlertRuleResponses,
   NodeMetricsGetAlertRulesData,
   NodeMetricsGetAlertRulesErrors,
   NodeMetricsGetAlertRulesResponses,
+  NodeMetricsGetClusterLatestData,
+  NodeMetricsGetClusterLatestErrors,
+  NodeMetricsGetClusterLatestResponses,
+  NodeMetricsGetClusterRangeData,
+  NodeMetricsGetClusterRangeErrors,
+  NodeMetricsGetClusterRangeResponses,
+  NodeMetricsGetDiskHealthData,
+  NodeMetricsGetDiskHealthErrors,
+  NodeMetricsGetDiskHealthResponses,
   NodeMetricsGetLatestData,
   NodeMetricsGetLatestErrors,
   NodeMetricsGetLatestResponses,
   NodeMetricsGetRangeData,
   NodeMetricsGetRangeErrors,
   NodeMetricsGetRangeResponses,
+  NodeMetricsGetReportingData,
+  NodeMetricsGetReportingErrors,
+  NodeMetricsGetReportingResponses,
   NodeMetricsUpdateAlertRuleData,
   NodeMetricsUpdateAlertRuleErrors,
   NodeMetricsUpdateAlertRuleResponses,
+  NodePairingCancelData,
+  NodePairingCancelErrors,
+  NodePairingCancelResponses,
+  NodePairingCreateData,
+  NodePairingCreateErrors,
+  NodePairingCreateResponses,
+  NodePairingListData,
+  NodePairingListErrors,
+  NodePairingListResponses,
+  NodeSshEnrollmentCreateData,
+  NodeSshEnrollmentCreateErrors,
+  NodeSshEnrollmentCreateResponses,
+  NodeSshEnrollmentGetData,
+  NodeSshEnrollmentGetErrors,
+  NodeSshEnrollmentGetResponses,
+  NodeSshEnrollmentListData,
+  NodeSshEnrollmentListErrors,
+  NodeSshEnrollmentListResponses,
+  NodeSshHostKeyData,
+  NodeSshHostKeyErrors,
+  NodeSshHostKeyResponses,
+  NodeStateStatusData,
+  NodeStateStatusErrors,
+  NodeStateStatusResponses,
   ObservabilityFullEventData,
   ObservabilityFullEventErrors,
   ObservabilityFullEventResponses,
   ObservabilityListEventsData,
   ObservabilityListEventsErrors,
   ObservabilityListEventsResponses,
+  OfrepPublicBulkData,
+  OfrepPublicBulkErrors,
+  OfrepPublicBulkResponses,
+  OfrepPublicSingleData,
+  OfrepPublicSingleErrors,
+  OfrepPublicSingleResponses,
+  OfrepServerBulkData,
+  OfrepServerBulkErrors,
+  OfrepServerBulkResponses,
+  OfrepServerSingleData,
+  OfrepServerSingleErrors,
+  OfrepServerSingleResponses,
   OidcCallbackData,
+  OpenAutofixIncidentData,
+  OpenAutofixIncidentErrors,
+  OpenAutofixIncidentResponses,
+  OpenRepositoryPullRequestData,
+  OpenRepositoryPullRequestErrors,
+  OpenRepositoryPullRequestResponses,
+  OpenWorkflowDevData,
+  OpenWorkflowDevErrors,
+  OpenWorkflowDevResponses,
   PatchAdminGateData,
   PatchAdminGateErrors,
   PatchAdminGateResponses,
@@ -2213,39 +3808,93 @@ import type {
   PauseSandboxData,
   PauseSandboxErrors,
   PauseSandboxResponses,
+  PlaneIdentityData,
+  PlaneIdentityErrors,
+  PlaneIdentityResponses,
+  PlanEnvironmentReachabilityData,
+  PlanEnvironmentReachabilityErrors,
+  PlanEnvironmentReachabilityResponses,
+  PlanInboundSetupData,
+  PlanInboundSetupErrors,
+  PlanInboundSetupResponses,
   PlanRestoreData,
   PlanRestoreErrors,
   PlanRestoreResponses,
+  PollWorkflowDevData,
+  PollWorkflowDevErrors,
+  PollWorkflowDevResponses,
   PostDnsAckData,
   PostDnsAckErrors,
   PostDnsAckResponses,
+  PrepareSandboxImagesData,
+  PrepareSandboxImagesErrors,
+  PrepareSandboxImagesResponses,
   PreviewActivityReportData,
   PreviewActivityReportErrors,
   PreviewActivityReportResponses,
   PreviewAlertData,
   PreviewAlertErrors,
   PreviewAlertResponses,
+  PreviewDomainDeliveryBindingData,
+  PreviewDomainDeliveryBindingErrors,
+  PreviewDomainDeliveryBindingResponses,
   PreviewFunnelMetricsData,
   PreviewFunnelMetricsErrors,
   PreviewFunnelMetricsResponses,
   PreviewHostnameModeData,
   PreviewHostnameModeErrors,
   PreviewHostnameModeResponses,
+  PreviewStatusPageData,
+  PreviewStatusPageErrors,
+  PreviewStatusPageResponses,
+  ProjectAccessVaultsData,
+  ProjectAccessVaultsErrors,
+  ProjectAccessVaultsResponses,
   PromoteClusterMemberData,
   PromoteClusterMemberErrors,
   PromoteClusterMemberResponses,
   PromoteDeploymentData,
   PromoteDeploymentErrors,
   PromoteDeploymentResponses,
+  ProvideSecretData,
+  ProvideSecretErrors,
+  ProvideSecretResponses,
+  ProvisionCiBuilderData,
+  ProvisionCiBuilderErrors,
+  ProvisionCiBuilderResponses,
   ProvisionDomainData,
   ProvisionDomainErrors,
   ProvisionDomainResponses,
+  PublicSurveysData,
+  PublicSurveysErrors,
+  PublicSurveysResponses,
+  PublishStatusPageData,
+  PublishStatusPageErrors,
+  PublishStatusPageResponses,
+  PurgeAssetCacheData,
+  PurgeAssetCacheErrors,
+  PurgeAssetCacheResponses,
+  PurgeEnvironmentAssetCacheData,
+  PurgeEnvironmentAssetCacheErrors,
+  PurgeEnvironmentAssetCacheResponses,
   PurgeProjectLogsData,
   PurgeProjectLogsErrors,
   PurgeProjectLogsResponses,
   PushExternalImageData,
   PushExternalImageErrors,
   PushExternalImageResponses,
+  PutEnvironmentIpAccessData,
+  PutEnvironmentIpAccessErrors,
+  PutEnvironmentIpAccessResponses,
+  PutPluginAiToolsData,
+  PutPluginAiToolsErrors,
+  PutPluginAiToolsResponses,
+  PutPrivateIngressData,
+  PutPrivateIngressErrors,
+  PutPrivateIngressResponses,
+  PutProjectIpAccessData,
+  PutProjectIpAccessErrors,
+  PutProjectIpAccessResponses,
   QueryDataData,
   QueryDataErrors,
   QueryDataResponses,
@@ -2273,23 +3922,41 @@ import type {
   QueryTraceSummariesData,
   QueryTraceSummariesErrors,
   QueryTraceSummariesResponses,
+  RankErrorsByImpactData,
+  RankErrorsByImpactErrors,
+  RankErrorsByImpactResponses,
+  ReadChatSandboxFileData,
+  ReadChatSandboxFileErrors,
+  ReadChatSandboxFileResponses,
   ReadEntityRowsData,
   ReadEntityRowsErrors,
   ReadEntityRowsResponses,
   ReadFileData,
   ReadFileErrors,
   ReadFileResponses,
+  ReadNodeStateData,
+  ReadNodeStateErrors,
+  ReadNodeStateResponses,
   ReAnalyzeData,
   ReAnalyzeErrors,
   ReAnalyzeResponses,
   ReassignProjectCustomDomainData,
   ReassignProjectCustomDomainErrors,
   ReassignProjectCustomDomainResponses,
+  ReauthorizeConnectionData,
+  ReauthorizeConnectionErrors,
+  ReauthorizeConnectionResponses,
   RebuildSandboxImageData,
   RebuildSandboxImageErrors,
   RebuildSandboxImageResponses,
+  RecheckInboundDomainData,
+  RecheckInboundDomainErrors,
+  RecheckInboundDomainResponses,
   ReconcileCloudBackupSourceData,
   ReconcileCloudBackupSourceResponses,
+  RecordBrowserIdentifyData,
+  RecordBrowserIdentifyErrors,
+  RecordBrowserIdentifyResponses,
   RecordConsoleEventData,
   RecordConsoleEventErrors,
   RecordConsoleEventResponses,
@@ -2299,15 +3966,27 @@ import type {
   RecordFlagExposureData,
   RecordFlagExposureErrors,
   RecordFlagExposureResponses,
+  RecordRunStepData,
+  RecordRunStepErrors,
+  RecordRunStepResponses,
   RecordSpeedMetricsData,
   RecordSpeedMetricsErrors,
   RecordSpeedMetricsResponses,
+  RecreateFromWorkloadSpecData,
+  RecreateFromWorkloadSpecErrors,
+  RecreateFromWorkloadSpecResponses,
   RefreshAiProviderModelsData,
   RefreshAiProviderModelsErrors,
   RefreshAiProviderModelsResponses,
   RefreshAiProviderStatusData,
   RefreshAiProviderStatusErrors,
   RefreshAiProviderStatusResponses,
+  RefreshErrorGroupIssuesData,
+  RefreshErrorGroupIssuesErrors,
+  RefreshErrorGroupIssuesResponses,
+  RefreshModelCatalogData,
+  RefreshModelCatalogErrors,
+  RefreshModelCatalogResponses,
   RefreshProviderModelsData,
   RefreshProviderModelsErrors,
   RefreshProviderModelsResponses,
@@ -2323,12 +4002,21 @@ import type {
   RegisterNodeData,
   RegisterNodeErrors,
   RegisterNodeResponses,
+  ReinstallGithubWebhookData,
+  ReinstallGithubWebhookErrors,
+  ReinstallGithubWebhookResponses,
   ReinstallGitlabWebhookData,
   ReinstallGitlabWebhookErrors,
   ReinstallGitlabWebhookResponses,
+  RejectBlueprintVersionData,
+  RejectBlueprintVersionErrors,
+  RejectBlueprintVersionResponses,
   RejectPendingActionData,
   RejectPendingActionErrors,
   RejectPendingActionResponses,
+  RejectShieldProposalData,
+  RejectShieldProposalErrors,
+  RejectShieldProposalResponses,
   RejectUserPendingActionData,
   RejectUserPendingActionErrors,
   RejectUserPendingActionResponses,
@@ -2338,39 +4026,92 @@ import type {
   RemoveManagedDomainData,
   RemoveManagedDomainErrors,
   RemoveManagedDomainResponses,
+  RemoveManagedRecordData,
+  RemoveManagedRecordErrors,
+  RemoveManagedRecordResponses,
+  RemoveProjectFromGroupData,
+  RemoveProjectFromGroupErrors,
+  RemoveProjectFromGroupResponses,
   RemoveRoleData,
   RemoveRoleErrors,
   RemoveRoleResponses,
+  RemoveStatusPageDomainData,
+  RemoveStatusPageDomainErrors,
+  RemoveStatusPageDomainResponses,
   RemoveTeamMemberData,
   RemoveTeamMemberErrors,
   RemoveTeamMemberResponses,
+  RenameApplicationData,
+  RenameApplicationErrors,
+  RenameApplicationResponses,
   RenameConversationData,
   RenameConversationErrors,
   RenameConversationResponses,
   RenameUserConversationData,
   RenameUserConversationErrors,
   RenameUserConversationResponses,
+  RenewAgentSessionData,
+  RenewAgentSessionErrors,
+  RenewAgentSessionResponses,
   RenewDomainData,
   RenewDomainErrors,
   RenewDomainResponses,
+  RenewStatusPageDomainData,
+  RenewStatusPageDomainErrors,
+  RenewStatusPageDomainResponses,
+  ReorderEdgeRulesData,
+  ReorderEdgeRulesErrors,
+  ReorderEdgeRulesResponses,
+  ReplaceErrorOwnershipRulesData,
+  ReplaceErrorOwnershipRulesErrors,
+  ReplaceErrorOwnershipRulesResponses,
   RepointContinuousArchiveSourceData,
   RepointContinuousArchiveSourceErrors,
   RepointContinuousArchiveSourceResponses,
+  ReportRunOutcomeData,
+  ReportRunOutcomeErrors,
+  ReportRunOutcomeResponses,
   RequestDiscoveredRouteCertData,
   RequestDiscoveredRouteCertErrors,
   RequestDiscoveredRouteCertResponses,
   RequestPasswordResetData,
   RequestPasswordResetErrors,
   RequestPasswordResetResponses,
+  RequestSandboxServiceData,
+  RequestSandboxServiceErrors,
+  RequestSandboxServiceResponses,
+  RequestServiceGrantData,
+  RequestServiceGrantErrors,
+  RequestServiceGrantResponses,
+  ResendEmailData,
+  ResendEmailErrors,
+  ResendEmailResponses,
+  ResetBrowserIdentityData,
+  ResetBrowserIdentityResponses,
   ResetPasswordData,
   ResetPasswordErrors,
   ResetPasswordResponses,
+  ResetProjectLimitsData,
+  ResetProjectLimitsErrors,
+  ResetProjectLimitsResponses,
+  ResetUserMfaData,
+  ResetUserMfaErrors,
+  ResetUserMfaResponses,
+  ResetUserPasswordData,
+  ResetUserPasswordErrors,
+  ResetUserPasswordResponses,
+  ReshuffleFlagData,
+  ReshuffleFlagErrors,
+  ReshuffleFlagResponses,
   ResizeSandboxData,
   ResizeSandboxErrors,
   ResizeSandboxResponses,
   ResolveAlarmData,
   ResolveAlarmErrors,
   ResolveAlarmResponses,
+  ResolveDnsNameData,
+  ResolveDnsNameErrors,
+  ResolveDnsNameResponses,
   ResolvePermissionData,
   ResolvePermissionErrors,
   ResolvePermissionResponses,
@@ -2380,6 +4121,9 @@ import type {
   ResolveUserPermissionData,
   ResolveUserPermissionErrors,
   ResolveUserPermissionResponses,
+  RespondWorkflowDevData,
+  RespondWorkflowDevErrors,
+  RespondWorkflowDevResponses,
   RestartContainerData,
   RestartContainerErrors,
   RestartContainerResponses,
@@ -2392,6 +4136,9 @@ import type {
   RestoreApplicationData,
   RestoreApplicationErrors,
   RestoreApplicationResponses,
+  RestoreDatabaseBackupData,
+  RestoreDatabaseBackupErrors,
+  RestoreDatabaseBackupResponses,
   RestoreFlagData,
   RestoreFlagErrors,
   RestoreFlagResponses,
@@ -2404,9 +4151,21 @@ import type {
   ResumeDeploymentData,
   ResumeDeploymentErrors,
   ResumeDeploymentResponses,
+  ResumeReachabilityRunData,
+  ResumeReachabilityRunErrors,
+  ResumeReachabilityRunResponses,
   ResumeSandboxData,
   ResumeSandboxErrors,
   ResumeSandboxResponses,
+  ResumeWorkflowRunData,
+  ResumeWorkflowRunErrors,
+  ResumeWorkflowRunResponses,
+  RetrieveBatchData,
+  RetrieveBatchErrors,
+  RetrieveBatchResponses,
+  RetrieveFileData,
+  RetrieveFileErrors,
+  RetrieveFileResponses,
   RetryClusterData,
   RetryClusterErrors,
   RetryClusterResponses,
@@ -2416,15 +4175,30 @@ import type {
   RetryFacetBackfillData,
   RetryFacetBackfillErrors,
   RetryFacetBackfillResponses,
+  RetryGoalData,
+  RetryGoalErrors,
+  RetryGoalResponses,
+  RetryIngressHostnameDnsData,
+  RetryIngressHostnameDnsErrors,
+  RetryIngressHostnameDnsResponses,
+  RetryInstantiationData,
+  RetryInstantiationErrors,
+  RetryInstantiationResponses,
   RetryPgUpgradeData,
   RetryPgUpgradeErrors,
   RetryPgUpgradeResponses,
   RetryRunData,
   RetryRunErrors,
   RetryRunResponses,
+  RetryWorkflowRunData,
+  RetryWorkflowRunErrors,
+  RetryWorkflowRunResponses,
   RevealGlobalMcpConfigData,
   RevealGlobalMcpConfigErrors,
   RevealGlobalMcpConfigResponses,
+  RevealGroupEnvVarData,
+  RevealGroupEnvVarErrors,
+  RevealGroupEnvVarResponses,
   RevealMcpConfigData,
   RevealMcpConfigErrors,
   RevealMcpConfigResponses,
@@ -2437,12 +4211,16 @@ import type {
   RevealServiceParameterData,
   RevealServiceParameterErrors,
   RevealServiceParameterResponses,
+  RevealWorkflowPayloadData,
+  RevealWorkflowPayloadErrors,
+  RevealWorkflowPayloadResponses,
   RevenueCreateIntegrationData,
   RevenueCreateIntegrationErrors,
   RevenueCreateIntegrationResponses,
   RevenueDeleteIntegrationData,
   RevenueDeleteIntegrationResponses,
   RevenueGlobalEventsData,
+  RevenueGlobalEventsErrors,
   RevenueGlobalEventsResponses,
   RevenueImportInvoicesCsvData,
   RevenueImportInvoicesCsvErrors,
@@ -2457,8 +4235,10 @@ import type {
   RevenueMetricsCustomersData,
   RevenueMetricsCustomersResponses,
   RevenueMetricsGlobalMrrData,
+  RevenueMetricsGlobalMrrErrors,
   RevenueMetricsGlobalMrrResponses,
   RevenueMetricsGlobalSummaryData,
+  RevenueMetricsGlobalSummaryErrors,
   RevenueMetricsGlobalSummaryResponses,
   RevenueMetricsMrrData,
   RevenueMetricsMrrResponses,
@@ -2474,9 +4254,21 @@ import type {
   RevenueUpdateSecretData,
   RevenueUpdateSecretErrors,
   RevenueUpdateSecretResponses,
+  RevokeAccessSessionData,
+  RevokeAccessSessionErrors,
+  RevokeAccessSessionGeneralData,
+  RevokeAccessSessionGeneralErrors,
+  RevokeAccessSessionGeneralResponses,
+  RevokeAccessSessionResponses,
+  RevokeAgentKeyData,
+  RevokeAgentKeyErrors,
+  RevokeAgentKeyResponses,
   RevokeAnalyticsIngestKeyData,
   RevokeAnalyticsIngestKeyErrors,
   RevokeAnalyticsIngestKeyResponses,
+  RevokeDirectAccessData,
+  RevokeDirectAccessErrors,
+  RevokeDirectAccessResponses,
   RevokeDsnData,
   RevokeDsnErrors,
   RevokeDsnResponses,
@@ -2489,9 +4281,27 @@ import type {
   RevokeJoinTokenData,
   RevokeJoinTokenErrors,
   RevokeJoinTokenResponses,
+  RevokeLogIngestKeyData,
+  RevokeLogIngestKeyErrors,
+  RevokeLogIngestKeyResponses,
   RevokeProjectAccessData,
   RevokeProjectAccessErrors,
   RevokeProjectAccessResponses,
+  RevokeSandboxServiceData,
+  RevokeSandboxServiceErrors,
+  RevokeSandboxServiceResponses,
+  RevokeServiceGrantData,
+  RevokeServiceGrantErrors,
+  RevokeServiceGrantResponses,
+  RevokeShieldTokenData,
+  RevokeShieldTokenErrors,
+  RevokeShieldTokenResponses,
+  RevokeWorkflowCredentialData,
+  RevokeWorkflowCredentialErrors,
+  RevokeWorkflowCredentialResponses,
+  RevokeWorkflowGrantData,
+  RevokeWorkflowGrantErrors,
+  RevokeWorkflowGrantResponses,
   RollbackPgUpgradeData,
   RollbackPgUpgradeErrors,
   RollbackPgUpgradeResponses,
@@ -2514,7 +4324,11 @@ import type {
   RotateDeploymentTokenData,
   RotateDeploymentTokenErrors,
   RotateDeploymentTokenResponses,
+  RotateStatusPageUrlData,
+  RotateStatusPageUrlErrors,
+  RotateStatusPageUrlResponses,
   RunActivityReportData,
+  RunActivityReportErrors,
   RunActivityReportResponses,
   RunAiProviderPreflightData,
   RunAiProviderPreflightErrors,
@@ -2528,6 +4342,9 @@ import type {
   RunConnectionHealthCheckData,
   RunConnectionHealthCheckErrors,
   RunConnectionHealthCheckResponses,
+  RunDeploymentComposeCheckData,
+  RunDeploymentComposeCheckErrors,
+  RunDeploymentComposeCheckResponses,
   RunExternalServiceBackupData,
   RunExternalServiceBackupErrors,
   RunExternalServiceBackupResponses,
@@ -2537,13 +4354,32 @@ import type {
   RunScheduleNowData,
   RunScheduleNowErrors,
   RunScheduleNowResponses,
+  SandboxAccessVaultsData,
+  SandboxAccessVaultsErrors,
+  SandboxAccessVaultsResponses,
+  SandboxAttachProjectData,
+  SandboxAttachProjectErrors,
+  SandboxAttachProjectResponses,
   SandboxCreatePreviewLinkData,
   SandboxCreatePreviewLinkErrors,
   SandboxCreatePreviewLinkResponses,
+  SandboxGetPublicAccessData,
+  SandboxGetPublicAccessErrors,
+  SandboxGetPublicAccessResponses,
   SandboxIssueRuntimeEnvironmentData,
   SandboxIssueRuntimeEnvironmentErrors,
   SandboxIssueRuntimeEnvironmentResponses,
+  SandboxRemovePublicPortRuleData,
+  SandboxRemovePublicPortRuleErrors,
+  SandboxRemovePublicPortRuleResponses,
+  SandboxReplacePublicAccessData,
+  SandboxReplacePublicAccessErrors,
+  SandboxReplacePublicAccessResponses,
+  SandboxSetPublicPortRuleData,
+  SandboxSetPublicPortRuleErrors,
+  SandboxSetPublicPortRuleResponses,
   SaveActivitySettingsData,
+  SaveActivitySettingsErrors,
   SaveActivitySettingsResponses,
   SaveAgentTokenData,
   SaveAgentTokenErrors,
@@ -2551,6 +4387,18 @@ import type {
   SaveAiProviderCredentialData,
   SaveAiProviderCredentialErrors,
   SaveAiProviderCredentialResponses,
+  SaveBlueprintVersionData,
+  SaveBlueprintVersionErrors,
+  SaveBlueprintVersionResponses,
+  SavedSearchSeriesData,
+  SavedSearchSeriesErrors,
+  SavedSearchSeriesResponses,
+  SearchAnalyticsPersonsData,
+  SearchAnalyticsPersonsErrors,
+  SearchAnalyticsPersonsResponses,
+  SearchErrorGroupAssigneesData,
+  SearchErrorGroupAssigneesErrors,
+  SearchErrorGroupAssigneesResponses,
   SearchGlobalLogsData,
   SearchGlobalLogsErrors,
   SearchGlobalLogsResponses,
@@ -2569,27 +4417,96 @@ import type {
   SendUserMessageData,
   SendUserMessageErrors,
   SendUserMessageResponses,
-  SetAiDataAccessData,
-  SetAiDataAccessErrors,
-  SetAiDataAccessResponses,
+  SendWorkflowEventData,
+  SendWorkflowEventErrors,
+  SendWorkflowEventResponses,
+  ServiceCatalogData,
+  ServiceCatalogErrors,
+  ServiceCatalogResponses,
+  SesInboundWebhookData,
+  SesInboundWebhookErrors,
+  SesInboundWebhookResponses,
   SetAlternateSourcesData,
   SetAlternateSourcesErrors,
   SetAlternateSourcesResponses,
   SetApplicationPrimaryProjectData,
   SetApplicationPrimaryProjectErrors,
   SetApplicationPrimaryProjectResponses,
+  SetAutofixPausedData,
+  SetAutofixPausedErrors,
+  SetAutofixPausedResponses,
+  SetChatWorkspaceData,
+  SetChatWorkspaceErrors,
+  SetChatWorkspaceResponses,
+  SetCiBuilderData,
+  SetCiBuilderErrors,
+  SetCiBuilderResponses,
+  SetConnectorEnvironmentHostsData,
+  SetConnectorEnvironmentHostsErrors,
+  SetConnectorEnvironmentHostsResponses,
   SetDefaultS3SourceData,
   SetDefaultS3SourceErrors,
   SetDefaultS3SourceResponses,
+  SetEgressPolicyData,
+  SetEgressPolicyErrors,
+  SetEgressPolicyResponses,
+  SetEgressRecordingData,
+  SetEgressRecordingErrors,
+  SetEgressRecordingResponses,
+  SetEnvironmentEgressRecordingData,
+  SetEnvironmentEgressRecordingErrors,
+  SetEnvironmentEgressRecordingResponses,
+  SetErrorAttachmentQuotaData,
+  SetErrorAttachmentQuotaErrors,
+  SetErrorAttachmentQuotaResponses,
+  SetErrorGroupAssigneeData,
+  SetErrorGroupAssigneeErrors,
+  SetErrorGroupAssigneeResponses,
   SetFlagEnvironmentData,
   SetFlagEnvironmentErrors,
   SetFlagEnvironmentResponses,
+  SetFlagRulesData,
+  SetFlagRulesErrors,
+  SetFlagRulesResponses,
+  SetGroupRepositoryData,
+  SetGroupRepositoryErrors,
+  SetGroupRepositoryResponses,
   SetHttpCheckEnabledData,
   SetHttpCheckEnabledErrors,
   SetHttpCheckEnabledResponses,
+  SetIncidentUpdateVisibilityData,
+  SetIncidentUpdateVisibilityErrors,
+  SetIncidentUpdateVisibilityResponses,
+  SetIngressConnectorNodesData,
+  SetIngressConnectorNodesErrors,
+  SetIngressConnectorNodesResponses,
+  SetIngressHostnameChoiceData,
+  SetIngressHostnameChoiceErrors,
+  SetIngressHostnameChoiceResponses,
+  SetManagedRecordData,
+  SetManagedRecordErrors,
+  SetManagedRecordResponses,
+  SetNodeModeData,
+  SetNodeModeErrors,
+  SetNodeModeResponses,
   SetPreviewPasswordData,
   SetPreviewPasswordErrors,
   SetPreviewPasswordResponses,
+  SetProfileData,
+  SetProfileErrors,
+  SetProfileResponses,
+  SetProjectHostingData,
+  SetProjectHostingErrors,
+  SetProjectHostingResponses,
+  SetProjectPostgresLoginData,
+  SetProjectPostgresLoginErrors,
+  SetProjectPostgresLoginResponses,
+  SetRepositoryInheritanceData,
+  SetRepositoryInheritanceErrors,
+  SetRepositoryInheritanceResponses,
+  SetStatusPagePasswordData,
+  SetStatusPagePasswordErrors,
+  SetStatusPagePasswordResponses,
   SetTraefikDiscoveredRouteEnabledData,
   SetTraefikDiscoveredRouteEnabledErrors,
   SetTraefikDiscoveredRouteEnabledResponses,
@@ -2605,6 +4522,15 @@ import type {
   SetupMfaData,
   SetupMfaErrors,
   SetupMfaResponses,
+  ShredWorkflowProjectKeyData,
+  ShredWorkflowProjectKeyErrors,
+  ShredWorkflowProjectKeyResponses,
+  SignEveryoneOutOfAddressData,
+  SignEveryoneOutOfAddressErrors,
+  SignEveryoneOutOfAddressResponses,
+  SignOutOfAppsData,
+  SignOutOfAppsErrors,
+  SignOutOfAppsResponses,
   SilenceAlarmData,
   SilenceAlarmErrors,
   SilenceAlarmResponses,
@@ -2620,15 +4546,36 @@ import type {
   SourceSandboxData,
   SourceSandboxErrors,
   SourceSandboxResponses,
+  SplitErrorGroupData,
+  SplitErrorGroupErrors,
+  SplitErrorGroupResponses,
+  StartAgentSessionData,
+  StartAgentSessionErrors,
+  StartAgentSessionResponses,
+  StartAiProviderLoginData,
+  StartAiProviderLoginErrors,
+  StartAiProviderLoginResponses,
   StartAnalysisData,
   StartAnalysisErrors,
   StartAnalysisResponses,
+  StartAttachmentUploadData,
+  StartAttachmentUploadErrors,
+  StartAttachmentUploadResponses,
   StartContainerData,
   StartContainerErrors,
   StartContainerResponses,
+  StartDataImportData,
+  StartDataImportErrors,
+  StartDataImportResponses,
+  StartExperimentData,
+  StartExperimentErrors,
+  StartExperimentResponses,
   StartFixData,
   StartFixErrors,
   StartFixResponses,
+  StartGithubManifestFlowData,
+  StartGithubManifestFlowErrors,
+  StartGithubManifestFlowResponses,
   StartGitProviderOauthData,
   StartGitProviderOauthErrors,
   StartManagedCloudLoginData,
@@ -2641,18 +4588,45 @@ import type {
   StartRestoreData,
   StartRestoreErrors,
   StartRestoreResponses,
+  StartRoundTripData,
+  StartRoundTripErrors,
+  StartRoundTripResponses,
   StartServiceData,
   StartServiceErrors,
   StartServiceResponses,
   StartUpdateData,
   StartUpdateErrors,
   StartUpdateResponses,
+  StartWorkflowRunData,
+  StartWorkflowRunErrors,
+  StartWorkflowRunResponses,
   StatPathData,
   StatPathErrors,
   StatPathResponses,
+  StatusPageConfirmData,
+  StatusPageConfirmErrors,
+  StatusPageConfirmFormData,
+  StatusPageConfirmFormErrors,
+  StatusPageConfirmFormResponses,
+  StatusPageConfirmResponses,
+  StatusPageSubscribeData,
+  StatusPageSubscribeErrors,
+  StatusPageSubscribeResponses,
+  StatusPageUnsubscribeData,
+  StatusPageUnsubscribeErrors,
+  StatusPageUnsubscribeFormData,
+  StatusPageUnsubscribeFormErrors,
+  StatusPageUnsubscribeFormResponses,
+  StatusPageUnsubscribeResponses,
+  StopAutofixIncidentData,
+  StopAutofixIncidentErrors,
+  StopAutofixIncidentResponses,
   StopContainerData,
   StopContainerErrors,
   StopContainerResponses,
+  StopExperimentData,
+  StopExperimentErrors,
+  StopExperimentResponses,
   StopSandboxData,
   StopSandboxErrors,
   StopSandboxResponses,
@@ -2680,9 +4654,18 @@ import type {
   StreamStructuredOutputData,
   StreamStructuredOutputErrors,
   StreamStructuredOutputResponses,
+  SubmitAiProviderLoginCodeData,
+  SubmitAiProviderLoginCodeErrors,
+  SubmitAiProviderLoginCodeResponses,
   SuggestActivityGoalsData,
   SuggestActivityGoalsErrors,
   SuggestActivityGoalsResponses,
+  SuggestNextStepsData,
+  SuggestNextStepsErrors,
+  SuggestNextStepsResponses,
+  SyncIngressConnectorData,
+  SyncIngressConnectorErrors,
+  SyncIngressConnectorResponses,
   SyncRepositoriesData,
   SyncRepositoriesErrors,
   SyncRepositoriesResponses,
@@ -2699,11 +4682,20 @@ import type {
   TeardownEnvironmentResponses,
   TerminalData,
   TerminalErrors,
+  TestEnvironmentIpAccessData,
+  TestEnvironmentIpAccessErrors,
+  TestEnvironmentIpAccessResponses,
   TestNotificationProviderData,
   TestNotificationProviderErrors,
   TestNotificationProviderResponses,
+  TestNotificationRouteData,
+  TestNotificationRouteErrors,
+  TestNotificationRouteResponses,
   TestOidcProviderData,
   TestOidcProviderResponses,
+  TestProjectIpAccessData,
+  TestProjectIpAccessErrors,
+  TestProjectIpAccessResponses,
   TestProviderConnectionData,
   TestProviderConnectionErrors,
   TestProviderConnectionResponses,
@@ -2722,6 +4714,12 @@ import type {
   TestS3SourceConnectionData,
   TestS3SourceConnectionErrors,
   TestS3SourceConnectionResponses,
+  TestWalArchiveTargetData,
+  TestWalArchiveTargetErrors,
+  TestWalArchiveTargetResponses,
+  TrackChatSandboxChangesData,
+  TrackChatSandboxChangesErrors,
+  TrackChatSandboxChangesResponses,
   TrackClickData,
   TrackClickErrors,
   TrackOpenData,
@@ -2742,17 +4740,70 @@ import type {
   TriggerWeeklyDigestData,
   TriggerWeeklyDigestErrors,
   TriggerWeeklyDigestResponses,
+  UnbindBlueprintComponentData,
+  UnbindBlueprintComponentErrors,
+  UnbindBlueprintComponentResponses,
+  UndoReachabilityRunData,
+  UndoReachabilityRunErrors,
+  UndoReachabilityRunResponses,
+  UnlinkAnalyticsVisitorData,
+  UnlinkAnalyticsVisitorErrors,
+  UnlinkAnalyticsVisitorResponses,
   UnlinkApplicationProjectData,
   UnlinkApplicationProjectErrors,
   UnlinkApplicationProjectResponses,
+  UnlinkChatSandboxData,
+  UnlinkChatSandboxErrors,
+  UnlinkChatSandboxResponses,
+  UnlinkErrorGroupIssueData,
+  UnlinkErrorGroupIssueErrors,
+  UnlinkErrorGroupIssueResponses,
   UnlinkServiceFromProjectData,
   UnlinkServiceFromProjectErrors,
   UnlinkServiceFromProjectResponses,
+  UnlockPublicStatusPageData,
+  UnlockPublicStatusPageErrors,
+  UnmergeErrorGroupData,
+  UnmergeErrorGroupErrors,
+  UnmergeErrorGroupResponses,
+  UnpublishStatusPageData,
+  UnpublishStatusPageErrors,
+  UnpublishStatusPageResponses,
+  UnsilenceAlarmData,
+  UnsilenceAlarmErrors,
+  UnsilenceAlarmResponses,
+  UnsilenceSystemAlarmData,
+  UnsilenceSystemAlarmErrors,
+  UnsilenceSystemAlarmResponses,
+  UpdateAccessBundleData,
+  UpdateAccessBundleErrors,
+  UpdateAccessBundleGeneralData,
+  UpdateAccessBundleGeneralErrors,
+  UpdateAccessBundleGeneralResponses,
+  UpdateAccessBundleResponses,
+  UpdateAccessServiceData,
+  UpdateAccessServiceErrors,
+  UpdateAccessServiceGeneralData,
+  UpdateAccessServiceGeneralErrors,
+  UpdateAccessServiceGeneralResponses,
+  UpdateAccessServiceResponses,
+  UpdateAccessVaultData,
+  UpdateAccessVaultErrors,
+  UpdateAccessVaultGeneralData,
+  UpdateAccessVaultGeneralErrors,
+  UpdateAccessVaultGeneralResponses,
+  UpdateAccessVaultResponses,
   UpdateAgentData,
   UpdateAgentErrors,
+  UpdateAgentProxyData,
+  UpdateAgentProxyErrors,
+  UpdateAgentProxyResponses,
   UpdateAgentResponses,
   UpdateAiProviderData,
   UpdateAiProviderErrors,
+  UpdateAiProviderHarnessData,
+  UpdateAiProviderHarnessErrors,
+  UpdateAiProviderHarnessResponses,
   UpdateAiProviderResponses,
   UpdateAiSummaryPreferenceData,
   UpdateAiSummaryPreferenceErrors,
@@ -2763,6 +4814,12 @@ import type {
   UpdateAlertRuleData,
   UpdateAlertRuleErrors,
   UpdateAlertRuleResponses,
+  UpdateAnalyticsGoalData,
+  UpdateAnalyticsGoalErrors,
+  UpdateAnalyticsGoalResponses,
+  UpdateAnalyticsIdentitySettingsData,
+  UpdateAnalyticsIdentitySettingsErrors,
+  UpdateAnalyticsIdentitySettingsResponses,
   UpdateAnalyticsIngestKeyData,
   UpdateAnalyticsIngestKeyErrors,
   UpdateAnalyticsIngestKeyResponses,
@@ -2772,32 +4829,62 @@ import type {
   UpdateApplicationWorkspaceData,
   UpdateApplicationWorkspaceErrors,
   UpdateApplicationWorkspaceResponses,
+  UpdateAutofixSettingsData,
+  UpdateAutofixSettingsErrors,
+  UpdateAutofixSettingsResponses,
   UpdateAutomaticDeployData,
   UpdateAutomaticDeployErrors,
   UpdateAutomaticDeployResponses,
   UpdateBackupScheduleData,
   UpdateBackupScheduleErrors,
   UpdateBackupScheduleResponses,
+  UpdateCertificateSettingsData,
+  UpdateCertificateSettingsErrors,
+  UpdateCertificateSettingsResponses,
+  UpdateChatSuggestionModeData,
+  UpdateChatSuggestionModeErrors,
+  UpdateChatSuggestionModeResponses,
   UpdateCloudFeaturesData,
   UpdateCloudFeaturesResponses,
   UpdateCloudflareProviderData,
   UpdateCloudflareProviderErrors,
   UpdateCloudflareProviderResponses,
+  UpdateCodingAgentSettingsData,
+  UpdateCodingAgentSettingsErrors,
+  UpdateCodingAgentSettingsResponses,
   UpdateComposeSecurityData,
   UpdateComposeSecurityErrors,
   UpdateComposeSecurityResponses,
   UpdateConnectionTokenData,
   UpdateConnectionTokenErrors,
   UpdateConnectionTokenResponses,
+  UpdateContainerSecurityData,
+  UpdateContainerSecurityErrors,
+  UpdateContainerSecurityResponses,
+  UpdateCronMonitorData,
+  UpdateCronMonitorErrors,
+  UpdateCronMonitorResponses,
   UpdateCustomDomainData,
   UpdateCustomDomainErrors,
   UpdateCustomDomainResponses,
   UpdateDashboardData,
   UpdateDashboardErrors,
   UpdateDashboardResponses,
+  UpdateDatabaseBackupScheduleData,
+  UpdateDatabaseBackupScheduleErrors,
+  UpdateDatabaseBackupScheduleResponses,
   UpdateDeploymentTokenData,
   UpdateDeploymentTokenErrors,
   UpdateDeploymentTokenResponses,
+  UpdateDirectAccessData,
+  UpdateDirectAccessErrors,
+  UpdateDirectAccessResponses,
+  UpdateDsnForwardingData,
+  UpdateDsnForwardingErrors,
+  UpdateDsnForwardingResponses,
+  UpdateEdgeRuleData,
+  UpdateEdgeRuleErrors,
+  UpdateEdgeRuleResponses,
   UpdateEmailProviderData,
   UpdateEmailProviderErrors,
   UpdateEmailProviderResponses,
@@ -2810,9 +4897,30 @@ import type {
   UpdateEnvironmentVariableData,
   UpdateEnvironmentVariableErrors,
   UpdateEnvironmentVariableResponses,
+  UpdateErrorAutoResolveData,
+  UpdateErrorAutoResolveErrors,
+  UpdateErrorAutoResolveResponses,
+  UpdateErrorGroupCommentData,
+  UpdateErrorGroupCommentErrors,
+  UpdateErrorGroupCommentResponses,
   UpdateErrorGroupData,
   UpdateErrorGroupErrors,
   UpdateErrorGroupResponses,
+  UpdateErrorInboundFilterData,
+  UpdateErrorInboundFilterErrors,
+  UpdateErrorInboundFilterResponses,
+  UpdateErrorIssueTemplateData,
+  UpdateErrorIssueTemplateErrors,
+  UpdateErrorIssueTemplateResponses,
+  UpdateErrorSavedSearchData,
+  UpdateErrorSavedSearchErrors,
+  UpdateErrorSavedSearchResponses,
+  UpdateExperimentData,
+  UpdateExperimentErrors,
+  UpdateExperimentResponses,
+  UpdateExperimentSafetySettingsData,
+  UpdateExperimentSafetySettingsErrors,
+  UpdateExperimentSafetySettingsResponses,
   UpdateFlagData,
   UpdateFlagErrors,
   UpdateFlagResponses,
@@ -2827,25 +4935,70 @@ import type {
   UpdateGitSettingsResponses,
   UpdateGlobalMcpData,
   UpdateGlobalMcpErrors,
+  UpdateGlobalMcpPutData,
+  UpdateGlobalMcpPutErrors,
+  UpdateGlobalMcpPutResponses,
   UpdateGlobalMcpResponses,
   UpdateGlobalSkillData,
   UpdateGlobalSkillErrors,
+  UpdateGlobalSkillPutData,
+  UpdateGlobalSkillPutErrors,
+  UpdateGlobalSkillPutResponses,
   UpdateGlobalSkillResponses,
+  UpdateGroupEnvVarData,
+  UpdateGroupEnvVarErrors,
+  UpdateGroupEnvVarResponses,
+  UpdateHealthcheckDefaultsData,
+  UpdateHealthcheckDefaultsErrors,
+  UpdateHealthcheckDefaultsResponses,
+  UpdateHostImagePreparationData,
+  UpdateHostImagePreparationErrors,
+  UpdateHostImagePreparationResponses,
   UpdateHttpCheckData,
   UpdateHttpCheckErrors,
   UpdateHttpCheckResponses,
+  UpdateIdenticalBuildsData,
+  UpdateIdenticalBuildsErrors,
+  UpdateIdenticalBuildsResponses,
+  UpdateInboundAddressData,
+  UpdateInboundAddressErrors,
+  UpdateInboundAddressResponses,
+  UpdateInboundDomainData,
+  UpdateInboundDomainErrors,
+  UpdateInboundDomainResponses,
+  UpdateIncidentData,
+  UpdateIncidentErrors,
+  UpdateIncidentResponses,
   UpdateIncidentStatusData,
   UpdateIncidentStatusErrors,
   UpdateIncidentStatusResponses,
+  UpdateIngressConnectorData,
+  UpdateIngressConnectorErrors,
+  UpdateIngressConnectorResponses,
+  UpdateIngressSettingsData,
+  UpdateIngressSettingsErrors,
+  UpdateIngressSettingsResponses,
+  UpdateInstanceLimitsData,
+  UpdateInstanceLimitsErrors,
+  UpdateInstanceLimitsResponses,
   UpdateIpAccessControlData,
   UpdateIpAccessControlErrors,
   UpdateIpAccessControlResponses,
+  UpdateLinkDatabaseData,
+  UpdateLinkDatabaseErrors,
+  UpdateLinkDatabaseResponses,
   UpdateManagedDomainData,
   UpdateManagedDomainErrors,
   UpdateManagedDomainResponses,
   UpdateMcpData,
   UpdateMcpErrors,
+  UpdateMcpPutData,
+  UpdateMcpPutErrors,
+  UpdateMcpPutResponses,
   UpdateMcpResponses,
+  UpdateModelCatalogSettingsData,
+  UpdateModelCatalogSettingsErrors,
+  UpdateModelCatalogSettingsResponses,
   UpdateMonitorData,
   UpdateMonitorErrors,
   UpdateMonitorResponses,
@@ -2860,20 +5013,50 @@ import type {
   UpdateNotificationRouteResponses,
   UpdateOidcProviderData,
   UpdateOidcProviderResponses,
+  UpdateOnboardingData,
+  UpdateOnboardingErrors,
+  UpdateOnboardingResponses,
+  UpdatePerformanceThresholdsData,
+  UpdatePerformanceThresholdsErrors,
+  UpdatePerformanceThresholdsResponses,
   UpdatePermissionModeData,
   UpdatePermissionModeErrors,
   UpdatePermissionModeResponses,
+  UpdatePlatformShieldEntryData,
+  UpdatePlatformShieldEntryErrors,
+  UpdatePlatformShieldEntryResponses,
   UpdatePreferencesData,
   UpdatePreferencesErrors,
   UpdatePreferencesResponses,
+  UpdatePreviewAccessData,
+  UpdatePreviewAccessErrors,
+  UpdatePreviewAccessResponses,
+  UpdateProjectAccessData,
+  UpdateProjectAccessErrors,
+  UpdateProjectAccessResponses,
+  UpdateProjectAnalyticsSettingsData,
+  UpdateProjectAnalyticsSettingsErrors,
+  UpdateProjectAnalyticsSettingsResponses,
   UpdateProjectCloudTelemetryData,
   UpdateProjectCloudTelemetryErrors,
   UpdateProjectCloudTelemetryResponses,
   UpdateProjectData,
+  UpdateProjectDeliverySettingsData,
+  UpdateProjectDeliverySettingsErrors,
+  UpdateProjectDeliverySettingsResponses,
   UpdateProjectDeploymentConfigData,
   UpdateProjectDeploymentConfigErrors,
   UpdateProjectDeploymentConfigResponses,
   UpdateProjectErrors,
+  UpdateProjectFeedbackData,
+  UpdateProjectFeedbackErrors,
+  UpdateProjectFeedbackResponses,
+  UpdateProjectGroupData,
+  UpdateProjectGroupErrors,
+  UpdateProjectGroupResponses,
+  UpdateProjectLimitsData,
+  UpdateProjectLimitsErrors,
+  UpdateProjectLimitsResponses,
   UpdateProjectResponses,
   UpdateProjectSecretData,
   UpdateProjectSecretErrors,
@@ -2881,6 +5064,9 @@ import type {
   UpdateProjectSettingsData,
   UpdateProjectSettingsErrors,
   UpdateProjectSettingsResponses,
+  UpdateProjectShieldEntryData,
+  UpdateProjectShieldEntryErrors,
+  UpdateProjectShieldEntryResponses,
   UpdateProviderData,
   UpdateProviderErrors,
   UpdateProviderKeyData,
@@ -2893,14 +5079,32 @@ import type {
   UpdateRouteData,
   UpdateRouteErrors,
   UpdateRouteResponses,
+  UpdateRuntimeHealthData,
+  UpdateRuntimeHealthErrors,
+  UpdateRuntimeHealthResponses,
   UpdateS3SourceData,
   UpdateS3SourceErrors,
   UpdateS3SourceResponses,
+  UpdateSandboxPlacementData,
+  UpdateSandboxPlacementErrors,
+  UpdateSandboxPlacementResponses,
+  UpdateSavedInsightData,
+  UpdateSavedInsightErrors,
+  UpdateSavedInsightResponses,
+  UpdateSavedSearchData,
+  UpdateSavedSearchErrors,
+  UpdateSavedSearchResponses,
   UpdateSelfData,
   UpdateSelfErrors,
   UpdateSelfResponses,
   UpdateServiceData,
   UpdateServiceErrors,
+  UpdateServiceHealthcheckData,
+  UpdateServiceHealthcheckErrors,
+  UpdateServiceHealthcheckResponses,
+  UpdateServiceLogIngestionData,
+  UpdateServiceLogIngestionErrors,
+  UpdateServiceLogIngestionResponses,
   UpdateServiceResourcesData,
   UpdateServiceResourcesErrors,
   UpdateServiceResourcesResponses,
@@ -2908,14 +5112,23 @@ import type {
   UpdateServiceTemplateRuntimeData,
   UpdateServiceTemplateRuntimeErrors,
   UpdateServiceTemplateRuntimeResponses,
+  UpdateServiceTlsData,
+  UpdateServiceTlsErrors,
+  UpdateServiceTlsResponses,
   UpdateSessionDurationData,
   UpdateSessionDurationErrors,
   UpdateSessionDurationResponses,
   UpdateSettingsData,
   UpdateSettingsErrors,
   UpdateSettingsResponses,
+  UpdateShieldSettingsData,
+  UpdateShieldSettingsErrors,
+  UpdateShieldSettingsResponses,
   UpdateSkillData,
   UpdateSkillErrors,
+  UpdateSkillPutData,
+  UpdateSkillPutErrors,
+  UpdateSkillPutResponses,
   UpdateSkillResponses,
   UpdateSlackProviderData,
   UpdateSlackProviderErrors,
@@ -2923,12 +5136,39 @@ import type {
   UpdateSpeedMetricsData,
   UpdateSpeedMetricsErrors,
   UpdateSpeedMetricsResponses,
+  UpdateStatusPageData,
+  UpdateStatusPageErrors,
+  UpdateStatusPageMaintenanceData,
+  UpdateStatusPageMaintenanceErrors,
+  UpdateStatusPageMaintenanceResponses,
+  UpdateStatusPageResponses,
+  UpdateStatusPageSubscriptionsData,
+  UpdateStatusPageSubscriptionsErrors,
+  UpdateStatusPageSubscriptionsResponses,
+  UpdateStatusPageWebhookData,
+  UpdateStatusPageWebhookErrors,
+  UpdateStatusPageWebhookResponses,
+  UpdateSuggestionDefaultData,
+  UpdateSuggestionDefaultErrors,
+  UpdateSuggestionDefaultResponses,
+  UpdateSurveyData,
+  UpdateSurveyErrors,
+  UpdateSurveyResponses,
+  UpdateTargetMonitorData,
+  UpdateTargetMonitorErrors,
+  UpdateTargetMonitorResponses,
   UpdateTeamData,
   UpdateTeamErrors,
   UpdateTeamMemberRoleData,
   UpdateTeamMemberRoleErrors,
   UpdateTeamMemberRoleResponses,
   UpdateTeamResponses,
+  UpdateTelegramProviderData,
+  UpdateTelegramProviderErrors,
+  UpdateTelegramProviderResponses,
+  UpdateTelemetrySettingsData,
+  UpdateTelemetrySettingsErrors,
+  UpdateTelemetrySettingsResponses,
   UpdateUserData,
   UpdateUserErrors,
   UpdateUserPermissionModeData,
@@ -2941,6 +5181,12 @@ import type {
   UpdateWebhookProviderErrors,
   UpdateWebhookProviderResponses,
   UpdateWebhookResponses,
+  UpdateWorkflowSettingsData,
+  UpdateWorkflowSettingsErrors,
+  UpdateWorkflowSettingsResponses,
+  UpdateWorkloadModeData,
+  UpdateWorkloadModeErrors,
+  UpdateWorkloadModeResponses,
   UpgradePreviewGatewayData,
   UpgradePreviewGatewayErrors,
   UpgradePreviewGatewayResponses,
@@ -2953,6 +5199,15 @@ import type {
   UploadApplicationWorkspaceFilesData,
   UploadApplicationWorkspaceFilesErrors,
   UploadApplicationWorkspaceFilesResponses,
+  UploadArtifactChunkData,
+  UploadArtifactChunkErrors,
+  UploadArtifactChunkResponses,
+  UploadDebugFileArchiveData,
+  UploadDebugFileArchiveErrors,
+  UploadDebugFileArchiveResponses,
+  UploadFileData,
+  UploadFileErrors,
+  UploadFileResponses,
   UploadGlobalSkillData,
   UploadGlobalSkillErrors,
   UploadGlobalSkillResponses,
@@ -3001,18 +5256,45 @@ import type {
   VerifyMfaChallengeData,
   VerifyMfaChallengeErrors,
   VerifyMfaChallengeResponses,
+  VerifyProjectEmailDomainData,
+  VerifyProjectEmailDomainErrors,
+  VerifyProjectEmailDomainResponses,
   VerifySavedAiProviderCredentialData,
   VerifySavedAiProviderCredentialErrors,
   VerifySavedAiProviderCredentialResponses,
+  VerifyStatusPageDomainData,
+  VerifyStatusPageDomainErrors,
+  VerifyStatusPageDomainResponses,
   VerifyStepUpData,
   VerifyStepUpErrors,
   VerifyStepUpResponses,
+  WakeChatSandboxData,
+  WakeChatSandboxErrors,
+  WakeChatSandboxResponses,
   WakeEnvironmentData,
   WakeEnvironmentErrors,
   WakeEnvironmentResponses,
   WebhookTriggerData,
   WebhookTriggerErrors,
   WebhookTriggerResponses,
+  WireguardMeshDisableData,
+  WireguardMeshDisableErrors,
+  WireguardMeshDisableResponses,
+  WireguardMeshEnableData,
+  WireguardMeshEnableErrors,
+  WireguardMeshEnableResponses,
+  WireguardMeshHandshakesReportData,
+  WireguardMeshHandshakesReportErrors,
+  WireguardMeshHandshakesReportResponses,
+  WireguardMeshHubSetData,
+  WireguardMeshHubSetErrors,
+  WireguardMeshHubSetResponses,
+  WireguardMeshRegisterData,
+  WireguardMeshRegisterErrors,
+  WireguardMeshRegisterResponses,
+  WireguardMeshStatusGetData,
+  WireguardMeshStatusGetErrors,
+  WireguardMeshStatusGetResponses,
   WorkflowDryRunData,
   WorkflowDryRunErrors,
   WorkflowDryRunResponses,
@@ -3046,7 +5328,12 @@ export type Options<
 };
 
 /**
- * Get platform information
+ * Get platform compatibility information, including the server version
+ *
+ * Readable by any authenticated caller, whatever its permissions: a tool
+ * that only needs to know "is this server new enough" must not need a
+ * permission that reads instance settings. It carries the version, OS and
+ * architecture, nothing per-tenant.
  */
 export const getPlatformInfo = <ThrowOnError extends boolean = false>(
   options?: Options<GetPlatformInfoData, ThrowOnError>,
@@ -3065,19 +5352,53 @@ export const getPlatformInfo = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const assembleArtifactBundle = <ThrowOnError extends boolean = false>(
+  options: Options<AssembleArtifactBundleData, ThrowOnError>,
+): RequestResult<
+  AssembleArtifactBundleResponses,
+  AssembleArtifactBundleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AssembleArtifactBundleResponses,
+    AssembleArtifactBundleErrors,
+    ThrowOnError
+  >({
+    url: "/0/organizations/{org_slug}/artifactbundle/assemble/",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 /**
- * Chunk upload options (stub for sentry-cli compatibility).
- *
- * sentry-cli checks this endpoint to determine if chunk-based upload is supported.
- * We return a response indicating that chunk upload is NOT supported, which forces
- * sentry-cli to fall back to the standard file-by-file upload.
+ * Negotiates only the artifact capability implemented here. Build credentials
+ * are required; browser DSN public keys cannot upload or read source artifacts.
  */
 export const chunkUploadOptions = <ThrowOnError extends boolean = false>(
   options: Options<ChunkUploadOptionsData, ThrowOnError>,
-): RequestResult<ChunkUploadOptionsResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  ChunkUploadOptionsResponses,
+  ChunkUploadOptionsErrors,
+  ThrowOnError
+> =>
   (options.client ?? client).get<
     ChunkUploadOptionsResponses,
-    unknown,
+    ChunkUploadOptionsErrors,
+    ThrowOnError
+  >({ url: "/0/organizations/{org_slug}/chunk-upload/", ...options });
+
+export const uploadArtifactChunk = <ThrowOnError extends boolean = false>(
+  options: Options<UploadArtifactChunkData, ThrowOnError>,
+): RequestResult<
+  UploadArtifactChunkResponses,
+  UploadArtifactChunkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UploadArtifactChunkResponses,
+    UploadArtifactChunkErrors,
     ThrowOnError
   >({ url: "/0/organizations/{org_slug}/chunk-upload/", ...options });
 
@@ -3103,6 +5424,49 @@ export const createRelease = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
+
+/**
+ * Assemble ProGuard mappings from uploaded chunks
+ *
+ * Each file is answered by its checksum: `not_found` with the chunks to
+ * upload first, `ok` once stored, or `error` with the reason (for example
+ * a native debug file, which is not supported).
+ */
+export const assembleDebugFiles = <ThrowOnError extends boolean = false>(
+  options: Options<AssembleDebugFilesData, ThrowOnError>,
+): RequestResult<
+  AssembleDebugFilesResponses,
+  AssembleDebugFilesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AssembleDebugFilesResponses,
+    AssembleDebugFilesErrors,
+    ThrowOnError
+  >({
+    url: "/0/projects/{org_slug}/{project_slug}/files/difs/assemble/",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Upload a zip of ProGuard mappings (`proguard/<uuid>.txt`)
+ */
+export const uploadDebugFileArchive = <ThrowOnError extends boolean = false>(
+  options: Options<UploadDebugFileArchiveData, ThrowOnError>,
+): RequestResult<
+  UploadDebugFileArchiveResponses,
+  UploadDebugFileArchiveErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UploadDebugFileArchiveResponses,
+    UploadDebugFileArchiveErrors,
+    ThrowOnError
+  >({ url: "/0/projects/{org_slug}/{project_slug}/files/dsyms/", ...options });
 
 /**
  * Create a release for a specific project (stub for sentry-cli compatibility).
@@ -3222,6 +5586,115 @@ export const recordEventMetrics = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
+
+/**
+ * Evaluate every client-visible flag for the visitor making the request.
+ *
+ * Unauthenticated: the project and environment come from the `Host` the
+ * browser called, never from the body. Only flags marked `client_visible`
+ * are evaluated or mentioned; a server-only flag is indistinguishable from
+ * one that does not exist.
+ */
+export const evaluatePublicFlags = <ThrowOnError extends boolean = false>(
+  options: Options<EvaluatePublicFlagsData, ThrowOnError>,
+): RequestResult<
+  EvaluatePublicFlagsResponses,
+  EvaluatePublicFlagsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    EvaluatePublicFlagsResponses,
+    EvaluatePublicFlagsErrors,
+    ThrowOnError
+  >({
+    url: "/_temps/flags",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Identify the visitor of this browser (ADR 109 D4)
+ */
+export const recordBrowserIdentify = <ThrowOnError extends boolean = false>(
+  options: Options<RecordBrowserIdentifyData, ThrowOnError>,
+): RequestResult<
+  RecordBrowserIdentifyResponses,
+  RecordBrowserIdentifyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RecordBrowserIdentifyResponses,
+    RecordBrowserIdentifyErrors,
+    ThrowOnError
+  >({
+    url: "/_temps/identify",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * OFREP bulk evaluation for OpenFeature web SDKs, same origin.
+ */
+export const ofrepPublicBulk = <ThrowOnError extends boolean = false>(
+  options: Options<OfrepPublicBulkData, ThrowOnError>,
+): RequestResult<
+  OfrepPublicBulkResponses,
+  OfrepPublicBulkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OfrepPublicBulkResponses,
+    OfrepPublicBulkErrors,
+    ThrowOnError
+  >({
+    url: "/_temps/ofrep/v1/evaluate/flags",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * OFREP single-flag evaluation, same origin.
+ */
+export const ofrepPublicSingle = <ThrowOnError extends boolean = false>(
+  options: Options<OfrepPublicSingleData, ThrowOnError>,
+): RequestResult<
+  OfrepPublicSingleResponses,
+  OfrepPublicSingleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OfrepPublicSingleResponses,
+    OfrepPublicSingleErrors,
+    ThrowOnError
+  >({
+    url: "/_temps/ofrep/v1/evaluate/flags/{key}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Forget this browser's visitor (ADR 109 D4)
+ */
+export const resetBrowserIdentity = <ThrowOnError extends boolean = false>(
+  options?: Options<ResetBrowserIdentityData, ThrowOnError>,
+): RequestResult<ResetBrowserIdentityResponses, unknown, ThrowOnError> =>
+  (options?.client ?? client).post<
+    ResetBrowserIdentityResponses,
+    unknown,
+    ThrowOnError
+  >({ url: "/_temps/reset", ...options });
 
 /**
  * Ingest a browser-tunneled Sentry envelope.
@@ -3388,6 +5861,484 @@ export const updateSpeedMetrics = <ThrowOnError extends boolean = false>(
     },
   });
 
+/**
+ * The active surveys the visitor making this request may see.
+ *
+ * Unauthenticated: the project comes from the `Host` the browser called.
+ * Answers are recorded through the analytics event endpoint as
+ * `survey_shown`, `survey_dismissed` and `survey_sent`.
+ */
+export const publicSurveys = <ThrowOnError extends boolean = false>(
+  options: Options<PublicSurveysData, ThrowOnError>,
+): RequestResult<PublicSurveysResponses, PublicSurveysErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    PublicSurveysResponses,
+    PublicSurveysErrors,
+    ThrowOnError
+  >({
+    url: "/_temps/surveys",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listAccessServicesGeneral = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAccessServicesGeneralData, ThrowOnError>,
+): RequestResult<
+  ListAccessServicesGeneralResponses,
+  ListAccessServicesGeneralErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListAccessServicesGeneralResponses,
+    ListAccessServicesGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-services",
+    ...options,
+  });
+
+export const createAccessServiceGeneral = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateAccessServiceGeneralData, ThrowOnError>,
+): RequestResult<
+  CreateAccessServiceGeneralResponses,
+  CreateAccessServiceGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessServiceGeneralResponses,
+    CreateAccessServiceGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-services",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteAccessServiceGeneral = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DeleteAccessServiceGeneralData, ThrowOnError>,
+): RequestResult<
+  DeleteAccessServiceGeneralResponses,
+  DeleteAccessServiceGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteAccessServiceGeneralResponses,
+    DeleteAccessServiceGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-services/{service_id}",
+    ...options,
+  });
+
+export const getAccessServiceGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessServiceGeneralData, ThrowOnError>,
+): RequestResult<
+  GetAccessServiceGeneralResponses,
+  GetAccessServiceGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAccessServiceGeneralResponses,
+    GetAccessServiceGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-services/{service_id}",
+    ...options,
+  });
+
+export const updateAccessServiceGeneral = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateAccessServiceGeneralData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessServiceGeneralResponses,
+  UpdateAccessServiceGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessServiceGeneralResponses,
+    UpdateAccessServiceGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-services/{service_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listAccessSessionsGeneral = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAccessSessionsGeneralData, ThrowOnError>,
+): RequestResult<
+  ListAccessSessionsGeneralResponses,
+  ListAccessSessionsGeneralErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListAccessSessionsGeneralResponses,
+    ListAccessSessionsGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-sessions",
+    ...options,
+  });
+
+export const getAccessSessionGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessSessionGeneralData, ThrowOnError>,
+): RequestResult<
+  GetAccessSessionGeneralResponses,
+  GetAccessSessionGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAccessSessionGeneralResponses,
+    GetAccessSessionGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-sessions/{session_id}",
+    ...options,
+  });
+
+export const revokeAccessSessionGeneral = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<RevokeAccessSessionGeneralData, ThrowOnError>,
+): RequestResult<
+  RevokeAccessSessionGeneralResponses,
+  RevokeAccessSessionGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevokeAccessSessionGeneralResponses,
+    RevokeAccessSessionGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-sessions/{session_id}/revoke",
+    ...options,
+  });
+
+export const listAccessVaultsGeneral = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAccessVaultsGeneralData, ThrowOnError>,
+): RequestResult<
+  ListAccessVaultsGeneralResponses,
+  ListAccessVaultsGeneralErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListAccessVaultsGeneralResponses,
+    ListAccessVaultsGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults",
+    ...options,
+  });
+
+export const createAccessVaultGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessVaultGeneralData, ThrowOnError>,
+): RequestResult<
+  CreateAccessVaultGeneralResponses,
+  CreateAccessVaultGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessVaultGeneralResponses,
+    CreateAccessVaultGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteAccessVaultGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteAccessVaultGeneralData, ThrowOnError>,
+): RequestResult<
+  DeleteAccessVaultGeneralResponses,
+  DeleteAccessVaultGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteAccessVaultGeneralResponses,
+    DeleteAccessVaultGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}",
+    ...options,
+  });
+
+export const getAccessVaultGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessVaultGeneralData, ThrowOnError>,
+): RequestResult<
+  GetAccessVaultGeneralResponses,
+  GetAccessVaultGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAccessVaultGeneralResponses,
+    GetAccessVaultGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}",
+    ...options,
+  });
+
+export const updateAccessVaultGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAccessVaultGeneralData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessVaultGeneralResponses,
+  UpdateAccessVaultGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessVaultGeneralResponses,
+    UpdateAccessVaultGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listAgentKeys = <ThrowOnError extends boolean = false>(
+  options: Options<ListAgentKeysData, ThrowOnError>,
+): RequestResult<ListAgentKeysResponses, ListAgentKeysErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListAgentKeysResponses,
+    ListAgentKeysErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/agent-keys",
+    ...options,
+  });
+
+export const issueAgentKey = <ThrowOnError extends boolean = false>(
+  options: Options<IssueAgentKeyData, ThrowOnError>,
+): RequestResult<IssueAgentKeyResponses, IssueAgentKeyErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    IssueAgentKeyResponses,
+    IssueAgentKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/agent-keys",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const revokeAgentKey = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeAgentKeyData, ThrowOnError>,
+): RequestResult<RevokeAgentKeyResponses, RevokeAgentKeyErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    RevokeAgentKeyResponses,
+    RevokeAgentKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/agent-keys/{key_id}",
+    ...options,
+  });
+
+export const listAccessBundlesGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<ListAccessBundlesGeneralData, ThrowOnError>,
+): RequestResult<
+  ListAccessBundlesGeneralResponses,
+  ListAccessBundlesGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAccessBundlesGeneralResponses,
+    ListAccessBundlesGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/bundles",
+    ...options,
+  });
+
+export const createAccessBundleGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessBundleGeneralData, ThrowOnError>,
+): RequestResult<
+  CreateAccessBundleGeneralResponses,
+  CreateAccessBundleGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessBundleGeneralResponses,
+    CreateAccessBundleGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/bundles",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteAccessBundleGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteAccessBundleGeneralData, ThrowOnError>,
+): RequestResult<
+  DeleteAccessBundleGeneralResponses,
+  DeleteAccessBundleGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteAccessBundleGeneralResponses,
+    DeleteAccessBundleGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/bundles/{bundle_id}",
+    ...options,
+  });
+
+export const updateAccessBundleGeneral = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAccessBundleGeneralData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessBundleGeneralResponses,
+  UpdateAccessBundleGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessBundleGeneralResponses,
+    UpdateAccessBundleGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/bundles/{bundle_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getVaultEligibility = <ThrowOnError extends boolean = false>(
+  options: Options<GetVaultEligibilityData, ThrowOnError>,
+): RequestResult<
+  GetVaultEligibilityResponses,
+  GetVaultEligibilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetVaultEligibilityResponses,
+    GetVaultEligibilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/consumers/{sandbox_id}",
+    ...options,
+  });
+
+export const listVaultLinks = <ThrowOnError extends boolean = false>(
+  options: Options<ListVaultLinksData, ThrowOnError>,
+): RequestResult<ListVaultLinksResponses, ListVaultLinksErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListVaultLinksResponses,
+    ListVaultLinksErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/links",
+    ...options,
+  });
+
+export const createVaultLink = <ThrowOnError extends boolean = false>(
+  options: Options<CreateVaultLinkData, ThrowOnError>,
+): RequestResult<
+  CreateVaultLinkResponses,
+  CreateVaultLinkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateVaultLinkResponses,
+    CreateVaultLinkErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/links",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteVaultLink = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteVaultLinkData, ThrowOnError>,
+): RequestResult<
+  DeleteVaultLinkResponses,
+  DeleteVaultLinkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteVaultLinkResponses,
+    DeleteVaultLinkErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/links/{link_id}",
+    ...options,
+  });
+
+export const createAccessSessionGeneral = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateAccessSessionGeneralData, ThrowOnError>,
+): RequestResult<
+  CreateAccessSessionGeneralResponses,
+  CreateAccessSessionGeneralErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessSessionGeneralResponses,
+    CreateAccessSessionGeneralErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/access-vaults/{vault_id}/sessions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const getAdminGate = <ThrowOnError extends boolean = false>(
   options?: Options<GetAdminGateData, ThrowOnError>,
 ): RequestResult<GetAdminGateResponses, GetAdminGateErrors, ThrowOnError> =>
@@ -3458,6 +6409,26 @@ export const deleteOidcProvider = <ThrowOnError extends boolean = false>(
   (options.client ?? client).delete<
     DeleteOidcProviderResponses,
     unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/admin/oidc/providers/{provider_id}",
+    ...options,
+  });
+
+/**
+ * One OIDC provider, as listed; the client secret is masked.
+ */
+export const getOidcProvider = <ThrowOnError extends boolean = false>(
+  options: Options<GetOidcProviderData, ThrowOnError>,
+): RequestResult<
+  GetOidcProviderResponses,
+  GetOidcProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetOidcProviderResponses,
+    GetOidcProviderErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -3555,17 +6526,6 @@ export const deleteOidcRoleMapping = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
-/**
- * Public webhook endpoint. Authenticated via `X-Webhook-Token` header.
- *
- * `POST /api/agents/webhook/{webhook_id}`
- * Header: `X-Webhook-Token: <secret>`
- *
- * The `webhook_id` in the URL is a short non-secret identifier (safe to log).
- * The actual credential is the secret token in the header.
- *
- * Accepts any JSON body, which is passed as `user_context` to the agent run.
- */
 export const webhookTrigger = <ThrowOnError extends boolean = false>(
   options: Options<WebhookTriggerData, ThrowOnError>,
 ): RequestResult<WebhookTriggerResponses, WebhookTriggerErrors, ThrowOnError> =>
@@ -3653,6 +6613,32 @@ export const getApplication = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/applications/{application_public_id}",
     ...options,
+  });
+
+/**
+ * Rename an AI application
+ *
+ * Changes the application's name. Its id, chats, workspace and projects are unchanged.
+ */
+export const renameApplication = <ThrowOnError extends boolean = false>(
+  options: Options<RenameApplicationData, ThrowOnError>,
+): RequestResult<
+  RenameApplicationResponses,
+  RenameApplicationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    RenameApplicationResponses,
+    RenameApplicationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{application_public_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 export const listApplicationConversations = <
@@ -4225,6 +7211,254 @@ export const uploadApplicationWorkspaceFiles = <
   });
 
 /**
+ * Attach an interactive terminal to an application workspace
+ *
+ * Upgrades to a WebSocket carrying a PTY in the application's persistent workspace sandbox. Binary frames are raw terminal bytes in both directions; text frames are JSON control (`{"type":"resize","cols":N,"rows":N}`) and events (`ready`, `exit`, `error`). The `thread` query parameter names a terminal thread, which owns its shell: attaching the same thread again resumes the running program. Requires `sandboxes:exec`.
+ */
+export const attachApplicationWorkspaceTerminal = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AttachApplicationWorkspaceTerminalData, ThrowOnError>,
+): RequestResult<
+  unknown,
+  AttachApplicationWorkspaceTerminalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    unknown,
+    AttachApplicationWorkspaceTerminalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{application_public_id}/workspace/terminal",
+    ...options,
+  });
+
+/**
+ * The workspace's architecture blueprint with the live state of its parts.
+ */
+export const getBlueprint = <ThrowOnError extends boolean = false>(
+  options: Options<GetBlueprintData, ThrowOnError>,
+): RequestResult<GetBlueprintResponses, GetBlueprintErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetBlueprintResponses,
+    GetBlueprintErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint",
+    ...options,
+  });
+
+/**
+ * Remove a part's binding. The project or service itself is untouched.
+ */
+export const unbindBlueprintComponent = <ThrowOnError extends boolean = false>(
+  options: Options<UnbindBlueprintComponentData, ThrowOnError>,
+): RequestResult<
+  UnbindBlueprintComponentResponses,
+  UnbindBlueprintComponentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    UnbindBlueprintComponentResponses,
+    UnbindBlueprintComponentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/bindings/{component_id}",
+    ...options,
+  });
+
+/**
+ * Bind a part of the accepted blueprint to the project or service that
+ * realises it.
+ */
+export const bindBlueprintComponent = <ThrowOnError extends boolean = false>(
+  options: Options<BindBlueprintComponentData, ThrowOnError>,
+): RequestResult<
+  BindBlueprintComponentResponses,
+  BindBlueprintComponentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    BindBlueprintComponentResponses,
+    BindBlueprintComponentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/bindings/{component_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Every version of the workspace's blueprint, newest first.
+ */
+export const listBlueprintVersions = <ThrowOnError extends boolean = false>(
+  options: Options<ListBlueprintVersionsData, ThrowOnError>,
+): RequestResult<
+  ListBlueprintVersionsResponses,
+  ListBlueprintVersionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListBlueprintVersionsResponses,
+    ListBlueprintVersionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/versions",
+    ...options,
+  });
+
+/**
+ * Save a version the user wrote. It replaces the accepted version (and any
+ * open proposal) as it is saved.
+ */
+export const saveBlueprintVersion = <ThrowOnError extends boolean = false>(
+  options: Options<SaveBlueprintVersionData, ThrowOnError>,
+): RequestResult<
+  SaveBlueprintVersionResponses,
+  SaveBlueprintVersionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SaveBlueprintVersionResponses,
+    SaveBlueprintVersionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/versions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Accept a proposed version: every chat of the workspace builds against it.
+ */
+export const acceptBlueprintVersion = <ThrowOnError extends boolean = false>(
+  options: Options<AcceptBlueprintVersionData, ThrowOnError>,
+): RequestResult<
+  AcceptBlueprintVersionResponses,
+  AcceptBlueprintVersionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AcceptBlueprintVersionResponses,
+    AcceptBlueprintVersionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/versions/{version}/accept",
+    ...options,
+  });
+
+/**
+ * Reject a proposed version. The accepted version, if any, stays.
+ */
+export const rejectBlueprintVersion = <ThrowOnError extends boolean = false>(
+  options: Options<RejectBlueprintVersionData, ThrowOnError>,
+): RequestResult<
+  RejectBlueprintVersionResponses,
+  RejectBlueprintVersionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RejectBlueprintVersionResponses,
+    RejectBlueprintVersionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/applications/{public_id}/blueprint/versions/{version}/reject",
+    ...options,
+  });
+
+/**
+ * Start a chat with the Temps assistant.
+ *
+ * The assistant runs on the AI gateway (one provider key is enough), has no
+ * sandbox, and acts with the calling user's own permissions: every tool call
+ * is replayed through the real router with their auth, and every change is a
+ * proposal the user confirms in the UI. When no provider is configured this
+ * answers `409` with `setup_path`, so the client can onboard instead of
+ * failing.
+ */
+export const createAssistantConversation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateAssistantConversationData, ThrowOnError>,
+): RequestResult<
+  CreateAssistantConversationResponses,
+  CreateAssistantConversationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAssistantConversationResponses,
+    CreateAssistantConversationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/assistant/conversations",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Every coding-agent CLI Temps manages, its latest published release, and
+ * whether newer releases are installed automatically.
+ */
+export const listCodingAgents = <ThrowOnError extends boolean = false>(
+  options?: Options<ListCodingAgentsData, ThrowOnError>,
+): RequestResult<
+  ListCodingAgentsResponses,
+  ListCodingAgentsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListCodingAgentsResponses,
+    ListCodingAgentsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/coding-agents",
+    ...options,
+  });
+
+/**
+ * Turn automatic coding-agent updates on or off.
+ */
+export const updateCodingAgentSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateCodingAgentSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateCodingAgentSettingsResponses,
+  UpdateCodingAgentSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateCodingAgentSettingsResponses,
+    UpdateCodingAgentSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/coding-agents/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * List the current user's active conversations across all projects,
  * most-recently-active first, annotated with project name/slug.
  */
@@ -4264,6 +7498,44 @@ export const createGlobalConversation = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/conversations",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listChatPluginWatches = <ThrowOnError extends boolean = false>(
+  options: Options<ListChatPluginWatchesData, ThrowOnError>,
+): RequestResult<
+  ListChatPluginWatchesResponses,
+  ListChatPluginWatchesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListChatPluginWatchesResponses,
+    ListChatPluginWatchesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{chat}/plugin-watches",
+    ...options,
+  });
+
+export const changeChatPluginWatch = <ThrowOnError extends boolean = false>(
+  options: Options<ChangeChatPluginWatchData, ThrowOnError>,
+): RequestResult<
+  ChangeChatPluginWatchResponses,
+  ChangeChatPluginWatchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ChangeChatPluginWatchResponses,
+    ChangeChatPluginWatchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{chat}/plugin-watches",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -4331,6 +7603,97 @@ export const archiveUserConversation = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+/**
+ * Start uploading a file in chunks, for clients behind a small request-size
+ * limit. Send the chunks in order, then complete.
+ */
+export const startAttachmentUpload = <ThrowOnError extends boolean = false>(
+  options: Options<StartAttachmentUploadData, ThrowOnError>,
+): RequestResult<
+  StartAttachmentUploadResponses,
+  StartAttachmentUploadErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartAttachmentUploadResponses,
+    StartAttachmentUploadErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/attachment-uploads",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Abandon an upload and free what it reserved.
+ */
+export const cancelAttachmentUpload = <ThrowOnError extends boolean = false>(
+  options: Options<CancelAttachmentUploadData, ThrowOnError>,
+): RequestResult<
+  CancelAttachmentUploadResponses,
+  CancelAttachmentUploadErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    CancelAttachmentUploadResponses,
+    CancelAttachmentUploadErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/attachment-uploads/{upload_id}",
+    ...options,
+  });
+
+/**
+ * Append the next chunk of an upload.
+ */
+export const appendAttachmentChunk = <ThrowOnError extends boolean = false>(
+  options: Options<AppendAttachmentChunkData, ThrowOnError>,
+): RequestResult<
+  AppendAttachmentChunkResponses,
+  AppendAttachmentChunkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AppendAttachmentChunkResponses,
+    AppendAttachmentChunkErrors,
+    ThrowOnError
+  >({
+    ...formDataBodySerializer,
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/attachment-uploads/{upload_id}/chunk",
+    ...options,
+    headers: {
+      "Content-Type": null,
+      ...options.headers,
+    },
+  });
+
+/**
+ * Finish an upload once every byte has arrived. The file is stored as a
+ * single-request upload would store it, and described the same way.
+ */
+export const completeAttachmentUpload = <ThrowOnError extends boolean = false>(
+  options: Options<CompleteAttachmentUploadData, ThrowOnError>,
+): RequestResult<
+  CompleteAttachmentUploadResponses,
+  CompleteAttachmentUploadErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CompleteAttachmentUploadResponses,
+    CompleteAttachmentUploadErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/attachment-uploads/{upload_id}/complete",
+    ...options,
+  });
+
 export const uploadUserConversationAttachment = <
   ThrowOnError extends boolean = false,
 >(
@@ -4375,6 +7738,27 @@ export const getUserConversationAttachment = <
   });
 
 /**
+ * Summarize the chat's older messages now. The full transcript stays on
+ * screen; only what the model is sent on later turns shrinks.
+ */
+export const compactConversation = <ThrowOnError extends boolean = false>(
+  options: Options<CompactConversationData, ThrowOnError>,
+): RequestResult<
+  CompactConversationResponses,
+  CompactConversationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CompactConversationResponses,
+    CompactConversationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/compact",
+    ...options,
+  });
+
+/**
  * Export the bounded, server-redacted diagnostic state Temps currently owns.
  */
 export const getUserConversationDiagnostics = <
@@ -4393,6 +7777,54 @@ export const getUserConversationDiagnostics = <
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/conversations/{public_id}/diagnostics",
+    ...options,
+  });
+
+/**
+ * List the goals a chat is watching or has finished with, newest first.
+ */
+export const listGoals = <ThrowOnError extends boolean = false>(
+  options: Options<ListGoalsData, ThrowOnError>,
+): RequestResult<ListGoalsResponses, ListGoalsErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListGoalsResponses,
+    ListGoalsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/goals",
+    ...options,
+  });
+
+/**
+ * Stop watching a goal. The check never runs again and no fix turn starts.
+ */
+export const cancelGoal = <ThrowOnError extends boolean = false>(
+  options: Options<CancelGoalData, ThrowOnError>,
+): RequestResult<CancelGoalResponses, CancelGoalErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CancelGoalResponses,
+    CancelGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/goals/{goal_id}/cancel",
+    ...options,
+  });
+
+/**
+ * Give a failed or waiting goal a fresh attempt budget and check it again now.
+ */
+export const retryGoal = <ThrowOnError extends boolean = false>(
+  options: Options<RetryGoalData, ThrowOnError>,
+): RequestResult<RetryGoalResponses, RetryGoalErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    RetryGoalResponses,
+    RetryGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/goals/{goal_id}/retry",
     ...options,
   });
 
@@ -4420,6 +7852,29 @@ export const sendUserMessage = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * The deployments, backups and restores this chat started, newest first, with
+ * their current state. Only what the caller may still read is listed:
+ * deployments of projects they can access, and backups and restores when they
+ * can read backups.
+ */
+export const listChatOperations = <ThrowOnError extends boolean = false>(
+  options: Options<ListChatOperationsData, ThrowOnError>,
+): RequestResult<
+  ListChatOperationsResponses,
+  ListChatOperationsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListChatOperationsResponses,
+    ListChatOperationsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/operations",
+    ...options,
   });
 
 export const listUserPendingActions = <ThrowOnError extends boolean = false>(
@@ -4482,6 +7937,28 @@ export const resolveUserPermission = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * The projects, databases and services, repositories and sandbox this chat
+ * made, with their current state. Projects the caller can no longer read are
+ * left out, and so are services attached only to such projects.
+ */
+export const listChatResources = <ThrowOnError extends boolean = false>(
+  options: Options<ListChatResourcesData, ThrowOnError>,
+): RequestResult<
+  ListChatResourcesResponses,
+  ListChatResourcesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListChatResourcesResponses,
+    ListChatResourcesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/resources",
+    ...options,
+  });
+
+/**
  * Restore a user-owned archived conversation.
  */
 export const restoreUserConversation = <ThrowOnError extends boolean = false>(
@@ -4501,6 +7978,352 @@ export const restoreUserConversation = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+/**
+ * Unlink the chat's sandbox. The sandbox itself is left running.
+ */
+export const unlinkChatSandbox = <ThrowOnError extends boolean = false>(
+  options: Options<UnlinkChatSandboxData, ThrowOnError>,
+): RequestResult<
+  UnlinkChatSandboxResponses,
+  UnlinkChatSandboxErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    UnlinkChatSandboxResponses,
+    UnlinkChatSandboxErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox",
+    ...options,
+  });
+
+/**
+ * Whether the chat can use a sandbox, and which one it is linked to.
+ */
+export const getChatSandbox = <ThrowOnError extends boolean = false>(
+  options: Options<GetChatSandboxData, ThrowOnError>,
+): RequestResult<GetChatSandboxResponses, GetChatSandboxErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetChatSandboxResponses,
+    GetChatSandboxErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox",
+    ...options,
+  });
+
+/**
+ * Link a sandbox to the chat, or create one for it. Replaces any earlier link.
+ */
+export const linkChatSandbox = <ThrowOnError extends boolean = false>(
+  options: Options<LinkChatSandboxData, ThrowOnError>,
+): RequestResult<
+  LinkChatSandboxResponses,
+  LinkChatSandboxErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    LinkChatSandboxResponses,
+    LinkChatSandboxErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The uncommitted Git changes of every repository under the sandbox work
+ * directory.
+ */
+export const getChatSandboxChanges = <ThrowOnError extends boolean = false>(
+  options: Options<GetChatSandboxChangesData, ThrowOnError>,
+): RequestResult<
+  GetChatSandboxChangesResponses,
+  GetChatSandboxChangesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetChatSandboxChangesResponses,
+    GetChatSandboxChangesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/changes",
+    ...options,
+  });
+
+/**
+ * Both sides of one changed file: as last committed, and as it is now.
+ */
+export const getChatSandboxDiff = <ThrowOnError extends boolean = false>(
+  options: Options<GetChatSandboxDiffData, ThrowOnError>,
+): RequestResult<
+  GetChatSandboxDiffResponses,
+  GetChatSandboxDiffErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetChatSandboxDiffResponses,
+    GetChatSandboxDiffErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/changes/diff",
+    ...options,
+  });
+
+/**
+ * Put a folder of the sandbox under Git, so its changes show from now on:
+ * a `.gitignore` for dependencies, builds and `.env` files when it has none,
+ * then a first commit of what is there. A folder already inside a
+ * repository is refused with `409`.
+ */
+export const trackChatSandboxChanges = <ThrowOnError extends boolean = false>(
+  options: Options<TrackChatSandboxChangesData, ThrowOnError>,
+): RequestResult<
+  TrackChatSandboxChangesResponses,
+  TrackChatSandboxChangesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    TrackChatSandboxChangesResponses,
+    TrackChatSandboxChangesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/changes/track",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * One file of the chat's sandbox, for the viewer. Text is cut at 1 MiB;
+ * binary files come back without content.
+ */
+export const readChatSandboxFile = <ThrowOnError extends boolean = false>(
+  options: Options<ReadChatSandboxFileData, ThrowOnError>,
+): RequestResult<
+  ReadChatSandboxFileResponses,
+  ReadChatSandboxFileErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ReadChatSandboxFileResponses,
+    ReadChatSandboxFileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/file",
+    ...options,
+  });
+
+/**
+ * List one directory of the chat's sandbox: folders first, then files.
+ */
+export const listChatSandboxFiles = <ThrowOnError extends boolean = false>(
+  options: Options<ListChatSandboxFilesData, ThrowOnError>,
+): RequestResult<
+  ListChatSandboxFilesResponses,
+  ListChatSandboxFilesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListChatSandboxFilesResponses,
+    ListChatSandboxFilesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/files",
+    ...options,
+  });
+
+/**
+ * Let the chat's sandbox use a project's database.
+ *
+ * The sandbox gets a database of its own on each PostgreSQL service linked to
+ * the project, and a role that can use that database and no other. Commands
+ * the assistant runs there receive the credentials as the same `POSTGRES_*`
+ * variables a deployment gets; the values are never shown to the model.
+ */
+export const connectChatSandboxProject = <ThrowOnError extends boolean = false>(
+  options: Options<ConnectChatSandboxProjectData, ThrowOnError>,
+): RequestResult<
+  ConnectChatSandboxProjectResponses,
+  ConnectChatSandboxProjectErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ConnectChatSandboxProjectResponses,
+    ConnectChatSandboxProjectErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/projects",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Stop the chat's sandbox using a project's database.
+ */
+export const disconnectChatSandboxProject = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DisconnectChatSandboxProjectData, ThrowOnError>,
+): RequestResult<
+  DisconnectChatSandboxProjectResponses,
+  DisconnectChatSandboxProjectErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DisconnectChatSandboxProjectResponses,
+    DisconnectChatSandboxProjectErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/projects/{project_id}",
+    ...options,
+  });
+
+/**
+ * Let the chat's sandbox use one service, whether or not it belongs to a
+ * project. The service must be one the sandbox can get credentials of its own
+ * on; the variables commands receive are the same a deployment gets.
+ */
+export const connectChatSandboxService = <ThrowOnError extends boolean = false>(
+  options: Options<ConnectChatSandboxServiceData, ThrowOnError>,
+): RequestResult<
+  ConnectChatSandboxServiceResponses,
+  ConnectChatSandboxServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ConnectChatSandboxServiceResponses,
+    ConnectChatSandboxServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/services",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Stop the chat's sandbox using one service. Its data is left as it is.
+ */
+export const disconnectChatSandboxService = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DisconnectChatSandboxServiceData, ThrowOnError>,
+): RequestResult<
+  DisconnectChatSandboxServiceResponses,
+  DisconnectChatSandboxServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DisconnectChatSandboxServiceResponses,
+    DisconnectChatSandboxServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/services/{service_id}",
+    ...options,
+  });
+
+/**
+ * Start the chat's sandbox if it went to sleep, so the preview and the
+ * assistant's next command find it up. Does nothing when it is already
+ * running.
+ */
+export const wakeChatSandbox = <ThrowOnError extends boolean = false>(
+  options: Options<WakeChatSandboxData, ThrowOnError>,
+): RequestResult<
+  WakeChatSandboxResponses,
+  WakeChatSandboxErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    WakeChatSandboxResponses,
+    WakeChatSandboxErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/sandbox/wake",
+    ...options,
+  });
+
+/**
+ * List the credentials this chat has asked for and not yet used up or lost.
+ */
+export const listSecretRequests = <ThrowOnError extends boolean = false>(
+  options: Options<ListSecretRequestsData, ThrowOnError>,
+): RequestResult<
+  ListSecretRequestsResponses,
+  ListSecretRequestsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSecretRequestsResponses,
+    ListSecretRequestsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/secrets",
+    ...options,
+  });
+
+/**
+ * Provide the credential the assistant asked for.
+ */
+export const provideSecret = <ThrowOnError extends boolean = false>(
+  options: Options<ProvideSecretData, ThrowOnError>,
+): RequestResult<ProvideSecretResponses, ProvideSecretErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    ProvideSecretResponses,
+    ProvideSecretErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/secrets/{secret_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Discard a credential request and anything already typed into it.
+ */
+export const discardSecret = <ThrowOnError extends boolean = false>(
+  options: Options<DiscardSecretData, ThrowOnError>,
+): RequestResult<DiscardSecretResponses, DiscardSecretErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    DiscardSecretResponses,
+    DiscardSecretErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/secrets/{secret_id}/discard",
+    ...options,
+  });
+
 export const stopUserTurn = <ThrowOnError extends boolean = false>(
   options: Options<StopUserTurnData, ThrowOnError>,
 ): RequestResult<StopUserTurnResponses, StopUserTurnErrors, ThrowOnError> =>
@@ -4511,6 +8334,371 @@ export const stopUserTurn = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/conversations/{public_id}/stop",
+    ...options,
+  });
+
+/**
+ * A chat's next-step suggestion setting, with the default it falls back to.
+ */
+export const getChatSuggestionMode = <ThrowOnError extends boolean = false>(
+  options: Options<GetChatSuggestionModeData, ThrowOnError>,
+): RequestResult<
+  GetChatSuggestionModeResponses,
+  GetChatSuggestionModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetChatSuggestionModeResponses,
+    GetChatSuggestionModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/suggestion-mode",
+    ...options,
+  });
+
+/**
+ * Set a chat's own next-step suggestion mode, or clear it to follow the
+ * user's default.
+ */
+export const updateChatSuggestionMode = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateChatSuggestionModeData, ThrowOnError>,
+): RequestResult<
+  UpdateChatSuggestionModeResponses,
+  UpdateChatSuggestionModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateChatSuggestionModeResponses,
+    UpdateChatSuggestionModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/suggestion-mode",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Suggest a few next steps after the chat's latest answer. The first request
+ * for an answer makes one small request to the chat's model, with only the
+ * last question and answer, and its cost counts toward the chat's spend. The
+ * result is saved on the answer, and later requests for it return the saved
+ * set at no cost.
+ */
+export const suggestNextSteps = <ThrowOnError extends boolean = false>(
+  options: Options<SuggestNextStepsData, ThrowOnError>,
+): RequestResult<
+  SuggestNextStepsResponses,
+  SuggestNextStepsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SuggestNextStepsResponses,
+    SuggestNextStepsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/suggestions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * What this conversation has cost so far.
+ *
+ * Read from the AI gateway's usage log for the conversation's owner only.
+ * Figures are estimates: requests to a model with no known price are counted
+ * in `unpriced_requests` instead of being silently priced at zero.
+ */
+export const getUserConversationUsage = <ThrowOnError extends boolean = false>(
+  options: Options<GetUserConversationUsageData, ThrowOnError>,
+): RequestResult<
+  GetUserConversationUsageResponses,
+  GetUserConversationUsageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetUserConversationUsageResponses,
+    GetUserConversationUsageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/usage",
+    ...options,
+  });
+
+/**
+ * Take this chat out of its workspace. It stops using the workspace's
+ * sandbox; the workspace and its other chats are unchanged.
+ */
+export const leaveChatWorkspace = <ThrowOnError extends boolean = false>(
+  options: Options<LeaveChatWorkspaceData, ThrowOnError>,
+): RequestResult<
+  LeaveChatWorkspaceResponses,
+  LeaveChatWorkspaceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    LeaveChatWorkspaceResponses,
+    LeaveChatWorkspaceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/workspace",
+    ...options,
+  });
+
+/**
+ * The workspace this chat is in, with its other chats.
+ */
+export const getChatWorkspace = <ThrowOnError extends boolean = false>(
+  options: Options<GetChatWorkspaceData, ThrowOnError>,
+): RequestResult<
+  GetChatWorkspaceResponses,
+  GetChatWorkspaceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetChatWorkspaceResponses,
+    GetChatWorkspaceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/workspace",
+    ...options,
+  });
+
+/**
+ * Put this chat in a workspace, creating it when asked. The chats of a
+ * workspace share its sandbox, projects and architecture blueprint.
+ */
+export const setChatWorkspace = <ThrowOnError extends boolean = false>(
+  options: Options<SetChatWorkspaceData, ThrowOnError>,
+): RequestResult<
+  SetChatWorkspaceResponses,
+  SetChatWorkspaceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetChatWorkspaceResponses,
+    SetChatWorkspaceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/conversations/{public_id}/workspace",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getLimitsOverview = <ThrowOnError extends boolean = false>(
+  options?: Options<GetLimitsOverviewData, ThrowOnError>,
+): RequestResult<
+  GetLimitsOverviewResponses,
+  GetLimitsOverviewErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetLimitsOverviewResponses,
+    GetLimitsOverviewErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/limits",
+    ...options,
+  });
+
+export const updateInstanceLimits = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateInstanceLimitsData, ThrowOnError>,
+): RequestResult<
+  UpdateInstanceLimitsResponses,
+  UpdateInstanceLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateInstanceLimitsResponses,
+    UpdateInstanceLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/limits/instance",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const resetProjectLimits = <ThrowOnError extends boolean = false>(
+  options: Options<ResetProjectLimitsData, ThrowOnError>,
+): RequestResult<
+  ResetProjectLimitsResponses,
+  ResetProjectLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    ResetProjectLimitsResponses,
+    ResetProjectLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/limits/projects/{project_id}",
+    ...options,
+  });
+
+export const getProjectLimits = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectLimitsData, ThrowOnError>,
+): RequestResult<
+  GetProjectLimitsResponses,
+  GetProjectLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectLimitsResponses,
+    GetProjectLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/limits/projects/{project_id}",
+    ...options,
+  });
+
+export const updateProjectLimits = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateProjectLimitsData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectLimitsResponses,
+  UpdateProjectLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateProjectLimitsResponses,
+    UpdateProjectLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/limits/projects/{project_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The runtime model catalog's settings and the outcome of its last refresh.
+ */
+export const getModelCatalog = <ThrowOnError extends boolean = false>(
+  options?: Options<GetModelCatalogData, ThrowOnError>,
+): RequestResult<
+  GetModelCatalogResponses,
+  GetModelCatalogErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetModelCatalogResponses,
+    GetModelCatalogErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/model-catalog",
+    ...options,
+  });
+
+/**
+ * The stored catalog's models, newest release first.
+ */
+export const listModelCatalogEntries = <ThrowOnError extends boolean = false>(
+  options?: Options<ListModelCatalogEntriesData, ThrowOnError>,
+): RequestResult<
+  ListModelCatalogEntriesResponses,
+  ListModelCatalogEntriesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListModelCatalogEntriesResponses,
+    ListModelCatalogEntriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/model-catalog/models",
+    ...options,
+  });
+
+/**
+ * Fetch the catalog now, store it and apply its prices. On failure the
+ * previous catalog stays in use and the reason is recorded in the status.
+ */
+export const refreshModelCatalog = <ThrowOnError extends boolean = false>(
+  options?: Options<RefreshModelCatalogData, ThrowOnError>,
+): RequestResult<
+  RefreshModelCatalogResponses,
+  RefreshModelCatalogErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).post<
+    RefreshModelCatalogResponses,
+    RefreshModelCatalogErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/model-catalog/refresh",
+    ...options,
+  });
+
+/**
+ * Change where the catalog comes from and how it is refreshed.
+ */
+export const updateModelCatalogSettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateModelCatalogSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateModelCatalogSettingsResponses,
+  UpdateModelCatalogSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateModelCatalogSettingsResponses,
+    UpdateModelCatalogSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/model-catalog/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Models enabled on a provider key that no price covers. Their usage is
+ * charged the worst-case rate, so spend caps still hold, and is reported as
+ * "price unknown".
+ */
+export const listUnpricedModels = <ThrowOnError extends boolean = false>(
+  options?: Options<ListUnpricedModelsData, ThrowOnError>,
+): RequestResult<
+  ListUnpricedModelsResponses,
+  ListUnpricedModelsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListUnpricedModelsResponses,
+    ListUnpricedModelsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/model-catalog/unpriced",
     ...options,
   });
 
@@ -4563,6 +8751,50 @@ export const rejectUserPendingAction = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/pending-actions/{action_public_id}/reject",
     ...options,
+  });
+
+/**
+ * The user's default for next-step suggestions.
+ */
+export const getSuggestionDefault = <ThrowOnError extends boolean = false>(
+  options?: Options<GetSuggestionDefaultData, ThrowOnError>,
+): RequestResult<
+  GetSuggestionDefaultResponses,
+  GetSuggestionDefaultErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetSuggestionDefaultResponses,
+    GetSuggestionDefaultErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/preferences/suggestions",
+    ...options,
+  });
+
+/**
+ * Set the user's default for every chat that does not set its own mode.
+ */
+export const updateSuggestionDefault = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSuggestionDefaultData, ThrowOnError>,
+): RequestResult<
+  UpdateSuggestionDefaultResponses,
+  UpdateSuggestionDefaultErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateSuggestionDefaultResponses,
+    UpdateSuggestionDefaultErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/preferences/suggestions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -4668,6 +8900,27 @@ export const createProviderKey = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/providers",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const discoverProviderModels = <ThrowOnError extends boolean = false>(
+  options: Options<DiscoverProviderModelsData, ThrowOnError>,
+): RequestResult<
+  DiscoverProviderModelsResponses,
+  DiscoverProviderModelsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DiscoverProviderModelsResponses,
+    DiscoverProviderModelsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/providers/discover",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -4861,6 +9114,23 @@ export const updateAiSummaryPreference = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const getUsageByProject = <ThrowOnError extends boolean = false>(
+  options?: Options<GetUsageByProjectData, ThrowOnError>,
+): RequestResult<
+  GetUsageByProjectResponses,
+  GetUsageByProjectErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetUsageByProjectResponses,
+    GetUsageByProjectErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/usage/by-project",
+    ...options,
+  });
+
 export const getUsageByProvider = <ThrowOnError extends boolean = false>(
   options?: Options<GetUsageByProviderData, ThrowOnError>,
 ): RequestResult<
@@ -4976,6 +9246,49 @@ export const getUsageTopModels = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const createBatch = <ThrowOnError extends boolean = false>(
+  options: Options<CreateBatchData, ThrowOnError>,
+): RequestResult<CreateBatchResponses, CreateBatchErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CreateBatchResponses,
+    CreateBatchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/batches",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const retrieveBatch = <ThrowOnError extends boolean = false>(
+  options: Options<RetrieveBatchData, ThrowOnError>,
+): RequestResult<RetrieveBatchResponses, RetrieveBatchErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    RetrieveBatchResponses,
+    RetrieveBatchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/batches/{batch_id}",
+    ...options,
+  });
+
+export const cancelBatch = <ThrowOnError extends boolean = false>(
+  options: Options<CancelBatchData, ThrowOnError>,
+): RequestResult<CancelBatchResponses, CancelBatchErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CancelBatchResponses,
+    CancelBatchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/batches/{batch_id}/cancel",
+    ...options,
+  });
+
 export const chatCompletions = <ThrowOnError extends boolean = false>(
   options: Options<ChatCompletionsData, ThrowOnError>,
 ): RequestResult<
@@ -5014,6 +9327,80 @@ export const embeddings = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const uploadFile = <ThrowOnError extends boolean = false>(
+  options: Options<UploadFileData, ThrowOnError>,
+): RequestResult<UploadFileResponses, UploadFileErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    UploadFileResponses,
+    UploadFileErrors,
+    ThrowOnError
+  >({
+    ...formDataBodySerializer,
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/files",
+    ...options,
+    headers: {
+      "Content-Type": null,
+      ...options.headers,
+    },
+  });
+
+export const deleteFile = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteFileData, ThrowOnError>,
+): RequestResult<DeleteFileResponses, DeleteFileErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    DeleteFileResponses,
+    DeleteFileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/files/{file_id}",
+    ...options,
+  });
+
+export const retrieveFile = <ThrowOnError extends boolean = false>(
+  options: Options<RetrieveFileData, ThrowOnError>,
+): RequestResult<RetrieveFileResponses, RetrieveFileErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    RetrieveFileResponses,
+    RetrieveFileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/files/{file_id}",
+    ...options,
+  });
+
+export const fileContent = <ThrowOnError extends boolean = false>(
+  options: Options<FileContentData, ThrowOnError>,
+): RequestResult<FileContentResponses, FileContentErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    FileContentResponses,
+    FileContentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/files/{file_id}/content",
+    ...options,
+  });
+
+export const countTokens = <ThrowOnError extends boolean = false>(
+  options: Options<CountTokensData, ThrowOnError>,
+): RequestResult<CountTokensResponses, CountTokensErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CountTokensResponses,
+    CountTokensErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/messages/count_tokens",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const listModels = <ThrowOnError extends boolean = false>(
   options?: Options<ListModelsData, ThrowOnError>,
 ): RequestResult<ListModelsResponses, ListModelsErrors, ThrowOnError> =>
@@ -5025,6 +9412,71 @@ export const listModels = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/ai/v1/models",
     ...options,
+  });
+
+export const createResponse = <ThrowOnError extends boolean = false>(
+  options: Options<CreateResponseData, ThrowOnError>,
+): RequestResult<CreateResponseResponses, CreateResponseErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CreateResponseResponses,
+    CreateResponseErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/responses",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Explicit JSON contract for generated clients; the standard OpenAI route remains polymorphic.
+ */
+export const createResponseJson = <ThrowOnError extends boolean = false>(
+  options: Options<CreateResponseJsonData, ThrowOnError>,
+): RequestResult<
+  CreateResponseJsonResponses,
+  CreateResponseJsonErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateResponseJsonResponses,
+    CreateResponseJsonErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/responses/json",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Explicit SSE contract for generated clients; never buffers a successful event stream.
+ */
+export const createResponseStream = <ThrowOnError extends boolean = false>(
+  options: Options<
+    CreateResponseStreamData,
+    ThrowOnError,
+    CreateResponseStreamResponse
+  >,
+): Promise<ServerSentEventsResult<CreateResponseStreamResponses>> =>
+  (options.client ?? client).sse.post<
+    CreateResponseStreamResponses,
+    CreateResponseStreamErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/v1/responses/stream",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 export const getGlobalAiWorkspace = <ThrowOnError extends boolean = false>(
@@ -5236,6 +9688,26 @@ export const createGlobalWorkspacePreviewLink = <
   });
 
 /**
+ * Attach an interactive terminal to the user's global workspace
+ *
+ * Same protocol as the application workspace terminal, for a terminal thread of the signed-in user's private default workspace. Requires `sandboxes:exec`.
+ */
+export const attachGlobalWorkspaceTerminal = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AttachGlobalWorkspaceTerminalData, ThrowOnError>,
+): RequestResult<unknown, AttachGlobalWorkspaceTerminalErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    unknown,
+    AttachGlobalWorkspaceTerminalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ai/workspace/terminal",
+    ...options,
+  });
+
+/**
  * Get detailed active visitors
  */
 export const getAnalyticsActiveVisitors = <
@@ -5290,6 +9762,31 @@ export const getEventEntries = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/analytics/event-entries",
+    ...options,
+  });
+
+/**
+ * Break one event down by one of its custom properties
+ *
+ * Ranks the values of one top-level key of an event's custom properties,
+ * e.g. the `url` of `outbound_click` or the `extension` of `file_download`
+ * (ADR 109 D1). Crawler traffic is excluded. A value is null when the event
+ * was sent without that property.
+ */
+export const getEventProperties = <ThrowOnError extends boolean = false>(
+  options: Options<GetEventPropertiesData, ThrowOnError>,
+): RequestResult<
+  GetEventPropertiesResponses,
+  GetEventPropertiesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEventPropertiesResponses,
+    GetEventPropertiesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/analytics/event-properties",
     ...options,
   });
 
@@ -5719,6 +10216,35 @@ export const enrichVisitor = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Identify a visitor of the token's own project (ADR 109 D4)
+ *
+ * The form a deployed app uses: the project comes from its injected
+ * deployment token, so the app needs no project id. Behaves exactly like
+ * `PUT /projects/{project_id}/analytics/visitors/{visitor_id}/identify`,
+ * which callers without a project-scoped token use instead.
+ */
+export const identifyVisitorForToken = <ThrowOnError extends boolean = false>(
+  options: Options<IdentifyVisitorForTokenData, ThrowOnError>,
+): RequestResult<
+  IdentifyVisitorForTokenResponses,
+  IdentifyVisitorForTokenErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    IdentifyVisitorForTokenResponses,
+    IdentifyVisitorForTokenErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/analytics/visitors/{visitor_id}/identify",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get visitor record from database
  */
 export const getVisitorInfo = <ThrowOnError extends boolean = false>(
@@ -5826,6 +10352,33 @@ export const createApiKey = <ThrowOnError extends boolean = false>(
     },
   });
 
+/**
+ * Whether the caller's external AI harness has connected.
+ *
+ * Backs the console's "Let your AI operate Temps" onboarding and its
+ * app-wide "finish connecting" banner. `connected` when the dedicated
+ * `Temps AI harness` key has authenticated a request, or when a key minted
+ * by a browser-approved `temps login` after it has: the CLI falls back to
+ * that flow when it is not handed a usable key, so the harness works
+ * without ever sending the dedicated key.
+ */
+export const getAiHarnessStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<GetAiHarnessStatusData, ThrowOnError>,
+): RequestResult<
+  GetAiHarnessStatusResponses,
+  GetAiHarnessStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetAiHarnessStatusResponses,
+    GetAiHarnessStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/api-keys/ai-harness/status",
+    ...options,
+  });
+
 export const getApiKeyPermissions = <ThrowOnError extends boolean = false>(
   options?: Options<GetApiKeyPermissionsData, ThrowOnError>,
 ): RequestResult<
@@ -5872,7 +10425,7 @@ export const getApiKey = <ThrowOnError extends boolean = false>(
 export const updateApiKey = <ThrowOnError extends boolean = false>(
   options: Options<UpdateApiKeyData, ThrowOnError>,
 ): RequestResult<UpdateApiKeyResponses, UpdateApiKeyErrors, ThrowOnError> =>
-  (options.client ?? client).put<
+  (options.client ?? client).patch<
     UpdateApiKeyResponses,
     UpdateApiKeyErrors,
     ThrowOnError
@@ -5928,6 +10481,30 @@ export const rotateApiKey = <ThrowOnError extends boolean = false>(
     url: "/api-keys/{id}/rotate",
     ...options,
   });
+
+/**
+ * List audit logs with optional filtering
+ */
+export const listAuditLogs = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAuditLogsData, ThrowOnError>,
+): RequestResult<ListAuditLogsResponses, ListAuditLogsErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListAuditLogsResponses,
+    ListAuditLogsErrors,
+    ThrowOnError
+  >({ url: "/audit/logs", ...options });
+
+/**
+ * Get a specific audit log entry by ID
+ */
+export const getAuditLog = <ThrowOnError extends boolean = false>(
+  options: Options<GetAuditLogData, ThrowOnError>,
+): RequestResult<GetAuditLogResponses, GetAuditLogErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetAuditLogResponses,
+    GetAuditLogErrors,
+    ThrowOnError
+  >({ url: "/audit/logs/{id}", ...options });
 
 export const cliDeviceApprove = <ThrowOnError extends boolean = false>(
   options: Options<CliDeviceApproveData, ThrowOnError>,
@@ -6307,6 +10884,29 @@ export const runExternalServiceBackup = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Report what running a backup of this external service now would do —
+ * in particular whether it restarts the database — without starting it.
+ */
+export const externalServiceBackupPreflight = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ExternalServiceBackupPreflightData, ThrowOnError>,
+): RequestResult<
+  ExternalServiceBackupPreflightResponses,
+  ExternalServiceBackupPreflightErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExternalServiceBackupPreflightResponses,
+    ExternalServiceBackupPreflightErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/backups/external-services/{id}/run-preflight",
+    ...options,
+  });
+
+/**
  * List all backups for a specific external service (DB-only, no S3 scan).
  *
  * Returns a paginated list of backups that belong to this service.
@@ -6416,6 +11016,8 @@ export const testS3ConnectionPreview = <ThrowOnError extends boolean = false>(
 
 /**
  * Delete an S3 source
+ *
+ * Delete an S3 source. A source still referenced by a backup schedule or by backup records is refused with 400 (delete those first). Deleting the default source while others exist makes the oldest remaining source the default, in the same transaction; the change is recorded in the audit log.
  */
 export const deleteS3Source = <ThrowOnError extends boolean = false>(
   options: Options<DeleteS3SourceData, ThrowOnError>,
@@ -6879,8 +11481,10 @@ export const attachScheduleServices = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Detach a single external service from a backup schedule. Idempotent —
- * returns `204` whether or not a row was actually removed.
+ * Detach a single external service from a backup schedule. Returns `204` when
+ * the service was detached, `404` when it wasn't attached to the schedule, and
+ * `400` when it is the last database of a schedule that does not include the
+ * control plane (the schedule would back up nothing).
  */
 export const detachScheduleService = <ThrowOnError extends boolean = false>(
   options: Options<DetachScheduleServiceData, ThrowOnError>,
@@ -7095,6 +11699,60 @@ export const blobEnable = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Get the Blob container-name setting
+ *
+ * Returns the Docker container the Blob service runs in on this instance, the
+ * default an empty setting resolves to, and whether the name can still be
+ * changed (it cannot once the service exists).
+ */
+export const blobGetSettings = <ThrowOnError extends boolean = false>(
+  options?: Options<BlobGetSettingsData, ThrowOnError>,
+): RequestResult<
+  BlobGetSettingsResponses,
+  BlobGetSettingsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    BlobGetSettingsResponses,
+    BlobGetSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/blob/settings",
+    ...options,
+  });
+
+/**
+ * Set the Blob container name
+ *
+ * Several Temps instances sharing one Docker daemon each need their own Blob
+ * container. The default is already unique per instance; set a name here to
+ * choose it yourself. Must start with `rustfs-`; an empty value restores the
+ * default. Refused with 409 while the Blob service exists: renaming its
+ * container would orphan the data, so delete the service first.
+ */
+export const blobUpdateSettings = <ThrowOnError extends boolean = false>(
+  options: Options<BlobUpdateSettingsData, ThrowOnError>,
+): RequestResult<
+  BlobUpdateSettingsResponses,
+  BlobUpdateSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    BlobUpdateSettingsResponses,
+    BlobUpdateSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/blob/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get Blob service status
  */
 export const blobStatus = <ThrowOnError extends boolean = false>(
@@ -7282,6 +11940,172 @@ export const getCloudStatus = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * The saved Cloudflare Access tokens. Tokens are never returned.
+ */
+export const listAccessProviders = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAccessProvidersData, ThrowOnError>,
+): RequestResult<
+  ListAccessProvidersResponses,
+  ListAccessProvidersErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListAccessProvidersResponses,
+    ListAccessProvidersErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cloudflare-access/providers",
+    ...options,
+  });
+
+/**
+ * Check a Cloudflare Access token, then save it sealed. Refused, with the
+ * check in the detail, unless every permission is there.
+ */
+export const createAccessProvider = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessProviderData, ThrowOnError>,
+): RequestResult<
+  CreateAccessProviderResponses,
+  CreateAccessProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessProviderResponses,
+    CreateAccessProviderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cloudflare-access/providers",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Check which Cloudflare Access permissions a pasted token has: Access:
+ * Apps and Policies Edit (probed with an app body Cloudflare rejects, so
+ * nothing is created) and Access: Organizations, Identity Providers, and
+ * Groups Read. The token is used for this check only and is not stored.
+ */
+export const checkAccessProvider = <ThrowOnError extends boolean = false>(
+  options: Options<CheckAccessProviderData, ThrowOnError>,
+): RequestResult<
+  CheckAccessProviderResponses,
+  CheckAccessProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CheckAccessProviderResponses,
+    CheckAccessProviderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cloudflare-access/providers/check",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a saved Cloudflare Access token. Refused while an address uses it.
+ */
+export const deleteAccessProvider = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteAccessProviderData, ThrowOnError>,
+): RequestResult<
+  DeleteAccessProviderResponses,
+  DeleteAccessProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteAccessProviderResponses,
+    DeleteAccessProviderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cloudflare-access/providers/{provider_id}",
+    ...options,
+  });
+
+/**
+ * Recent queries answered by the internal resolvers, newest first. Kept
+ * for 24 hours; forwarded names are never stored.
+ */
+export const listDnsQueries = <ThrowOnError extends boolean = false>(
+  options?: Options<ListDnsQueriesData, ThrowOnError>,
+): RequestResult<ListDnsQueriesResponses, ListDnsQueriesErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListDnsQueriesResponses,
+    ListDnsQueriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cluster/dns/queries",
+    ...options,
+  });
+
+/**
+ * The internal zone's records with their owners, newest first.
+ */
+export const listDnsRecords = <ThrowOnError extends boolean = false>(
+  options?: Options<ListDnsRecordsData, ThrowOnError>,
+): RequestResult<ListDnsRecordsResponses, ListDnsRecordsErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListDnsRecordsResponses,
+    ListDnsRecordsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cluster/dns/records",
+    ...options,
+  });
+
+/**
+ * Resolve a name from one node's resolver and show the answer.
+ */
+export const resolveDnsName = <ThrowOnError extends boolean = false>(
+  options: Options<ResolveDnsNameData, ThrowOnError>,
+): RequestResult<ResolveDnsNameResponses, ResolveDnsNameErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    ResolveDnsNameResponses,
+    ResolveDnsNameErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cluster/dns/resolve",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Each node's resolver: health, version, records served, last sync, and
+ * the open DNS alarms.
+ */
+export const listDnsResolvers = <ThrowOnError extends boolean = false>(
+  options?: Options<ListDnsResolversData, ThrowOnError>,
+): RequestResult<
+  ListDnsResolversResponses,
+  ListDnsResolversErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListDnsResolversResponses,
+    ListDnsResolversErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cluster/dns/resolvers",
+    ...options,
+  });
+
+/**
  * Cluster-wide DNS resolver health (ADR-024): whether cluster DNS is
  * enabled, the total record count, and per-node resolver status as last
  * reported by each node's heartbeat. Lets an operator answer "is cluster
@@ -7309,6 +12133,22 @@ export const clusterDnsStatus = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Queries per outcome over time for one node's resolver.
+ */
+export const dnsTraffic = <ThrowOnError extends boolean = false>(
+  options?: Options<DnsTrafficData, ThrowOnError>,
+): RequestResult<DnsTrafficResponses, DnsTrafficErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    DnsTrafficResponses,
+    DnsTrafficErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/cluster/dns/traffic",
+    ...options,
+  });
+
+/**
  * Get dashboard analytics for multiple projects in a single batch request
  *
  * Returns unique visitor counts and hourly sparkline data for all requested projects
@@ -7330,6 +12170,116 @@ export const getDashboardProjectsAnalytics = <
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/dashboard/projects-analytics",
+    ...options,
+  });
+
+export const getDeliveryCapabilities = <ThrowOnError extends boolean = false>(
+  options?: Options<GetDeliveryCapabilitiesData, ThrowOnError>,
+): RequestResult<
+  GetDeliveryCapabilitiesResponses,
+  GetDeliveryCapabilitiesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetDeliveryCapabilitiesResponses,
+    GetDeliveryCapabilitiesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/delivery-capabilities",
+    ...options,
+  });
+
+/**
+ * List delivery profiles, one page at a time.
+ *
+ * Newest first by default. `sort_by` accepts `created_at` (default) or
+ * `name`; `sort_order` accepts `asc` or `desc` (default), case-insensitive.
+ * Profile ID breaks ties in the same direction. `page_size` defaults to 20
+ * and is clamped to 1..=100. `search` keeps only profiles whose name
+ * contains it, ignoring case, and combines with paging and sorting: `total`
+ * counts the matching profiles.
+ *
+ * Callers with DNS provider read access see every field. Project readers
+ * without it (who need profiles for the project delivery switch) get a
+ * reduced view: `id`, `name`, `provider_kind` and timestamps, with
+ * `bunny_pull_zone_id` and `bunny_hostname` set to `null`.
+ */
+export const listDeliveryProfiles = <ThrowOnError extends boolean = false>(
+  options?: Options<ListDeliveryProfilesData, ThrowOnError>,
+): RequestResult<
+  ListDeliveryProfilesResponses,
+  ListDeliveryProfilesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListDeliveryProfilesResponses,
+    ListDeliveryProfilesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/delivery-profiles",
+    ...options,
+  });
+
+export const createDeliveryProfile = <ThrowOnError extends boolean = false>(
+  options: Options<CreateDeliveryProfileData, ThrowOnError>,
+): RequestResult<
+  CreateDeliveryProfileResponses,
+  CreateDeliveryProfileErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateDeliveryProfileResponses,
+    CreateDeliveryProfileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/delivery-profiles",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteDeliveryProfile = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteDeliveryProfileData, ThrowOnError>,
+): RequestResult<
+  DeleteDeliveryProfileResponses,
+  DeleteDeliveryProfileErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteDeliveryProfileResponses,
+    DeleteDeliveryProfileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/delivery-profiles/{profile_id}",
+    ...options,
+  });
+
+/**
+ * Get one delivery profile.
+ *
+ * Same visibility as `GET /delivery-profiles`: callers with DNS provider
+ * read access see every field, project readers get the reduced view.
+ */
+export const getDeliveryProfile = <ThrowOnError extends boolean = false>(
+  options: Options<GetDeliveryProfileData, ThrowOnError>,
+): RequestResult<
+  GetDeliveryProfileResponses,
+  GetDeliveryProfileErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDeliveryProfileResponses,
+    GetDeliveryProfileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/delivery-profiles/{profile_id}",
     ...options,
   });
 
@@ -7439,7 +12389,7 @@ export const deploymentMetricsGetRange = <ThrowOnError extends boolean = false>(
  * Enable or disable OTLP metric ingestion for a deployment.
  *
  * When `enabled=true`, seeds the default container alert rules for the
- * deployment via [`temps_monitoring::seed_default_container_rules`] (idempotent).
+ * deployment via [`temps_alarms::seed_default_container_rules`] (idempotent).
  */
 export const deploymentMetricsToggle = <ThrowOnError extends boolean = false>(
   options: Options<DeploymentMetricsToggleData, ThrowOnError>,
@@ -7786,6 +12736,94 @@ export const verifyManagedDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Delete a managed DNS record (only records owned by this install)
+ */
+export const removeManagedRecord = <ThrowOnError extends boolean = false>(
+  options: Options<RemoveManagedRecordData, ThrowOnError>,
+): RequestResult<
+  RemoveManagedRecordResponses,
+  RemoveManagedRecordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RemoveManagedRecordResponses,
+    RemoveManagedRecordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/dns-records",
+    ...options,
+  });
+
+/**
+ * Create or update a managed DNS record (ownership-guarded)
+ */
+export const setManagedRecord = <ThrowOnError extends boolean = false>(
+  options: Options<SetManagedRecordData, ThrowOnError>,
+): RequestResult<
+  SetManagedRecordResponses,
+  SetManagedRecordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SetManagedRecordResponses,
+    SetManagedRecordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/dns-records",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Import an existing DNS record into temps management (explicit adoption)
+ */
+export const importManagedRecord = <ThrowOnError extends boolean = false>(
+  options: Options<ImportManagedRecordData, ThrowOnError>,
+): RequestResult<
+  ImportManagedRecordResponses,
+  ImportManagedRecordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ImportManagedRecordResponses,
+    ImportManagedRecordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/dns-records/import",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get the ownership state of a DNS record
+ */
+export const getRecordOwnership = <ThrowOnError extends boolean = false>(
+  options: Options<GetRecordOwnershipData, ThrowOnError>,
+): RequestResult<
+  GetRecordOwnershipResponses,
+  GetRecordOwnershipErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetRecordOwnershipResponses,
+    GetRecordOwnershipErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/dns-records/ownership",
+    ...options,
+  });
+
+/**
  * Lookup DNS A records for a domain
  */
 export const lookupDnsARecords = <ThrowOnError extends boolean = false>(
@@ -7895,6 +12933,27 @@ export const getOnDemandCertStatus = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Delete a domain by id: the way to remove a duplicate set aside for
+ * another domain of the same name, which no name reaches.
+ */
+export const deleteDomainById = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteDomainByIdData, ThrowOnError>,
+): RequestResult<
+  DeleteDomainByIdResponses,
+  DeleteDomainByIdErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteDomainByIdResponses,
+    DeleteDomainByIdErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/domains/by-id/{domain_id}",
+    ...options,
+  });
+
+/**
  * List on-demand TLS certificate attempts
  *
  * Returns rows from the append-only `on_demand_cert_attempts` audit log
@@ -7918,6 +12977,92 @@ export const listOnDemandCerts = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/domains/on-demand-certs",
     ...options,
+  });
+
+/**
+ * The address record a domain needs for HTTP-01, and whether a configured
+ * DNS provider can create it (and if not, why).
+ */
+export const getAddressRecordPlan = <ThrowOnError extends boolean = false>(
+  options: Options<GetAddressRecordPlanData, ThrowOnError>,
+): RequestResult<
+  GetAddressRecordPlanResponses,
+  GetAddressRecordPlanErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAddressRecordPlanResponses,
+    GetAddressRecordPlanErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/domains/{domain_id}/address-record",
+    ...options,
+  });
+
+/**
+ * Create the domain's A (or AAAA) record, pointing at this server, through
+ * the DNS provider that manages its zone. Never overwrites a record Temps
+ * does not own, and never touches a name outside the provider's record
+ * scope.
+ */
+export const createAddressRecord = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAddressRecordData, ThrowOnError>,
+): RequestResult<
+  CreateAddressRecordResponses,
+  CreateAddressRecordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAddressRecordResponses,
+    CreateAddressRecordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/domains/{domain_id}/address-record",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getCertificateSettings = <ThrowOnError extends boolean = false>(
+  options: Options<GetCertificateSettingsData, ThrowOnError>,
+): RequestResult<
+  GetCertificateSettingsResponses,
+  GetCertificateSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetCertificateSettingsResponses,
+    GetCertificateSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/domains/{domain_id}/certificate-settings",
+    ...options,
+  });
+
+export const updateCertificateSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateCertificateSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateCertificateSettingsResponses,
+  UpdateCertificateSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateCertificateSettingsResponses,
+    UpdateCertificateSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/domains/{domain_id}/certificate-settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -7945,6 +13090,9 @@ export const cancelDomainOrder = <ThrowOnError extends boolean = false>(
 
 /**
  * Get ACME order for a domain
+ *
+ * A domain without an ACME order (for example once its certificate is active)
+ * answers 200 with `order: null` and a `reason`; only an unknown domain is a 404.
  */
 export const getDomainOrder = <ThrowOnError extends boolean = false>(
   options: Options<GetDomainOrderData, ThrowOnError>,
@@ -8469,6 +13617,480 @@ export const verifyDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List receiving addresses
+ *
+ * A project-bound credential sees only its project's addresses.
+ */
+export const listInboundAddresses = <ThrowOnError extends boolean = false>(
+  options?: Options<ListInboundAddressesData, ThrowOnError>,
+): RequestResult<
+  ListInboundAddressesResponses,
+  ListInboundAddressesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListInboundAddressesResponses,
+    ListInboundAddressesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/addresses",
+    ...options,
+  });
+
+/**
+ * Delete a receiving address
+ *
+ * Mail to it is logged as unrouted from then on. Mail already received
+ * stays with its project until retention removes it.
+ */
+export const deleteInboundAddress = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteInboundAddressData, ThrowOnError>,
+): RequestResult<
+  DeleteInboundAddressResponses,
+  DeleteInboundAddressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteInboundAddressResponses,
+    DeleteInboundAddressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/addresses/{id}",
+    ...options,
+  });
+
+/**
+ * Update a receiving address
+ */
+export const updateInboundAddress = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateInboundAddressData, ThrowOnError>,
+): RequestResult<
+  UpdateInboundAddressResponses,
+  UpdateInboundAddressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateInboundAddressResponses,
+    UpdateInboundAddressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/addresses/{id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether receiving is set up
+ *
+ * `configured` is true once a receiving domain is active. Otherwise
+ * `reason` says what is missing and `setup_path` where to fix it, so the
+ * console shows an onboarding state rather than hiding the feature.
+ */
+export const getInboundCapability = <ThrowOnError extends boolean = false>(
+  options?: Options<GetInboundCapabilityData, ThrowOnError>,
+): RequestResult<
+  GetInboundCapabilityResponses,
+  GetInboundCapabilityErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetInboundCapabilityResponses,
+    GetInboundCapabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/capability",
+    ...options,
+  });
+
+/**
+ * List receiving domains
+ */
+export const listInboundDomains = <ThrowOnError extends boolean = false>(
+  options?: Options<ListInboundDomainsData, ThrowOnError>,
+): RequestResult<
+  ListInboundDomainsResponses,
+  ListInboundDomainsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListInboundDomainsResponses,
+    ListInboundDomainsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains",
+    ...options,
+  });
+
+/**
+ * Set up receiving for a domain
+ *
+ * Makes the changes the plan lists. Refused (400) while the plan has
+ * blockers. Running it again on a domain that already has a receiving
+ * record, including one a failed first attempt left, edits that record, so
+ * it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
+ * the failing step (502, with `step` and `access_denied`) and can be
+ * retried. When the account's active rule set belongs to the user, the
+ * domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
+ * run `recheck` after adding it.
+ */
+export const applyInboundSetup = <ThrowOnError extends boolean = false>(
+  options: Options<ApplyInboundSetupData, ThrowOnError>,
+): RequestResult<
+  ApplyInboundSetupResponses,
+  ApplyInboundSetupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApplyInboundSetupResponses,
+    ApplyInboundSetupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Stop receiving on a domain
+ *
+ * Removes Temps' receipt rule from a rule set Temps created and deletes the
+ * domain, its addresses and stored mail from Temps. The S3 bucket (with
+ * the raw messages, which expire on their own), the SNS topic and any rule
+ * in your own rule set are left in AWS and listed in `left_in_aws`.
+ */
+export const deleteInboundDomain = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteInboundDomainData, ThrowOnError>,
+): RequestResult<
+  DeleteInboundDomainResponses,
+  DeleteInboundDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteInboundDomainResponses,
+    DeleteInboundDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}",
+    ...options,
+  });
+
+/**
+ * Get a receiving domain
+ */
+export const getInboundDomain = <ThrowOnError extends boolean = false>(
+  options: Options<GetInboundDomainData, ThrowOnError>,
+): RequestResult<
+  GetInboundDomainResponses,
+  GetInboundDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInboundDomainResponses,
+    GetInboundDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}",
+    ...options,
+  });
+
+/**
+ * Change how long received mail is kept
+ *
+ * Updates the S3 bucket's expiration rule first, then the stored setting.
+ */
+export const updateInboundDomain = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateInboundDomainData, ThrowOnError>,
+): RequestResult<
+  UpdateInboundDomainResponses,
+  UpdateInboundDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateInboundDomainResponses,
+    UpdateInboundDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Create a receiving address
+ *
+ * Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for
+ * the project and announced to its webhooks as `email.received`.
+ */
+export const createInboundAddress = <ThrowOnError extends boolean = false>(
+  options: Options<CreateInboundAddressData, ThrowOnError>,
+): RequestResult<
+  CreateInboundAddressResponses,
+  CreateInboundAddressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateInboundAddressResponses,
+    CreateInboundAddressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/addresses",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Does receiving work? One check per step, each with its fix
+ *
+ * Sending (provider, domain, SES sandbox), events (delivery/bounce
+ * tracking) and receiving (public URL, receipt rule, bucket policy, SNS
+ * subscription, MX record, last mail, last error). Reads AWS and DNS on
+ * request only; cached for 60 s unless `refresh=true`.
+ */
+export const getInboundHealth = <ThrowOnError extends boolean = false>(
+  options: Options<GetInboundHealthData, ThrowOnError>,
+): RequestResult<
+  GetInboundHealthResponses,
+  GetInboundHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInboundHealthResponses,
+    GetInboundHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/health",
+    ...options,
+  });
+
+/**
+ * Run setup again ("Check again")
+ *
+ * Idempotent: re-creates anything missing, resubscribes the current public
+ * URL and, for a domain awaiting the user's rule, completes once the rule
+ * is found in the active rule set.
+ */
+export const recheckInboundDomain = <ThrowOnError extends boolean = false>(
+  options: Options<RecheckInboundDomainData, ThrowOnError>,
+): RequestResult<
+  RecheckInboundDomainResponses,
+  RecheckInboundDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RecheckInboundDomainResponses,
+    RecheckInboundDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/recheck",
+    ...options,
+  });
+
+/**
+ * Start a round-trip test
+ *
+ * Sends a probe from the domain's SES provider to a throwaway address on
+ * the domain. Poll the returned test until it is `received` (with the
+ * latency) or `timed_out` (with where it stopped). Probes are never stored
+ * as mail, logged or announced.
+ */
+export const startRoundTrip = <ThrowOnError extends boolean = false>(
+  options: Options<StartRoundTripData, ThrowOnError>,
+): RequestResult<StartRoundTripResponses, StartRoundTripErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    StartRoundTripResponses,
+    StartRoundTripErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/round-trip",
+    ...options,
+  });
+
+/**
+ * Get a round-trip test's status
+ */
+export const getRoundTrip = <ThrowOnError extends boolean = false>(
+  options: Options<GetRoundTripData, ThrowOnError>,
+): RequestResult<GetRoundTripResponses, GetRoundTripErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetRoundTripResponses,
+    GetRoundTripErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/round-trip/{probe_id}",
+    ...options,
+  });
+
+/**
+ * Mail to addresses nobody set up
+ *
+ * Sender, recipient, subject and verdicts of mail that arrived for an
+ * address with no configuration, kept 7 days. The body is never kept.
+ */
+export const listUnroutedMail = <ThrowOnError extends boolean = false>(
+  options: Options<ListUnroutedMailData, ThrowOnError>,
+): RequestResult<
+  ListUnroutedMailResponses,
+  ListUnroutedMailErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListUnroutedMailResponses,
+    ListUnroutedMailErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/domains/{id}/unrouted",
+    ...options,
+  });
+
+/**
+ * List received mail, newest first
+ */
+export const listInboundMessages = <ThrowOnError extends boolean = false>(
+  options?: Options<ListInboundMessagesData, ThrowOnError>,
+): RequestResult<
+  ListInboundMessagesResponses,
+  ListInboundMessagesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListInboundMessagesResponses,
+    ListInboundMessagesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/messages",
+    ...options,
+  });
+
+/**
+ * Get a received message with its bodies and attachment list
+ *
+ * `html_body` is the sender's HTML as received: render it only inside a
+ * sandboxed frame.
+ */
+export const getInboundMessage = <ThrowOnError extends boolean = false>(
+  options: Options<GetInboundMessageData, ThrowOnError>,
+): RequestResult<
+  GetInboundMessageResponses,
+  GetInboundMessageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInboundMessageResponses,
+    GetInboundMessageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/messages/{id}",
+    ...options,
+  });
+
+/**
+ * Download an attachment
+ *
+ * Decoded from the raw message in the domain's S3 bucket, so it is
+ * available until the bucket's expiration removes the message.
+ */
+export const downloadInboundAttachment = <ThrowOnError extends boolean = false>(
+  options: Options<DownloadInboundAttachmentData, ThrowOnError>,
+): RequestResult<
+  DownloadInboundAttachmentResponses,
+  DownloadInboundAttachmentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    DownloadInboundAttachmentResponses,
+    DownloadInboundAttachmentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/messages/{id}/attachments/{attachment_id}",
+    ...options,
+  });
+
+/**
+ * Preview receiving setup for a domain
+ *
+ * Read-only: lists every AWS change setup would make (SNS topic, S3 bucket,
+ * receipt rule set and rule) and the MX record to add, plus anything that
+ * blocks setup with its fix. Temps never modifies a rule set it did not
+ * create; when the account already has an active one, the plan says so.
+ */
+export const planInboundSetup = <ThrowOnError extends boolean = false>(
+  options: Options<PlanInboundSetupData, ThrowOnError>,
+): RequestResult<
+  PlanInboundSetupResponses,
+  PlanInboundSetupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    PlanInboundSetupResponses,
+    PlanInboundSetupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/setup/plan",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Count received mail by day, SES verdict and sender domain
+ *
+ * Totals for the last `days` days (default 30): how much mail arrived and
+ * how much failed SES' spam, virus, SPF, DKIM and DMARC checks, per day and
+ * for the ten busiest sender domains. Includes the unrouted count when the
+ * caller may read receiving domains and does not filter by project or
+ * address.
+ */
+export const getInboundStats = <ThrowOnError extends boolean = false>(
+  options?: Options<GetInboundStatsData, ThrowOnError>,
+): RequestResult<
+  GetInboundStatsResponses,
+  GetInboundStatsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetInboundStatsResponses,
+    GetInboundStatsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/email-inbound/stats",
+    ...options,
+  });
+
+/**
  * List all email providers
  */
 export const listEmailProviders = <ThrowOnError extends boolean = false>(
@@ -8711,6 +14333,9 @@ export const sendEmail = <ThrowOnError extends boolean = false>(
 
 /**
  * GET /emails/events
+ *
+ * Instance administrators only: the feed spans every email sent through this
+ * installation, including recipient IPs, user agents and clicked URLs.
  */
 export const getGlobalEvents = <ThrowOnError extends boolean = false>(
   options?: Options<GetGlobalEventsData, ThrowOnError>,
@@ -8731,6 +14356,9 @@ export const getGlobalEvents = <ThrowOnError extends boolean = false>(
 
 /**
  * GET /emails/events/stats
+ *
+ * Instance administrators only: the statistics span every email sent through
+ * this installation.
  */
 export const getGlobalEventStats = <ThrowOnError extends boolean = false>(
   options?: Options<GetGlobalEventStatsData, ThrowOnError>,
@@ -8831,6 +14459,29 @@ export const getEmail = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Resend a captured email
+ *
+ * Delivers a `captured` email again under the same ID, re-running the
+ * domain, project-authorization, suppression and provider checks. Use it
+ * once whatever captured the email is fixed (e.g. sending was enabled for
+ * its domain). The response `status` is the new outcome and can be
+ * `captured` again if the cause is still present. Deployment tokens retry by
+ * repeating the send with the same `Idempotency-Key` instead.
+ */
+export const resendEmail = <ThrowOnError extends boolean = false>(
+  options: Options<ResendEmailData, ThrowOnError>,
+): RequestResult<ResendEmailResponses, ResendEmailErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    ResendEmailResponses,
+    ResendEmailErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/emails/{id}/resend",
+    ...options,
+  });
+
+/**
  * Get email tracking summary
  */
 export const getEmailTracking = <ThrowOnError extends boolean = false>(
@@ -8897,6 +14548,46 @@ export const listGlobalErrorGroups = <ThrowOnError extends boolean = false>(
     ListGlobalErrorGroupsErrors,
     ThrowOnError
   >({ url: "/error-groups", ...options });
+
+/**
+ * Every DSN that forwards to another tracker, with its counts
+ */
+export const listForwardingStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<ListForwardingStatusData, ThrowOnError>,
+): RequestResult<
+  ListForwardingStatusResponses,
+  ListForwardingStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListForwardingStatusResponses,
+    ListForwardingStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/error-tracking/forwarding-status",
+    ...options,
+  });
+
+/**
+ * State and counters of error ingest since the server started
+ */
+export const getErrorIngestStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<GetErrorIngestStatusData, ThrowOnError>,
+): RequestResult<
+  GetErrorIngestStatusResponses,
+  GetErrorIngestStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetErrorIngestStatusResponses,
+    GetErrorIngestStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/error-tracking/ingest-status",
+    ...options,
+  });
 
 /**
  * Get all external services
@@ -8985,6 +14676,56 @@ export const listServiceHealthStatuses = <ThrowOnError extends boolean = false>(
     ListServiceHealthStatusesErrors,
     ThrowOnError
   >({ url: "/external-services/health-status-batch", ...options });
+
+/**
+ * Get the instance-wide default healthcheck of managed service containers
+ *
+ * Null values use each engine's built-in timing. `engines` lists what a
+ * service of each engine inherits.
+ */
+export const getHealthcheckDefaults = <ThrowOnError extends boolean = false>(
+  options?: Options<GetHealthcheckDefaultsData, ThrowOnError>,
+): RequestResult<
+  GetHealthcheckDefaultsResponses,
+  GetHealthcheckDefaultsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetHealthcheckDefaultsResponses,
+    GetHealthcheckDefaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/healthcheck-defaults",
+    ...options,
+  });
+
+/**
+ * Replace the instance-wide default healthcheck of managed service containers
+ *
+ * Applies to containers created or recreated afterwards; nothing running
+ * changes. Send null for a value to use each engine's built-in timing.
+ */
+export const updateHealthcheckDefaults = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateHealthcheckDefaultsData, ThrowOnError>,
+): RequestResult<
+  UpdateHealthcheckDefaultsResponses,
+  UpdateHealthcheckDefaultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateHealthcheckDefaultsResponses,
+    UpdateHealthcheckDefaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/healthcheck-defaults",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Import an existing Docker container as a managed external service
@@ -9116,6 +14857,10 @@ export const getServiceTypeParameters = <ThrowOnError extends boolean = false>(
 
 /**
  * Delete external service
+ *
+ * A linked service is refused unless `unlink=true`, which removes its
+ * project links in the same transaction as the service and needs
+ * `external_services:write` on every linked project.
  */
 export const deleteService = <ThrowOnError extends boolean = false>(
   options: Options<DeleteServiceData, ThrowOnError>,
@@ -9155,6 +14900,32 @@ export const updateService = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Whether a service's container can use cluster DNS
+ *
+ * Reports whether the service's container resolves overlay addresses
+ * (`*.temps.local`), which its backups use to reach an object store on
+ * another node. A container created before cluster DNS was enabled on its
+ * node keeps Docker's embedded DNS until it is recreated; a restart does
+ * not change it. Read from `docker inspect`; nothing is changed.
+ */
+export const getServiceClusterDns = <ThrowOnError extends boolean = false>(
+  options: Options<GetServiceClusterDnsData, ThrowOnError>,
+): RequestResult<
+  GetServiceClusterDnsResponses,
+  GetServiceClusterDnsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetServiceClusterDnsResponses,
+    GetServiceClusterDnsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/cluster-dns",
+    ...options,
   });
 
 /**
@@ -9225,6 +14996,91 @@ export const repointContinuousArchiveSource = <
     },
   });
 
+export const listDataImports = <ThrowOnError extends boolean = false>(
+  options: Options<ListDataImportsData, ThrowOnError>,
+): RequestResult<
+  ListDataImportsResponses,
+  ListDataImportsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDataImportsResponses,
+    ListDataImportsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/data-imports",
+    ...options,
+  });
+
+export const startDataImport = <ThrowOnError extends boolean = false>(
+  options: Options<StartDataImportData, ThrowOnError>,
+): RequestResult<
+  StartDataImportResponses,
+  StartDataImportErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartDataImportResponses,
+    StartDataImportErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/data-imports",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getDataImportAvailability = <ThrowOnError extends boolean = false>(
+  options: Options<GetDataImportAvailabilityData, ThrowOnError>,
+): RequestResult<
+  GetDataImportAvailabilityResponses,
+  GetDataImportAvailabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDataImportAvailabilityResponses,
+    GetDataImportAvailabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/data-imports/availability",
+    ...options,
+  });
+
+export const getDataImport = <ThrowOnError extends boolean = false>(
+  options: Options<GetDataImportData, ThrowOnError>,
+): RequestResult<GetDataImportResponses, GetDataImportErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetDataImportResponses,
+    GetDataImportErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/data-imports/{run_id}",
+    ...options,
+  });
+
+export const cancelDataImport = <ThrowOnError extends boolean = false>(
+  options: Options<CancelDataImportData, ThrowOnError>,
+): RequestResult<
+  CancelDataImportResponses,
+  CancelDataImportErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CancelDataImportResponses,
+    CancelDataImportErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/data-imports/{run_id}/cancel",
+    ...options,
+  });
+
 /**
  * Reveal a service's basic environment variables in plaintext, before it is
  * linked to any project. Used by the new-project wizard to fill a detected
@@ -9287,6 +15143,133 @@ export const getServiceHealthStatus = <ThrowOnError extends boolean = false>(
     GetServiceHealthStatusErrors,
     ThrowOnError
   >({ url: "/external-services/{id}/health-status", ...options });
+
+/**
+ * Get a managed service's healthcheck
+ *
+ * Its own overrides, what a new or recreated container gets (with where
+ * each value comes from), and what the running container has.
+ */
+export const getServiceHealthcheck = <ThrowOnError extends boolean = false>(
+  options: Options<GetServiceHealthcheckData, ThrowOnError>,
+): RequestResult<
+  GetServiceHealthcheckResponses,
+  GetServiceHealthcheckErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetServiceHealthcheckResponses,
+    GetServiceHealthcheckErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/healthcheck",
+    ...options,
+  });
+
+/**
+ * Replace a managed service's healthcheck overrides
+ *
+ * Send null for a value to inherit the instance default. Applies when the
+ * container is next recreated; nothing running changes.
+ */
+export const updateServiceHealthcheck = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateServiceHealthcheckData, ThrowOnError>,
+): RequestResult<
+  UpdateServiceHealthcheckResponses,
+  UpdateServiceHealthcheckErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateServiceHealthcheckResponses,
+    UpdateServiceHealthcheckErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/healthcheck",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Recreate a managed service's container to apply its healthcheck now
+ *
+ * The service restarts briefly. Its volumes and configuration are kept: the
+ * original container is kept until the replacement holds the same data,
+ * and put back otherwise. Only for a running standalone service on a
+ * process that runs local containers: recreating starts the container, so
+ * a stopped service is left alone. Not available for clusters, worker
+ * databases or imported containers.
+ */
+export const applyServiceHealthcheck = <ThrowOnError extends boolean = false>(
+  options: Options<ApplyServiceHealthcheckData, ThrowOnError>,
+): RequestResult<
+  ApplyServiceHealthcheckResponses,
+  ApplyServiceHealthcheckErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApplyServiceHealthcheckResponses,
+    ApplyServiceHealthcheckErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/healthcheck/apply",
+    ...options,
+  });
+
+/**
+ * Get this service's own container log ingestion budget.
+ *
+ * Both fields null means the service uses the platform budget from
+ * Settings → Monitoring → Container log ingestion.
+ */
+export const getServiceLogIngestion = <ThrowOnError extends boolean = false>(
+  options: Options<GetServiceLogIngestionData, ThrowOnError>,
+): RequestResult<
+  GetServiceLogIngestionResponses,
+  GetServiceLogIngestionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetServiceLogIngestionResponses,
+    GetServiceLogIngestionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/log-ingestion",
+    ...options,
+  });
+
+/**
+ * Replace this service's container log ingestion budget.
+ *
+ * Send null for a field to return to the platform default, 0 to lift the
+ * limit. Applied to running containers within a minute; nothing restarts.
+ */
+export const updateServiceLogIngestion = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateServiceLogIngestionData, ThrowOnError>,
+): RequestResult<
+  UpdateServiceLogIngestionResponses,
+  UpdateServiceLogIngestionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateServiceLogIngestionResponses,
+    UpdateServiceLogIngestionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/log-ingestion",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Begin adding a single new member to a running cluster.
@@ -9371,10 +15354,15 @@ export const getClusterMember = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Promote a replica to primary by triggering a pg_auto_failover
- * failover. The monitor demotes the current primary and the chosen
- * replica transitions to primary; the role reconciler then refreshes
- * the role-aliased VIPs (≤30s).
+ * Promote a replica to primary: a planned switchover that keeps every
+ * acknowledged write. Refused unless the failover monitor shows the primary
+ * replicating synchronously and the member a healthy, caught-up standby.
+ * The primary is then made read-only, the member waits until it has flushed
+ * the primary's last write, and the monitor is asked to promote it. Answers
+ * once the promotion was requested (within seconds, never a minute): if the
+ * monitor's answer was lost, `detail` says so. The switchover runs on if
+ * the client disconnects; its outcome shows in the cluster health report's
+ * `switchover`.
  */
 export const promoteClusterMember = <ThrowOnError extends boolean = false>(
   options: Options<PromoteClusterMemberData, ThrowOnError>,
@@ -9395,9 +15383,6 @@ export const promoteClusterMember = <ThrowOnError extends boolean = false>(
 
 /**
  * Fetch a time-series range for a single metric on an external service.
- *
- * Pass `percentile` to compute a histogram quantile instead of a plain
- * gauge/counter average.
  */
 export const externalServiceMetricsGetRange = <
   ThrowOnError extends boolean = false,
@@ -9518,11 +15503,15 @@ export const externalServiceMetricsUpdateAlertRule = <
   });
 
 /**
- * Return the latest per-database metric values for a Postgres service.
+ * Return the latest per-database metric values for a Postgres or MariaDB
+ * service.
  *
- * Groups `pg_stat_database` / size metrics by `datname` so the UI can show a
- * breakdown table (each database with its own size, cache-hit ratio, etc.)
- * rather than collapsing every database into one value.
+ * Postgres: groups `pg_stat_database` and size metrics by `datname` (size,
+ * cache-hit ratio, commits, tuple activity). MariaDB: groups storage metrics
+ * by schema (data, index and free-space size, table count, estimated rows).
+ * The UI shows this as a breakdown table instead of collapsing every database
+ * into one value. Engines without per-database series get an empty list
+ * while the metrics store is available; without it the endpoint returns 503.
  */
 export const externalServiceMetricsByDatabase = <
   ThrowOnError extends boolean = false,
@@ -9547,7 +15536,7 @@ export const externalServiceMetricsByDatabase = <
  * Enable or disable metric collection for an external service.
  *
  * When `enabled=true`, seeds the default alert rules for the service's engine
- * via [`temps_monitoring::seed_default_rules`] (idempotent).
+ * via [`temps_alarms::seed_default_rules`] (idempotent).
  */
 export const externalServiceMetricsToggle = <
   ThrowOnError extends boolean = false,
@@ -9617,6 +15606,34 @@ export const externalServiceMetricsStatus = <
     security: [{ scheme: "bearer", type: "http" }],
     url: "/external-services/{id}/metrics/status",
     ...options,
+  });
+
+/**
+ * Copy every bucket of another managed S3 service into this one
+ *
+ * Plain S3 semantics, so data moves between any two backends (RustFS to
+ * Garage and back). The source is only read and existing target objects are
+ * kept. Re-run it after switching writers to pick up late writes.
+ */
+export const migrateS3Service = <ThrowOnError extends boolean = false>(
+  options: Options<MigrateS3ServiceData, ThrowOnError>,
+): RequestResult<
+  MigrateS3ServiceResponses,
+  MigrateS3ServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    MigrateS3ServiceResponses,
+    MigrateS3ServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/migrate-s3",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -9731,7 +15748,36 @@ export const unlinkServiceFromProject = <ThrowOnError extends boolean = false>(
   >({ url: "/external-services/{id}/projects/{project_id}", ...options });
 
 /**
+ * Change the database a project's apps read from a service
+ */
+export const updateLinkDatabase = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateLinkDatabaseData, ThrowOnError>,
+): RequestResult<
+  UpdateLinkDatabaseResponses,
+  UpdateLinkDatabaseErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateLinkDatabaseResponses,
+    UpdateLinkDatabaseErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/projects/{project_id}/database",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get all environment variables for a service-project pair
+ *
+ * Returns an object mapping each variable name the service provides to the
+ * project to `***`: this bulk read never returns values. Read one value
+ * through `GET /external-services/{id}/projects/{project_id}/environment/{var_name}`,
+ * which is audit-logged and says whether the variable is sensitive.
  */
 export const getServiceEnvironmentVariables = <
   ThrowOnError extends boolean = false,
@@ -9912,6 +15958,31 @@ export const listRestoreRunsForService = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * What the latest restore of a PostgreSQL service brought back
+ *
+ * The databases and login roles the restore recorded, each restored database
+ * with the linked projects that read it, and each linked database the backup
+ * does not have while restored data sits unused, with a restored database the
+ * link could read instead.
+ */
+export const getRestoredDatabases = <ThrowOnError extends boolean = false>(
+  options: Options<GetRestoredDatabasesData, ThrowOnError>,
+): RequestResult<
+  GetRestoredDatabasesResponses,
+  GetRestoredDatabasesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetRestoredDatabasesResponses,
+    GetRestoredDatabasesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/restored-databases",
+    ...options,
+  });
+
+/**
  * Retry a failed cluster service initialization.
  *
  * Cleans up any leftover containers from the previous attempt and
@@ -9993,6 +16064,57 @@ export const stopService = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({ url: "/external-services/{id}/stop", ...options });
 
+export const getServiceTls = <ThrowOnError extends boolean = false>(
+  options: Options<GetServiceTlsData, ThrowOnError>,
+): RequestResult<GetServiceTlsResponses, GetServiceTlsErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetServiceTlsResponses,
+    GetServiceTlsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/tls",
+    ...options,
+  });
+
+export const updateServiceTls = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateServiceTlsData, ThrowOnError>,
+): RequestResult<
+  UpdateServiceTlsResponses,
+  UpdateServiceTlsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateServiceTlsResponses,
+    UpdateServiceTlsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/tls",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getManagedCaCertificate = <ThrowOnError extends boolean = false>(
+  options: Options<GetManagedCaCertificateData, ThrowOnError>,
+): RequestResult<
+  GetManagedCaCertificateResponses,
+  GetManagedCaCertificateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetManagedCaCertificateResponses,
+    GetManagedCaCertificateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/tls/ca-certificate",
+    ...options,
+  });
+
 /**
  * Upgrade external service to new Docker image with data migration
  * This endpoint uses service-specific upgrade procedures (e.g., pg_upgrade for PostgreSQL)
@@ -10013,6 +16135,23 @@ export const upgradeService = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const testWalArchiveTarget = <ThrowOnError extends boolean = false>(
+  options: Options<TestWalArchiveTargetData, ThrowOnError>,
+): RequestResult<
+  TestWalArchiveTargetResponses,
+  TestWalArchiveTargetErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    TestWalArchiveTargetResponses,
+    TestWalArchiveTargetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/wal-archive/test",
+    ...options,
+  });
+
 /**
  * Postgres WAL & archive health snapshot
  *
@@ -10022,7 +16161,10 @@ export const upgradeService = <ThrowOnError extends boolean = false>(
  * replication slots, archive backlog, or misconfigured `archive_command`.
  *
  * Returns 404 when no snapshot exists yet (probe hasn't run, or the service
- * isn't Postgres).
+ * isn't Postgres). When the last check could not run (a database on a
+ * worker whose agent predates the WAL probe, or cannot be reached), the 404
+ * has type `https://temps.sh/probs/wal-health-not-checked` and carries
+ * `reason` and `checked_at`, so the page can say the check is not happening.
  */
 export const getPostgresWalHealth = <ThrowOnError extends boolean = false>(
   options: Options<GetPostgresWalHealthData, ThrowOnError>,
@@ -10036,6 +16178,106 @@ export const getPostgresWalHealth = <ThrowOnError extends boolean = false>(
     GetPostgresWalHealthErrors,
     ThrowOnError
   >({ url: "/external-services/{id}/wal-health", ...options });
+
+/**
+ * Get a database's workload mode (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Databases default to `legacy` and need no change here.
+ */
+export const getWorkloadMode = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkloadModeData, ThrowOnError>,
+): RequestResult<
+  GetWorkloadModeResponses,
+  GetWorkloadModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetWorkloadModeResponses,
+    GetWorkloadModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/workload-mode",
+    ...options,
+  });
+
+/**
+ * Change a database's workload mode (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Databases default to `legacy` and need no change here.
+ */
+export const updateWorkloadMode = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateWorkloadModeData, ThrowOnError>,
+): RequestResult<
+  UpdateWorkloadModeResponses,
+  UpdateWorkloadModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateWorkloadModeResponses,
+    UpdateWorkloadModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/workload-mode",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List what a recreate from the workload spec would change (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Databases default to `legacy` and need no change here.
+ */
+export const getWorkloadPendingChanges = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkloadPendingChangesData, ThrowOnError>,
+): RequestResult<
+  GetWorkloadPendingChangesResponses,
+  GetWorkloadPendingChangesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetWorkloadPendingChangesResponses,
+    GetWorkloadPendingChangesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/workload-mode/pending-changes",
+    ...options,
+  });
+
+/**
+ * Recreate a database's container from its workload spec (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Databases default to `legacy` and need no change here.
+ */
+export const recreateFromWorkloadSpec = <ThrowOnError extends boolean = false>(
+  options: Options<RecreateFromWorkloadSpecData, ThrowOnError>,
+): RequestResult<
+  RecreateFromWorkloadSpecResponses,
+  RecreateFromWorkloadSpecErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RecreateFromWorkloadSpecResponses,
+    RecreateFromWorkloadSpecErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/external-services/{id}/workload-mode/recreate",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Enable `pg_stat_statements` on a standalone Postgres service.
@@ -10110,58 +16352,6 @@ export const getSlowQueries = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/external-services/{service_id}/pg-stat-statements/slow-queries",
     ...options,
-  });
-
-/**
- * Report whether the AI assistant may read row data from this service.
- *
- * Always answers (rather than 404-ing when disabled) so the console can render
- * the capability with an "off — here's how to turn it on" state instead of
- * hiding it, and so the agent can tell "not set up" apart from "not supported".
- */
-export const getAiDataAccess = <ThrowOnError extends boolean = false>(
-  options: Options<GetAiDataAccessData, ThrowOnError>,
-): RequestResult<
-  GetAiDataAccessResponses,
-  GetAiDataAccessErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).get<
-    GetAiDataAccessResponses,
-    GetAiDataAccessErrors,
-    ThrowOnError
-  >({
-    security: [{ scheme: "bearer", type: "http" }],
-    url: "/external-services/{service_id}/query/ai-data-access",
-    ...options,
-  });
-
-/**
- * Enable or disable AI assistant access to this service's row data.
- *
- * Off by default. Row contents can include password hashes, API tokens and
- * personal data, and enabling this sends them to the configured AI provider —
- * so it is a deliberate, audited, per-service decision by the operator.
- */
-export const setAiDataAccess = <ThrowOnError extends boolean = false>(
-  options: Options<SetAiDataAccessData, ThrowOnError>,
-): RequestResult<
-  SetAiDataAccessResponses,
-  SetAiDataAccessErrors,
-  ThrowOnError
-> =>
-  (options.client ?? client).patch<
-    SetAiDataAccessResponses,
-    SetAiDataAccessErrors,
-    ThrowOnError
-  >({
-    security: [{ scheme: "bearer", type: "http" }],
-    url: "/external-services/{service_id}/query/ai-data-access",
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
   });
 
 /**
@@ -10243,8 +16433,8 @@ export const getEntityInfo = <ThrowOnError extends boolean = false>(
  * Read rows from an entity (read-only `GET`; see [`query_data`] for the
  * `POST` form used by the console).
  *
- * Gated for AI callers by the service's `ai_data_access` opt-in — see
- * [`temps_core::ai_tool_call::AiToolCall`].
+ * The AI assistant reads through this with the user's own permissions; its
+ * reads are audited — see [`temps_core::ai_tool_call::AiToolCall`].
  */
 export const readEntityRows = <ThrowOnError extends boolean = false>(
   options: Options<ReadEntityRowsData, ThrowOnError>,
@@ -10542,6 +16732,25 @@ export const getFlagSnapshot = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Sign out of every signed-in address
+ *
+ * Revokes all of the current user's gate sessions. Listeners refuse them
+ * as soon as they take the next route snapshot.
+ */
+export const signOutOfApps = <ThrowOnError extends boolean = false>(
+  options?: Options<SignOutOfAppsData, ThrowOnError>,
+): RequestResult<SignOutOfAppsResponses, SignOutOfAppsErrors, ThrowOnError> =>
+  (options?.client ?? client).post<
+    SignOutOfAppsResponses,
+    SignOutOfAppsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/gate/sign-out-of-apps",
+    ...options,
+  });
+
+/**
  * Get the freshness of the geolocation database
  */
 export const getGeoDatabaseStatus = <ThrowOnError extends boolean = false>(
@@ -10601,6 +16810,29 @@ export const listConnections = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const completeConnectionReauthorization = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CompleteConnectionReauthorizationData, ThrowOnError>,
+): RequestResult<
+  CompleteConnectionReauthorizationResponses,
+  CompleteConnectionReauthorizationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CompleteConnectionReauthorizationResponses,
+    CompleteConnectionReauthorizationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/reauthorize/complete",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 /**
  * Permanently delete a git provider connection
  */
@@ -10614,6 +16846,26 @@ export const deleteConnection = <ThrowOnError extends boolean = false>(
   (options.client ?? client).delete<
     DeleteConnectionResponses,
     DeleteConnectionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/{connection_id}",
+    ...options,
+  });
+
+/**
+ * Get a single git provider connection
+ *
+ * Returns the connection's account, sync and health state. Credential values
+ * are never included; `has_authenticated_credentials` reports only whether
+ * the connection can make authenticated provider requests.
+ */
+export const getConnection = <ThrowOnError extends boolean = false>(
+  options: Options<GetConnectionData, ThrowOnError>,
+): RequestResult<GetConnectionResponses, GetConnectionErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetConnectionResponses,
+    GetConnectionErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -10685,6 +16937,23 @@ export const runConnectionHealthCheck = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const reauthorizeConnection = <ThrowOnError extends boolean = false>(
+  options: Options<ReauthorizeConnectionData, ThrowOnError>,
+): RequestResult<
+  ReauthorizeConnectionResponses,
+  ReauthorizeConnectionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ReauthorizeConnectionResponses,
+    ReauthorizeConnectionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/{connection_id}/reauthorize",
+    ...options,
+  });
+
 /**
  * List repositories for a specific connection
  *
@@ -10708,6 +16977,90 @@ export const listRepositoriesByConnection = <
     security: [{ scheme: "bearer", type: "http" }],
     url: "/git-connections/{connection_id}/repositories",
     ...options,
+  });
+
+/**
+ * Create an empty repository through one of your git connections
+ *
+ * Uses the token of a connection you own, so the repository is created as
+ * you and with exactly the access that token has. Another user's connection
+ * answers 404. Pushing code into the new repository is a separate step.
+ */
+export const createRepository = <ThrowOnError extends boolean = false>(
+  options: Options<CreateRepositoryData, ThrowOnError>,
+): RequestResult<
+  CreateRepositoryResponses,
+  CreateRepositoryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateRepositoryResponses,
+    CreateRepositoryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/{connection_id}/repositories",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Commit files to a repository through one of your git connections
+ *
+ * Adds a commit on top of the branch with the files given, using the token
+ * of a connection you own, so the push has exactly the access that token
+ * has. History is never rewritten. Another user's connection answers 404.
+ */
+export const commitRepositoryFiles = <ThrowOnError extends boolean = false>(
+  options: Options<CommitRepositoryFilesData, ThrowOnError>,
+): RequestResult<
+  CommitRepositoryFilesResponses,
+  CommitRepositoryFilesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CommitRepositoryFilesResponses,
+    CommitRepositoryFilesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/{connection_id}/repositories/{owner}/{repo}/commits",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Open a pull request through one of your git connections
+ *
+ * Uses the token of a connection you own. The head branch must already
+ * exist, for example after committing to it. Another user's connection
+ * answers 404.
+ */
+export const openRepositoryPullRequest = <ThrowOnError extends boolean = false>(
+  options: Options<OpenRepositoryPullRequestData, ThrowOnError>,
+): RequestResult<
+  OpenRepositoryPullRequestResponses,
+  OpenRepositoryPullRequestErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OpenRepositoryPullRequestResponses,
+    OpenRepositoryPullRequestErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-connections/{connection_id}/repositories/{owner}/{repo}/pull-requests",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -10899,6 +17252,31 @@ export const createGiteaPatProvider = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Start creating a GitHub App from a manifest.
+ *
+ * Issues the `state` the console sends to GitHub along with the manifest. The
+ * callback GitHub redirects back to carries no session cookie (it is
+ * `SameSite=Strict`), so this state is what proves an operator started the
+ * flow. It works once and expires after 15 minutes.
+ */
+export const startGithubManifestFlow = <ThrowOnError extends boolean = false>(
+  options?: Options<StartGithubManifestFlowData, ThrowOnError>,
+): RequestResult<
+  StartGithubManifestFlowResponses,
+  StartGithubManifestFlowErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).post<
+    StartGithubManifestFlowResponses,
+    StartGithubManifestFlowErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/git-providers/github/manifest/start",
+    ...options,
+  });
+
+/**
  * Create a GitHub Personal Access Token provider
  */
 export const createGithubPatProvider = <ThrowOnError extends boolean = false>(
@@ -11062,8 +17440,12 @@ export const getProviderConnections = <ThrowOnError extends boolean = false>(
 
 /**
  * Partially update credentials for an existing git provider. Only the fields
- * you send are replaced; omitted fields keep their stored values. Fields that
- * don't apply to the provider's auth method are ignored on the service side.
+ * you send are replaced; omitted fields keep their stored values. Basic-auth
+ * providers rotate `username`/`password`, SSH-key providers `private_key` and
+ * `public_key` together; both refuse fields of another auth method. For the
+ * other auth methods, fields that don't apply are ignored. A new token or
+ * password is also written to the provider's connections. The response names
+ * the replaced fields, never their values.
  */
 export const updateGitProviderCredentials = <
   ThrowOnError extends boolean = false,
@@ -11206,6 +17588,27 @@ export const getPublicRepository = <ThrowOnError extends boolean = false>(
     GetPublicRepositoryErrors,
     ThrowOnError
   >({ url: "/git/public/{provider}/{owner}/{repo}", ...options });
+
+/**
+ * Look up one branch of a public repository by exact name
+ *
+ * Reads the branch by name (after the visibility check every public route
+ * makes), so it is exact for repositories with more branches than
+ * `.../branches` returns. A 404 here is the only sound basis for telling a
+ * user a branch does not exist.
+ */
+export const getPublicBranch = <ThrowOnError extends boolean = false>(
+  options: Options<GetPublicBranchData, ThrowOnError>,
+): RequestResult<
+  GetPublicBranchResponses,
+  GetPublicBranchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPublicBranchResponses,
+    GetPublicBranchErrors,
+    ThrowOnError
+  >({ url: "/git/public/{provider}/{owner}/{repo}/branch", ...options });
 
 /**
  * Get branches for a public repository (supports GitHub and GitLab)
@@ -11415,6 +17818,26 @@ export const getIncident = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Set or clear the heading an incident shows on published status pages
+ */
+export const updateIncident = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateIncidentData, ThrowOnError>,
+): RequestResult<UpdateIncidentResponses, UpdateIncidentErrors, ThrowOnError> =>
+  (options.client ?? client).patch<
+    UpdateIncidentResponses,
+    UpdateIncidentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/incidents/{incident_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Update incident status
  */
 export const updateIncidentStatus = <ThrowOnError extends boolean = false>(
@@ -11459,6 +17882,944 @@ export const getIncidentUpdates = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Show or hide an incident update on published status pages
+ */
+export const setIncidentUpdateVisibility = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<SetIncidentUpdateVisibilityData, ThrowOnError>,
+): RequestResult<
+  SetIncidentUpdateVisibilityResponses,
+  SetIncidentUpdateVisibilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    SetIncidentUpdateVisibilityResponses,
+    SetIncidentUpdateVisibilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/incidents/{incident_id}/updates/{update_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Which ways to give a domain HTTPS work here.
+ *
+ * Through a tunnel that covers it, or with a Temps certificate by HTTP-01
+ * (needs public port 80) or DNS-01 (through a connected DNS provider, or a
+ * TXT record added by hand). Each says why it does not fit and where to set
+ * it up.
+ */
+export const getCertificateMethods = <ThrowOnError extends boolean = false>(
+  options?: Options<GetCertificateMethodsData, ThrowOnError>,
+): RequestResult<
+  GetCertificateMethodsResponses,
+  GetCertificateMethodsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetCertificateMethodsResponses,
+    GetCertificateMethodsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/certificate-methods",
+    ...options,
+  });
+
+/**
+ * Check which permissions a pasted Cloudflare API token has.
+ *
+ * Read-only calls, plus two writes whose bodies Cloudflare is certain to
+ * reject (an A record with an invalid address, a tunnel with no name):
+ * "not authorized" means the permission is missing, a validation error
+ * that it is there, and nothing is created either way. Any other answer is
+ * `unverified`, and a run refuses the token. A token that reaches zones
+ * besides the one asked about is refused too, naming them. The token is
+ * used for this check only and is not stored.
+ */
+export const checkCloudflareToken = <ThrowOnError extends boolean = false>(
+  options: Options<CheckCloudflareTokenData, ThrowOnError>,
+): RequestResult<CheckCloudflareTokenResponses, unknown, ThrowOnError> =>
+  (options.client ?? client).post<
+    CheckCloudflareTokenResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/cloudflare/token-check",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List tunnels, the workers each runs on and their status.
+ *
+ * A tunnel publishes apps under its `domain` without certificates or open
+ * ports. Each node entry says whether that worker's connector is connected.
+ */
+export const listIngressConnectors = <ThrowOnError extends boolean = false>(
+  options?: Options<ListIngressConnectorsData, ThrowOnError>,
+): RequestResult<ListIngressConnectorsResponses, unknown, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListIngressConnectorsResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors",
+    ...options,
+  });
+
+/**
+ * Create a tunnel for a managed domain and run it on workers.
+ *
+ * Cloudflare Tunnel takes `values.dns_provider_id` (a Cloudflare DNS
+ * provider) and `values.domain` (a zone managed by it, or a subdomain of
+ * one). Every worker in `node_ids` must allow ingress
+ * (`temps agent ingress delegated`). Apps under the domain are then
+ * published automatically: adding `app.<domain>` to an environment is
+ * enough.
+ */
+export const createIngressConnector = <ThrowOnError extends boolean = false>(
+  options: Options<CreateIngressConnectorData, ThrowOnError>,
+): RequestResult<
+  CreateIngressConnectorResponses,
+  CreateIngressConnectorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateIngressConnectorResponses,
+    CreateIngressConnectorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a tunnel at the provider and unpublish every hostname it carries.
+ */
+export const deleteIngressConnector = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteIngressConnectorData, ThrowOnError>,
+): RequestResult<
+  DeleteIngressConnectorResponses,
+  DeleteIngressConnectorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteIngressConnectorResponses,
+    DeleteIngressConnectorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}",
+    ...options,
+  });
+
+/**
+ * Get one tunnel.
+ */
+export const getIngressConnector = <ThrowOnError extends boolean = false>(
+  options: Options<GetIngressConnectorData, ThrowOnError>,
+): RequestResult<
+  GetIngressConnectorResponses,
+  GetIngressConnectorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIngressConnectorResponses,
+    GetIngressConnectorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}",
+    ...options,
+  });
+
+/**
+ * Change what a tunnel publishes.
+ *
+ * `auto_publish: true` publishes every app under its domain; `false`
+ * publishes only hostnames chosen for it with
+ * `set_ingress_hostname_choice`.
+ */
+export const updateIngressConnector = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateIngressConnectorData, ThrowOnError>,
+): RequestResult<
+  UpdateIngressConnectorResponses,
+  UpdateIngressConnectorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateIngressConnectorResponses,
+    UpdateIngressConnectorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * What a tunnel publishes for environments, or would once turned on.
+ *
+ * Every environment's host under the tunnel's domain, its publication
+ * state, why one got a short-hash name, and the environments it refuses
+ * (private, signed-in only, hosted elsewhere).
+ */
+export const getConnectorEnvironmentHosts = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetConnectorEnvironmentHostsData, ThrowOnError>,
+): RequestResult<
+  GetConnectorEnvironmentHostsResponses,
+  GetConnectorEnvironmentHostsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetConnectorEnvironmentHostsResponses,
+    GetConnectorEnvironmentHostsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/environment-hosts",
+    ...options,
+  });
+
+/**
+ * Turn a tunnel's environment hosts on or off.
+ *
+ * On publishes every listed environment as `<label>.<domain>`; off
+ * withdraws every host it generated. Both need `confirm`: the
+ * `confirm_token` of the list from the `GET` that was shown. Turning it on
+ * is a sensitive action (it widens every environment to public). At most
+ * one tunnel has it on.
+ */
+export const setConnectorEnvironmentHosts = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<SetConnectorEnvironmentHostsData, ThrowOnError>,
+): RequestResult<
+  SetConnectorEnvironmentHostsResponses,
+  SetConnectorEnvironmentHostsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetConnectorEnvironmentHostsResponses,
+    SetConnectorEnvironmentHostsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/environment-hosts",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Retry DNS setup for a failed hostname publication on its current tunnel.
+ */
+export const retryIngressHostnameDns = <ThrowOnError extends boolean = false>(
+  options: Options<RetryIngressHostnameDnsData, ThrowOnError>,
+): RequestResult<
+  RetryIngressHostnameDnsResponses,
+  RetryIngressHostnameDnsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RetryIngressHostnameDnsResponses,
+    RetryIngressHostnameDnsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/hostnames/{hostname}/retry-dns",
+    ...options,
+  });
+
+/**
+ * List a tunnel's live connections to the provider's edge.
+ *
+ * Read from the provider on request: each link's data centre, when it
+ * opened, whether it is reconnecting, and the worker holding it.
+ */
+export const getIngressConnectorLinks = <ThrowOnError extends boolean = false>(
+  options: Options<GetIngressConnectorLinksData, ThrowOnError>,
+): RequestResult<
+  GetIngressConnectorLinksResponses,
+  GetIngressConnectorLinksErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIngressConnectorLinksResponses,
+    GetIngressConnectorLinksErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/links",
+    ...options,
+  });
+
+/**
+ * Set the workers a tunnel runs on.
+ *
+ * More than one keeps apps reachable when a worker goes down; an empty list
+ * stops the tunnel everywhere without deleting it.
+ */
+export const setIngressConnectorNodes = <ThrowOnError extends boolean = false>(
+  options: Options<SetIngressConnectorNodesData, ThrowOnError>,
+): RequestResult<
+  SetIngressConnectorNodesResponses,
+  SetIngressConnectorNodesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetIngressConnectorNodesResponses,
+    SetIngressConnectorNodesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/nodes",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Re-check a tunnel with its provider and recreate it if it was deleted.
+ */
+export const syncIngressConnector = <ThrowOnError extends boolean = false>(
+  options: Options<SyncIngressConnectorData, ThrowOnError>,
+): RequestResult<
+  SyncIngressConnectorResponses,
+  SyncIngressConnectorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SyncIngressConnectorResponses,
+    SyncIngressConnectorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/connectors/{id}/sync",
+    ...options,
+  });
+
+/**
+ * List hostnames tunnels publish or could publish, and why.
+ *
+ * For each: the tunnel carrying it, its state (`published`, `pending`,
+ * `error`, `not_published`) and, when not published, the reason and what to
+ * do.
+ */
+export const listIngressHostnames = <ThrowOnError extends boolean = false>(
+  options?: Options<ListIngressHostnamesData, ThrowOnError>,
+): RequestResult<ListIngressHostnamesResponses, unknown, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListIngressHostnamesResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/hostnames",
+    ...options,
+  });
+
+/**
+ * Explain how one hostname reaches visitors.
+ *
+ * Works for any hostname, served or not: the tunnels that could carry it
+ * (`candidates`), the one that does, and why.
+ */
+export const getIngressHostname = <ThrowOnError extends boolean = false>(
+  options: Options<GetIngressHostnameData, ThrowOnError>,
+): RequestResult<
+  GetIngressHostnameResponses,
+  GetIngressHostnameErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIngressHostnameResponses,
+    GetIngressHostnameErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/hostnames/{hostname}",
+    ...options,
+  });
+
+/**
+ * Choose how a hostname reaches visitors.
+ *
+ * `automatic` lets the most specific tunnel covering it publish it;
+ * `tunnel` with `connector_id` pins it to that tunnel (adding a domain
+ * "through a tunnel"); `off` keeps every tunnel away from it, for DNS
+ * managed elsewhere. It is published once an environment serves it.
+ */
+export const setIngressHostnameChoice = <ThrowOnError extends boolean = false>(
+  options: Options<SetIngressHostnameChoiceData, ThrowOnError>,
+): RequestResult<
+  SetIngressHostnameChoiceResponses,
+  SetIngressHostnameChoiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetIngressHostnameChoiceResponses,
+    SetIngressHostnameChoiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/hostnames/{hostname}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const createIngressLoginGrant = <ThrowOnError extends boolean = false>(
+  options: Options<CreateIngressLoginGrantData, ThrowOnError>,
+): RequestResult<
+  CreateIngressLoginGrantResponses,
+  CreateIngressLoginGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateIngressLoginGrantResponses,
+    CreateIngressLoginGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/login-grants",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the tunnel providers this control plane offers.
+ *
+ * Each entry describes its setup fields; answer them by key in
+ * `create_ingress_connector`.
+ */
+export const listIngressProviders = <ThrowOnError extends boolean = false>(
+  options?: Options<ListIngressProvidersData, ThrowOnError>,
+): RequestResult<ListIngressProvidersResponses, unknown, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListIngressProvidersResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/providers",
+    ...options,
+  });
+
+/**
+ * Signs the console's own browser in to a `temps_login` sandbox preview
+ * without showing the sign-in page: the same grant `/ingress/login-grants`
+ * issues after that page, for a console that already has a session and
+ * wants to frame the preview.
+ */
+export const createSandboxPreviewSession = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateSandboxPreviewSessionData, ThrowOnError>,
+): RequestResult<
+  CreateSandboxPreviewSessionResponses,
+  CreateSandboxPreviewSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateSandboxPreviewSessionResponses,
+    CreateSandboxPreviewSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ingress/sandbox-preview-sessions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List your recent template creations and imports
+ */
+export const listInstantiations = <ThrowOnError extends boolean = false>(
+  options?: Options<ListInstantiationsData, ThrowOnError>,
+): RequestResult<
+  ListInstantiationsResponses,
+  ListInstantiationsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListInstantiationsResponses,
+    ListInstantiationsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/instantiations",
+    ...options,
+  });
+
+/**
+ * Show a template creation or import
+ */
+export const getInstantiation = <ThrowOnError extends boolean = false>(
+  options: Options<GetInstantiationData, ThrowOnError>,
+): RequestResult<
+  GetInstantiationResponses,
+  GetInstantiationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInstantiationResponses,
+    GetInstantiationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/instantiations/{id}",
+    ...options,
+  });
+
+/**
+ * Retry a template creation or import
+ *
+ * Continues from the step that failed (or was interrupted by a restart);
+ * steps that finished are not run again.
+ */
+export const retryInstantiation = <ThrowOnError extends boolean = false>(
+  options: Options<RetryInstantiationData, ThrowOnError>,
+): RequestResult<
+  RetryInstantiationResponses,
+  RetryInstantiationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RetryInstantiationResponses,
+    RetryInstantiationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/instantiations/{id}/retry",
+    ...options,
+  });
+
+export const claimCiBuild = <ThrowOnError extends boolean = false>(
+  options: Options<ClaimCiBuildData, ThrowOnError>,
+): RequestResult<ClaimCiBuildResponses, ClaimCiBuildErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    ClaimCiBuildResponses,
+    ClaimCiBuildErrors,
+    ThrowOnError
+  >({
+    url: "/internal/ci-builds/{build_id}/claim",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getCiBuildContext = <ThrowOnError extends boolean = false>(
+  options: Options<GetCiBuildContextData, ThrowOnError>,
+): RequestResult<
+  GetCiBuildContextResponses,
+  GetCiBuildContextErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetCiBuildContextResponses,
+    GetCiBuildContextErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/ci-builds/{build_id}/context",
+    ...options,
+  });
+
+export const failCiBuild = <ThrowOnError extends boolean = false>(
+  options: Options<FailCiBuildData, ThrowOnError>,
+): RequestResult<FailCiBuildResponses, FailCiBuildErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    FailCiBuildResponses,
+    FailCiBuildErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/ci-builds/{build_id}/failure",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const checkCiBuildLease = <ThrowOnError extends boolean = false>(
+  options: Options<CheckCiBuildLeaseData, ThrowOnError>,
+): RequestResult<
+  CheckCiBuildLeaseResponses,
+  CheckCiBuildLeaseErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    CheckCiBuildLeaseResponses,
+    CheckCiBuildLeaseErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/ci-builds/{build_id}/lease",
+    ...options,
+  });
+
+export const appendCiBuildLogs = <ThrowOnError extends boolean = false>(
+  options: Options<AppendCiBuildLogsData, ThrowOnError>,
+): RequestResult<
+  AppendCiBuildLogsResponses,
+  AppendCiBuildLogsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AppendCiBuildLogsResponses,
+    AppendCiBuildLogsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/ci-builds/{build_id}/logs",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const completeCiBuild = <ThrowOnError extends boolean = false>(
+  options: Options<CompleteCiBuildData, ThrowOnError>,
+): RequestResult<
+  CompleteCiBuildResponses,
+  CompleteCiBuildErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CompleteCiBuildResponses,
+    CompleteCiBuildErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/ci-builds/{build_id}/result",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Explain where the workload plane would place an environment (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminExplainEnvironmentPlacement = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminExplainEnvironmentPlacementData, ThrowOnError>,
+): RequestResult<
+  AdminExplainEnvironmentPlacementResponses,
+  AdminExplainEnvironmentPlacementErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminExplainEnvironmentPlacementResponses,
+    AdminExplainEnvironmentPlacementErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/placement/explain",
+    ...options,
+  });
+
+/**
+ * Recommend node pinning for an environment (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminEnvironmentPinningRecommendation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminEnvironmentPinningRecommendationData, ThrowOnError>,
+): RequestResult<
+  AdminEnvironmentPinningRecommendationResponses,
+  AdminEnvironmentPinningRecommendationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminEnvironmentPinningRecommendationResponses,
+    AdminEnvironmentPinningRecommendationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/placement/recommendation",
+    ...options,
+  });
+
+export const adminListEnvironmentVolumes = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminListEnvironmentVolumesData, ThrowOnError>,
+): RequestResult<
+  AdminListEnvironmentVolumesResponses,
+  AdminListEnvironmentVolumesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminListEnvironmentVolumesResponses,
+    AdminListEnvironmentVolumesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes",
+    ...options,
+  });
+
+export const adminCreateEnvironmentVolume = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminCreateEnvironmentVolumeData, ThrowOnError>,
+): RequestResult<
+  AdminCreateEnvironmentVolumeResponses,
+  AdminCreateEnvironmentVolumeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AdminCreateEnvironmentVolumeResponses,
+    AdminCreateEnvironmentVolumeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const adminEnvironmentVolumeStatus = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminEnvironmentVolumeStatusData, ThrowOnError>,
+): RequestResult<
+  AdminEnvironmentVolumeStatusResponses,
+  AdminEnvironmentVolumeStatusErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminEnvironmentVolumeStatusResponses,
+    AdminEnvironmentVolumeStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes/status",
+    ...options,
+  });
+
+export const adminDeleteEnvironmentVolume = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminDeleteEnvironmentVolumeData, ThrowOnError>,
+): RequestResult<
+  AdminDeleteEnvironmentVolumeResponses,
+  AdminDeleteEnvironmentVolumeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    AdminDeleteEnvironmentVolumeResponses,
+    AdminDeleteEnvironmentVolumeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes/{volume_id}",
+    ...options,
+  });
+
+export const adminDetachEnvironmentVolume = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminDetachEnvironmentVolumeData, ThrowOnError>,
+): RequestResult<
+  AdminDetachEnvironmentVolumeResponses,
+  AdminDetachEnvironmentVolumeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    AdminDetachEnvironmentVolumeResponses,
+    AdminDetachEnvironmentVolumeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes/{volume_id}/attachment",
+    ...options,
+  });
+
+export const adminAttachEnvironmentVolume = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminAttachEnvironmentVolumeData, ThrowOnError>,
+): RequestResult<
+  AdminAttachEnvironmentVolumeResponses,
+  AdminAttachEnvironmentVolumeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminAttachEnvironmentVolumeResponses,
+    AdminAttachEnvironmentVolumeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/volumes/{volume_id}/attachment",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get an environment's workload isolation (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminGetEnvironmentWorkloadIsolation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminGetEnvironmentWorkloadIsolationData, ThrowOnError>,
+): RequestResult<
+  AdminGetEnvironmentWorkloadIsolationResponses,
+  AdminGetEnvironmentWorkloadIsolationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminGetEnvironmentWorkloadIsolationResponses,
+    AdminGetEnvironmentWorkloadIsolationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/workload-isolation",
+    ...options,
+  });
+
+/**
+ * Change an environment's workload isolation (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminSetEnvironmentWorkloadIsolation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminSetEnvironmentWorkloadIsolationData, ThrowOnError>,
+): RequestResult<
+  AdminSetEnvironmentWorkloadIsolationResponses,
+  AdminSetEnvironmentWorkloadIsolationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminSetEnvironmentWorkloadIsolationResponses,
+    AdminSetEnvironmentWorkloadIsolationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/workload-isolation",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get an environment's workload mode (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminGetEnvironmentWorkloadMode = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminGetEnvironmentWorkloadModeData, ThrowOnError>,
+): RequestResult<
+  AdminGetEnvironmentWorkloadModeResponses,
+  AdminGetEnvironmentWorkloadModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminGetEnvironmentWorkloadModeResponses,
+    AdminGetEnvironmentWorkloadModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/workload-mode",
+    ...options,
+  });
+
+/**
+ * Change an environment's workload mode (internal, operator-only)
+ *
+ * An ADR-055 migration control for operators and the CLI; the console does
+ * not show it. Environments default to `legacy` and need no change here.
+ */
+export const adminSetEnvironmentWorkloadMode = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminSetEnvironmentWorkloadModeData, ThrowOnError>,
+): RequestResult<
+  AdminSetEnvironmentWorkloadModeResponses,
+  AdminSetEnvironmentWorkloadModeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminSetEnvironmentWorkloadModeResponses,
+    AdminSetEnvironmentWorkloadModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/environments/{environment_id}/workload-mode",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * List all registered nodes (admin — session auth via RequireAuth)
  */
 export const adminListNodes = <ThrowOnError extends boolean = false>(
@@ -11473,6 +18834,46 @@ export const adminListNodes = <ThrowOnError extends boolean = false>(
     url: "/internal/nodes",
     ...options,
   });
+
+/**
+ * Enroll a worker on the WireGuard mesh with no address of its own (ADR 055)
+ *
+ * The worker sends its WireGuard public key with a join token; the control
+ * plane reserves it a mesh address and answers with what it needs to dial
+ * the control plane and register over the mesh node API.
+ */
+export const meshEnroll = <ThrowOnError extends boolean = false>(
+  options: Options<MeshEnrollData, ThrowOnError>,
+): RequestResult<MeshEnrollResponses, MeshEnrollErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    MeshEnrollResponses,
+    MeshEnrollErrors,
+    ThrowOnError
+  >({
+    url: "/internal/nodes/mesh-enroll",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Identify this control plane to a joining worker (ADR 060)
+ *
+ * `temps join` compares this with the cluster CA and control-plane mesh key
+ * in the agent config it finds on the machine, before it sends the join
+ * token: the same identity is a re-join of the same control plane, another
+ * one is a move to another cluster.
+ */
+export const planeIdentity = <ThrowOnError extends boolean = false>(
+  options?: Options<PlaneIdentityData, ThrowOnError>,
+): RequestResult<PlaneIdentityResponses, PlaneIdentityErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    PlaneIdentityResponses,
+    PlaneIdentityErrors,
+    ThrowOnError
+  >({ url: "/internal/nodes/plane-identity", ...options });
 
 /**
  * Register a new worker node or reconnect an existing one
@@ -11494,9 +18895,17 @@ export const registerNode = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Remove a node from the cluster entirely. The node should be drained first
- * to ensure containers have been rescheduled. If the node still has active
- * containers, it will be drained automatically before removal.
+ * Remove a node from the cluster entirely. The node must be drained first so
+ * its current containers have been rescheduled. Containers no deployment needs
+ * that may still exist on the node (a failed deployment's, ones retired while
+ * it was offline, or ones a redeploy replaced while it was unreachable) are
+ * removed first; if any cannot be, the removal is refused unless `force=true`,
+ * which records them as orphaned.
+ *
+ * The node's ID is taken out of every environment's (and project default's)
+ * target nodes, and the response lists them in `placements_updated`. When the
+ * node is the only target of a placement the removal is refused with `409`
+ * naming those environments, since emptying it would let them run anywhere.
  */
 export const adminRemoveNode = <ThrowOnError extends boolean = false>(
   options: Options<AdminRemoveNodeData, ThrowOnError>,
@@ -11529,6 +18938,49 @@ export const adminGetNode = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/internal/nodes/{node_id}",
     ...options,
+  });
+
+/**
+ * Read a worker node's effective build limits, and whether they are the
+ * defaults. The control plane (node 0) has no per-node build limits and is
+ * answered with a 400 that says so.
+ */
+export const adminGetNodeBuildLimits = <ThrowOnError extends boolean = false>(
+  options: Options<AdminGetNodeBuildLimitsData, ThrowOnError>,
+): RequestResult<
+  AdminGetNodeBuildLimitsResponses,
+  AdminGetNodeBuildLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminGetNodeBuildLimitsResponses,
+    AdminGetNodeBuildLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/build-limits",
+    ...options,
+  });
+
+export const adminSetNodeBuildLimits = <ThrowOnError extends boolean = false>(
+  options: Options<AdminSetNodeBuildLimitsData, ThrowOnError>,
+): RequestResult<
+  AdminSetNodeBuildLimitsResponses,
+  AdminSetNodeBuildLimitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminSetNodeBuildLimitsResponses,
+    AdminSetNodeBuildLimitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/build-limits",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -11664,6 +19116,51 @@ export const nodeHeartbeat = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * The environment of one of a node's instances, to create it
+ */
+export const nodeInstanceEnv = <ThrowOnError extends boolean = false>(
+  options: Options<NodeInstanceEnvData, ThrowOnError>,
+): RequestResult<
+  NodeInstanceEnvResponses,
+  NodeInstanceEnvErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeInstanceEnvResponses,
+    NodeInstanceEnvErrors,
+    ThrowOnError
+  >({
+    url: "/internal/nodes/{node_id}/instances/{instance_id}/env",
+    ...options,
+  });
+
+/**
+ * Give a worker the scheduling labels it asks for. A worker that joined keeps
+ * its labels until then, whatever its heartbeat reports. Workloads already on
+ * the node stay there; the labels decide future placements.
+ */
+export const adminApproveNodeLabels = <ThrowOnError extends boolean = false>(
+  options: Options<AdminApproveNodeLabelsData, ThrowOnError>,
+): RequestResult<
+  AdminApproveNodeLabelsResponses,
+  AdminApproveNodeLabelsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AdminApproveNodeLabelsResponses,
+    AdminApproveNodeLabelsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/labels/approve",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * `GET /internal/nodes/{node_id}/network/peers`
  */
 export const listPeers = <ThrowOnError extends boolean = false>(
@@ -11674,6 +19171,84 @@ export const listPeers = <ThrowOnError extends boolean = false>(
     ListPeersErrors,
     ThrowOnError
   >({ url: "/internal/nodes/{node_id}/network/peers", ...options });
+
+/**
+ * `PUT /internal/nodes/{node_id}/network/wireguard`
+ *
+ * Called by the node's own agent. Stores its mesh public key and endpoint,
+ * assigns a mesh address on first call, makes that address the node's
+ * overlay underlay, and allocates the node's compute CIDR if the join could
+ * not (a node that registered with a public address has no private underlay
+ * until now).
+ */
+export const wireguardMeshRegister = <ThrowOnError extends boolean = false>(
+  options: Options<WireguardMeshRegisterData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshRegisterResponses,
+  WireguardMeshRegisterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    WireguardMeshRegisterResponses,
+    WireguardMeshRegisterErrors,
+    ThrowOnError
+  >({
+    url: "/internal/nodes/{node_id}/network/wireguard",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * `PUT /internal/nodes/{node_id}/network/wireguard/handshakes`
+ *
+ * Called by the node's own agent after each mesh sync. The control plane
+ * routes pairs whose direct link never handshakes through the hub (ADR 048
+ * D4).
+ */
+export const wireguardMeshHandshakesReport = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<WireguardMeshHandshakesReportData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshHandshakesReportResponses,
+  WireguardMeshHandshakesReportErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    WireguardMeshHandshakesReportResponses,
+    WireguardMeshHandshakesReportErrors,
+    ThrowOnError
+  >({
+    url: "/internal/nodes/{node_id}/network/wireguard/handshakes",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Where this worker's PostgreSQL HA primary endpoints forward to
+ */
+export const listPrimaryEndpoints = <ThrowOnError extends boolean = false>(
+  options: Options<ListPrimaryEndpointsData, ThrowOnError>,
+): RequestResult<
+  ListPrimaryEndpointsResponses,
+  ListPrimaryEndpointsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListPrimaryEndpointsResponses,
+    ListPrimaryEndpointsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/postgres/primary-endpoints",
+    ...options,
+  });
 
 export const adminSetNodePublicIngress = <ThrowOnError extends boolean = false>(
   options: Options<AdminSetNodePublicIngressData, ThrowOnError>,
@@ -11696,27 +19271,164 @@ export const adminSetNodePublicIngress = <ThrowOnError extends boolean = false>(
     },
   });
 
-/**
- * Get decrypted S3 credentials for a backup/restore operation.
- *
- * Agents call this endpoint to receive the S3 credentials they need to upload
- * or download backups. The credentials are decrypted from the stored S3 source
- * and returned over the authenticated TLS/WireGuard channel.
- */
-export const getS3Credentials = <ThrowOnError extends boolean = false>(
-  options: Options<GetS3CredentialsData, ThrowOnError>,
+export const adminCheckNodePublicIngress = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminCheckNodePublicIngressData, ThrowOnError>,
 ): RequestResult<
-  GetS3CredentialsResponses,
-  GetS3CredentialsErrors,
+  AdminCheckNodePublicIngressResponses,
+  AdminCheckNodePublicIngressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AdminCheckNodePublicIngressResponses,
+    AdminCheckNodePublicIngressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/public-ingress/check",
+    ...options,
+  });
+
+/**
+ * Set how long a worker keeps serving public traffic from its last snapshot
+ * while the control plane is unreachable (ADR-080 D7). `null` goes back to
+ * the seven-day default. A refusal (the node removed or its token revoked)
+ * still stops it at once when it reconnects; the lease bounds how long it
+ * serves while it cannot reconnect at all.
+ */
+export const adminUpdateNodePublicIngressLease = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminUpdateNodePublicIngressLeaseData, ThrowOnError>,
+): RequestResult<
+  AdminUpdateNodePublicIngressLeaseResponses,
+  AdminUpdateNodePublicIngressLeaseErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminUpdateNodePublicIngressLeaseResponses,
+    AdminUpdateNodePublicIngressLeaseErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/public-ingress/lease",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const adminGetNodePublicIngressSettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminGetNodePublicIngressSettingsData, ThrowOnError>,
+): RequestResult<
+  AdminGetNodePublicIngressSettingsResponses,
+  AdminGetNodePublicIngressSettingsErrors,
   ThrowOnError
 > =>
   (options.client ?? client).get<
-    GetS3CredentialsResponses,
-    GetS3CredentialsErrors,
+    AdminGetNodePublicIngressSettingsResponses,
+    AdminGetNodePublicIngressSettingsErrors,
     ThrowOnError
   >({
-    url: "/internal/nodes/{node_id}/s3-credentials/{s3_source_id}",
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/public-ingress/settings",
     ...options,
+  });
+
+export const adminUpdateNodePublicIngressSettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<AdminUpdateNodePublicIngressSettingsData, ThrowOnError>,
+): RequestResult<
+  AdminUpdateNodePublicIngressSettingsResponses,
+  AdminUpdateNodePublicIngressSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminUpdateNodePublicIngressSettingsResponses,
+    AdminUpdateNodePublicIngressSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/public-ingress/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const adminGetNodeResources = <ThrowOnError extends boolean = false>(
+  options: Options<AdminGetNodeResourcesData, ThrowOnError>,
+): RequestResult<
+  AdminGetNodeResourcesResponses,
+  AdminGetNodeResourcesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AdminGetNodeResourcesResponses,
+    AdminGetNodeResourcesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/resources",
+    ...options,
+  });
+
+export const adminSetNodeResources = <ThrowOnError extends boolean = false>(
+  options: Options<AdminSetNodeResourcesData, ThrowOnError>,
+): RequestResult<
+  AdminSetNodeResourcesResponses,
+  AdminSetNodeResourcesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AdminSetNodeResourcesResponses,
+    AdminSetNodeResourcesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/internal/nodes/{node_id}/resources",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Read a node's desired state since a cursor (long-poll)
+ */
+export const readNodeState = <ThrowOnError extends boolean = false>(
+  options: Options<ReadNodeStateData, ThrowOnError>,
+): RequestResult<ReadNodeStateResponses, ReadNodeStateErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ReadNodeStateResponses,
+    ReadNodeStateErrors,
+    ThrowOnError
+  >({ url: "/internal/nodes/{node_id}/state", ...options });
+
+/**
+ * Record the cursors a node applied, per object kind
+ */
+export const ackNodeState = <ThrowOnError extends boolean = false>(
+  options: Options<AckNodeStateData, ThrowOnError>,
+): RequestResult<AckNodeStateResponses, AckNodeStateErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    AckNodeStateResponses,
+    AckNodeStateErrors,
+    ThrowOnError
+  >({
+    url: "/internal/nodes/{node_id}/state/ack",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -11972,6 +19684,56 @@ export const kvSet = <ThrowOnError extends boolean = false>(
   (options.client ?? client).post<KvSetResponses, KvSetErrors, ThrowOnError>({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/kv/set",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get the KV container-name setting
+ *
+ * Returns the Docker container the KV service runs in on this instance, the
+ * default an empty setting resolves to, and whether the name can still be
+ * changed (it cannot once the service exists).
+ */
+export const kvGetSettings = <ThrowOnError extends boolean = false>(
+  options?: Options<KvGetSettingsData, ThrowOnError>,
+): RequestResult<KvGetSettingsResponses, KvGetSettingsErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    KvGetSettingsResponses,
+    KvGetSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/kv/settings",
+    ...options,
+  });
+
+/**
+ * Set the KV container name
+ *
+ * Several Temps instances sharing one Docker daemon each need their own KV
+ * container. The default is already unique per instance; set a name here to
+ * choose it yourself. Must start with `redis-`; an empty value restores the
+ * default. Refused with 409 while the KV service exists: renaming its
+ * container would orphan the data, so delete the service first.
+ */
+export const kvUpdateSettings = <ThrowOnError extends boolean = false>(
+  options: Options<KvUpdateSettingsData, ThrowOnError>,
+): RequestResult<
+  KvUpdateSettingsResponses,
+  KvUpdateSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    KvUpdateSettingsResponses,
+    KvUpdateSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/kv/settings",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -12241,6 +20003,29 @@ export const searchGlobalLogs = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * The ingestion budget and the containers dropping lines over it, for the
+ * warnings on the log views. Reads only in-memory state, so the console can
+ * poll it from every log view; the caller's access scope is resolved only
+ * when some container is throttled.
+ */
+export const logIngestBudget = <ThrowOnError extends boolean = false>(
+  options?: Options<LogIngestBudgetData, ThrowOnError>,
+): RequestResult<
+  LogIngestBudgetResponses,
+  LogIngestBudgetErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    LogIngestBudgetResponses,
+    LogIngestBudgetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/logs/ingest-budget",
+    ...options,
+  });
+
+/**
  * Search logs with structured filters and full text search
  */
 export const searchLogs = <ThrowOnError extends boolean = false>(
@@ -12329,7 +20114,15 @@ export const getMonitor = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Update a monitor's check path
+ * Update a monitor's name, check interval, check path or accepted statuses
+ *
+ * Fields left out keep their stored value; at least one is required. The
+ * monitor keeps its ID and uptime history. `check_interval_seconds` is
+ * clamped like on create (minimum 30). Changing `check_path` discards probe
+ * results still in flight for the old path. `accepted_statuses` takes codes,
+ * classes and ranges (`401`, `2xx`, `200-299`); an empty list goes back to
+ * the default, any response below 500. A monitor of a target outside Temps
+ * refuses it: use `check.expected_status`.
  */
 export const updateMonitor = <ThrowOnError extends boolean = false>(
   options: Options<UpdateMonitorData, ThrowOnError>,
@@ -12408,6 +20201,144 @@ export const getUptimeHistory = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const listNodeModes = <ThrowOnError extends boolean = false>(
+  options?: Options<ListNodeModesData, ThrowOnError>,
+): RequestResult<ListNodeModesResponses, ListNodeModesErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListNodeModesResponses,
+    ListNodeModesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/nodes",
+    ...options,
+  });
+
+export const setNodeMode = <ThrowOnError extends boolean = false>(
+  options: Options<SetNodeModeData, ThrowOnError>,
+): RequestResult<SetNodeModeResponses, SetNodeModeErrors, ThrowOnError> =>
+  (options.client ?? client).patch<
+    SetNodeModeResponses,
+    SetNodeModeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/nodes/{node_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listRules = <ThrowOnError extends boolean = false>(
+  options?: Options<ListRulesData, ThrowOnError>,
+): RequestResult<ListRulesResponses, ListRulesErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListRulesResponses,
+    ListRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/rules",
+    ...options,
+  });
+
+export const createRule = <ThrowOnError extends boolean = false>(
+  options: Options<CreateRuleData, ThrowOnError>,
+): RequestResult<CreateRuleResponses, CreateRuleErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CreateRuleResponses,
+    CreateRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/rules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteRule = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteRuleData, ThrowOnError>,
+): RequestResult<DeleteRuleResponses, DeleteRuleErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    DeleteRuleResponses,
+    DeleteRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/rules/{rule_id}",
+    ...options,
+  });
+
+export const getRule = <ThrowOnError extends boolean = false>(
+  options: Options<GetRuleData, ThrowOnError>,
+): RequestResult<GetRuleResponses, GetRuleErrors, ThrowOnError> =>
+  (options.client ?? client).get<GetRuleResponses, GetRuleErrors, ThrowOnError>(
+    {
+      security: [{ scheme: "bearer", type: "http" }],
+      url: "/network-policy/rules/{rule_id}",
+      ...options,
+    },
+  );
+
+export const getEffectivePolicy = <ThrowOnError extends boolean = false>(
+  options: Options<GetEffectivePolicyData, ThrowOnError>,
+): RequestResult<
+  GetEffectivePolicyResponses,
+  GetEffectivePolicyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEffectivePolicyResponses,
+    GetEffectivePolicyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/subjects/{subject_kind}/{subject_id}",
+    ...options,
+  });
+
+export const setProfile = <ThrowOnError extends boolean = false>(
+  options: Options<SetProfileData, ThrowOnError>,
+): RequestResult<SetProfileResponses, SetProfileErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    SetProfileResponses,
+    SetProfileErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/network-policy/subjects/{subject_kind}/{subject_id}/profile",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The node state stream's status and metrics
+ */
+export const nodeStateStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<NodeStateStatusData, ThrowOnError>,
+): RequestResult<
+  NodeStateStatusResponses,
+  NodeStateStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    NodeStateStatusResponses,
+    NodeStateStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/node-state/status",
+    ...options,
+  });
+
 /**
  * Report whether this install can schedule workloads.
  *
@@ -12432,6 +20363,328 @@ export const nodeCapabilityGet = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/nodes/capability",
     ...options,
+  });
+
+/**
+ * Fetch one metric combined across several nodes: summed counters, ratios
+ * of summed parts, the slowest node's latency, otherwise the mean.
+ */
+export const nodeMetricsGetClusterRange = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<NodeMetricsGetClusterRangeData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsGetClusterRangeResponses,
+  NodeMetricsGetClusterRangeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeMetricsGetClusterRangeResponses,
+    NodeMetricsGetClusterRangeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/metrics/cluster",
+    ...options,
+  });
+
+/**
+ * Latest value of every metric, combined across several nodes. Nodes with
+ * nothing recorded in the last 10 minutes are left out.
+ */
+export const nodeMetricsGetClusterLatest = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<NodeMetricsGetClusterLatestData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsGetClusterLatestResponses,
+  NodeMetricsGetClusterLatestErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeMetricsGetClusterLatestResponses,
+    NodeMetricsGetClusterLatestErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/metrics/cluster/latest",
+    ...options,
+  });
+
+/**
+ * Whether each worker is reporting metrics, and why not. Workers the
+ * control plane does not pull yet (and the control plane itself) are absent.
+ */
+export const nodeMetricsGetReporting = <ThrowOnError extends boolean = false>(
+  options?: Options<NodeMetricsGetReportingData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsGetReportingResponses,
+  NodeMetricsGetReportingErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    NodeMetricsGetReportingResponses,
+    NodeMetricsGetReportingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/metrics/reporting",
+    ...options,
+  });
+
+/**
+ * Recent node pairings, newest first.
+ */
+export const nodePairingList = <ThrowOnError extends boolean = false>(
+  options?: Options<NodePairingListData, ThrowOnError>,
+): RequestResult<
+  NodePairingListResponses,
+  NodePairingListErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    NodePairingListResponses,
+    NodePairingListErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/pairings",
+    ...options,
+  });
+
+/**
+ * Pair a node the control plane can reach: returns the command to run on
+ * it. The control plane then dials the node until it answers or the pairing
+ * expires (30 minutes).
+ */
+export const nodePairingCreate = <ThrowOnError extends boolean = false>(
+  options: Options<NodePairingCreateData, ThrowOnError>,
+): RequestResult<
+  NodePairingCreateResponses,
+  NodePairingCreateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    NodePairingCreateResponses,
+    NodePairingCreateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/pairings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Cancel a pending pairing: the control plane stops dialing the node, the
+ * code stops working and its mesh address is released.
+ */
+export const nodePairingCancel = <ThrowOnError extends boolean = false>(
+  options: Options<NodePairingCancelData, ThrowOnError>,
+): RequestResult<
+  NodePairingCancelResponses,
+  NodePairingCancelErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    NodePairingCancelResponses,
+    NodePairingCancelErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/pairings/{pairing_id}",
+    ...options,
+  });
+
+/**
+ * Servers added over SSH, newest first, a page at a time. Items leave out
+ * the log; `GET /nodes/ssh/enrollments/{enrollment_id}` has it.
+ */
+export const nodeSshEnrollmentList = <ThrowOnError extends boolean = false>(
+  options?: Options<NodeSshEnrollmentListData, ThrowOnError>,
+): RequestResult<
+  NodeSshEnrollmentListResponses,
+  NodeSshEnrollmentListErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    NodeSshEnrollmentListResponses,
+    NodeSshEnrollmentListErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/ssh/enrollments",
+    ...options,
+  });
+
+/**
+ * Add a server over SSH: log in with the given credentials, install `temps`
+ * if needed, pair the server and start its agent. Runs in the background;
+ * follow it with `GET /nodes/ssh/enrollments/{enrollment_id}`.
+ */
+export const nodeSshEnrollmentCreate = <ThrowOnError extends boolean = false>(
+  options: Options<NodeSshEnrollmentCreateData, ThrowOnError>,
+): RequestResult<
+  NodeSshEnrollmentCreateResponses,
+  NodeSshEnrollmentCreateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    NodeSshEnrollmentCreateResponses,
+    NodeSshEnrollmentCreateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/ssh/enrollments",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * One server being added over SSH, with its progress and log.
+ */
+export const nodeSshEnrollmentGet = <ThrowOnError extends boolean = false>(
+  options: Options<NodeSshEnrollmentGetData, ThrowOnError>,
+): RequestResult<
+  NodeSshEnrollmentGetResponses,
+  NodeSshEnrollmentGetErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeSshEnrollmentGetResponses,
+    NodeSshEnrollmentGetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/ssh/enrollments/{enrollment_id}",
+    ...options,
+  });
+
+/**
+ * Read a server's SSH host key, without logging in, so the operator can
+ * confirm it before adding the server.
+ */
+export const nodeSshHostKey = <ThrowOnError extends boolean = false>(
+  options: Options<NodeSshHostKeyData, ThrowOnError>,
+): RequestResult<NodeSshHostKeyResponses, NodeSshHostKeyErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    NodeSshHostKeyResponses,
+    NodeSshHostKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/ssh/host-key",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Turn the cluster's WireGuard mesh off (idempotent: an off mesh answers
+ * with its status). Refused with 409 and the reason while anything depends
+ * on it: nodes on the mesh, pairings in progress, or the control plane's
+ * overlay running on its mesh address (`can_disable` / `disable_blocker` in
+ * `GET /nodes/wireguard` say so in advance). This changes the cluster
+ * setting: new joins and pairings over the mesh are refused and the control
+ * plane stops tending its end; the control plane's kernel interface is left
+ * in place until the host removes it or Temps restarts.
+ */
+export const wireguardMeshDisable = <ThrowOnError extends boolean = false>(
+  options?: Options<WireguardMeshDisableData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshDisableResponses,
+  WireguardMeshDisableErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).delete<
+    WireguardMeshDisableResponses,
+    WireguardMeshDisableErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/wireguard",
+    ...options,
+  });
+
+/**
+ * Mesh state, per-node connection and join onboarding for the Worker Nodes
+ * page.
+ */
+export const wireguardMeshStatusGet = <ThrowOnError extends boolean = false>(
+  options?: Options<WireguardMeshStatusGetData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshStatusGetResponses,
+  WireguardMeshStatusGetErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    WireguardMeshStatusGetResponses,
+    WireguardMeshStatusGetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/wireguard",
+    ...options,
+  });
+
+/**
+ * Turn on the cluster's WireGuard mesh (idempotent). The running control
+ * plane brings its end up within a minute and nodes follow.
+ * `DELETE /nodes/wireguard` turns it off while nothing depends on it.
+ */
+export const wireguardMeshEnable = <ThrowOnError extends boolean = false>(
+  options: Options<WireguardMeshEnableData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshEnableResponses,
+  WireguardMeshEnableErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    WireguardMeshEnableResponses,
+    WireguardMeshEnableErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/wireguard",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Make a member the mesh hub, or remove the hub (ADR 048 D4). The hub
+ * relays traffic between members that cannot reach each other, so it sees
+ * that traffic: pick one of your own machines.
+ */
+export const wireguardMeshHubSet = <ThrowOnError extends boolean = false>(
+  options: Options<WireguardMeshHubSetData, ThrowOnError>,
+): RequestResult<
+  WireguardMeshHubSetResponses,
+  WireguardMeshHubSetErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    WireguardMeshHubSetResponses,
+    WireguardMeshHubSetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/wireguard/hub",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -12481,10 +20734,85 @@ export const nodeMetricsGetAlertRules = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Create a resource alert (CPU / memory / disk) on a node.
+ *
+ * Works for workers as well as the control plane (`0`). A worker's series is
+ * fed by its heartbeats, so a rule only starts evaluating once the node has
+ * reported at least once.
+ */
+export const nodeMetricsCreateAlertRule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<NodeMetricsCreateAlertRuleData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsCreateAlertRuleResponses,
+  NodeMetricsCreateAlertRuleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    NodeMetricsCreateAlertRuleResponses,
+    NodeMetricsCreateAlertRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/{id}/metrics/alert-rules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a worker's resource alert.
+ *
+ * Refused for the control plane (`0`): its default rules are re-created on
+ * every start, so use `PATCH` with `enabled: false` to silence one.
+ */
+export const nodeMetricsDeleteAlertRule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<NodeMetricsDeleteAlertRuleData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsDeleteAlertRuleResponses,
+  NodeMetricsDeleteAlertRuleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    NodeMetricsDeleteAlertRuleResponses,
+    NodeMetricsDeleteAlertRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/{id}/metrics/alert-rules/{rule_id}",
+    ...options,
+  });
+
+/**
+ * One monitoring alert rule of a node, as listed.
+ */
+export const nodeMetricsGetAlertRule = <ThrowOnError extends boolean = false>(
+  options: Options<NodeMetricsGetAlertRuleData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsGetAlertRuleResponses,
+  NodeMetricsGetAlertRuleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeMetricsGetAlertRuleResponses,
+    NodeMetricsGetAlertRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/{id}/metrics/alert-rules/{rule_id}",
+    ...options,
+  });
+
+/**
  * Update a node-scoped monitoring alert rule.
  *
- * Deliberately update-only: there is no delete. The control-plane defaults
- * are re-seeded on every startup (`ON CONFLICT DO NOTHING`), so a deleted
+ * Worker rules can be deleted. Control-plane defaults are update-only because
+ * they are re-seeded on every startup (`ON CONFLICT DO NOTHING`), so a deleted
  * rule would silently reappear on the next restart, whereas `enabled: false`
  * survives re-seeding — disabling is the operation that actually means
  * "stop alerting on this".
@@ -12510,6 +20838,30 @@ export const nodeMetricsUpdateAlertRule = <
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Latest software RAID and drive SMART health for a node.
+ *
+ * Backs the disk-health panel on the server monitoring page. The headline
+ * values are also plain node metrics (`node.raid_degraded`,
+ * `node.disk_wear_percent`, `node.disk_media_errors`) that alert rules read.
+ */
+export const nodeMetricsGetDiskHealth = <ThrowOnError extends boolean = false>(
+  options: Options<NodeMetricsGetDiskHealthData, ThrowOnError>,
+): RequestResult<
+  NodeMetricsGetDiskHealthResponses,
+  NodeMetricsGetDiskHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    NodeMetricsGetDiskHealthResponses,
+    NodeMetricsGetDiskHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/nodes/{id}/metrics/disk-health",
+    ...options,
   });
 
 /**
@@ -12819,6 +21171,54 @@ export const updateSlackProvider = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Create a new Telegram notification provider
+ */
+export const createTelegramProvider = <ThrowOnError extends boolean = false>(
+  options: Options<CreateTelegramProviderData, ThrowOnError>,
+): RequestResult<
+  CreateTelegramProviderResponses,
+  CreateTelegramProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateTelegramProviderResponses,
+    CreateTelegramProviderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/notification-providers/telegram",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Update a Telegram notification provider
+ */
+export const updateTelegramProvider = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateTelegramProviderData, ThrowOnError>,
+): RequestResult<
+  UpdateTelegramProviderResponses,
+  UpdateTelegramProviderErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateTelegramProviderResponses,
+    UpdateTelegramProviderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/notification-providers/telegram/{id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Create a new Webhook notification provider
  *
  * Webhook providers send notifications as JSON payloads to any HTTP endpoint.
@@ -13016,6 +21416,28 @@ export const createNotificationRoute = <ThrowOnError extends boolean = false>(
     },
   });
 
+/**
+ * Check whether a notification of the given severity would be delivered
+ */
+export const getNotificationDeliveryCoverage = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetNotificationDeliveryCoverageData, ThrowOnError>,
+): RequestResult<
+  GetNotificationDeliveryCoverageResponses,
+  GetNotificationDeliveryCoverageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetNotificationDeliveryCoverageResponses,
+    GetNotificationDeliveryCoverageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/notification-routes/coverage",
+    ...options,
+  });
+
 export const deleteNotificationRoute = <ThrowOnError extends boolean = false>(
   options: Options<DeleteNotificationRouteData, ThrowOnError>,
 ): RequestResult<
@@ -13069,6 +21491,100 @@ export const updateNotificationRoute = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Send a test notification through a route to each of its providers
+ */
+export const testNotificationRoute = <ThrowOnError extends boolean = false>(
+  options: Options<TestNotificationRouteData, ThrowOnError>,
+): RequestResult<
+  TestNotificationRouteResponses,
+  TestNotificationRouteErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    TestNotificationRouteResponses,
+    TestNotificationRouteErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/notification-routes/{id}/test",
+    ...options,
+  });
+
+/**
+ * OFREP bulk evaluation for server-side OpenFeature SDKs.
+ *
+ * Every flag of the token's environment, including server-only ones. Point
+ * an OFREP provider at `TEMPS_API_URL` with `TEMPS_API_TOKEN` as its bearer
+ * token.
+ */
+export const ofrepServerBulk = <ThrowOnError extends boolean = false>(
+  options: Options<OfrepServerBulkData, ThrowOnError>,
+): RequestResult<
+  OfrepServerBulkResponses,
+  OfrepServerBulkErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OfrepServerBulkResponses,
+    OfrepServerBulkErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ofrep/v1/evaluate/flags",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * OFREP single-flag evaluation for server-side OpenFeature SDKs.
+ */
+export const ofrepServerSingle = <ThrowOnError extends boolean = false>(
+  options: Options<OfrepServerSingleData, ThrowOnError>,
+): RequestResult<
+  OfrepServerSingleResponses,
+  OfrepServerSingleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OfrepServerSingleResponses,
+    OfrepServerSingleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/ofrep/v1/evaluate/flags/{key}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List recent and in-flight operations
+ *
+ * Deployments, rollbacks, promotions, restores, backups and autofix runs the
+ * caller can see, newest first (`created_at` DESC, fixed). Finished
+ * operations older than 7 days are omitted; operations still in flight are
+ * always included. Redeploys are reported as `deployment` — no column
+ * distinguishes them.
+ */
+export const listOperations = <ThrowOnError extends boolean = false>(
+  options?: Options<ListOperationsData, ThrowOnError>,
+): RequestResult<ListOperationsResponses, ListOperationsErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ListOperationsResponses,
+    ListOperationsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/operations",
+    ...options,
   });
 
 /**
@@ -13873,6 +22389,82 @@ export const queryMetrics = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Where the time inside one operation goes
+ */
+export const getOperationBreakdown = <ThrowOnError extends boolean = false>(
+  options: Options<GetOperationBreakdownData, ThrowOnError>,
+): RequestResult<
+  GetOperationBreakdownResponses,
+  GetOperationBreakdownErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetOperationBreakdownResponses,
+    GetOperationBreakdownErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/otel/operations/breakdown",
+    ...options,
+  });
+
+/**
+ * Which operations got slower or faster after a deployment
+ */
+export const getDeploymentRegressions = <ThrowOnError extends boolean = false>(
+  options: Options<GetDeploymentRegressionsData, ThrowOnError>,
+): RequestResult<
+  GetDeploymentRegressionsResponses,
+  GetDeploymentRegressionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDeploymentRegressionsResponses,
+    GetDeploymentRegressionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/otel/operations/regressions",
+    ...options,
+  });
+
+/**
+ * Hourly latency of one operation over time
+ */
+export const getOperationTrend = <ThrowOnError extends boolean = false>(
+  options: Options<GetOperationTrendData, ThrowOnError>,
+): RequestResult<
+  GetOperationTrendResponses,
+  GetOperationTrendErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetOperationTrendResponses,
+    GetOperationTrendErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/otel/operations/trend",
+    ...options,
+  });
+
+/**
+ * A page's web vitals next to the backend requests that served it
+ */
+export const getPageBackend = <ThrowOnError extends boolean = false>(
+  options: Options<GetPageBackendData, ThrowOnError>,
+): RequestResult<GetPageBackendResponses, GetPageBackendErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetPageBackendResponses,
+    GetPageBackendErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/otel/pages/backend",
+    ...options,
+  });
+
+/**
  * Chart the OTel pipeline counters over time.
  *
  * `/otel/pipeline-stats` gives lifetime totals and `/otel/ingest-errors`
@@ -14294,8 +22886,9 @@ export const getGroupedPageMetrics = <ThrowOnError extends boolean = false>(
 /**
  * Get information about how the service is being accessed
  *
- * Returns details about the server's access mode, public IP address, private IP address,
- * and domain creation capabilities. Both IP addresses are always included when available.
+ * Returns how this request reached the server, and its public and private IP
+ * addresses when available. Which ways a domain can get HTTPS is per domain:
+ * `GET /ingress/certificate-methods?domain=`.
  */
 export const getAccessInfo = <ThrowOnError extends boolean = false>(
   options?: Options<GetAccessInfoData, ThrowOnError>,
@@ -14307,6 +22900,28 @@ export const getAccessInfo = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/platform/access-info",
+    ...options,
+  });
+
+/**
+ * The host's Docker Compose CLI, as probed at startup. Compose deployments
+ * that need `docker compose config` fail on an unsupported CLI; the console
+ * shows a platform warning from this.
+ */
+export const getComposeStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<GetComposeStatusData, ThrowOnError>,
+): RequestResult<
+  GetComposeStatusResponses,
+  GetComposeStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetComposeStatusResponses,
+    GetComposeStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/platform/compose-status",
     ...options,
   });
 
@@ -14330,6 +22945,26 @@ export const getPlatformFeatures = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/platform/features",
+    ...options,
+  });
+
+/**
+ * What Temps reads about the control plane's machine: processor, memory,
+ * swap, disk, Docker, ports 80 and 443, its addresses and Tailscale.
+ *
+ * Read-only. Whether ports 80 and 443 answer from the internet is reported
+ * as not checked: the machine cannot test itself from outside.
+ */
+export const getHostFacts = <ThrowOnError extends boolean = false>(
+  options?: Options<GetHostFactsData, ThrowOnError>,
+): RequestResult<GetHostFactsResponses, GetHostFactsErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    GetHostFactsResponses,
+    GetHostFactsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/platform/host-facts",
     ...options,
   });
 
@@ -14362,6 +22997,36 @@ export const getPublicIp = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/platform/public-ip",
+    ...options,
+  });
+
+/**
+ * Get the version of the Temps server answering
+ *
+ * Readable by any authenticated caller, whatever its role or permissions, for
+ * the same reason as `/.well-known/temps.json`: a tool checking "is this
+ * server new enough" must not need a permission that reads instance
+ * settings, and a key scoped to one project or environment may read it too.
+ * Unlike that endpoint it never needs a Docker daemon, so it answers in
+ * every profile, and it reports the release tag the update check compares.
+ * A host that registered no build reports the crate version instead, as
+ * `v<crate version>`. Always present, whether or not a newer release exists
+ * (that is `GET /settings/update-status`).
+ */
+export const getPlatformVersion = <ThrowOnError extends boolean = false>(
+  options?: Options<GetPlatformVersionData, ThrowOnError>,
+): RequestResult<
+  GetPlatformVersionResponses,
+  GetPlatformVersionErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetPlatformVersionResponses,
+    GetPlatformVersionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/platform/version",
     ...options,
   });
 
@@ -14517,6 +23182,429 @@ export const upgradePreviewGateway = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const listProjectGroups = <ThrowOnError extends boolean = false>(
+  options?: Options<ListProjectGroupsData, ThrowOnError>,
+): RequestResult<
+  ListProjectGroupsResponses,
+  ListProjectGroupsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListProjectGroupsResponses,
+    ListProjectGroupsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups",
+    ...options,
+  });
+
+export const createProjectGroup = <ThrowOnError extends boolean = false>(
+  options: Options<CreateProjectGroupData, ThrowOnError>,
+): RequestResult<
+  CreateProjectGroupResponses,
+  CreateProjectGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateProjectGroupResponses,
+    CreateProjectGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getProjectGroupBySlug = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectGroupBySlugData, ThrowOnError>,
+): RequestResult<
+  GetProjectGroupBySlugResponses,
+  GetProjectGroupBySlugErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectGroupBySlugResponses,
+    GetProjectGroupBySlugErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/by-slug/{slug}",
+    ...options,
+  });
+
+export const deleteProjectGroup = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteProjectGroupData, ThrowOnError>,
+): RequestResult<
+  DeleteProjectGroupResponses,
+  DeleteProjectGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteProjectGroupResponses,
+    DeleteProjectGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}",
+    ...options,
+  });
+
+export const getProjectGroup = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectGroupData, ThrowOnError>,
+): RequestResult<
+  GetProjectGroupResponses,
+  GetProjectGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectGroupResponses,
+    GetProjectGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}",
+    ...options,
+  });
+
+export const updateProjectGroup = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateProjectGroupData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectGroupResponses,
+  UpdateProjectGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateProjectGroupResponses,
+    UpdateProjectGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listGroupEnvVars = <ThrowOnError extends boolean = false>(
+  options: Options<ListGroupEnvVarsData, ThrowOnError>,
+): RequestResult<
+  ListGroupEnvVarsResponses,
+  ListGroupEnvVarsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListGroupEnvVarsResponses,
+    ListGroupEnvVarsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars",
+    ...options,
+  });
+
+export const createGroupEnvVar = <ThrowOnError extends boolean = false>(
+  options: Options<CreateGroupEnvVarData, ThrowOnError>,
+): RequestResult<
+  CreateGroupEnvVarResponses,
+  CreateGroupEnvVarErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateGroupEnvVarResponses,
+    CreateGroupEnvVarErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteGroupEnvVar = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteGroupEnvVarData, ThrowOnError>,
+): RequestResult<
+  DeleteGroupEnvVarResponses,
+  DeleteGroupEnvVarErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteGroupEnvVarResponses,
+    DeleteGroupEnvVarErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars/{var_id}",
+    ...options,
+  });
+
+/**
+ * One variable every project in the group inherits, as listed: a plain
+ * value is masked and a secret's value is never returned.
+ */
+export const getGroupEnvVar = <ThrowOnError extends boolean = false>(
+  options: Options<GetGroupEnvVarData, ThrowOnError>,
+): RequestResult<GetGroupEnvVarResponses, GetGroupEnvVarErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetGroupEnvVarResponses,
+    GetGroupEnvVarErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars/{var_id}",
+    ...options,
+  });
+
+export const updateGroupEnvVar = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateGroupEnvVarData, ThrowOnError>,
+): RequestResult<
+  UpdateGroupEnvVarResponses,
+  UpdateGroupEnvVarErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateGroupEnvVarResponses,
+    UpdateGroupEnvVarErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars/{var_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Reveal the value of one non-secret group variable.
+ *
+ * Follows the project reveal (`GET /projects/{project_id}/env-vars/{key}/value`):
+ * it takes what changing the variable takes (`environments:write` on every
+ * project in the group), a secret is refused with a 403 (secret values are
+ * write-only), and every reveal is audit-logged before the value is
+ * returned; when the audit record cannot be written the value is not
+ * returned.
+ */
+export const revealGroupEnvVar = <ThrowOnError extends boolean = false>(
+  options: Options<RevealGroupEnvVarData, ThrowOnError>,
+): RequestResult<
+  RevealGroupEnvVarResponses,
+  RevealGroupEnvVarErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    RevealGroupEnvVarResponses,
+    RevealGroupEnvVarErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/env-vars/{var_id}/value",
+    ...options,
+  });
+
+/**
+ * Import apps as services of a project
+ *
+ * Creates one service per app, each building from its directory of the
+ * project's repository and following it. Runs in the background like
+ * `POST /templates/{slug}/instantiate`: poll `GET /instantiations/{id}`.
+ */
+export const importProjectServices = <ThrowOnError extends boolean = false>(
+  options: Options<ImportProjectServicesData, ThrowOnError>,
+): RequestResult<
+  ImportProjectServicesResponses,
+  ImportProjectServicesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ImportProjectServicesResponses,
+    ImportProjectServicesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/import",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const removeProjectFromGroup = <ThrowOnError extends boolean = false>(
+  options: Options<RemoveProjectFromGroupData, ThrowOnError>,
+): RequestResult<
+  RemoveProjectFromGroupResponses,
+  RemoveProjectFromGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RemoveProjectFromGroupResponses,
+    RemoveProjectFromGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/projects/{project_id}",
+    ...options,
+  });
+
+export const addProjectToGroup = <ThrowOnError extends boolean = false>(
+  options: Options<AddProjectToGroupData, ThrowOnError>,
+): RequestResult<
+  AddProjectToGroupResponses,
+  AddProjectToGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    AddProjectToGroupResponses,
+    AddProjectToGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/projects/{project_id}",
+    ...options,
+  });
+
+export const setRepositoryInheritance = <ThrowOnError extends boolean = false>(
+  options: Options<SetRepositoryInheritanceData, ThrowOnError>,
+): RequestResult<
+  SetRepositoryInheritanceResponses,
+  SetRepositoryInheritanceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetRepositoryInheritanceResponses,
+    SetRepositoryInheritanceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/projects/{project_id}/repository-inheritance",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const clearGroupRepository = <ThrowOnError extends boolean = false>(
+  options: Options<ClearGroupRepositoryData, ThrowOnError>,
+): RequestResult<
+  ClearGroupRepositoryResponses,
+  ClearGroupRepositoryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    ClearGroupRepositoryResponses,
+    ClearGroupRepositoryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/repository",
+    ...options,
+  });
+
+export const getGroupRepository = <ThrowOnError extends boolean = false>(
+  options: Options<GetGroupRepositoryData, ThrowOnError>,
+): RequestResult<
+  GetGroupRepositoryResponses,
+  GetGroupRepositoryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetGroupRepositoryResponses,
+    GetGroupRepositoryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/repository",
+    ...options,
+  });
+
+export const setGroupRepository = <ThrowOnError extends boolean = false>(
+  options: Options<SetGroupRepositoryData, ThrowOnError>,
+): RequestResult<
+  SetGroupRepositoryResponses,
+  SetGroupRepositoryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetGroupRepositoryResponses,
+    SetGroupRepositoryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/repository",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listGroupRoutes = <ThrowOnError extends boolean = false>(
+  options: Options<ListGroupRoutesData, ThrowOnError>,
+): RequestResult<
+  ListGroupRoutesResponses,
+  ListGroupRoutesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListGroupRoutesResponses,
+    ListGroupRoutesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/routes",
+    ...options,
+  });
+
+export const createGroupRoute = <ThrowOnError extends boolean = false>(
+  options: Options<CreateGroupRouteData, ThrowOnError>,
+): RequestResult<
+  CreateGroupRouteResponses,
+  CreateGroupRouteErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateGroupRouteResponses,
+    CreateGroupRouteErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/routes",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteGroupRoute = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteGroupRouteData, ThrowOnError>,
+): RequestResult<
+  DeleteGroupRouteResponses,
+  DeleteGroupRouteErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteGroupRouteResponses,
+    DeleteGroupRouteErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/project-groups/{group_id}/routes/{route_id}",
+    ...options,
+  });
+
 /**
  * Get a list of all projects
  */
@@ -14574,7 +23662,33 @@ export const getProjectBySlug = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Tell project creators whether Cloudflare is ready and what their new-project default is.
+ */
+export const getCloudflareProjectCapability = <
+  ThrowOnError extends boolean = false,
+>(
+  options?: Options<GetCloudflareProjectCapabilityData, ThrowOnError>,
+): RequestResult<
+  GetCloudflareProjectCapabilityResponses,
+  unknown,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetCloudflareProjectCapabilityResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/cloudflare-capability",
+    ...options,
+  });
+
+/**
  * Find the project assignment for a certificate hostname.
+ *
+ * A hostname that is not assigned to a project (or is assigned to a project
+ * the caller cannot see) is a normal state, so it answers 200 with
+ * `custom_domain: null` rather than a 404.
  */
 export const getVisibleCustomDomainByHostname = <
   ThrowOnError extends boolean = false,
@@ -14753,6 +23867,44 @@ export const updateComposeSecurity = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const getContainerSecurity = <ThrowOnError extends boolean = false>(
+  options: Options<GetContainerSecurityData, ThrowOnError>,
+): RequestResult<
+  GetContainerSecurityResponses,
+  GetContainerSecurityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetContainerSecurityResponses,
+    GetContainerSecurityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{id}/container-security",
+    ...options,
+  });
+
+export const updateContainerSecurity = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateContainerSecurityData, ThrowOnError>,
+): RequestResult<
+  UpdateContainerSecurityResponses,
+  UpdateContainerSecurityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateContainerSecurityResponses,
+    UpdateContainerSecurityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{id}/container-security",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const getProjectDeployments = <ThrowOnError extends boolean = false>(
   options: Options<GetProjectDeploymentsData, ThrowOnError>,
 ): RequestResult<
@@ -14767,7 +23919,77 @@ export const getProjectDeployments = <ThrowOnError extends boolean = false>(
   >({ url: "/projects/{id}/deployments", ...options });
 
 /**
+ * Set whether Temps hosts a project
+ *
+ * `external` marks a project whose app runs elsewhere (Vercel, Netlify, a
+ * VPS) and only sends Temps its analytics, errors and traces: Temps refuses
+ * to deploy it, and deployments already running keep running until stopped.
+ * `hosted` lets Temps deploy it again.
+ */
+export const setProjectHosting = <ThrowOnError extends boolean = false>(
+  options: Options<SetProjectHostingData, ThrowOnError>,
+): RequestResult<
+  SetProjectHostingResponses,
+  SetProjectHostingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    SetProjectHostingResponses,
+    SetProjectHostingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{id}/hosting",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getIdenticalBuilds = <ThrowOnError extends boolean = false>(
+  options: Options<GetIdenticalBuildsData, ThrowOnError>,
+): RequestResult<
+  GetIdenticalBuildsResponses,
+  GetIdenticalBuildsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIdenticalBuildsResponses,
+    GetIdenticalBuildsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{id}/identical-builds",
+    ...options,
+  });
+
+export const updateIdenticalBuilds = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateIdenticalBuildsData, ThrowOnError>,
+): RequestResult<
+  UpdateIdenticalBuildsResponses,
+  UpdateIdenticalBuildsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateIdenticalBuildsResponses,
+    UpdateIdenticalBuildsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{id}/identical-builds",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get the last deployment for a specific project
+ *
+ * A project that exists but has never been deployed answers 200 with
+ * `deployment: null`; only an unknown project is a 404.
  */
 export const getLastDeployment = <ThrowOnError extends boolean = false>(
   options: Options<GetLastDeploymentData, ThrowOnError>,
@@ -14870,6 +24092,429 @@ export const grantProjectAccess = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const listAccessServices = <ThrowOnError extends boolean = false>(
+  options: Options<ListAccessServicesData, ThrowOnError>,
+): RequestResult<
+  ListAccessServicesResponses,
+  ListAccessServicesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAccessServicesResponses,
+    ListAccessServicesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-services",
+    ...options,
+  });
+
+export const createAccessService = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessServiceData, ThrowOnError>,
+): RequestResult<
+  CreateAccessServiceResponses,
+  CreateAccessServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessServiceResponses,
+    CreateAccessServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-services",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getAccessService = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessServiceData, ThrowOnError>,
+): RequestResult<
+  GetAccessServiceResponses,
+  GetAccessServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAccessServiceResponses,
+    GetAccessServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-services/{service_id}",
+    ...options,
+  });
+
+export const updateAccessService = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAccessServiceData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessServiceResponses,
+  UpdateAccessServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessServiceResponses,
+    UpdateAccessServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-services/{service_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listAccessSessions = <ThrowOnError extends boolean = false>(
+  options: Options<ListAccessSessionsData, ThrowOnError>,
+): RequestResult<
+  ListAccessSessionsResponses,
+  ListAccessSessionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAccessSessionsResponses,
+    ListAccessSessionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-sessions",
+    ...options,
+  });
+
+export const getAccessSession = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessSessionData, ThrowOnError>,
+): RequestResult<
+  GetAccessSessionResponses,
+  GetAccessSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAccessSessionResponses,
+    GetAccessSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-sessions/{session_id}",
+    ...options,
+  });
+
+export const revokeAccessSession = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeAccessSessionData, ThrowOnError>,
+): RequestResult<
+  RevokeAccessSessionResponses,
+  RevokeAccessSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevokeAccessSessionResponses,
+    RevokeAccessSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-sessions/{session_id}/revoke",
+    ...options,
+  });
+
+export const listAccessVaults = <ThrowOnError extends boolean = false>(
+  options: Options<ListAccessVaultsData, ThrowOnError>,
+): RequestResult<
+  ListAccessVaultsResponses,
+  ListAccessVaultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAccessVaultsResponses,
+    ListAccessVaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults",
+    ...options,
+  });
+
+export const createAccessVault = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessVaultData, ThrowOnError>,
+): RequestResult<
+  CreateAccessVaultResponses,
+  CreateAccessVaultErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessVaultResponses,
+    CreateAccessVaultErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getAccessVault = <ThrowOnError extends boolean = false>(
+  options: Options<GetAccessVaultData, ThrowOnError>,
+): RequestResult<GetAccessVaultResponses, GetAccessVaultErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetAccessVaultResponses,
+    GetAccessVaultErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}",
+    ...options,
+  });
+
+export const updateAccessVault = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAccessVaultData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessVaultResponses,
+  UpdateAccessVaultErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessVaultResponses,
+    UpdateAccessVaultErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listAccessBundles = <ThrowOnError extends boolean = false>(
+  options: Options<ListAccessBundlesData, ThrowOnError>,
+): RequestResult<
+  ListAccessBundlesResponses,
+  ListAccessBundlesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAccessBundlesResponses,
+    ListAccessBundlesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}/bundles",
+    ...options,
+  });
+
+export const createAccessBundle = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessBundleData, ThrowOnError>,
+): RequestResult<
+  CreateAccessBundleResponses,
+  CreateAccessBundleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessBundleResponses,
+    CreateAccessBundleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}/bundles",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const updateAccessBundle = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAccessBundleData, ThrowOnError>,
+): RequestResult<
+  UpdateAccessBundleResponses,
+  UpdateAccessBundleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAccessBundleResponses,
+    UpdateAccessBundleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}/bundles/{bundle_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const createAccessSession = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAccessSessionData, ThrowOnError>,
+): RequestResult<
+  CreateAccessSessionResponses,
+  CreateAccessSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAccessSessionResponses,
+    CreateAccessSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access-vaults/{vault_id}/sessions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Find one person to share a project with, by their exact email or name.
+ * Only for someone who may manage the project's access; answers the
+ * person's id and name and nothing else. There is no listing or search.
+ */
+export const lookupProjectUser = <ThrowOnError extends boolean = false>(
+  options: Options<LookupProjectUserData, ThrowOnError>,
+): RequestResult<
+  LookupProjectUserResponses,
+  LookupProjectUserErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    LookupProjectUserResponses,
+    LookupProjectUserErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/lookup",
+    ...options,
+  });
+
+/**
+ * What you may do on a project: your role on it, every permission you hold
+ * there, and whether you may share it.
+ */
+export const getMyProjectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<GetMyProjectAccessData, ThrowOnError>,
+): RequestResult<
+  GetMyProjectAccessResponses,
+  GetMyProjectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetMyProjectAccessResponses,
+    GetMyProjectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/me",
+    ...options,
+  });
+
+/**
+ * Who can reach a project: each person's name, their highest role, their
+ * direct access and who gave it, and the teams they reach it through.
+ * Visible to everyone with access to the project.
+ */
+export const listProjectPeople = <ThrowOnError extends boolean = false>(
+  options: Options<ListProjectPeopleData, ThrowOnError>,
+): RequestResult<
+  ListProjectPeopleResponses,
+  ListProjectPeopleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListProjectPeopleResponses,
+    ListProjectPeopleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/users",
+    ...options,
+  });
+
+/**
+ * Give one person access to a project, with a role no higher than your own.
+ *
+ * On a project with no access grants yet (open to everyone), its creator
+ * may do this too: the project becomes restricted to the people with
+ * access, and the creator is made its owner. Instance administrators are
+ * not bound by your-own-role or owner rules; when one restricts a project,
+ * its recorded creator is kept as owner unless they are the person being
+ * given a role here, in which case that role is the one they get.
+ */
+export const grantDirectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<GrantDirectAccessData, ThrowOnError>,
+): RequestResult<
+  GrantDirectAccessResponses,
+  GrantDirectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    GrantDirectAccessResponses,
+    GrantDirectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/users",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Take away a person's direct access to a project. Their role may not be
+ * above your own, and a restricted project keeps an owner. Instance
+ * administrators are not bound by either rule.
+ */
+export const revokeDirectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeDirectAccessData, ThrowOnError>,
+): RequestResult<
+  RevokeDirectAccessResponses,
+  RevokeDirectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RevokeDirectAccessResponses,
+    RevokeDirectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/users/{user_id}",
+    ...options,
+  });
+
+/**
+ * Change a person's role on a project. Neither the new role nor the one it
+ * replaces may be above your own, and a restricted project keeps an owner.
+ * Instance administrators are not bound by either rule.
+ */
+export const updateDirectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateDirectAccessData, ThrowOnError>,
+): RequestResult<
+  UpdateDirectAccessResponses,
+  UpdateDirectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateDirectAccessResponses,
+    UpdateDirectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/users/{user_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const revokeProjectAccess = <ThrowOnError extends boolean = false>(
   options: Options<RevokeProjectAccessData, ThrowOnError>,
 ): RequestResult<
@@ -14885,6 +24530,52 @@ export const revokeProjectAccess = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/access/{team_id}",
     ...options,
+  });
+
+/**
+ * One team's grant on a project.
+ */
+export const getProjectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectAccessData, ThrowOnError>,
+): RequestResult<
+  GetProjectAccessResponses,
+  GetProjectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectAccessResponses,
+    GetProjectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/{team_id}",
+    ...options,
+  });
+
+/**
+ * Change the role of a team's existing grant on a project. The same rules
+ * as granting apply: `projects:write` on the project, and neither the new
+ * nor the replaced role above the caller's own.
+ */
+export const updateProjectAccess = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateProjectAccessData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectAccessResponses,
+  UpdateProjectAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateProjectAccessResponses,
+    UpdateProjectAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/access/{team_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -15507,6 +25198,23 @@ export const streamStructuredOutput = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const getProjectAiUsage = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectAiUsageData, ThrowOnError>,
+): RequestResult<
+  GetProjectAiUsageResponses,
+  GetProjectAiUsageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectAiUsageResponses,
+    GetProjectAiUsageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ai/usage",
+    ...options,
+  });
+
 /**
  * List alarms for a project with optional filters.
  */
@@ -15528,7 +25236,36 @@ export const listProjectAlarms = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get alarm counts by status/severity/type for a project (dashboard summary widget).
+ * Acknowledge or resolve many alarms of a project at once — either the
+ * explicit `alarm_ids` or every alarm matching `filter`. A filter with
+ * `older_than` (and optionally `alarm_type`) clears a stale backlog without
+ * silencing anything: alarms that fire later are raised and notified as
+ * usual.
+ */
+export const bulkUpdateProjectAlarms = <ThrowOnError extends boolean = false>(
+  options: Options<BulkUpdateProjectAlarmsData, ThrowOnError>,
+): RequestResult<
+  BulkUpdateProjectAlarmsResponses,
+  BulkUpdateProjectAlarmsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    BulkUpdateProjectAlarmsResponses,
+    BulkUpdateProjectAlarmsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/alarms/bulk",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get open alarm counts by status/severity/type/age for a project
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getProjectAlarmsSummary = <ThrowOnError extends boolean = false>(
   options: Options<GetProjectAlarmsSummaryData, ThrowOnError>,
@@ -15584,8 +25321,29 @@ export const resolveAlarm = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Silence an alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Lift an alarm's silence before it expires, so the next breach of the same
+ * alert notifies again.
+ */
+export const unsilenceAlarm = <ThrowOnError extends boolean = false>(
+  options: Options<UnsilenceAlarmData, ThrowOnError>,
+): RequestResult<UnsilenceAlarmResponses, UnsilenceAlarmErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    UnsilenceAlarmResponses,
+    UnsilenceAlarmErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/alarms/{alarm_id}/silence",
+    ...options,
+  });
+
+/**
+ * Silence an alarm's scope: for the chosen duration, new alarms of the same
+ * type, project, deployment, container, service and alert rule are not
+ * raised or notified. This mutes future re-fires, not just this alarm, and
+ * does not resolve it. To clear alarms from the open backlog without muting
+ * new ones, resolve them (`POST .../alarms/bulk` accepts `older_than`);
+ * acknowledged alarms stay open.
  */
 export const silenceAlarm = <ThrowOnError extends boolean = false>(
   options: Options<SilenceAlarmData, ThrowOnError>,
@@ -15606,10 +25364,14 @@ export const silenceAlarm = <ThrowOnError extends boolean = false>(
 
 export const getActivityStatus = <ThrowOnError extends boolean = false>(
   options: Options<GetActivityStatusData, ThrowOnError>,
-): RequestResult<GetActivityStatusResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  GetActivityStatusResponses,
+  GetActivityStatusErrors,
+  ThrowOnError
+> =>
   (options.client ?? client).get<
     GetActivityStatusResponses,
-    unknown,
+    GetActivityStatusErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -15619,10 +25381,14 @@ export const getActivityStatus = <ThrowOnError extends boolean = false>(
 
 export const saveActivitySettings = <ThrowOnError extends boolean = false>(
   options: Options<SaveActivitySettingsData, ThrowOnError>,
-): RequestResult<SaveActivitySettingsResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  SaveActivitySettingsResponses,
+  SaveActivitySettingsErrors,
+  ThrowOnError
+> =>
   (options.client ?? client).put<
     SaveActivitySettingsResponses,
-    unknown,
+    SaveActivitySettingsErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -15678,14 +25444,271 @@ export const previewActivityReport = <ThrowOnError extends boolean = false>(
 
 export const runActivityReport = <ThrowOnError extends boolean = false>(
   options: Options<RunActivityReportData, ThrowOnError>,
-): RequestResult<RunActivityReportResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  RunActivityReportResponses,
+  RunActivityReportErrors,
+  ThrowOnError
+> =>
   (options.client ?? client).post<
     RunActivityReportResponses,
-    unknown,
+    RunActivityReportErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/analytics/activity/run",
+    ...options,
+  });
+
+/**
+ * How many events were counted and how many were kept out of the project's
+ * analytics, by reason, over the last `days` days.
+ */
+export const getFilteredTraffic = <ThrowOnError extends boolean = false>(
+  options: Options<GetFilteredTrafficData, ThrowOnError>,
+): RequestResult<
+  GetFilteredTrafficResponses,
+  GetFilteredTrafficErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetFilteredTrafficResponses,
+    GetFilteredTrafficErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/filtered-traffic",
+    ...options,
+  });
+
+/**
+ * List a project's conversion goals, newest first
+ */
+export const listAnalyticsGoals = <ThrowOnError extends boolean = false>(
+  options: Options<ListAnalyticsGoalsData, ThrowOnError>,
+): RequestResult<
+  ListAnalyticsGoalsResponses,
+  ListAnalyticsGoalsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAnalyticsGoalsResponses,
+    ListAnalyticsGoalsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals",
+    ...options,
+  });
+
+/**
+ * Define a conversion goal
+ */
+export const createAnalyticsGoal = <ThrowOnError extends boolean = false>(
+  options: Options<CreateAnalyticsGoalData, ThrowOnError>,
+): RequestResult<
+  CreateAnalyticsGoalResponses,
+  CreateAnalyticsGoalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateAnalyticsGoalResponses,
+    CreateAnalyticsGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Conversions, conversion rate and revenue of every goal in a period
+ */
+export const getAnalyticsGoalStats = <ThrowOnError extends boolean = false>(
+  options: Options<GetAnalyticsGoalStatsData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsGoalStatsResponses,
+  GetAnalyticsGoalStatsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsGoalStatsResponses,
+    GetAnalyticsGoalStatsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals/stats",
+    ...options,
+  });
+
+/**
+ * Delete a conversion goal (stored events are not touched)
+ */
+export const deleteAnalyticsGoal = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteAnalyticsGoalData, ThrowOnError>,
+): RequestResult<
+  DeleteAnalyticsGoalResponses,
+  DeleteAnalyticsGoalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteAnalyticsGoalResponses,
+    DeleteAnalyticsGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals/{goal_id}",
+    ...options,
+  });
+
+/**
+ * Get one conversion goal
+ */
+export const getAnalyticsGoal = <ThrowOnError extends boolean = false>(
+  options: Options<GetAnalyticsGoalData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsGoalResponses,
+  GetAnalyticsGoalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsGoalResponses,
+    GetAnalyticsGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals/{goal_id}",
+    ...options,
+  });
+
+/**
+ * Replace a conversion goal's definition
+ */
+export const updateAnalyticsGoal = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAnalyticsGoalData, ThrowOnError>,
+): RequestResult<
+  UpdateAnalyticsGoalResponses,
+  UpdateAnalyticsGoalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAnalyticsGoalResponses,
+    UpdateAnalyticsGoalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals/{goal_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * One goal's conversions by source, page, country or technology
+ */
+export const getAnalyticsGoalBreakdown = <ThrowOnError extends boolean = false>(
+  options: Options<GetAnalyticsGoalBreakdownData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsGoalBreakdownResponses,
+  GetAnalyticsGoalBreakdownErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsGoalBreakdownResponses,
+    GetAnalyticsGoalBreakdownErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/goals/{goal_id}/breakdown",
+    ...options,
+  });
+
+/**
+ * How the project identifies visitors: stored ids or cookieless
+ */
+export const getAnalyticsIdentitySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAnalyticsIdentitySettingsData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsIdentitySettingsResponses,
+  GetAnalyticsIdentitySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsIdentitySettingsResponses,
+    GetAnalyticsIdentitySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/identity",
+    ...options,
+  });
+
+/**
+ * Change how the project identifies visitors
+ *
+ * `mode`: `cookieless` stores nothing on the visitor's device: the proxy
+ * stops setting analytics cookies and visitors are counted by a hash that
+ * changes every day. Visitors already counted keep their history.
+ *
+ * `accept_browser_identify`: `false` ignores `identify()` from the browser,
+ * so only the app's backend (a deployment token) can attach a user id.
+ * Omitted fields keep their value.
+ */
+export const updateAnalyticsIdentitySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateAnalyticsIdentitySettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateAnalyticsIdentitySettingsResponses,
+  UpdateAnalyticsIdentitySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateAnalyticsIdentitySettingsResponses,
+    UpdateAnalyticsIdentitySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/identity",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The public address an app Temps does not deploy should send analytics to.
+ *
+ * This is the `basePath` of the install snippet. It is its own endpoint
+ * because `GET /settings` needs `settings:read`, which a project member does
+ * not hold; this one needs only `AnalyticsRead` on the project, exactly like
+ * listing the keys the same snippet embeds, and exposes nothing but the one
+ * address. `external_url: null` means none is stored.
+ */
+export const getAnalyticsIngestKeyEndpoint = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAnalyticsIngestKeyEndpointData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsIngestKeyEndpointResponses,
+  GetAnalyticsIngestKeyEndpointErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsIngestKeyEndpointResponses,
+    GetAnalyticsIngestKeyEndpointErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/ingest-endpoint",
     ...options,
   });
 
@@ -15741,6 +25764,29 @@ export const createAnalyticsIngestKey = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * One of a project's analytics ingest keys, active or revoked.
+ *
+ * The same shape as in the list; `public_key` is not a secret and is
+ * returned unmasked, see [`create_analytics_ingest_key`].
+ */
+export const getAnalyticsIngestKey = <ThrowOnError extends boolean = false>(
+  options: Options<GetAnalyticsIngestKeyData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsIngestKeyResponses,
+  GetAnalyticsIngestKeyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsIngestKeyResponses,
+    GetAnalyticsIngestKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/ingest-keys/{key_id}",
+    ...options,
   });
 
 /**
@@ -15819,6 +25865,388 @@ export const rotateAnalyticsIngestKey = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/analytics/ingest-keys/{key_id}/rotate",
     ...options,
+  });
+
+/**
+ * Visitors, sessions, page views and bounce rate in a window and in the
+ * window of the same length before it
+ */
+export const getAnalyticsOverviewSummary = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAnalyticsOverviewSummaryData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsOverviewSummaryResponses,
+  GetAnalyticsOverviewSummaryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsOverviewSummaryResponses,
+    GetAnalyticsOverviewSummaryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/overview-summary",
+    ...options,
+  });
+
+/**
+ * Search persons.
+ *
+ * Answers "who is ada@example.com?" or "which users are on the pro plan?".
+ * Matches the app's `user_id` (exact or prefix), the `email` trait
+ * (case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and
+ * `name` (substring, identified visitors only). Visitors sharing a `user_id`
+ * come back as one person with their visitor count. Matching reads the
+ * 5,000 most recently seen matching visitors; `truncated` says more matched
+ * (narrow the query to reach the rest). Example:
+ * `GET /projects/12/analytics/persons?q=ada@example.com&field=email`.
+ */
+export const searchAnalyticsPersons = <ThrowOnError extends boolean = false>(
+  options: Options<SearchAnalyticsPersonsData, ThrowOnError>,
+): RequestResult<
+  SearchAnalyticsPersonsResponses,
+  SearchAnalyticsPersonsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    SearchAnalyticsPersonsResponses,
+    SearchAnalyticsPersonsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons",
+    ...options,
+  });
+
+/**
+ * List person deletions.
+ *
+ * Answers "were the data-subject requests carried out?": every deletion of
+ * the project, newest first, with its status and what it deleted. Example:
+ * `GET /projects/12/analytics/persons/deletions?page_size=20`.
+ */
+export const listAnalyticsPersonDeletions = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListAnalyticsPersonDeletionsData, ThrowOnError>,
+): RequestResult<
+  ListAnalyticsPersonDeletionsResponses,
+  ListAnalyticsPersonDeletionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAnalyticsPersonDeletionsResponses,
+    ListAnalyticsPersonDeletionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/deletions",
+    ...options,
+  });
+
+/**
+ * Delete a person and all their analytics data.
+ *
+ * For a data-subject request, in the background. The person is every
+ * visitor carrying the `user_id`; a `visitor_id` that carries a `user_id`
+ * stands for that whole person, an anonymous one for itself. Deleted: the
+ * visitors, their events, session replays, error events, request logs
+ * (PostgreSQL and ClickHouse), request sessions, web-vitals samples, and
+ * sent emails addressed only to their `email` trait. Redacted: shared
+ * emails lose their address and their opens and clicks; error groups
+ * opened by one of their events lose the title and message taken from it,
+ * and the in-app notifications that repeated it are deleted. Anonymised and
+ * kept for accounting: revenue records of their `customer_ref` trait keep
+ * amount, currency and time without any customer reference or payload; AI
+ * usage keeps its cost without their `user:` tag. Returns `202` with a
+ * deletion whose counts and status to poll with
+ * `get_analytics_person_deletion`. Irreversible: an assistant must get a
+ * person's confirmation first. Example body: `{"user_id": "u_123"}`.
+ */
+export const deleteAnalyticsPerson = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteAnalyticsPersonData, ThrowOnError>,
+): RequestResult<
+  DeleteAnalyticsPersonResponses,
+  DeleteAnalyticsPersonErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DeleteAnalyticsPersonResponses,
+    DeleteAnalyticsPersonErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/deletions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Read one person deletion.
+ *
+ * Answers "is the deletion done?": `pending`, `running`, `completed` or
+ * `failed` (with `last_error`), how many visitors, events and replays it
+ * deleted, and when a `pending` job that failed a pass is retried
+ * (`retry_after`). Example: `GET /projects/12/analytics/persons/deletions/7`.
+ */
+export const getAnalyticsPersonDeletion = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAnalyticsPersonDeletionData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsPersonDeletionResponses,
+  GetAnalyticsPersonDeletionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsPersonDeletionResponses,
+    GetAnalyticsPersonDeletionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/deletions/{deletion_id}",
+    ...options,
+  });
+
+/**
+ * Read a person's profile.
+ *
+ * Answers "what do we know about this user?": every device (visitor) with
+ * its browser, OS and when it was seen, the traits set by `identify`, and the
+ * first touch: the first visit's referrer, channel and campaign, and the
+ * first conversion with the time it took. Give exactly one of `user_id` and
+ * `visitor_id`. Example:
+ * `GET /projects/12/analytics/persons/profile?user_id=u_123`.
+ */
+export const getAnalyticsPerson = <ThrowOnError extends boolean = false>(
+  options: Options<GetAnalyticsPersonData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsPersonResponses,
+  GetAnalyticsPersonErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsPersonResponses,
+    GetAnalyticsPersonErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/profile",
+    ...options,
+  });
+
+/**
+ * Read a person's timeline.
+ *
+ * Answers "what did this user do before they churned / hit the error /
+ * paid?": page views labelled by device, custom events, conversions, survey
+ * responses, flag evaluations, errors, replays, emails sent, opened and
+ * clicked, and revenue, newest first. Errors need `error_tracking:read` and
+ * emails `emails:read`; without them they are listed in
+ * `unavailable_sources`. Bounded to a window (default the last
+ * 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
+ * linked (no goals defined, no `email` or `customer_ref` trait) are listed
+ * in `unavailable_sources` with the reason. Called by the assistant, the
+ * timeline leaves out payments (listed in `unavailable_sources`): the
+ * revenue tools it can use show totals only. Example:
+ * `GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.
+ */
+export const getAnalyticsPersonTimeline = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAnalyticsPersonTimelineData, ThrowOnError>,
+): RequestResult<
+  GetAnalyticsPersonTimelineResponses,
+  GetAnalyticsPersonTimelineErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAnalyticsPersonTimelineResponses,
+    GetAnalyticsPersonTimelineErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/timeline",
+    ...options,
+  });
+
+/**
+ * Unlink a visitor from its person.
+ *
+ * Undoes a wrong `identify`: clears the visitor's `user_id`, so it becomes
+ * an anonymous person again and stops counting towards the user it was
+ * linked to. Nothing else is rewritten. Example body: `{"visitor_id": 4812}`.
+ */
+export const unlinkAnalyticsVisitor = <ThrowOnError extends boolean = false>(
+  options: Options<UnlinkAnalyticsVisitorData, ThrowOnError>,
+): RequestResult<
+  UnlinkAnalyticsVisitorResponses,
+  UnlinkAnalyticsVisitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UnlinkAnalyticsVisitorResponses,
+    UnlinkAnalyticsVisitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/persons/unlink",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get a project's analytics traffic settings and whether datacenter
+ * detection is available on this instance.
+ */
+export const getProjectAnalyticsSettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetProjectAnalyticsSettingsData, ThrowOnError>,
+): RequestResult<
+  GetProjectAnalyticsSettingsResponses,
+  GetProjectAnalyticsSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectAnalyticsSettingsResponses,
+    GetProjectAnalyticsSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/settings",
+    ...options,
+  });
+
+/**
+ * Change a project's analytics traffic settings. Applies to events ingested
+ * from now on; already-recorded events keep their classification.
+ */
+export const updateProjectAnalyticsSettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateProjectAnalyticsSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectAnalyticsSettingsResponses,
+  UpdateProjectAnalyticsSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateProjectAnalyticsSettingsResponses,
+    UpdateProjectAnalyticsSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List a project's traffic filters, newest first.
+ */
+export const listTrafficFilters = <ThrowOnError extends boolean = false>(
+  options: Options<ListTrafficFiltersData, ThrowOnError>,
+): RequestResult<
+  ListTrafficFiltersResponses,
+  ListTrafficFiltersErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListTrafficFiltersResponses,
+    ListTrafficFiltersErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/traffic-filters",
+    ...options,
+  });
+
+/**
+ * Add a traffic filter. Matching traffic is kept out of the project's
+ * analytics from now on; already-recorded events are not changed.
+ */
+export const createTrafficFilter = <ThrowOnError extends boolean = false>(
+  options: Options<CreateTrafficFilterData, ThrowOnError>,
+): RequestResult<
+  CreateTrafficFilterResponses,
+  CreateTrafficFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateTrafficFilterResponses,
+    CreateTrafficFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/traffic-filters",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove a traffic filter. Matching traffic counts again from now on; events
+ * it already excluded stay excluded.
+ */
+export const deleteTrafficFilter = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteTrafficFilterData, ThrowOnError>,
+): RequestResult<
+  DeleteTrafficFilterResponses,
+  DeleteTrafficFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteTrafficFilterResponses,
+    DeleteTrafficFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/traffic-filters/{filter_id}",
+    ...options,
+  });
+
+/**
+ * Identify a visitor from the app's backend (ADR 109 D4).
+ *
+ * Sets the visitor's `user_id` and merges `traits` into its `custom_data`,
+ * both marked as vouched for by the backend: a later `identify()` from the
+ * browser cannot replace them. Deployed apps call it with the injected
+ * deployment token (`visitors:enrich`) and the sealed `_temps_visitor_id`
+ * cookie of the request, which the Node SDK's `analytics.identify(request,
+ * ...)` reads for them. In a cookieless project nothing is stored.
+ */
+export const identifyVisitor = <ThrowOnError extends boolean = false>(
+  options: Options<IdentifyVisitorData, ThrowOnError>,
+): RequestResult<
+  IdentifyVisitorResponses,
+  IdentifyVisitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    IdentifyVisitorResponses,
+    IdentifyVisitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/analytics/visitors/{visitor_id}/identify",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -15955,6 +26383,250 @@ export const getApiTimeseries = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/api-analytics/timeseries",
     ...options,
+  });
+
+/**
+ * Purge all cached static assets for a project.
+ * Orphaned CAS blobs are cleaned up by the nightly garbage collector.
+ */
+export const purgeAssetCache = <ThrowOnError extends boolean = false>(
+  options: Options<PurgeAssetCacheData, ThrowOnError>,
+): RequestResult<
+  PurgeAssetCacheResponses,
+  PurgeAssetCacheErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    PurgeAssetCacheResponses,
+    PurgeAssetCacheErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/asset-cache",
+    ...options,
+  });
+
+/**
+ * Whether autofix can run for the project, what a fix would become, and
+ * the project's autofix policy.
+ */
+export const getAutofixCapability = <ThrowOnError extends boolean = false>(
+  options: Options<GetAutofixCapabilityData, ThrowOnError>,
+): RequestResult<
+  GetAutofixCapabilityResponses,
+  GetAutofixCapabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAutofixCapabilityResponses,
+    GetAutofixCapabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix",
+    ...options,
+  });
+
+/**
+ * The project's autofix incidents, newest first.
+ */
+export const listAutofixIncidents = <ThrowOnError extends boolean = false>(
+  options: Options<ListAutofixIncidentsData, ThrowOnError>,
+): RequestResult<
+  ListAutofixIncidentsResponses,
+  ListAutofixIncidentsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAutofixIncidentsResponses,
+    ListAutofixIncidentsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents",
+    ...options,
+  });
+
+/**
+ * Ask autofix to reproduce and fix an error group. Returns the open
+ * incident of the group when there already is one.
+ */
+export const openAutofixIncident = <ThrowOnError extends boolean = false>(
+  options: Options<OpenAutofixIncidentData, ThrowOnError>,
+): RequestResult<
+  OpenAutofixIncidentResponses,
+  OpenAutofixIncidentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OpenAutofixIncidentResponses,
+    OpenAutofixIncidentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * One autofix incident.
+ */
+export const getAutofixIncident = <ThrowOnError extends boolean = false>(
+  options: Options<GetAutofixIncidentData, ThrowOnError>,
+): RequestResult<
+  GetAutofixIncidentResponses,
+  GetAutofixIncidentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAutofixIncidentResponses,
+    GetAutofixIncidentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents/{incident_id}",
+    ...options,
+  });
+
+/**
+ * Record the decision on a fix waiting for review. Closing deletes the
+ * sandbox and keeps the transcript, timeline and decision.
+ */
+export const closeAutofixIncident = <ThrowOnError extends boolean = false>(
+  options: Options<CloseAutofixIncidentData, ThrowOnError>,
+): RequestResult<
+  CloseAutofixIncidentResponses,
+  CloseAutofixIncidentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CloseAutofixIncidentResponses,
+    CloseAutofixIncidentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents/{incident_id}/close",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The incident's timeline: every action the server, the agent and people
+ * took, oldest first.
+ */
+export const listAutofixIncidentEvents = <ThrowOnError extends boolean = false>(
+  options: Options<ListAutofixIncidentEventsData, ThrowOnError>,
+): RequestResult<
+  ListAutofixIncidentEventsResponses,
+  ListAutofixIncidentEventsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAutofixIncidentEventsResponses,
+    ListAutofixIncidentEventsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents/{incident_id}/events",
+    ...options,
+  });
+
+/**
+ * The fix as a unified diff, for `git apply`.
+ */
+export const downloadAutofixPatch = <ThrowOnError extends boolean = false>(
+  options: Options<DownloadAutofixPatchData, ThrowOnError>,
+): RequestResult<
+  DownloadAutofixPatchResponses,
+  DownloadAutofixPatchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    DownloadAutofixPatchResponses,
+    DownloadAutofixPatchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents/{incident_id}/patch",
+    ...options,
+  });
+
+/**
+ * Stop an incident: cancels the agent's turn, deletes the sandbox and
+ * keeps the transcript and timeline.
+ */
+export const stopAutofixIncident = <ThrowOnError extends boolean = false>(
+  options: Options<StopAutofixIncidentData, ThrowOnError>,
+): RequestResult<
+  StopAutofixIncidentResponses,
+  StopAutofixIncidentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StopAutofixIncidentResponses,
+    StopAutofixIncidentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/incidents/{incident_id}/stop",
+    ...options,
+  });
+
+/**
+ * Pause or resume autofix for the project. Queued incidents wait while it
+ * is paused.
+ */
+export const setAutofixPaused = <ThrowOnError extends boolean = false>(
+  options: Options<SetAutofixPausedData, ThrowOnError>,
+): RequestResult<
+  SetAutofixPausedResponses,
+  SetAutofixPausedErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SetAutofixPausedResponses,
+    SetAutofixPausedErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/pause",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Change the project's autofix policy. The caller becomes the user that
+ * automatic incidents act as.
+ */
+export const updateAutofixSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAutofixSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateAutofixSettingsResponses,
+  UpdateAutofixSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateAutofixSettingsResponses,
+    UpdateAutofixSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/autofix/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -16116,8 +26788,173 @@ export const updateAutomaticDeploy = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const listClientOutcomes = <ThrowOnError extends boolean = false>(
+  options: Options<ListClientOutcomesData, ThrowOnError>,
+): RequestResult<
+  ListClientOutcomesResponses,
+  ListClientOutcomesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListClientOutcomesResponses,
+    ListClientOutcomesErrors,
+    ThrowOnError
+  >({ url: "/projects/{project_id}/client-outcomes", ...options });
+
 /**
- * List all custom domains for a project
+ * The project's most recent stored Compose check (from its last deployment
+ * or the revalidation after an upgrade); `null` when it was never checked.
+ */
+export const getProjectComposeValidation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetProjectComposeValidationData, ThrowOnError>,
+): RequestResult<
+  GetProjectComposeValidationResponses,
+  GetProjectComposeValidationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectComposeValidationResponses,
+    GetProjectComposeValidationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/compose-validation",
+    ...options,
+  });
+
+/**
+ * List a project's cron monitors.
+ *
+ * Cron monitors are governed by the environments permissions: reading needs
+ * `environments:read`, changing them `environments:write`. The `crons:*`
+ * permissions govern deployment cron jobs, not these monitors.
+ */
+export const listCronMonitors = <ThrowOnError extends boolean = false>(
+  options: Options<ListCronMonitorsData, ThrowOnError>,
+): RequestResult<
+  ListCronMonitorsResponses,
+  ListCronMonitorsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListCronMonitorsResponses,
+    ListCronMonitorsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors",
+    ...options,
+  });
+
+/**
+ * Create a cron monitor. Requires `environments:write` (see `listCronMonitors`).
+ */
+export const createCronMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<CreateCronMonitorData, ThrowOnError>,
+): RequestResult<
+  CreateCronMonitorResponses,
+  CreateCronMonitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateCronMonitorResponses,
+    CreateCronMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a cron monitor. Requires `environments:write` (see `listCronMonitors`).
+ */
+export const deleteCronMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteCronMonitorData, ThrowOnError>,
+): RequestResult<
+  DeleteCronMonitorResponses,
+  DeleteCronMonitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteCronMonitorResponses,
+    DeleteCronMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors/{monitor_id}",
+    ...options,
+  });
+
+/**
+ * Get one cron monitor. Requires `environments:read` (see `listCronMonitors`).
+ */
+export const getCronMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<GetCronMonitorData, ThrowOnError>,
+): RequestResult<GetCronMonitorResponses, GetCronMonitorErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetCronMonitorResponses,
+    GetCronMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors/{monitor_id}",
+    ...options,
+  });
+
+/**
+ * Change a cron monitor. The `config` fields given replace the stored ones and
+ * the omitted ones are kept. Requires `environments:write` (see `listCronMonitors`).
+ */
+export const updateCronMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateCronMonitorData, ThrowOnError>,
+): RequestResult<
+  UpdateCronMonitorResponses,
+  UpdateCronMonitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateCronMonitorResponses,
+    UpdateCronMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors/{monitor_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List a cron monitor's runs. Requires `environments:read` (see `listCronMonitors`).
+ */
+export const listCronMonitorRuns = <ThrowOnError extends boolean = false>(
+  options: Options<ListCronMonitorRunsData, ThrowOnError>,
+): RequestResult<
+  ListCronMonitorRunsResponses,
+  ListCronMonitorRunsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListCronMonitorRunsResponses,
+    ListCronMonitorRunsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/cron-monitors/{monitor_id}/runs",
+    ...options,
+  });
+
+/**
+ * List all custom domains for a project. Requires `projects:read`.
  */
 export const listCustomDomainsForProject = <
   ThrowOnError extends boolean = false,
@@ -16140,6 +26977,10 @@ export const listCustomDomainsForProject = <
 
 /**
  * Create a custom domain for a project
+ *
+ * Requires `projects:write` on the project. A project's custom domains are
+ * governed by the `projects:*` permissions, not `domains:*` (which governs
+ * the instance's domains and certificates).
  */
 export const createCustomDomain = <ThrowOnError extends boolean = false>(
   options: Options<CreateCustomDomainData, ThrowOnError>,
@@ -16163,7 +27004,7 @@ export const createCustomDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Delete a custom domain
+ * Delete a custom domain. Requires `projects:delete`.
  */
 export const deleteCustomDomain = <ThrowOnError extends boolean = false>(
   options: Options<DeleteCustomDomainData, ThrowOnError>,
@@ -16183,7 +27024,7 @@ export const deleteCustomDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get a custom domain by ID
+ * Get a custom domain by ID. Requires `projects:read`.
  */
 export const getCustomDomain = <ThrowOnError extends boolean = false>(
   options: Options<GetCustomDomainData, ThrowOnError>,
@@ -16203,7 +27044,10 @@ export const getCustomDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Update a custom domain
+ * Update a custom domain. Omitted fields are kept; to clear one, send it
+ * empty (`redirect_to: ""` also clears its status code, `status_code: null`,
+ * `branch: ""`, `service_name: ""`). Unknown fields are refused. Requires
+ * `projects:write`.
  */
 export const updateCustomDomain = <ThrowOnError extends boolean = false>(
   options: Options<UpdateCustomDomainData, ThrowOnError>,
@@ -16227,7 +27071,7 @@ export const updateCustomDomain = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Link a custom domain to a certificate
+ * Link a custom domain to a certificate. Requires `projects:write`.
  */
 export const linkCustomDomainToCertificate = <
   ThrowOnError extends boolean = false,
@@ -16246,6 +27090,347 @@ export const linkCustomDomainToCertificate = <
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/custom-domains/{domain_id}/link-certificate/{certificate_id}",
     ...options,
+  });
+
+/**
+ * The PostgreSQL and MariaDB databases this project's links give it, and
+ * whether this Temps can keep backups at all.
+ */
+export const listProjectDatabases = <ThrowOnError extends boolean = false>(
+  options: Options<ListProjectDatabasesData, ThrowOnError>,
+): RequestResult<
+  ListProjectDatabasesResponses,
+  ListProjectDatabasesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListProjectDatabasesResponses,
+    ListProjectDatabasesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases",
+    ...options,
+  });
+
+/**
+ * The schedules that back up this project's databases.
+ */
+export const listDatabaseBackupSchedules = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListDatabaseBackupSchedulesData, ThrowOnError>,
+): RequestResult<
+  ListDatabaseBackupSchedulesResponses,
+  ListDatabaseBackupSchedulesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDatabaseBackupSchedulesResponses,
+    ListDatabaseBackupSchedulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backup-schedules",
+    ...options,
+  });
+
+/**
+ * Back up one of this project's databases on a schedule, keeping each dump
+ * `retention_days`.
+ */
+export const createDatabaseBackupSchedule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateDatabaseBackupScheduleData, ThrowOnError>,
+): RequestResult<
+  CreateDatabaseBackupScheduleResponses,
+  CreateDatabaseBackupScheduleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateDatabaseBackupScheduleResponses,
+    CreateDatabaseBackupScheduleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backup-schedules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Stop backing up a database on a schedule. Its dumps are kept until each
+ * one's retention passes. Managing a schedule is one permission
+ * (`backups:write`, a project admin), whether it is changed or removed.
+ */
+export const deleteDatabaseBackupSchedule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DeleteDatabaseBackupScheduleData, ThrowOnError>,
+): RequestResult<
+  DeleteDatabaseBackupScheduleResponses,
+  DeleteDatabaseBackupScheduleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteDatabaseBackupScheduleResponses,
+    DeleteDatabaseBackupScheduleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backup-schedules/{schedule_id}",
+    ...options,
+  });
+
+/**
+ * Change how often a database is backed up, how long dumps are kept, or
+ * pause the schedule.
+ */
+export const updateDatabaseBackupSchedule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateDatabaseBackupScheduleData, ThrowOnError>,
+): RequestResult<
+  UpdateDatabaseBackupScheduleResponses,
+  UpdateDatabaseBackupScheduleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateDatabaseBackupScheduleResponses,
+    UpdateDatabaseBackupScheduleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backup-schedules/{schedule_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * This project's database dumps, newest first.
+ */
+export const listDatabaseBackups = <ThrowOnError extends boolean = false>(
+  options: Options<ListDatabaseBackupsData, ThrowOnError>,
+): RequestResult<
+  ListDatabaseBackupsResponses,
+  ListDatabaseBackupsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDatabaseBackupsResponses,
+    ListDatabaseBackupsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups",
+    ...options,
+  });
+
+/**
+ * Back up one of this project's databases now. Returns at once; poll
+ * `GET /projects/{project_id}/databases/backups/{backup_id}`.
+ */
+export const createDatabaseBackup = <ThrowOnError extends boolean = false>(
+  options: Options<CreateDatabaseBackupData, ThrowOnError>,
+): RequestResult<
+  CreateDatabaseBackupResponses,
+  CreateDatabaseBackupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateDatabaseBackupResponses,
+    CreateDatabaseBackupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a finished dump and its object in the backup storage.
+ */
+export const deleteDatabaseBackup = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteDatabaseBackupData, ThrowOnError>,
+): RequestResult<
+  DeleteDatabaseBackupResponses,
+  DeleteDatabaseBackupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteDatabaseBackupResponses,
+    DeleteDatabaseBackupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups/{backup_id}",
+    ...options,
+  });
+
+/**
+ * One of this project's dumps.
+ */
+export const getDatabaseBackup = <ThrowOnError extends boolean = false>(
+  options: Options<GetDatabaseBackupData, ThrowOnError>,
+): RequestResult<
+  GetDatabaseBackupResponses,
+  GetDatabaseBackupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDatabaseBackupResponses,
+    GetDatabaseBackupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups/{backup_id}",
+    ...options,
+  });
+
+/**
+ * Download a completed dump: `pg_dump -Fc` output (`.dump`, restore with
+ * `pg_restore`) for PostgreSQL, gzipped SQL (`.sql.gz`) for MariaDB.
+ */
+export const downloadDatabaseBackup = <ThrowOnError extends boolean = false>(
+  options: Options<DownloadDatabaseBackupData, ThrowOnError>,
+): RequestResult<
+  DownloadDatabaseBackupResponses,
+  DownloadDatabaseBackupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    DownloadDatabaseBackupResponses,
+    DownloadDatabaseBackupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups/{backup_id}/download",
+    ...options,
+  });
+
+/**
+ * Restore a dump into a database on the server it came from: a new
+ * database by default, never replacing one unless `overwrite` is true.
+ * Returns at once; poll `GET /projects/{project_id}/databases/restores/{restore_id}`.
+ * To make the app read the restored database, point the project's link at
+ * it (`PUT /external-services/{id}/projects/{project_id}/database`).
+ */
+export const restoreDatabaseBackup = <ThrowOnError extends boolean = false>(
+  options: Options<RestoreDatabaseBackupData, ThrowOnError>,
+): RequestResult<
+  RestoreDatabaseBackupResponses,
+  RestoreDatabaseBackupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RestoreDatabaseBackupResponses,
+    RestoreDatabaseBackupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/backups/{backup_id}/restore",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * This project's database restores, newest first.
+ */
+export const listDatabaseRestores = <ThrowOnError extends boolean = false>(
+  options: Options<ListDatabaseRestoresData, ThrowOnError>,
+): RequestResult<
+  ListDatabaseRestoresResponses,
+  ListDatabaseRestoresErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDatabaseRestoresResponses,
+    ListDatabaseRestoresErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/restores",
+    ...options,
+  });
+
+/**
+ * One of this project's database restores.
+ */
+export const getDatabaseRestore = <ThrowOnError extends boolean = false>(
+  options: Options<GetDatabaseRestoreData, ThrowOnError>,
+): RequestResult<
+  GetDatabaseRestoreResponses,
+  GetDatabaseRestoreErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDatabaseRestoreResponses,
+    GetDatabaseRestoreErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/databases/restores/{restore_id}",
+    ...options,
+  });
+
+/**
+ * Project delivery settings. Without DNS provider read access the effective
+ * profile is returned in its reduced view (see `GET /delivery-profiles`).
+ */
+export const getProjectDeliverySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetProjectDeliverySettingsData, ThrowOnError>,
+): RequestResult<
+  GetProjectDeliverySettingsResponses,
+  GetProjectDeliverySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectDeliverySettingsResponses,
+    GetProjectDeliverySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/delivery-settings",
+    ...options,
+  });
+
+export const updateProjectDeliverySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateProjectDeliverySettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectDeliverySettingsResponses,
+  UpdateProjectDeliverySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateProjectDeliverySettingsResponses,
+    UpdateProjectDeliverySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/delivery-settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -16430,6 +27615,30 @@ export const cancelDeployment = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/projects/{project_id}/deployments/{deployment_id}/cancel",
+    ...options,
+  });
+
+/**
+ * Run the deploy job's Compose configuration check for a deployment, without
+ * deploying: the deployment's commit, the project's current override,
+ * exclusions and security policy, and the environment's variables. Returns
+ * the error the deployment would fail with, its class, and the exact
+ * `docker compose config` command with sanitized output. Read-only.
+ */
+export const runDeploymentComposeCheck = <ThrowOnError extends boolean = false>(
+  options: Options<RunDeploymentComposeCheckData, ThrowOnError>,
+): RequestResult<
+  RunDeploymentComposeCheckResponses,
+  RunDeploymentComposeCheckErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RunDeploymentComposeCheckResponses,
+    RunDeploymentComposeCheckErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/deployments/{deployment_id}/compose-check",
     ...options,
   });
 
@@ -16760,6 +27969,98 @@ export const teardownDeployment = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List a project's domain delivery bindings, one page at a time.
+ *
+ * Newest first by default. `sort_by` accepts `created_at` (default),
+ * `hostname` or `updated_at`; `sort_order` accepts `asc` or `desc`
+ * (default), case-insensitive. Binding ID breaks ties in the same direction.
+ * `page_size` defaults to 20 and is clamped to 1..=100.
+ */
+export const listDomainDeliveryBindings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListDomainDeliveryBindingsData, ThrowOnError>,
+): RequestResult<
+  ListDomainDeliveryBindingsResponses,
+  ListDomainDeliveryBindingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDomainDeliveryBindingsResponses,
+    ListDomainDeliveryBindingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/domain-delivery-bindings",
+    ...options,
+  });
+
+export const applyDomainDeliveryBinding = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ApplyDomainDeliveryBindingData, ThrowOnError>,
+): RequestResult<
+  ApplyDomainDeliveryBindingResponses,
+  ApplyDomainDeliveryBindingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApplyDomainDeliveryBindingResponses,
+    ApplyDomainDeliveryBindingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/domain-delivery-bindings/apply",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const previewDomainDeliveryBinding = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<PreviewDomainDeliveryBindingData, ThrowOnError>,
+): RequestResult<
+  PreviewDomainDeliveryBindingResponses,
+  PreviewDomainDeliveryBindingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    PreviewDomainDeliveryBindingResponses,
+    PreviewDomainDeliveryBindingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/domain-delivery-bindings/preview",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteDomainDeliveryBinding = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DeleteDomainDeliveryBindingData, ThrowOnError>,
+): RequestResult<
+  DeleteDomainDeliveryBindingResponses,
+  DeleteDomainDeliveryBindingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteDomainDeliveryBindingResponses,
+    DeleteDomainDeliveryBindingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/domain-delivery-bindings/{binding_id}",
+    ...options,
+  });
+
+/**
  * List all DSNs for a project
  */
 export const listDsns = <ThrowOnError extends boolean = false>(
@@ -16816,6 +28117,50 @@ export const getOrCreateDsn = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Read a DSN's forwarding to another tracker
+ */
+export const getDsnForwarding = <ThrowOnError extends boolean = false>(
+  options: Options<GetDsnForwardingData, ThrowOnError>,
+): RequestResult<
+  GetDsnForwardingResponses,
+  GetDsnForwardingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDsnForwardingResponses,
+    GetDsnForwardingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+    ...options,
+  });
+
+/**
+ * Keep sending a DSN's envelopes to another Sentry-compatible DSN, or stop
+ */
+export const updateDsnForwarding = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateDsnForwardingData, ThrowOnError>,
+): RequestResult<
+  UpdateDsnForwardingResponses,
+  UpdateDsnForwardingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateDsnForwardingResponses,
+    UpdateDsnForwardingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Regenerate DSN keys (rotate keys)
  */
 export const regenerateDsn = <ThrowOnError extends boolean = false>(
@@ -16852,6 +28197,210 @@ export const revokeDsn = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List a project's edge rules
+ *
+ * Returns every rule in evaluation order (at most 100), with match counts.
+ */
+export const listEdgeRules = <ThrowOnError extends boolean = false>(
+  options: Options<ListEdgeRulesData, ThrowOnError>,
+): RequestResult<ListEdgeRulesResponses, ListEdgeRulesErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListEdgeRulesResponses,
+    ListEdgeRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules",
+    ...options,
+  });
+
+/**
+ * Create an edge rule
+ *
+ * The rule is enforced by every proxy within seconds. Create it with
+ * `mode: log_only` to watch what it would match before it acts.
+ */
+export const createEdgeRule = <ThrowOnError extends boolean = false>(
+  options: Options<CreateEdgeRuleData, ThrowOnError>,
+): RequestResult<CreateEdgeRuleResponses, CreateEdgeRuleErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CreateEdgeRuleResponses,
+    CreateEdgeRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Test a request against the edge rules
+ *
+ * A dry run: what the proxy would do with the described request, against
+ * the saved rules or the `rules` supplied. Nothing is stored or counted.
+ */
+export const evaluateEdgeRules = <ThrowOnError extends boolean = false>(
+  options: Options<EvaluateEdgeRulesData, ThrowOnError>,
+): RequestResult<
+  EvaluateEdgeRulesResponses,
+  EvaluateEdgeRulesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    EvaluateEdgeRulesResponses,
+    EvaluateEdgeRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules/evaluate",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Reorder a project's edge rules
+ *
+ * `rule_ids` must list every rule of the project once, in the new order.
+ */
+export const reorderEdgeRules = <ThrowOnError extends boolean = false>(
+  options: Options<ReorderEdgeRulesData, ThrowOnError>,
+): RequestResult<
+  ReorderEdgeRulesResponses,
+  ReorderEdgeRulesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    ReorderEdgeRulesResponses,
+    ReorderEdgeRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules/order",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete an edge rule
+ */
+export const deleteEdgeRule = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteEdgeRuleData, ThrowOnError>,
+): RequestResult<DeleteEdgeRuleResponses, DeleteEdgeRuleErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    DeleteEdgeRuleResponses,
+    DeleteEdgeRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules/{rule_id}",
+    ...options,
+  });
+
+/**
+ * Get one edge rule
+ */
+export const getEdgeRule = <ThrowOnError extends boolean = false>(
+  options: Options<GetEdgeRuleData, ThrowOnError>,
+): RequestResult<GetEdgeRuleResponses, GetEdgeRuleErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetEdgeRuleResponses,
+    GetEdgeRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules/{rule_id}",
+    ...options,
+  });
+
+/**
+ * Change an edge rule
+ *
+ * Absent fields keep their value. Send the `revision` you edited so a
+ * concurrent change is refused (409) instead of overwritten.
+ */
+export const updateEdgeRule = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateEdgeRuleData, ThrowOnError>,
+): RequestResult<UpdateEdgeRuleResponses, UpdateEdgeRuleErrors, ThrowOnError> =>
+  (options.client ?? client).patch<
+    UpdateEdgeRuleResponses,
+    UpdateEdgeRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/edge-rules/{rule_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Register a new sender domain for this project
+ *
+ * Creates the domain with the email provider and grants it to this project
+ * only, so the project's deployments may send from it once it is verified.
+ * A domain already registered in Temps is refused with 409: an administrator
+ * grants an existing domain to further projects. A project-scoped API key may
+ * call this for its own project.
+ */
+export const createProjectEmailDomain = <ThrowOnError extends boolean = false>(
+  options: Options<CreateProjectEmailDomainData, ThrowOnError>,
+): RequestResult<
+  CreateProjectEmailDomainResponses,
+  CreateProjectEmailDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateProjectEmailDomainResponses,
+    CreateProjectEmailDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/email-domains",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Verify a sender domain granted to this project
+ *
+ * Checks the domain's DNS records with its provider. A domain not granted to
+ * this project answers 404. A project-scoped API key may call this for its
+ * own project. A domain on an SMTP relay, which cannot check DNS, answers
+ * 403: only an administrator verifies it, after confirming its owner.
+ */
+export const verifyProjectEmailDomain = <ThrowOnError extends boolean = false>(
+  options: Options<VerifyProjectEmailDomainData, ThrowOnError>,
+): RequestResult<
+  VerifyProjectEmailDomainResponses,
+  VerifyProjectEmailDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    VerifyProjectEmailDomainResponses,
+    VerifyProjectEmailDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/email-domains/{domain_id}/verify",
+    ...options,
+  });
+
+/**
  * Get environment variables for a project, optionally filtered by environment
  */
 export const getEnvironmentVariables = <ThrowOnError extends boolean = false>(
@@ -16865,7 +28414,11 @@ export const getEnvironmentVariables = <ThrowOnError extends boolean = false>(
     GetEnvironmentVariablesResponses,
     GetEnvironmentVariablesErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/env-vars", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars",
+    ...options,
+  });
 
 /**
  * Create a new environment variable
@@ -16882,6 +28435,7 @@ export const createEnvironmentVariable = <ThrowOnError extends boolean = false>(
     CreateEnvironmentVariableErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/env-vars",
     ...options,
     headers: {
@@ -16916,7 +28470,11 @@ export const getResolvedEnvironmentVariables = <
     GetResolvedEnvironmentVariablesResponses,
     GetResolvedEnvironmentVariablesErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/env-vars/resolved", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars/resolved",
+    ...options,
+  });
 
 /**
  * Reveal the plaintext value of a resolved environment variable.
@@ -16947,6 +28505,7 @@ export const getResolvedEnvironmentVariableValue = <
     GetResolvedEnvironmentVariableValueErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/env-vars/resolved/{key}/value",
     ...options,
   });
@@ -17001,7 +28560,11 @@ export const getEnvironmentVariableValue = <
     GetEnvironmentVariableValueResponses,
     GetEnvironmentVariableValueErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/env-vars/{key}/value", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars/{key}/value",
+    ...options,
+  });
 
 /**
  * Delete an environment variable
@@ -17017,7 +28580,36 @@ export const deleteEnvironmentVariable = <ThrowOnError extends boolean = false>(
     DeleteEnvironmentVariableResponses,
     DeleteEnvironmentVariableErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/env-vars/{var_id}", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars/{var_id}",
+    ...options,
+  });
+
+/**
+ * Get one environment variable of a project by its ID
+ *
+ * Returns the variable exactly as the list does: a regular variable's value
+ * is masked as `***` and a secret's is `null`. Read a regular value with
+ * `GET /projects/{project_id}/env-vars/{key}/value?var_id={var_id}`, which
+ * needs the reveal permission and is audit-logged.
+ */
+export const getEnvironmentVariable = <ThrowOnError extends boolean = false>(
+  options: Options<GetEnvironmentVariableData, ThrowOnError>,
+): RequestResult<
+  GetEnvironmentVariableResponses,
+  GetEnvironmentVariableErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEnvironmentVariableResponses,
+    GetEnvironmentVariableErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars/{var_id}",
+    ...options,
+  });
 
 /**
  * Update an environment variable
@@ -17034,12 +28626,41 @@ export const updateEnvironmentVariable = <ThrowOnError extends boolean = false>(
     UpdateEnvironmentVariableErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/env-vars/{var_id}",
     ...options,
     headers: {
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Dismiss the "store as secret" suggestion for a regular variable
+ *
+ * Records that the variable's current value is not a credential. The
+ * suggestion comes back if the value changes.
+ */
+export const dismissEnvironmentVariableSecretSuggestion = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<
+    DismissEnvironmentVariableSecretSuggestionData,
+    ThrowOnError
+  >,
+): RequestResult<
+  DismissEnvironmentVariableSecretSuggestionResponses,
+  DismissEnvironmentVariableSecretSuggestionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DismissEnvironmentVariableSecretSuggestionResponses,
+    DismissEnvironmentVariableSecretSuggestionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/env-vars/{var_id}/secret-suggestion",
+    ...options,
   });
 
 /**
@@ -17056,7 +28677,11 @@ export const getEnvironments = <ThrowOnError extends boolean = false>(
     GetEnvironmentsResponses,
     GetEnvironmentsErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/environments", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments",
+    ...options,
+  });
 
 /**
  * Create a new environment for a project
@@ -17073,6 +28698,7 @@ export const createEnvironment = <ThrowOnError extends boolean = false>(
     CreateEnvironmentErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments",
     ...options,
     headers: {
@@ -17101,7 +28727,11 @@ export const deleteEnvironment = <ThrowOnError extends boolean = false>(
     DeleteEnvironmentResponses,
     DeleteEnvironmentErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/environments/{env_id}", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}",
+    ...options,
+  });
 
 /**
  * Get a specific environment by ID or slug
@@ -17113,7 +28743,11 @@ export const getEnvironment = <ThrowOnError extends boolean = false>(
     GetEnvironmentResponses,
     GetEnvironmentErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/environments/{env_id}", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}",
+    ...options,
+  });
 
 export const getEnvironmentCrons = <ThrowOnError extends boolean = false>(
   options: Options<GetEnvironmentCronsData, ThrowOnError>,
@@ -17171,6 +28805,7 @@ export const getEnvironmentDomains = <ThrowOnError extends boolean = false>(
     GetEnvironmentDomainsErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments/{env_id}/domains",
     ...options,
   });
@@ -17190,6 +28825,7 @@ export const addEnvironmentDomain = <ThrowOnError extends boolean = false>(
     AddEnvironmentDomainErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments/{env_id}/domains",
     ...options,
     headers: {
@@ -17213,13 +28849,49 @@ export const deleteEnvironmentDomain = <ThrowOnError extends boolean = false>(
     DeleteEnvironmentDomainErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments/{env_id}/domains/{domain_id}",
     ...options,
   });
 
-/**
- * Update environment settings
- */
+export const getIngressSettings = <ThrowOnError extends boolean = false>(
+  options: Options<GetIngressSettingsData, ThrowOnError>,
+): RequestResult<
+  GetIngressSettingsResponses,
+  GetIngressSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIngressSettingsResponses,
+    GetIngressSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}/ingress",
+    ...options,
+  });
+
+export const updateIngressSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateIngressSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateIngressSettingsResponses,
+  UpdateIngressSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateIngressSettingsResponses,
+    UpdateIngressSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}/ingress",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const updateEnvironmentSettings = <ThrowOnError extends boolean = false>(
   options: Options<UpdateEnvironmentSettingsData, ThrowOnError>,
 ): RequestResult<
@@ -17232,6 +28904,7 @@ export const updateEnvironmentSettings = <ThrowOnError extends boolean = false>(
     UpdateEnvironmentSettingsErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments/{env_id}/settings",
     ...options,
     headers: {
@@ -17257,7 +28930,11 @@ export const sleepEnvironment = <ThrowOnError extends boolean = false>(
     SleepEnvironmentResponses,
     SleepEnvironmentErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/environments/{env_id}/sleep", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}/sleep",
+    ...options,
+  });
 
 /**
  * Rename the auto-managed subdomain for an environment.
@@ -17280,6 +28957,7 @@ export const updateEnvironmentSubdomain = <
     UpdateEnvironmentSubdomainErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/environments/{env_id}/subdomain",
     ...options,
     headers: {
@@ -17326,7 +29004,82 @@ export const wakeEnvironment = <ThrowOnError extends boolean = false>(
     WakeEnvironmentResponses,
     WakeEnvironmentErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/environments/{env_id}/wake", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{env_id}/wake",
+    ...options,
+  });
+
+/**
+ * Purge cached static assets for a specific environment.
+ */
+export const purgeEnvironmentAssetCache = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<PurgeEnvironmentAssetCacheData, ThrowOnError>,
+): RequestResult<
+  PurgeEnvironmentAssetCacheResponses,
+  PurgeEnvironmentAssetCacheErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    PurgeEnvironmentAssetCacheResponses,
+    PurgeEnvironmentAssetCacheErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/asset-cache",
+    ...options,
+  });
+
+/**
+ * Where this environment's Compose stack lives: its home node, a pending
+ * move, and whether the environment's Target Nodes / Label Selectors still
+ * describe that home.
+ */
+export const getComposePlacement = <ThrowOnError extends boolean = false>(
+  options: Options<GetComposePlacementData, ThrowOnError>,
+): RequestResult<
+  GetComposePlacementResponses,
+  GetComposePlacementErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetComposePlacementResponses,
+    GetComposePlacementErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/compose-placement",
+    ...options,
+  });
+
+/**
+ * Move this environment's Compose stack to another node. Nothing runs yet:
+ * the next deployment stops the stack on its current home (`docker compose
+ * down`, volumes kept there) and starts it on the new node with empty
+ * volumes. Redeploy to complete the move.
+ */
+export const moveComposeStack = <ThrowOnError extends boolean = false>(
+  options: Options<MoveComposeStackData, ThrowOnError>,
+): RequestResult<
+  MoveComposeStackResponses,
+  MoveComposeStackErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    MoveComposeStackResponses,
+    MoveComposeStackErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/compose-placement/move",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * List every container that has ever run for an environment — current and
@@ -17661,6 +29414,34 @@ export const deployFromUploadedSource = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Look up the deployment a source upload started, by its `upload_request_id`
+ *
+ * A client that lost the response to `POST …/deploy/source` (a timeout, a
+ * dropped connection, a proxy error) can ask with the same
+ * `upload_request_id` it sent whether that upload started a deployment,
+ * without uploading again. Returns 404 until a source upload with this ID
+ * has created one; an ID used by another kind of upload is also a 404 here.
+ */
+export const getSourceDeploymentByUploadRequestId = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetSourceDeploymentByUploadRequestIdData, ThrowOnError>,
+): RequestResult<
+  GetSourceDeploymentByUploadRequestIdResponses,
+  GetSourceDeploymentByUploadRequestIdErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetSourceDeploymentByUploadRequestIdResponses,
+    GetSourceDeploymentByUploadRequestIdErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}",
+    ...options,
+  });
+
+/**
  * Deploy from an uploaded static bundle
  *
  * Triggers a deployment using a previously uploaded static file bundle.
@@ -17687,7 +29468,1091 @@ export const deployFromStatic = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Whether the environment records its outbound connections, and whether
+ * it can.
+ *
+ * `configured: false` says recording cannot work for this environment
+ * now, with `reason_code`, `reason` and, when the console can fix it,
+ * `setup_path`. `nodes` lists the nodes its containers run on and whether
+ * each can record. Records are OpenTelemetry log records of the
+ * environment's project (`logs_path` opens them, filtered to this
+ * environment).
+ */
+export const getEnvironmentEgressRecording = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetEnvironmentEgressRecordingData, ThrowOnError>,
+): RequestResult<
+  GetEnvironmentEgressRecordingResponses,
+  GetEnvironmentEgressRecordingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEnvironmentEgressRecordingResponses,
+    GetEnvironmentEgressRecordingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/egress-recording",
+    ...options,
+  });
+
+/**
+ * Turn recording of the environment's outbound connections on or off.
+ *
+ * With recording on, containers of the environment's deployments are
+ * started with the per-node egress proxy as their HTTPS proxy, and every
+ * connection they make through it produces one OpenTelemetry log record
+ * when it ends, allowed or refused: destination (`server.address`,
+ * `server.port`), outcome and refusal reason, bytes each way and duration.
+ * Never headers, bodies or query strings. Off by default.
+ *
+ * It applies to containers started after it is turned on: redeploy the
+ * environment to start recording. Turning it off stops recording at once.
+ * Only clients that honour the proxy variables are recorded, and only
+ * HTTPS to public destinations goes through the proxy: plain HTTP,
+ * internal addresses and names stay direct, and a deployment (or image)
+ * that sets its own `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` keeps it
+ * and is not recorded. While it is on, the environment's outbound HTTPS depends on
+ * the node's egress proxy being up. Turning it on fails with 422 when
+ * no node the environment runs on can record, naming the environment, the
+ * node and what is missing, or when it is a Docker Compose environment,
+ * whose containers are never sent through the proxy (`reason_code` is then
+ * `not_recordable`).
+ */
+export const setEnvironmentEgressRecording = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<SetEnvironmentEgressRecordingData, ThrowOnError>,
+): RequestResult<
+  SetEnvironmentEgressRecordingResponses,
+  SetEnvironmentEgressRecordingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetEnvironmentEgressRecordingResponses,
+    SetEnvironmentEgressRecordingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/egress-recording",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The environment's recorded outbound connections, newest first.
+ *
+ * Each record is one connection (or identical refusals collapsed into
+ * one, see `count`): destination host and port, method and path for plain
+ * HTTP (never the query string), outcome and refusal reason, bytes each
+ * way and duration, and the node whose proxy observed it. Records exist
+ * only while recording is on. These are the same OpenTelemetry log
+ * records the project's logs show, read by environment.
+ */
+export const listEnvironmentEgressRecords = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListEnvironmentEgressRecordsData, ThrowOnError>,
+): RequestResult<
+  ListEnvironmentEgressRecordsResponses,
+  ListEnvironmentEgressRecordsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListEnvironmentEgressRecordsResponses,
+    ListEnvironmentEgressRecordsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/egress-records",
+    ...options,
+  });
+
+/**
+ * Remove an environment's IP access policy
+ *
+ * The environment goes back to inheriting the project-wide policy.
+ */
+export const deleteEnvironmentIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteEnvironmentIpAccessData, ThrowOnError>,
+): RequestResult<
+  DeleteEnvironmentIpAccessResponses,
+  DeleteEnvironmentIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteEnvironmentIpAccessResponses,
+    DeleteEnvironmentIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/ip-access",
+    ...options,
+  });
+
+/**
+ * Get an environment's IP access policy
+ *
+ * `configured: false` means the environment inherits the project-wide policy.
+ */
+export const getEnvironmentIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<GetEnvironmentIpAccessData, ThrowOnError>,
+): RequestResult<
+  GetEnvironmentIpAccessResponses,
+  GetEnvironmentIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEnvironmentIpAccessResponses,
+    GetEnvironmentIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/ip-access",
+    ...options,
+  });
+
+/**
+ * Set an environment's IP access policy
+ *
+ * Replaces (does not extend) the project-wide policy for this environment.
+ * Mode `disabled` exempts the environment from a project-wide list.
+ */
+export const putEnvironmentIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<PutEnvironmentIpAccessData, ThrowOnError>,
+): RequestResult<
+  PutEnvironmentIpAccessResponses,
+  PutEnvironmentIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    PutEnvironmentIpAccessResponses,
+    PutEnvironmentIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/ip-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Try an address against an environment's IP access policy
+ *
+ * Evaluates the policy that governs the environment (its own, else the
+ * project's), or an unsaved draft when `mode` and `cidrs` are supplied.
+ */
+export const testEnvironmentIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<TestEnvironmentIpAccessData, ThrowOnError>,
+): RequestResult<
+  TestEnvironmentIpAccessResponses,
+  TestEnvironmentIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    TestEnvironmentIpAccessResponses,
+    TestEnvironmentIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/ip-access/test",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether visitors can reach each address of an environment.
+ *
+ * Per address: who it is for, how traffic gets in, whether it works, why
+ * not and what to do. Reachability is judged per address, not per node:
+ * one ingress serves every app (ADR-020). When nothing is reachable the
+ * response carries the plan *Make it reachable* would offer.
+ */
+export const getEnvironmentReachability = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetEnvironmentReachabilityData, ThrowOnError>,
+): RequestResult<
+  GetEnvironmentReachabilityResponses,
+  GetEnvironmentReachabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEnvironmentReachabilityResponses,
+    GetEnvironmentReachabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability",
+    ...options,
+  });
+
+/**
+ * Carry out one option of a stored plan.
+ *
+ * Recomputes the plan's fingerprint first: when anything it depends on
+ * changed (or the plan expired or was used), nothing is created and the
+ * 409 carries the new plan under `plan`. Otherwise starts a run and returns
+ * it at once; poll `…/reachability/runs/{run_id}` for progress. Every
+ * resource is journaled before it is created, and a failed step removes
+ * what the run made again, newest first.
+ */
+export const applyEnvironmentReachability = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ApplyEnvironmentReachabilityData, ThrowOnError>,
+): RequestResult<
+  ApplyEnvironmentReachabilityResponses,
+  ApplyEnvironmentReachabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApplyEnvironmentReachabilityResponses,
+    ApplyEnvironmentReachabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/apply",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Which audiences, and which ways in, can work for an environment.
+ *
+ * Per audience (and per gate for `signed_in`): whether any way in fits,
+ * why not and what would fix it, the ways in a plan would offer with no
+ * address asked for, and the address Temps would suggest (ADR 069 D3).
+ * Runs the same planner as `…/reachability/plan` and stores nothing:
+ * the answer is advisory, and `apply` still holds a run to the plan made
+ * for the address the user chooses.
+ */
+export const getReachabilityChoices = <ThrowOnError extends boolean = false>(
+  options: Options<GetReachabilityChoicesData, ThrowOnError>,
+): RequestResult<
+  GetReachabilityChoicesResponses,
+  GetReachabilityChoicesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetReachabilityChoicesResponses,
+    GetReachabilityChoicesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/choices",
+    ...options,
+  });
+
+/**
+ * What *Make it reachable* would do for an address.
+ *
+ * Returns the ways in that fit, in the order Temps prefers them, each with
+ * its steps, the fields still to answer and, when an option changes
+ * another choice, what to confirm. Changes nothing in the cluster; the plan
+ * is kept for 15 minutes under `plan_id` with a fingerprint of what it
+ * depends on, for `apply`.
+ */
+export const planEnvironmentReachability = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<PlanEnvironmentReachabilityData, ThrowOnError>,
+): RequestResult<
+  PlanEnvironmentReachabilityResponses,
+  PlanEnvironmentReachabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    PlanEnvironmentReachabilityResponses,
+    PlanEnvironmentReachabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/plan",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The newest runs of an environment.
+ */
+export const listReachabilityRuns = <ThrowOnError extends boolean = false>(
+  options: Options<ListReachabilityRunsData, ThrowOnError>,
+): RequestResult<ListReachabilityRunsResponses, unknown, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListReachabilityRunsResponses,
+    unknown,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/runs",
+    ...options,
+  });
+
+/**
+ * One run, with the progress of each step and what it created.
+ */
+export const getReachabilityRun = <ThrowOnError extends boolean = false>(
+  options: Options<GetReachabilityRunData, ThrowOnError>,
+): RequestResult<
+  GetReachabilityRunResponses,
+  GetReachabilityRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetReachabilityRunResponses,
+    GetReachabilityRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}",
+    ...options,
+  });
+
+/**
+ * Answer a conflict: a DNS record someone else changed while the run was
+ * setting it, or after it did (ADR 064 D4).
+ *
+ * Going forward, `keep` leaves their value and skips the step, and
+ * `overwrite` lets Temps set it; the run is then `interrupted`, to resume.
+ * While undoing, `keep` leaves their value and `overwrite` restores what
+ * was there before the run; undo then carries on, with undo's checks.
+ */
+export const decideReachabilityConflict = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DecideReachabilityConflictData, ThrowOnError>,
+): RequestResult<
+  DecideReachabilityConflictResponses,
+  DecideReachabilityConflictErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DecideReachabilityConflictResponses,
+    DecideReachabilityConflictErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/decide",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Carry on a waiting or interrupted run from its first step not done.
+ *
+ * What earlier attempts made is looked up and reused, never made twice.
+ * Answer `cloudflare_api_token` again when the run had not saved the
+ * account yet: the token is never stored before that.
+ */
+export const resumeReachabilityRun = <ThrowOnError extends boolean = false>(
+  options: Options<ResumeReachabilityRunData, ThrowOnError>,
+): RequestResult<
+  ResumeReachabilityRunResponses,
+  ResumeReachabilityRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ResumeReachabilityRunResponses,
+    ResumeReachabilityRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/resume",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove what a run created, newest first; its DNS account and zones stay.
+ *
+ * What the run found already there stays, and a hostname choice it changed
+ * is put back as it was. The DNS provider account and zones it added stay
+ * too, for you to remove under DNS providers. Refused while Temps is still
+ * recovering an interrupted run. Removing a certificate needs a recent
+ * password or passkey confirmation.
+ */
+export const undoReachabilityRun = <ThrowOnError extends boolean = false>(
+  options: Options<UndoReachabilityRunData, ThrowOnError>,
+): RequestResult<
+  UndoReachabilityRunResponses,
+  UndoReachabilityRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UndoReachabilityRunResponses,
+    UndoReachabilityRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/reachability/runs/{run_id}/undo",
+    ...options,
+  });
+
+export const getRuntimeHealth = <ThrowOnError extends boolean = false>(
+  options: Options<GetRuntimeHealthData, ThrowOnError>,
+): RequestResult<
+  GetRuntimeHealthResponses,
+  GetRuntimeHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetRuntimeHealthResponses,
+    GetRuntimeHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/runtime-health",
+    ...options,
+  });
+
+export const updateRuntimeHealth = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateRuntimeHealthData, ThrowOnError>,
+): RequestResult<
+  UpdateRuntimeHealthResponses,
+  UpdateRuntimeHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateRuntimeHealthResponses,
+    UpdateRuntimeHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/runtime-health",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Recent Shield events for an environment
+ *
+ * Newest first. Pass `next_before` back as `before` for older ones.
+ */
+export const listShieldEvents = <ThrowOnError extends boolean = false>(
+  options: Options<ListShieldEventsData, ThrowOnError>,
+): RequestResult<
+  ListShieldEventsResponses,
+  ListShieldEventsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListShieldEventsResponses,
+    ListShieldEventsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/events",
+    ...options,
+  });
+
+/**
+ * Look up what Shield says about a client
+ *
+ * Evaluates an address, a JA4 fingerprint or both against the newest stored
+ * snapshot for this project, and says why ("spamhaus_drop (185.93.89.0/24)").
+ */
+export const lookupShieldClient = <ThrowOnError extends boolean = false>(
+  options: Options<LookupShieldClientData, ThrowOnError>,
+): RequestResult<
+  LookupShieldClientResponses,
+  LookupShieldClientErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    LookupShieldClientResponses,
+    LookupShieldClientErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/lookup",
+    ...options,
+  });
+
+/**
+ * Shield summary for an environment
+ *
+ * The mode the environment runs in and where it is set, requests by verdict
+ * and by source, what `selective` would have blocked or challenged, and
+ * challenge solve times, over the last hour, day or week.
+ */
+export const getShieldSummary = <ThrowOnError extends boolean = false>(
+  options: Options<GetShieldSummaryData, ThrowOnError>,
+): RequestResult<
+  GetShieldSummaryResponses,
+  GetShieldSummaryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetShieldSummaryResponses,
+    GetShieldSummaryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/summary",
+    ...options,
+  });
+
+/**
+ * List bypass tokens for an environment
+ *
+ * The active tokens valid here: the environment's own and the project-wide
+ * ones. Secrets are never returned. Not paginated: bounded by design, a
+ * project holds at most 100 active tokens (minting more answers 409).
+ */
+export const listShieldTokens = <ThrowOnError extends boolean = false>(
+  options: Options<ListShieldTokensData, ThrowOnError>,
+): RequestResult<
+  ListShieldTokensResponses,
+  ListShieldTokensErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListShieldTokensResponses,
+    ListShieldTokensErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/tokens",
+    ...options,
+  });
+
+/**
+ * Create a bypass token
+ *
+ * Monitors, CI and API clients that send it in `X-Temps-Shield-Token` are
+ * never challenged or blocked. The token is returned this once; only its
+ * hash is stored.
+ */
+export const createShieldToken = <ThrowOnError extends boolean = false>(
+  options: Options<CreateShieldTokenData, ThrowOnError>,
+): RequestResult<
+  CreateShieldTokenResponses,
+  CreateShieldTokenErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateShieldTokenResponses,
+    CreateShieldTokenErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/tokens",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Revoke a bypass token
+ *
+ * It stops working on every ingress once they reload their routes, which
+ * this triggers.
+ */
+export const revokeShieldToken = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeShieldTokenData, ThrowOnError>,
+): RequestResult<
+  RevokeShieldTokenResponses,
+  RevokeShieldTokenErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RevokeShieldTokenResponses,
+    RevokeShieldTokenErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/shield/tokens/{token_id}",
+    ...options,
+  });
+
+export const getWorkflowsOverview = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkflowsOverviewData, ThrowOnError>,
+): RequestResult<
+  GetWorkflowsOverviewResponses,
+  GetWorkflowsOverviewErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetWorkflowsOverviewResponses,
+    GetWorkflowsOverviewErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows",
+    ...options,
+  });
+
+export const revokeWorkflowCredential = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeWorkflowCredentialData, ThrowOnError>,
+): RequestResult<
+  RevokeWorkflowCredentialResponses,
+  RevokeWorkflowCredentialErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RevokeWorkflowCredentialResponses,
+    RevokeWorkflowCredentialErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/credential",
+    ...options,
+  });
+
+export const getWorkflowCredential = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkflowCredentialData, ThrowOnError>,
+): RequestResult<
+  GetWorkflowCredentialResponses,
+  GetWorkflowCredentialErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetWorkflowCredentialResponses,
+    GetWorkflowCredentialErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/credential",
+    ...options,
+  });
+
+export const issueWorkflowCredential = <ThrowOnError extends boolean = false>(
+  options: Options<IssueWorkflowCredentialData, ThrowOnError>,
+): RequestResult<
+  IssueWorkflowCredentialResponses,
+  IssueWorkflowCredentialErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    IssueWorkflowCredentialResponses,
+    IssueWorkflowCredentialErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/credential",
+    ...options,
+  });
+
+export const openWorkflowDev = <ThrowOnError extends boolean = false>(
+  options: Options<OpenWorkflowDevData, ThrowOnError>,
+): RequestResult<
+  OpenWorkflowDevResponses,
+  OpenWorkflowDevErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    OpenWorkflowDevResponses,
+    OpenWorkflowDevErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/dev",
+    ...options,
+  });
+
+export const closeWorkflowDev = <ThrowOnError extends boolean = false>(
+  options: Options<CloseWorkflowDevData, ThrowOnError>,
+): RequestResult<
+  CloseWorkflowDevResponses,
+  CloseWorkflowDevErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    CloseWorkflowDevResponses,
+    CloseWorkflowDevErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/dev/{session_id}",
+    ...options,
+  });
+
+export const configureWorkflowDev = <ThrowOnError extends boolean = false>(
+  options: Options<ConfigureWorkflowDevData, ThrowOnError>,
+): RequestResult<
+  ConfigureWorkflowDevResponses,
+  ConfigureWorkflowDevErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    ConfigureWorkflowDevResponses,
+    ConfigureWorkflowDevErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/dev/{session_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const pollWorkflowDev = <ThrowOnError extends boolean = false>(
+  options: Options<PollWorkflowDevData, ThrowOnError>,
+): RequestResult<
+  PollWorkflowDevResponses,
+  PollWorkflowDevErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    PollWorkflowDevResponses,
+    PollWorkflowDevErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/dev/{session_id}/poll",
+    ...options,
+  });
+
+export const respondWorkflowDev = <ThrowOnError extends boolean = false>(
+  options: Options<RespondWorkflowDevData, ThrowOnError>,
+): RequestResult<
+  RespondWorkflowDevResponses,
+  RespondWorkflowDevErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RespondWorkflowDevResponses,
+    RespondWorkflowDevErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/dev/{session_id}/requests/{request_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const sendWorkflowEvent = <ThrowOnError extends boolean = false>(
+  options: Options<SendWorkflowEventData, ThrowOnError>,
+): RequestResult<
+  SendWorkflowEventResponses,
+  SendWorkflowEventErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SendWorkflowEventResponses,
+    SendWorkflowEventErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/events",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listWorkflowGrants = <ThrowOnError extends boolean = false>(
+  options: Options<ListWorkflowGrantsData, ThrowOnError>,
+): RequestResult<
+  ListWorkflowGrantsResponses,
+  ListWorkflowGrantsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListWorkflowGrantsResponses,
+    ListWorkflowGrantsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/grants",
+    ...options,
+  });
+
+export const createWorkflowGrant = <ThrowOnError extends boolean = false>(
+  options: Options<CreateWorkflowGrantData, ThrowOnError>,
+): RequestResult<
+  CreateWorkflowGrantResponses,
+  CreateWorkflowGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateWorkflowGrantResponses,
+    CreateWorkflowGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/grants",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const revokeWorkflowGrant = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeWorkflowGrantData, ThrowOnError>,
+): RequestResult<
+  RevokeWorkflowGrantResponses,
+  RevokeWorkflowGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RevokeWorkflowGrantResponses,
+    RevokeWorkflowGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/grants/{grant_id}",
+    ...options,
+  });
+
+export const listWorkflowRuns = <ThrowOnError extends boolean = false>(
+  options: Options<ListWorkflowRunsData, ThrowOnError>,
+): RequestResult<
+  ListWorkflowRunsResponses,
+  ListWorkflowRunsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListWorkflowRunsResponses,
+    ListWorkflowRunsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs",
+    ...options,
+  });
+
+export const startWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<StartWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  StartWorkflowRunResponses,
+  StartWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartWorkflowRunResponses,
+    StartWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  DeleteWorkflowRunResponses,
+  DeleteWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteWorkflowRunResponses,
+    DeleteWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}",
+    ...options,
+  });
+
+export const getWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkflowRunData, ThrowOnError>,
+): RequestResult<GetWorkflowRunResponses, GetWorkflowRunErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetWorkflowRunResponses,
+    GetWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}",
+    ...options,
+  });
+
+export const cancelWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<CancelWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  CancelWorkflowRunResponses,
+  CancelWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CancelWorkflowRunResponses,
+    CancelWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/cancel",
+    ...options,
+  });
+
+export const diagnoseWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<DiagnoseWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  DiagnoseWorkflowRunResponses,
+  DiagnoseWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    DiagnoseWorkflowRunResponses,
+    DiagnoseWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/diagnose",
+    ...options,
+  });
+
+export const resumeWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<ResumeWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  ResumeWorkflowRunResponses,
+  ResumeWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ResumeWorkflowRunResponses,
+    ResumeWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/resume",
+    ...options,
+  });
+
+export const retryWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<RetryWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  RetryWorkflowRunResponses,
+  RetryWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RetryWorkflowRunResponses,
+    RetryWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/retry",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const revealWorkflowPayload = <ThrowOnError extends boolean = false>(
+  options: Options<RevealWorkflowPayloadData, ThrowOnError>,
+): RequestResult<
+  RevealWorkflowPayloadResponses,
+  RevealWorkflowPayloadErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevealWorkflowPayloadResponses,
+    RevealWorkflowPayloadErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/reveal",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listWorkflowSteps = <ThrowOnError extends boolean = false>(
+  options: Options<ListWorkflowStepsData, ThrowOnError>,
+): RequestResult<
+  ListWorkflowStepsResponses,
+  ListWorkflowStepsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListWorkflowStepsResponses,
+    ListWorkflowStepsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/runs/{run_id}/steps",
+    ...options,
+  });
+
+export const getWorkflowSettings = <ThrowOnError extends boolean = false>(
+  options: Options<GetWorkflowSettingsData, ThrowOnError>,
+): RequestResult<
+  GetWorkflowSettingsResponses,
+  GetWorkflowSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetWorkflowSettingsResponses,
+    GetWorkflowSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/settings",
+    ...options,
+  });
+
+export const updateWorkflowSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateWorkflowSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateWorkflowSettingsResponses,
+  UpdateWorkflowSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateWorkflowSettingsResponses,
+    UpdateWorkflowSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/environments/{environment_id}/workflows/settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * List all alert rules for a project
+ *
+ * Every new project starts with two rules, "New issue detected"
+ * (`new_issue`) and "Regression detected" (`regression`), both High
+ * priority with a 30-minute cooldown; they can be changed or deleted like
+ * any other rule.
  */
 export const listAlertRules = <ThrowOnError extends boolean = false>(
   options: Options<ListAlertRulesData, ThrowOnError>,
@@ -17773,6 +30638,160 @@ export const updateAlertRule = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List the times an alert rule fired, newest first
+ *
+ * Each fire names the error group it fired for and whether its
+ * notification was sent. Fires older than the alert retention period are
+ * cleaned up, except a `new_issue` rule's.
+ */
+export const listAlertRuleFires = <ThrowOnError extends boolean = false>(
+  options: Options<ListAlertRuleFiresData, ThrowOnError>,
+): RequestResult<
+  ListAlertRuleFiresResponses,
+  ListAlertRuleFiresErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAlertRuleFiresResponses,
+    ListAlertRuleFiresErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-alert-rules/{rule_id}/fires",
+    ...options,
+  });
+
+/**
+ * Set how many bytes of attachments the project may store
+ */
+export const setErrorAttachmentQuota = <ThrowOnError extends boolean = false>(
+  options: Options<SetErrorAttachmentQuotaData, ThrowOnError>,
+): RequestResult<
+  SetErrorAttachmentQuotaResponses,
+  SetErrorAttachmentQuotaErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetErrorAttachmentQuotaResponses,
+    SetErrorAttachmentQuotaErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-attachments/quota",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether attachments are stored, and how much of the quota they use
+ */
+export const getErrorAttachmentUsage = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorAttachmentUsageData, ThrowOnError>,
+): RequestResult<
+  GetErrorAttachmentUsageResponses,
+  GetErrorAttachmentUsageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorAttachmentUsageResponses,
+    GetErrorAttachmentUsageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-attachments/usage",
+    ...options,
+  });
+
+/**
+ * Delete an attachment
+ */
+export const deleteErrorAttachment = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteErrorAttachmentData, ThrowOnError>,
+): RequestResult<
+  DeleteErrorAttachmentResponses,
+  DeleteErrorAttachmentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteErrorAttachmentResponses,
+    DeleteErrorAttachmentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-attachments/{attachment_id}",
+    ...options,
+  });
+
+/**
+ * Download an attachment
+ */
+export const getErrorAttachmentContent = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorAttachmentContentData, ThrowOnError>,
+): RequestResult<
+  GetErrorAttachmentContentResponses,
+  GetErrorAttachmentContentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorAttachmentContentResponses,
+    GetErrorAttachmentContentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-attachments/{attachment_id}/content",
+    ...options,
+  });
+
+/**
+ * Read the project's auto-resolve setting and how many issues it would
+ * resolve now.
+ */
+export const getErrorAutoResolve = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorAutoResolveData, ThrowOnError>,
+): RequestResult<
+  GetErrorAutoResolveResponses,
+  GetErrorAutoResolveErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorAutoResolveResponses,
+    GetErrorAutoResolveErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-auto-resolve",
+    ...options,
+  });
+
+/**
+ * Turn auto-resolve on with a window, change the window, or turn it off.
+ * The next background pass, within ten minutes, applies it.
+ */
+export const updateErrorAutoResolve = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateErrorAutoResolveData, ThrowOnError>,
+): RequestResult<
+  UpdateErrorAutoResolveResponses,
+  UpdateErrorAutoResolveErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateErrorAutoResolveResponses,
+    UpdateErrorAutoResolveErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-auto-resolve",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get error dashboard statistics
  */
 export const getErrorDashboardStats = <ThrowOnError extends boolean = false>(
@@ -17789,6 +30808,29 @@ export const getErrorDashboardStats = <ThrowOnError extends boolean = false>(
   >({ url: "/projects/{project_id}/error-dashboard-stats", ...options });
 
 /**
+ * Search users and teams to assign an error group to
+ *
+ * Returns at most 20 users who can access the project and 20 teams whose
+ * name (or a user's email) contains `q`.
+ */
+export const searchErrorGroupAssignees = <ThrowOnError extends boolean = false>(
+  options: Options<SearchErrorGroupAssigneesData, ThrowOnError>,
+): RequestResult<
+  SearchErrorGroupAssigneesResponses,
+  SearchErrorGroupAssigneesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    SearchErrorGroupAssigneesResponses,
+    SearchErrorGroupAssigneesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-group-assignees",
+    ...options,
+  });
+
+/**
  * List error groups for a project
  */
 export const listErrorGroups = <ThrowOnError extends boolean = false>(
@@ -17803,6 +30845,31 @@ export const listErrorGroups = <ThrowOnError extends boolean = false>(
     ListErrorGroupsErrors,
     ThrowOnError
   >({ url: "/projects/{project_id}/error-groups", ...options });
+
+/**
+ * Resolve, reopen or ignore many error groups of a project at once — either
+ * the explicit `group_ids` or every group matching `filter`.
+ */
+export const bulkUpdateErrorGroups = <ThrowOnError extends boolean = false>(
+  options: Options<BulkUpdateErrorGroupsData, ThrowOnError>,
+): RequestResult<
+  BulkUpdateErrorGroupsResponses,
+  BulkUpdateErrorGroupsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    BulkUpdateErrorGroupsResponses,
+    BulkUpdateErrorGroupsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/bulk",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Get a specific error group
@@ -17832,6 +30899,125 @@ export const updateErrorGroup = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/projects/{project_id}/error-groups/{group_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List a group's comments and activity, newest first
+ */
+export const listErrorGroupActivity = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorGroupActivityData, ThrowOnError>,
+): RequestResult<
+  ListErrorGroupActivityResponses,
+  ListErrorGroupActivityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorGroupActivityResponses,
+    ListErrorGroupActivityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/activity",
+    ...options,
+  });
+
+/**
+ * Assign an error group to a user or a team, or unassign it
+ *
+ * The assignee is independent of the status: an assigned group can be
+ * resolved or ignored and keeps its assignee. A new assignee is emailed
+ * when an email provider is configured, and `status_change` alert rules
+ * that list `assigned` fire.
+ */
+export const setErrorGroupAssignee = <ThrowOnError extends boolean = false>(
+  options: Options<SetErrorGroupAssigneeData, ThrowOnError>,
+): RequestResult<
+  SetErrorGroupAssigneeResponses,
+  SetErrorGroupAssigneeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetErrorGroupAssigneeResponses,
+    SetErrorGroupAssigneeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/assignee",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Comment on an error group
+ */
+export const createErrorGroupComment = <ThrowOnError extends boolean = false>(
+  options: Options<CreateErrorGroupCommentData, ThrowOnError>,
+): RequestResult<
+  CreateErrorGroupCommentResponses,
+  CreateErrorGroupCommentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateErrorGroupCommentResponses,
+    CreateErrorGroupCommentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/comments",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a comment on an error group
+ *
+ * Its author may delete it, and so may an administrator.
+ */
+export const deleteErrorGroupComment = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteErrorGroupCommentData, ThrowOnError>,
+): RequestResult<
+  DeleteErrorGroupCommentResponses,
+  DeleteErrorGroupCommentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteErrorGroupCommentResponses,
+    DeleteErrorGroupCommentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/comments/{comment_id}",
+    ...options,
+  });
+
+/**
+ * Edit your comment on an error group
+ */
+export const updateErrorGroupComment = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateErrorGroupCommentData, ThrowOnError>,
+): RequestResult<
+  UpdateErrorGroupCommentResponses,
+  UpdateErrorGroupCommentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateErrorGroupCommentResponses,
+    UpdateErrorGroupCommentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/comments/{comment_id}",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -17874,6 +31060,570 @@ export const getErrorEvent = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List the attachments of an error event
+ */
+export const listErrorEventAttachments = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorEventAttachmentsData, ThrowOnError>,
+): RequestResult<
+  ListErrorEventAttachmentsResponses,
+  ListErrorEventAttachmentsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorEventAttachmentsResponses,
+    ListErrorEventAttachmentsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/events/{event_id}/attachments",
+    ...options,
+  });
+
+/**
+ * The fingerprints routing to this group, and the groups merged into it.
+ */
+export const listErrorGroupFingerprints = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListErrorGroupFingerprintsData, ThrowOnError>,
+): RequestResult<
+  ListErrorGroupFingerprintsResponses,
+  ListErrorGroupFingerprintsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorGroupFingerprintsResponses,
+    ListErrorGroupFingerprintsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/fingerprints",
+    ...options,
+  });
+
+/**
+ * List the issues linked to an error group
+ */
+export const listErrorGroupIssues = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorGroupIssuesData, ThrowOnError>,
+): RequestResult<
+  ListErrorGroupIssuesResponses,
+  ListErrorGroupIssuesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorGroupIssuesResponses,
+    ListErrorGroupIssuesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/issues",
+    ...options,
+  });
+
+/**
+ * Open an issue for an error group in the project's repository
+ */
+export const createErrorGroupIssue = <ThrowOnError extends boolean = false>(
+  options: Options<CreateErrorGroupIssueData, ThrowOnError>,
+): RequestResult<
+  CreateErrorGroupIssueResponses,
+  CreateErrorGroupIssueErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateErrorGroupIssueResponses,
+    CreateErrorGroupIssueErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/issues",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Link an existing issue to an error group by its URL
+ */
+export const linkErrorGroupIssue = <ThrowOnError extends boolean = false>(
+  options: Options<LinkErrorGroupIssueData, ThrowOnError>,
+): RequestResult<
+  LinkErrorGroupIssueResponses,
+  LinkErrorGroupIssueErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    LinkErrorGroupIssueResponses,
+    LinkErrorGroupIssueErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/issues/link",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Read again whether the group's issues are open or closed
+ *
+ * Reads each linked GitHub or GitLab issue once (at most 10) and stores
+ * what it says. It changes nothing in the repository or in the group, so
+ * it is not audited.
+ */
+export const refreshErrorGroupIssues = <ThrowOnError extends boolean = false>(
+  options: Options<RefreshErrorGroupIssuesData, ThrowOnError>,
+): RequestResult<
+  RefreshErrorGroupIssuesResponses,
+  RefreshErrorGroupIssuesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RefreshErrorGroupIssuesResponses,
+    RefreshErrorGroupIssuesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/issues/refresh",
+    ...options,
+  });
+
+/**
+ * Unlink an issue from an error group; the issue itself is left as it is
+ */
+export const unlinkErrorGroupIssue = <ThrowOnError extends boolean = false>(
+  options: Options<UnlinkErrorGroupIssueData, ThrowOnError>,
+): RequestResult<
+  UnlinkErrorGroupIssueResponses,
+  UnlinkErrorGroupIssueErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    UnlinkErrorGroupIssueResponses,
+    UnlinkErrorGroupIssueErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/issues/{link_id}",
+    ...options,
+  });
+
+/**
+ * Merge other groups into this one: their fingerprints route here, so their
+ * future events land here, and their counts are added to this group's.
+ *
+ * Stored events keep the group they were ingested into, so nothing is
+ * rewritten and unmerging restores both groups exactly.
+ */
+export const mergeErrorGroups = <ThrowOnError extends boolean = false>(
+  options: Options<MergeErrorGroupsData, ThrowOnError>,
+): RequestResult<
+  MergeErrorGroupsResponses,
+  MergeErrorGroupsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    MergeErrorGroupsResponses,
+    MergeErrorGroupsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/merge",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Split named fingerprints out of this group into a new one, so their future
+ * events are tracked separately. Stored events stay with this group.
+ */
+export const splitErrorGroup = <ThrowOnError extends boolean = false>(
+  options: Options<SplitErrorGroupData, ThrowOnError>,
+): RequestResult<
+  SplitErrorGroupResponses,
+  SplitErrorGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SplitErrorGroupResponses,
+    SplitErrorGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/split",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The commits that last touched the code an error group fails in
+ */
+export const getErrorGroupSuspectCommits = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetErrorGroupSuspectCommitsData, ThrowOnError>,
+): RequestResult<
+  GetErrorGroupSuspectCommitsResponses,
+  GetErrorGroupSuspectCommitsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorGroupSuspectCommitsResponses,
+    GetErrorGroupSuspectCommitsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/suspect-commits",
+    ...options,
+  });
+
+/**
+ * Take this group back out of the merge it is part of: its fingerprints
+ * route to it again and the count it contributed is subtracted from the
+ * group it was merged into.
+ */
+export const unmergeErrorGroup = <ThrowOnError extends boolean = false>(
+  options: Options<UnmergeErrorGroupData, ThrowOnError>,
+): RequestResult<
+  UnmergeErrorGroupResponses,
+  UnmergeErrorGroupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UnmergeErrorGroupResponses,
+    UnmergeErrorGroupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-groups/{group_id}/unmerge",
+    ...options,
+  });
+
+/**
+ * List a project's inbound filters and how many events each dropped.
+ */
+export const listErrorInboundFilters = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorInboundFiltersData, ThrowOnError>,
+): RequestResult<
+  ListErrorInboundFiltersResponses,
+  ListErrorInboundFiltersErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorInboundFiltersResponses,
+    ListErrorInboundFiltersErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-inbound-filters",
+    ...options,
+  });
+
+/**
+ * Add an inbound filter. It applies to the next event.
+ */
+export const createErrorInboundFilter = <ThrowOnError extends boolean = false>(
+  options: Options<CreateErrorInboundFilterData, ThrowOnError>,
+): RequestResult<
+  CreateErrorInboundFilterResponses,
+  CreateErrorInboundFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateErrorInboundFilterResponses,
+    CreateErrorInboundFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-inbound-filters",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete an inbound filter. Matching events are stored again from the next
+ * one.
+ */
+export const deleteErrorInboundFilter = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteErrorInboundFilterData, ThrowOnError>,
+): RequestResult<
+  DeleteErrorInboundFilterResponses,
+  DeleteErrorInboundFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteErrorInboundFilterResponses,
+    DeleteErrorInboundFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-inbound-filters/{filter_id}",
+    ...options,
+  });
+
+/**
+ * Get one inbound filter and how many events it dropped.
+ */
+export const getErrorInboundFilter = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorInboundFilterData, ThrowOnError>,
+): RequestResult<
+  GetErrorInboundFilterResponses,
+  GetErrorInboundFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorInboundFilterResponses,
+    GetErrorInboundFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-inbound-filters/{filter_id}",
+    ...options,
+  });
+
+/**
+ * Change an inbound filter's pattern or switch it on or off.
+ */
+export const updateErrorInboundFilter = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateErrorInboundFilterData, ThrowOnError>,
+): RequestResult<
+  UpdateErrorInboundFilterResponses,
+  UpdateErrorInboundFilterErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateErrorInboundFilterResponses,
+    UpdateErrorInboundFilterErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-inbound-filters/{filter_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Read the template issues opened from the project's errors follow
+ */
+export const getErrorIssueTemplate = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorIssueTemplateData, ThrowOnError>,
+): RequestResult<
+  GetErrorIssueTemplateResponses,
+  GetErrorIssueTemplateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorIssueTemplateResponses,
+    GetErrorIssueTemplateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-issue-template",
+    ...options,
+  });
+
+/**
+ * Change the template issues opened from the project's errors follow;
+ * issues opened from now on use it
+ */
+export const updateErrorIssueTemplate = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateErrorIssueTemplateData, ThrowOnError>,
+): RequestResult<
+  UpdateErrorIssueTemplateResponses,
+  UpdateErrorIssueTemplateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateErrorIssueTemplateResponses,
+    UpdateErrorIssueTemplateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-issue-template",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the project's ownership rules
+ */
+export const listErrorOwnershipRules = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorOwnershipRulesData, ThrowOnError>,
+): RequestResult<
+  ListErrorOwnershipRulesResponses,
+  ListErrorOwnershipRulesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorOwnershipRulesResponses,
+    ListErrorOwnershipRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-ownership-rules",
+    ...options,
+  });
+
+/**
+ * Replace the project's ownership rules
+ *
+ * A new group is assigned to the owner of the first rule matching one of
+ * its frames, innermost first. Existing groups are not reassigned.
+ */
+export const replaceErrorOwnershipRules = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ReplaceErrorOwnershipRulesData, ThrowOnError>,
+): RequestResult<
+  ReplaceErrorOwnershipRulesResponses,
+  ReplaceErrorOwnershipRulesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    ReplaceErrorOwnershipRulesResponses,
+    ReplaceErrorOwnershipRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-ownership-rules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List your saved searches and the shared ones, newest first
+ */
+export const listErrorSavedSearches = <ThrowOnError extends boolean = false>(
+  options: Options<ListErrorSavedSearchesData, ThrowOnError>,
+): RequestResult<
+  ListErrorSavedSearchesResponses,
+  ListErrorSavedSearchesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListErrorSavedSearchesResponses,
+    ListErrorSavedSearchesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-saved-searches",
+    ...options,
+  });
+
+/**
+ * Save a search over the project's error groups
+ */
+export const createErrorSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<CreateErrorSavedSearchData, ThrowOnError>,
+): RequestResult<
+  CreateErrorSavedSearchResponses,
+  CreateErrorSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateErrorSavedSearchResponses,
+    CreateErrorSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-saved-searches",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a saved search
+ *
+ * Its owner may, and an administrator may delete a shared one.
+ */
+export const deleteErrorSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteErrorSavedSearchData, ThrowOnError>,
+): RequestResult<
+  DeleteErrorSavedSearchResponses,
+  DeleteErrorSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteErrorSavedSearchResponses,
+    DeleteErrorSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-saved-searches/{saved_search_id}",
+    ...options,
+  });
+
+/**
+ * Get one saved search: yours, or a shared one
+ */
+export const getErrorSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorSavedSearchData, ThrowOnError>,
+): RequestResult<
+  GetErrorSavedSearchResponses,
+  GetErrorSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorSavedSearchResponses,
+    GetErrorSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-saved-searches/{saved_search_id}",
+    ...options,
+  });
+
+/**
+ * Rename, share or change the filters of your saved search
+ */
+export const updateErrorSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateErrorSavedSearchData, ThrowOnError>,
+): RequestResult<
+  UpdateErrorSavedSearchResponses,
+  UpdateErrorSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateErrorSavedSearchResponses,
+    UpdateErrorSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-saved-searches/{saved_search_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get error statistics for a project
  */
 export const getErrorStats = <ThrowOnError extends boolean = false>(
@@ -17900,6 +31650,67 @@ export const getErrorTimeSeries = <ThrowOnError extends boolean = false>(
     GetErrorTimeSeriesErrors,
     ThrowOnError
   >({ url: "/projects/{project_id}/error-time-series", ...options });
+
+/**
+ * Whether this server takes the project's error events, and how often its
+ * rate limit refused them
+ */
+export const getProjectIngestStatus = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectIngestStatusData, ThrowOnError>,
+): RequestResult<
+  GetProjectIngestStatusResponses,
+  GetProjectIngestStatusErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectIngestStatusResponses,
+    GetProjectIngestStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-tracking/ingest-status",
+    ...options,
+  });
+
+/**
+ * Whether issues can be opened in the project's repository
+ */
+export const getErrorSourceControl = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorSourceControlData, ThrowOnError>,
+): RequestResult<
+  GetErrorSourceControlResponses,
+  GetErrorSourceControlErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorSourceControlResponses,
+    GetErrorSourceControlErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/error-tracking/source-control",
+    ...options,
+  });
+
+/**
+ * Find an error event by the event ID the SDK returned for it
+ */
+export const getErrorEventBySdkId = <ThrowOnError extends boolean = false>(
+  options: Options<GetErrorEventBySdkIdData, ThrowOnError>,
+): RequestResult<
+  GetErrorEventBySdkIdResponses,
+  GetErrorEventBySdkIdErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetErrorEventBySdkIdResponses,
+    GetErrorEventBySdkIdErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
+    ...options,
+  });
 
 /**
  * Get event counts with filtering
@@ -18046,6 +31857,374 @@ export const getUniqueEvents = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * How are this project's experiments kept safe?
+ *
+ * Whether a breach stops an experiment automatically and the thresholds;
+ * the defaults (`is_default`) until saved. Example:
+ * `GET /projects/12/experiment-safety-settings`.
+ */
+export const getExperimentSafetySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetExperimentSafetySettingsData, ThrowOnError>,
+): RequestResult<
+  GetExperimentSafetySettingsResponses,
+  GetExperimentSafetySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetExperimentSafetySettingsResponses,
+    GetExperimentSafetySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiment-safety-settings",
+    ...options,
+  });
+
+/**
+ * Change how experiments are kept safe.
+ *
+ * With `auto_stop` a breach stops the experiment and serves the control
+ * everywhere; without it a breach is only notified. Absent fields stay.
+ * Example body: `{"auto_stop": true, "max_error_rate_increase": 0.01}`.
+ */
+export const updateExperimentSafetySettings = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateExperimentSafetySettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateExperimentSafetySettingsResponses,
+  UpdateExperimentSafetySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateExperimentSafetySettingsResponses,
+    UpdateExperimentSafetySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiment-safety-settings",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Which experiments does this project have?
+ *
+ * Newest first, optionally only one state. Example:
+ * `GET /projects/12/experiments?status=running`.
+ */
+export const listExperiments = <ThrowOnError extends boolean = false>(
+  options: Options<ListExperimentsData, ThrowOnError>,
+): RequestResult<
+  ListExperimentsResponses,
+  ListExperimentsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListExperimentsResponses,
+    ListExperimentsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments",
+    ...options,
+  });
+
+/**
+ * Define an experiment on a flag's variants.
+ *
+ * Created as a draft; nothing is recorded until it is started. The flag
+ * must declare the variants. Exactly one primary metric: a goal or a
+ * funnel. Example body: `{"name": "New checkout button", "flag_key":
+ * "checkout-button", "control_variant": "control", "primary_goal_id": 3}`.
+ */
+export const createExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<CreateExperimentData, ThrowOnError>,
+): RequestResult<
+  CreateExperimentResponses,
+  CreateExperimentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateExperimentResponses,
+    CreateExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete an experiment that is not running, with its exposures.
+ *
+ * The flag is not touched. Example: `DELETE /projects/12/experiments/5`.
+ */
+export const deleteExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteExperimentData, ThrowOnError>,
+): RequestResult<
+  DeleteExperimentResponses,
+  DeleteExperimentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteExperimentResponses,
+    DeleteExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}",
+    ...options,
+  });
+
+/**
+ * One experiment, its definition and state.
+ *
+ * `replaced_rules` (the flag rules a stop replaced) is `null` unless the
+ * caller can also read the project's flags (`flags:read`). Example:
+ * `GET /projects/12/experiments/5`.
+ */
+export const getExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<GetExperimentData, ThrowOnError>,
+): RequestResult<GetExperimentResponses, GetExperimentErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetExperimentResponses,
+    GetExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}",
+    ...options,
+  });
+
+/**
+ * Change a draft experiment.
+ *
+ * Absent fields stay; setting one primary metric clears the other. Only a
+ * draft can change. Example body: `{"secondary_goal_ids": [4, 7]}`.
+ */
+export const updateExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateExperimentData, ThrowOnError>,
+): RequestResult<
+  UpdateExperimentResponses,
+  UpdateExperimentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateExperimentResponses,
+    UpdateExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Run a stopped or completed experiment again, as a new draft.
+ *
+ * A stop is final: running again is a new experiment with its own
+ * exposure window. The definition (flag, control, variants, metrics,
+ * sample rate, planned days, hypothesis) is copied into a draft named
+ * "<name> (2)". What no longer holds (a deleted goal, a variant the flag
+ * dropped) is left out and listed in `needs_fixing`; edit the draft, then
+ * start it. Example: `POST /projects/12/experiments/5/duplicate`.
+ */
+export const duplicateExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<DuplicateExperimentData, ThrowOnError>,
+): RequestResult<
+  DuplicateExperimentResponses,
+  DuplicateExperimentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DuplicateExperimentResponses,
+    DuplicateExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}/duplicate",
+    ...options,
+  });
+
+/**
+ * Which variant is winning, and is any of them unsafe?
+ *
+ * Per metric and variant: exposed visitors, conversions after exposure,
+ * the rate with a 95% Wilson interval, lift over control and the
+ * probability of being best (Beta(1, 1) prior). Safety checks compare each
+ * variant's error rate and p95 latency with control against the project's
+ * thresholds. `findings` says it in sentences. Example:
+ * `GET /projects/12/experiments/5/results`.
+ */
+export const getExperimentResults = <ThrowOnError extends boolean = false>(
+  options: Options<GetExperimentResultsData, ThrowOnError>,
+): RequestResult<
+  GetExperimentResultsResponses,
+  GetExperimentResultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetExperimentResultsResponses,
+    GetExperimentResultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}/results",
+    ...options,
+  });
+
+/**
+ * Start a draft experiment.
+ *
+ * Raises the flag's exposure sample rate to the experiment's (the previous
+ * rate is restored when it ends) and records the first variant each
+ * visitor sees from now on, for `planned_days`. A flag runs one experiment
+ * at a time. Example: `POST /projects/12/experiments/5/start`.
+ */
+export const startExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<StartExperimentData, ThrowOnError>,
+): RequestResult<
+  StartExperimentResponses,
+  StartExperimentErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartExperimentResponses,
+    StartExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}/start",
+    ...options,
+  });
+
+/**
+ * Stop a running experiment early.
+ *
+ * Restores the flag's exposure sample rate. With `serve_control` the flag
+ * also serves the control variant in every environment, and the rules it
+ * replaced are kept on the experiment. Example body: `{"reason": "Checkout
+ * errors on Safari", "serve_control": true}`.
+ */
+export const stopExperiment = <ThrowOnError extends boolean = false>(
+  options: Options<StopExperimentData, ThrowOnError>,
+): RequestResult<StopExperimentResponses, StopExperimentErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    StopExperimentResponses,
+    StopExperimentErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/experiments/{experiment_id}/stop",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Download a property breakdown as CSV.
+ *
+ * The top values (1 to 100, default 100) of one property over at most 366
+ * days (default the last 30), with their count and percentage: the same
+ * numbers as `get_property_breakdown`. Example:
+ * `GET /projects/12/exports/breakdown.csv?group_by=country&aggregation_level=visitors`.
+ */
+export const exportBreakdownCsv = <ThrowOnError extends boolean = false>(
+  options: Options<ExportBreakdownCsvData, ThrowOnError>,
+): RequestResult<
+  ExportBreakdownCsvResponses,
+  ExportBreakdownCsvErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExportBreakdownCsvResponses,
+    ExportBreakdownCsvErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/exports/breakdown.csv",
+    ...options,
+  });
+
+/**
+ * Download the project's events as CSV, streamed.
+ *
+ * One row per event, oldest first, in pages of 5,000, over at most 366
+ * days (default the last 30) and at most `max_rows` events (default and
+ * most 1,000,000). When `max_rows` leaves matching events out, the
+ * `X-Temps-Export-Truncated` header is `true` and the last row's first
+ * cell starts with `#truncated` and names the `start` and `after_id` to
+ * resume with; otherwise the header is `false`. Columns: id,
+ * timestamp, environment_id, session_id, visitor_id, event_type,
+ * event_name, pathname, page_title, referrer_hostname, channel,
+ * utm_source, utm_medium, utm_campaign, browser, operating_system,
+ * device_type, country, language, properties (JSON). Query strings, full
+ * URLs and user agents are left out. Text a spreadsheet would run as a
+ * formula is prefixed with `'`. Two exports run at once per server; a
+ * third gets 429. A client that takes no data for 60 seconds, or an
+ * export running over 30 minutes, is cut off and frees its slot. A
+ * failure after the first page ends the body early instead of finishing
+ * it. Example:
+ * `GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.
+ */
+export const exportEventsCsv = <ThrowOnError extends boolean = false>(
+  options: Options<ExportEventsCsvData, ThrowOnError>,
+): RequestResult<
+  ExportEventsCsvResponses,
+  ExportEventsCsvErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExportEventsCsvResponses,
+    ExportEventsCsvErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/exports/events.csv",
+    ...options,
+  });
+
+/**
+ * Download a funnel's steps as CSV.
+ *
+ * One row per step over at most 366 days (default the last 30):
+ * completions, conversion from the previous step, drop-off and average
+ * time to complete. Example: `GET /projects/12/exports/funnels/3`.
+ */
+export const exportFunnelCsv = <ThrowOnError extends boolean = false>(
+  options: Options<ExportFunnelCsvData, ThrowOnError>,
+): RequestResult<
+  ExportFunnelCsvResponses,
+  ExportFunnelCsvErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExportFunnelCsvResponses,
+    ExportFunnelCsvErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/exports/funnels/{funnel_id}",
+    ...options,
+  });
+
+/**
  * List external images for a project
  */
 export const listRemoteExternalImages = <ThrowOnError extends boolean = false>(
@@ -18129,6 +32308,85 @@ export const getRemoteExternalImage = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/external-images/{image_id}",
+    ...options,
+  });
+
+export const listProjectFeedback = <ThrowOnError extends boolean = false>(
+  options: Options<ListProjectFeedbackData, ThrowOnError>,
+): RequestResult<
+  ListProjectFeedbackResponses,
+  ListProjectFeedbackErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListProjectFeedbackResponses,
+    ListProjectFeedbackErrors,
+    ThrowOnError
+  >({ url: "/projects/{project_id}/feedback", ...options });
+
+export const deleteProjectFeedback = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteProjectFeedbackData, ThrowOnError>,
+): RequestResult<
+  DeleteProjectFeedbackResponses,
+  DeleteProjectFeedbackErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteProjectFeedbackResponses,
+    DeleteProjectFeedbackErrors,
+    ThrowOnError
+  >({ url: "/projects/{project_id}/feedback/{feedback_id}", ...options });
+
+export const getProjectFeedback = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectFeedbackData, ThrowOnError>,
+): RequestResult<
+  GetProjectFeedbackResponses,
+  GetProjectFeedbackErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectFeedbackResponses,
+    GetProjectFeedbackErrors,
+    ThrowOnError
+  >({ url: "/projects/{project_id}/feedback/{feedback_id}", ...options });
+
+export const updateProjectFeedback = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateProjectFeedbackData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectFeedbackResponses,
+  UpdateProjectFeedbackErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateProjectFeedbackResponses,
+    UpdateProjectFeedbackErrors,
+    ThrowOnError
+  >({
+    url: "/projects/{project_id}/feedback/{feedback_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the attachments of a feedback, such as its screenshot
+ */
+export const listFeedbackAttachments = <ThrowOnError extends boolean = false>(
+  options: Options<ListFeedbackAttachmentsData, ThrowOnError>,
+): RequestResult<
+  ListFeedbackAttachmentsResponses,
+  ListFeedbackAttachmentsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListFeedbackAttachmentsResponses,
+    ListFeedbackAttachmentsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/feedback/{feedback_id}/attachments",
     ...options,
   });
 
@@ -18228,6 +32486,73 @@ export const setFlagEnvironment = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Replace the ordered targeting rules of a flag in one environment.
+ *
+ * Rules apply after the kill switch and before the environment value; the
+ * first rule whose conditions hold (and whose rollout includes the subject)
+ * decides the value. Send the environment row's `updated_at` as
+ * `expected_updated_at` so a concurrent edit is refused with 409 instead of
+ * being overwritten.
+ */
+export const setFlagRules = <ThrowOnError extends boolean = false>(
+  options: Options<SetFlagRulesData, ThrowOnError>,
+): RequestResult<SetFlagRulesResponses, SetFlagRulesErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    SetFlagRulesResponses,
+    SetFlagRulesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/flags/{key}/environments/{environment_id}/rules",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Evaluate one flag as an app in the given environment would, for a context
+ * you supply. Read-only; the console's "test this flag" panel.
+ */
+export const evaluateFlag = <ThrowOnError extends boolean = false>(
+  options: Options<EvaluateFlagData, ThrowOnError>,
+): RequestResult<EvaluateFlagResponses, EvaluateFlagErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    EvaluateFlagResponses,
+    EvaluateFlagErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/flags/{key}/evaluate",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Regenerate the flag's bucketing salt.
+ *
+ * Reassigns every subject of every percentage rollout and split of this flag,
+ * in every environment. Use it to draw a fresh sample, never on a running
+ * experiment.
+ */
+export const reshuffleFlag = <ThrowOnError extends boolean = false>(
+  options: Options<ReshuffleFlagData, ThrowOnError>,
+): RequestResult<ReshuffleFlagResponses, ReshuffleFlagErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    ReshuffleFlagResponses,
+    ReshuffleFlagErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/flags/{key}/reshuffle",
+    ...options,
+  });
+
+/**
  * Bring an archived flag back.
  *
  * Archiving is otherwise one-way: the key stays reserved so the flag cannot
@@ -18248,7 +32573,7 @@ export const restoreFlag = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * List all funnels for a project
+ * List a project's active funnels, newest first, with their steps
  */
 export const listFunnels = <ThrowOnError extends boolean = false>(
   options: Options<ListFunnelsData, ThrowOnError>,
@@ -18285,6 +32610,13 @@ export const createFunnel = <ThrowOnError extends boolean = false>(
 
 /**
  * Preview funnel metrics without creating the funnel
+ *
+ * Requires `FunnelWrite`, the same as creating a funnel: although nothing is
+ * persisted, the request carries an arbitrary caller-defined step list that
+ * is run as an ad-hoc multi-step query over the project's analytics events.
+ * The console only calls it from the create/edit funnel form, whose save
+ * already needs `FunnelWrite`; read-only callers use the saved-funnel
+ * `GET .../funnels/{funnel_id}/metrics` endpoint instead.
  */
 export const previewFunnelMetrics = <ThrowOnError extends boolean = false>(
   options: Options<PreviewFunnelMetricsData, ThrowOnError>,
@@ -18324,7 +32656,25 @@ export const deleteFunnel = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Get one funnel with its steps
+ */
+export const getFunnel = <ThrowOnError extends boolean = false>(
+  options: Options<GetFunnelData, ThrowOnError>,
+): RequestResult<GetFunnelResponses, GetFunnelErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetFunnelResponses,
+    GetFunnelErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/funnels/{funnel_id}",
+    ...options,
+  });
+
+/**
  * Update a funnel
+ *
+ * Replaces the funnel's name, description and steps.
  */
 export const updateFunnel = <ThrowOnError extends boolean = false>(
   options: Options<UpdateFunnelData, ThrowOnError>,
@@ -18364,6 +32714,29 @@ export const getFunnelMetrics = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Sign everyone out of a signed-in address
+ *
+ * Every gate token issued for the address so far is refused; people sign
+ * in again (and are checked again) on their next visit.
+ */
+export const signEveryoneOutOfAddress = <ThrowOnError extends boolean = false>(
+  options: Options<SignEveryoneOutOfAddressData, ThrowOnError>,
+): RequestResult<
+  SignEveryoneOutOfAddressResponses,
+  SignEveryoneOutOfAddressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SignEveryoneOutOfAddressResponses,
+    SignEveryoneOutOfAddressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/gate/addresses/{address_id}/sign-everyone-out",
+    ...options,
+  });
+
+/**
  * Update git settings for a project
  */
 export const updateGitSettings = <ThrowOnError extends boolean = false>(
@@ -18388,6 +32761,32 @@ export const updateGitSettings = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Install or reinstall the GitHub repository webhook for a project
+ *
+ * For projects on a GitHub connection that is not a GitHub App (personal
+ * access token or OAuth). Removes the existing repository webhook (if any)
+ * and registers a fresh one with a new signing secret. Use this when the
+ * webhook could not be registered automatically (the token lacks webhook
+ * permission) or was deleted on GitHub, and pushes have stopped deploying.
+ */
+export const reinstallGithubWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<ReinstallGithubWebhookData, ThrowOnError>,
+): RequestResult<
+  ReinstallGithubWebhookResponses,
+  ReinstallGithubWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ReinstallGithubWebhookResponses,
+    ReinstallGithubWebhookErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/github/reinstall-webhook",
+    ...options,
+  });
+
+/**
  * Reinstall the GitLab webhook for a project
  *
  * Removes the existing webhook (if any) and installs a fresh one.
@@ -18408,6 +32807,23 @@ export const reinstallGitlabWebhook = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/gitlab/reinstall-webhook",
+    ...options,
+  });
+
+export const getProjectGroupMembership = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectGroupMembershipData, ThrowOnError>,
+): RequestResult<
+  GetProjectGroupMembershipResponses,
+  GetProjectGroupMembershipErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectGroupMembershipResponses,
+    GetProjectGroupMembershipErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/group",
     ...options,
   });
 
@@ -18541,6 +32957,19 @@ export const deleteHttpCheck = <ThrowOnError extends boolean = false>(
   (options.client ?? client).delete<
     DeleteHttpCheckResponses,
     DeleteHttpCheckErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/http-checks/{check_id}",
+    ...options,
+  });
+
+export const getHttpCheck = <ThrowOnError extends boolean = false>(
+  options: Options<GetHttpCheckData, ThrowOnError>,
+): RequestResult<GetHttpCheckResponses, GetHttpCheckErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetHttpCheckResponses,
+    GetHttpCheckErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -18724,6 +33153,646 @@ export const getBucketedIncidents = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Get where this project's apps send telemetry
+ *
+ * The public URL, method and content type of every ingest route (analytics,
+ * session replay, errors, OTLP logs and traces), the credential each expects
+ * and where to create it, and whether the project already has it. Header
+ * values are templates over an environment variable; no credential is
+ * returned.
+ */
+export const getProjectIngestSetup = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectIngestSetupData, ThrowOnError>,
+): RequestResult<
+  GetProjectIngestSetupResponses,
+  GetProjectIngestSetupErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectIngestSetupResponses,
+    GetProjectIngestSetupErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ingest-setup",
+    ...options,
+  });
+
+export const getInheritedEnvVars = <ThrowOnError extends boolean = false>(
+  options: Options<GetInheritedEnvVarsData, ThrowOnError>,
+): RequestResult<
+  GetInheritedEnvVarsResponses,
+  GetInheritedEnvVarsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInheritedEnvVarsResponses,
+    GetInheritedEnvVarsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/inherited-env-vars",
+    ...options,
+  });
+
+/**
+ * What does each customer cost in AI, against what they pay?
+ *
+ * AI gateway cost in a window (default 30 days, at most 90) per person,
+ * most expensive first, with their `plan` trait, their recurring revenue
+ * and, when they pay in dollars, cost as a share of it; plus cost per plan.
+ * A request counts for a person only when it carries the tag
+ * `user:<user id>` (header `x-tags`) and the project knows that person;
+ * the rest is reported as unattributed, never spread. Example:
+ * `GET /projects/12/insights/ai-cost/customers?plan=pro`.
+ */
+export const listAiCostByCustomer = <ThrowOnError extends boolean = false>(
+  options: Options<ListAiCostByCustomerData, ThrowOnError>,
+): RequestResult<
+  ListAiCostByCustomerResponses,
+  ListAiCostByCustomerErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListAiCostByCustomerResponses,
+    ListAiCostByCustomerErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/ai-cost/customers",
+    ...options,
+  });
+
+/**
+ * What the insights API can answer for a project.
+ *
+ * Call this first. For each insight it says whether it works now
+ * (`configured`), whether this installation's storage can compute it at all
+ * (`supported_on_backend`), and when not, why (`reason`) and where to set it
+ * up (`setup_path`, a web console route such as `/projects/shop/revenue`). Also reports where events and request logs are stored
+ * and whether the project tracks visitors cookieless. Example:
+ * `GET /projects/12/insights/capabilities`.
+ */
+export const getInsightsCapabilities = <ThrowOnError extends boolean = false>(
+  options: Options<GetInsightsCapabilitiesData, ThrowOnError>,
+): RequestResult<
+  GetInsightsCapabilitiesResponses,
+  GetInsightsCapabilitiesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetInsightsCapabilitiesResponses,
+    GetInsightsCapabilitiesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/capabilities",
+    ...options,
+  });
+
+/**
+ * Recent deployments, each with its impact on one metric.
+ *
+ * Deployments that became ready, newest first, paginated (default 20,
+ * at most 100), each compared on `metric` (default `error_rate`). Use it to
+ * find the deployment that broke something, then call
+ * `get_deployment_impact` for every metric. Example:
+ * `GET /projects/12/insights/deployments?metric=conversion&goal_id=4&page_size=10`.
+ */
+export const listDeploymentImpacts = <ThrowOnError extends boolean = false>(
+  options: Options<ListDeploymentImpactsData, ThrowOnError>,
+): RequestResult<
+  ListDeploymentImpactsResponses,
+  ListDeploymentImpactsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListDeploymentImpactsResponses,
+    ListDeploymentImpactsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/deployments",
+    ...options,
+  });
+
+/**
+ * What one deployment did to the project's metrics.
+ *
+ * The same answer as `get_change_impact` for a deployment, centred on the
+ * moment it became ready. Example:
+ * `GET /projects/12/insights/deployments/345/impact?metrics=error_rate,conversion&goal_id=4`.
+ */
+export const getDeploymentImpact = <ThrowOnError extends boolean = false>(
+  options: Options<GetDeploymentImpactData, ThrowOnError>,
+): RequestResult<
+  GetDeploymentImpactResponses,
+  GetDeploymentImpactErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetDeploymentImpactResponses,
+    GetDeploymentImpactErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/deployments/{deployment_id}/impact",
+    ...options,
+  });
+
+/**
+ * Which errors hurt the most people and the most revenue?
+ *
+ * Ranks the error groups seen in a window (default the last 7 days, at
+ * most 90) by the paying customers they reached (active or past-due
+ * subscriptions matched through the `customer_ref` trait), then the
+ * identified persons, then the visitors. Each group carries the monthly
+ * recurring revenue of those customers and the goal revenue of the
+ * affected visitors, per currency. Events with no visitor (server-side
+ * errors) are counted in `events_without_visitor`. Example:
+ * `GET /projects/12/insights/errors?page_size=10`.
+ */
+export const rankErrorsByImpact = <ThrowOnError extends boolean = false>(
+  options: Options<RankErrorsByImpactData, ThrowOnError>,
+): RequestResult<
+  RankErrorsByImpactResponses,
+  RankErrorsByImpactErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    RankErrorsByImpactResponses,
+    RankErrorsByImpactErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/errors",
+    ...options,
+  });
+
+/**
+ * Why do sessions leave a funnel at this step?
+ *
+ * Splits the sessions that reached `step` into those that went on to the
+ * next step and those that did not (the most recent 2,000 of each, in a
+ * window of at most 90 days), and compares them: the error groups they
+ * hit, the latency of their requests, their browsers and devices, and the
+ * replays recorded meanwhile, with the record and visitor ids a replay
+ * page takes. `findings` lists the largest differences in plain sentences. Example:
+ * `GET /projects/12/insights/funnels/3/drop-off?step=2`.
+ */
+export const explainFunnelDropOff = <ThrowOnError extends boolean = false>(
+  options: Options<ExplainFunnelDropOffData, ThrowOnError>,
+): RequestResult<
+  ExplainFunnelDropOffResponses,
+  ExplainFunnelDropOffErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExplainFunnelDropOffResponses,
+    ExplainFunnelDropOffErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/funnels/{funnel_id}/drop-off",
+    ...options,
+  });
+
+/**
+ * Did a change move the project's metrics?
+ *
+ * Compares a window before a change with a window after it, for a
+ * deployment (`change_kind=deployment&change_id=<deployment id>`), a feature
+ * flag change (`flag_change` with the audit log id), an alarm (`alarm`, the
+ * after window is the time it fired until it resolved) or any instant
+ * (`instant&at=<ISO 8601>`). Each metric comes back with both windows'
+ * values and sample sizes, the change, a 95% interval and a verdict:
+ * `improved`, `regressed`, `no_significant_change` or `not_enough_data`
+ * with the reason. Visitors and revenue are compared with the same clock
+ * hours on earlier days (listed under `baseline`), not with the hours just
+ * before, so a deploy at night is not read as a drop. Metrics the project
+ * cannot answer (no goal, no revenue integration) are listed under
+ * `unavailable` with where to set them up.
+ * Example: `GET /projects/12/insights/impact?change_kind=deployment&change_id=345&metrics=error_rate,p95_latency`.
+ */
+export const getChangeImpact = <ThrowOnError extends boolean = false>(
+  options: Options<GetChangeImpactData, ThrowOnError>,
+): RequestResult<
+  GetChangeImpactResponses,
+  GetChangeImpactErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetChangeImpactResponses,
+    GetChangeImpactErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/impact",
+    ...options,
+  });
+
+/**
+ * What did an incident cost in visitors, conversions and revenue?
+ *
+ * Measures an alarm (`source=alarm&id=<alarm id>`, from when it fired until
+ * it resolved), an uptime incident (`source=uptime_incident&id=<incident
+ * id>`) or any window (`source=window&start=..&end=..`), at most 7 days and
+ * cut at now while it is open, against the same weekday and hour of each
+ * of the 4 weeks before. Per metric: the value during the incident, each
+ * earlier week, their mean and range, the estimated shortfall (visitors,
+ * conversions or revenue the incident likely cost) and a verdict:
+ * `below_normal`, `within_normal`, `above_normal` or `not_enough_data` with
+ * the reason. Revenue is reported per currency, in minor units. Example:
+ * `GET /projects/12/insights/incident-impact?source=alarm&id=88`.
+ */
+export const getIncidentImpact = <ThrowOnError extends boolean = false>(
+  options: Options<GetIncidentImpactData, ThrowOnError>,
+): RequestResult<
+  GetIncidentImpactResponses,
+  GetIncidentImpactErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetIncidentImpactResponses,
+    GetIncidentImpactErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/incident-impact",
+    ...options,
+  });
+
+/**
+ * Do slow pages convert less?
+ *
+ * For the most visited pages with Web Vitals (default 20, at most 100),
+ * splits visitors by their slowest Largest Contentful Paint on the page:
+ * at most 2,500 ms is fast, above is slow. Compares how many of each side
+ * converted on the goal after that load, with a 95% interval once both
+ * sides have 30 visitors. `verdict` is `slower_converts_less`,
+ * `slower_converts_more`, `no_significant_difference` or
+ * `not_enough_data`. The goal defaults to the project's first. Example:
+ * `GET /projects/12/insights/page-speed?goal_id=4`.
+ */
+export const comparePageSpeedConversion = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ComparePageSpeedConversionData, ThrowOnError>,
+): RequestResult<
+  ComparePageSpeedConversionResponses,
+  ComparePageSpeedConversionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ComparePageSpeedConversionResponses,
+    ComparePageSpeedConversionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/page-speed",
+    ...options,
+  });
+
+/**
+ * Do visitors come back, week after week?
+ *
+ * Weekly cohorts (1 to 12, default 8) of visitors by the week of their first
+ * start event (default a page view, or any event name such as `signup`),
+ * and for each the share that did the return event in each later week (1
+ * to 12, default 8; period 0 is the cohort's own week). Split each cohort
+ * by the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by
+ * whether they hit an error in their first session
+ * (`split=error_in_first_session`, PostgreSQL events only). A split reads
+ * at most 50,000 cohort visitors: past that, a fixed sample of them, with
+ * `sampled: true` and `visitors_total` counting all of them. A project in
+ * cookieless mode gets 422 with type
+ * `https://temps.sh/probs/retention-unavailable-cookieless`: a visitor
+ * there lasts one day. Example:
+ * `GET /projects/12/insights/retention?start_event=signup&cohorts=6&periods=6`.
+ */
+export const getRetention = <ThrowOnError extends boolean = false>(
+  options: Options<GetRetentionData, ThrowOnError>,
+): RequestResult<GetRetentionResponses, GetRetentionErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetRetentionResponses,
+    GetRetentionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/retention",
+    ...options,
+  });
+
+/**
+ * Why did a metric move? Call this first for "why did signups drop
+ * yesterday?".
+ *
+ * Compares the metric in a window (default the last 24 hours, 1 hour to 7
+ * days) with the window of the same length before it (visitors and revenue
+ * with the same clock hours on earlier days), then lists candidate
+ * causes ranked by a deterministic score (no model call; `scoring` says
+ * how): deployments, flag changes and experiments in or just before the
+ * window, each with its own before/after impact on the metric; uptime
+ * incidents overlapping it; error groups that are new or fire more; routes
+ * whose mean latency or error rate shifted; and channels whose visitors
+ * shifted. Each cause carries its evidence and the API path to read more.
+ * Request paths are written by whoever sends a request, so an assistant
+ * gets a route as its method and a stable hash, with the routes listing a
+ * person can read.
+ * Sources that could not be read are listed under `unavailable`. Example:
+ * `GET /projects/12/insights/what-changed?metric=conversion&start=2026-12-05T00:00:00Z&end=2026-12-06T00:00:00Z`.
+ */
+export const explainWhatChanged = <ThrowOnError extends boolean = false>(
+  options: Options<ExplainWhatChangedData, ThrowOnError>,
+): RequestResult<
+  ExplainWhatChangedResponses,
+  ExplainWhatChangedErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExplainWhatChangedResponses,
+    ExplainWhatChangedErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/insights/what-changed",
+    ...options,
+  });
+
+/**
+ * List the projects allowed to call this project's internal addresses
+ *
+ * Newest first. With `environment_id`, only the grants that cover that
+ * environment (its own and the project-wide ones).
+ */
+export const listInternalAccessGrants = <ThrowOnError extends boolean = false>(
+  options: Options<ListInternalAccessGrantsData, ThrowOnError>,
+): RequestResult<
+  ListInternalAccessGrantsResponses,
+  ListInternalAccessGrantsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListInternalAccessGrantsResponses,
+    ListInternalAccessGrantsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access",
+    ...options,
+  });
+
+/**
+ * Allow another project to call this project's internal addresses
+ *
+ * Workloads of the calling project (or of one environment of it) may then
+ * call this project's `*.temps.local` addresses (or one environment's)
+ * through the internal proxy. Workers apply it with their next route sync,
+ * within seconds.
+ */
+export const createInternalAccessGrant = <ThrowOnError extends boolean = false>(
+  options: Options<CreateInternalAccessGrantData, ThrowOnError>,
+): RequestResult<
+  CreateInternalAccessGrantResponses,
+  CreateInternalAccessGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateInternalAccessGrantResponses,
+    CreateInternalAccessGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the sandboxes allowed to call this project's internal addresses
+ *
+ * Newest first. With `environment_id`, only the grants that cover that
+ * environment (its own and the project-wide ones).
+ */
+export const listInternalAccessSandboxGrants = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListInternalAccessSandboxGrantsData, ThrowOnError>,
+): RequestResult<
+  ListInternalAccessSandboxGrantsResponses,
+  ListInternalAccessSandboxGrantsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListInternalAccessSandboxGrantsResponses,
+    ListInternalAccessSandboxGrantsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access/sandboxes",
+    ...options,
+  });
+
+/**
+ * Allow one of your sandboxes to call this project's internal addresses
+ *
+ * The sandbox may then call this project's `<environment>.<project>.temps.local`
+ * addresses (or one environment's) with plain `http://`, through its egress
+ * proxy, in every egress mode. The internal proxy applies it with its next
+ * route snapshot, within seconds. Destroying the sandbox removes the grant.
+ */
+export const createInternalAccessSandboxGrant = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateInternalAccessSandboxGrantData, ThrowOnError>,
+): RequestResult<
+  CreateInternalAccessSandboxGrantResponses,
+  CreateInternalAccessSandboxGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateInternalAccessSandboxGrantResponses,
+    CreateInternalAccessSandboxGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access/sandboxes",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Stop a sandbox from calling this project's internal addresses
+ *
+ * The internal proxy refuses the sandbox again with its next route
+ * snapshot, within seconds.
+ */
+export const deleteInternalAccessSandboxGrant = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DeleteInternalAccessSandboxGrantData, ThrowOnError>,
+): RequestResult<
+  DeleteInternalAccessSandboxGrantResponses,
+  DeleteInternalAccessSandboxGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteInternalAccessSandboxGrantResponses,
+    DeleteInternalAccessSandboxGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access/sandboxes/{grant_id}",
+    ...options,
+  });
+
+/**
+ * Stop another project from calling this project's internal addresses
+ *
+ * Workers refuse the caller again with their next route sync, within
+ * seconds (ADR 101 D5).
+ */
+export const deleteInternalAccessGrant = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteInternalAccessGrantData, ThrowOnError>,
+): RequestResult<
+  DeleteInternalAccessGrantResponses,
+  DeleteInternalAccessGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteInternalAccessGrantResponses,
+    DeleteInternalAccessGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/internal-access/{grant_id}",
+    ...options,
+  });
+
+/**
+ * Remove a project's IP access policy
+ *
+ * The project becomes reachable from any address again (environments with
+ * their own policy keep it).
+ */
+export const deleteProjectIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteProjectIpAccessData, ThrowOnError>,
+): RequestResult<
+  DeleteProjectIpAccessResponses,
+  DeleteProjectIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteProjectIpAccessResponses,
+    DeleteProjectIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ip-access",
+    ...options,
+  });
+
+/**
+ * Get a project's IP access policy
+ *
+ * Returns `configured: false` and mode `disabled` when nothing is stored.
+ */
+export const getProjectIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectIpAccessData, ThrowOnError>,
+): RequestResult<
+  GetProjectIpAccessResponses,
+  GetProjectIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectIpAccessResponses,
+    GetProjectIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ip-access",
+    ...options,
+  });
+
+/**
+ * Set a project's IP access policy
+ *
+ * Replaces the whole project-wide policy. An `allow` list must name at least
+ * one CIDR. A save that would lock out the caller's own address is refused
+ * with `409` unless `acknowledge_lockout` is `true`.
+ */
+export const putProjectIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<PutProjectIpAccessData, ThrowOnError>,
+): RequestResult<
+  PutProjectIpAccessResponses,
+  PutProjectIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    PutProjectIpAccessResponses,
+    PutProjectIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ip-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Try an address against a project's IP access policy
+ *
+ * Evaluates the stored policy, or an unsaved draft when `mode` and `cidrs`
+ * are supplied, using the same matcher the proxy uses.
+ */
+export const testProjectIpAccess = <ThrowOnError extends boolean = false>(
+  options: Options<TestProjectIpAccessData, ThrowOnError>,
+): RequestResult<
+  TestProjectIpAccessResponses,
+  TestProjectIpAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    TestProjectIpAccessResponses,
+    TestProjectIpAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/ip-access/test",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const projectAccessVaults = <ThrowOnError extends boolean = false>(
+  options: Options<ProjectAccessVaultsData, ThrowOnError>,
+): RequestResult<
+  ProjectAccessVaultsResponses,
+  ProjectAccessVaultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ProjectAccessVaultsResponses,
+    ProjectAccessVaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/linked-vaults",
+    ...options,
+  });
+
+/**
  * Purge all logs for a project before a given timestamp
  */
 export const purgeProjectLogs = <ThrowOnError extends boolean = false>(
@@ -18745,6 +33814,195 @@ export const purgeProjectLogs = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * List a project's log ingest keys. Never returns a key's plaintext.
+ */
+export const listLogIngestKeys = <ThrowOnError extends boolean = false>(
+  options: Options<ListLogIngestKeysData, ThrowOnError>,
+): RequestResult<
+  ListLogIngestKeysResponses,
+  ListLogIngestKeysErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListLogIngestKeysResponses,
+    ListLogIngestKeysErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/ingest-keys",
+    ...options,
+  });
+
+/**
+ * Create a log ingest key. The response is the only time the key is shown.
+ */
+export const createLogIngestKey = <ThrowOnError extends boolean = false>(
+  options: Options<CreateLogIngestKeyData, ThrowOnError>,
+): RequestResult<
+  CreateLogIngestKeyResponses,
+  CreateLogIngestKeyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateLogIngestKeyResponses,
+    CreateLogIngestKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/ingest-keys",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Revoke a log ingest key. Lines it already sent stay.
+ */
+export const revokeLogIngestKey = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeLogIngestKeyData, ThrowOnError>,
+): RequestResult<
+  RevokeLogIngestKeyResponses,
+  RevokeLogIngestKeyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevokeLogIngestKeyResponses,
+    RevokeLogIngestKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/ingest-keys/{key_id}/revoke",
+    ...options,
+  });
+
+/**
+ * List a project's saved log searches, pinned first.
+ */
+export const listSavedSearches = <ThrowOnError extends boolean = false>(
+  options: Options<ListSavedSearchesData, ThrowOnError>,
+): RequestResult<
+  ListSavedSearchesResponses,
+  ListSavedSearchesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSavedSearchesResponses,
+    ListSavedSearchesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches",
+    ...options,
+  });
+
+/**
+ * Save a log search for a project.
+ */
+export const createSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<CreateSavedSearchData, ThrowOnError>,
+): RequestResult<
+  CreateSavedSearchResponses,
+  CreateSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateSavedSearchResponses,
+    CreateSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a saved log search. Refused while a log alert counts it.
+ */
+export const deleteSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteSavedSearchData, ThrowOnError>,
+): RequestResult<
+  DeleteSavedSearchResponses,
+  DeleteSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteSavedSearchResponses,
+    DeleteSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches/{saved_search_id}",
+    ...options,
+  });
+
+/**
+ * Read one saved log search.
+ */
+export const getSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<GetSavedSearchData, ThrowOnError>,
+): RequestResult<GetSavedSearchResponses, GetSavedSearchErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetSavedSearchResponses,
+    GetSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches/{saved_search_id}",
+    ...options,
+  });
+
+/**
+ * Change a saved log search.
+ */
+export const updateSavedSearch = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSavedSearchData, ThrowOnError>,
+): RequestResult<
+  UpdateSavedSearchResponses,
+  UpdateSavedSearchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateSavedSearchResponses,
+    UpdateSavedSearchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches/{saved_search_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Chart a saved log search over time: matching lines per bucket, or a
+ * numeric attribute aggregated per bucket.
+ */
+export const savedSearchSeries = <ThrowOnError extends boolean = false>(
+  options: Options<SavedSearchSeriesData, ThrowOnError>,
+): RequestResult<
+  SavedSearchSeriesResponses,
+  SavedSearchSeriesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    SavedSearchSeriesResponses,
+    SavedSearchSeriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/logs/saved-searches/{saved_search_id}/series",
+    ...options,
   });
 
 export const listMcps = <ThrowOnError extends boolean = false>(
@@ -18802,9 +34060,32 @@ export const getMcp = <ThrowOnError extends boolean = false>(
 export const updateMcp = <ThrowOnError extends boolean = false>(
   options: Options<UpdateMcpData, ThrowOnError>,
 ): RequestResult<UpdateMcpResponses, UpdateMcpErrors, ThrowOnError> =>
-  (options.client ?? client).put<
+  (options.client ?? client).patch<
     UpdateMcpResponses,
     UpdateMcpErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/mcp-servers/{slug}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Deprecated alias of `PATCH /projects/{project_id}/mcp-servers/{slug}`: a partial update, where omitted
+ * or `null` fields keep their current value.
+ *
+ * @deprecated
+ */
+export const updateMcpPut = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateMcpPutData, ThrowOnError>,
+): RequestResult<UpdateMcpPutResponses, UpdateMcpPutErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    UpdateMcpPutResponses,
+    UpdateMcpPutErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -18870,6 +34151,86 @@ export const createMonitor = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Where monitors can be checked from
+ *
+ * The control plane, plus the online worker nodes a monitor with
+ * `probe_from_nodes` would also be checked from (at most four, one per
+ * `region` label first). `configured` is false when there is no worker
+ * node, with what to do about it.
+ */
+export const getMonitorProbeLocations = <ThrowOnError extends boolean = false>(
+  options: Options<GetMonitorProbeLocationsData, ThrowOnError>,
+): RequestResult<
+  GetMonitorProbeLocationsResponses,
+  GetMonitorProbeLocationsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetMonitorProbeLocationsResponses,
+    GetMonitorProbeLocationsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/monitors/probe-locations",
+    ...options,
+  });
+
+/**
+ * Monitor a target outside Temps
+ *
+ * Checks a URL (`http`), a port (`tcp`), a TLS certificate (`tls`) or a
+ * DNS record (`dns`) that is not a Temps environment. The target must have
+ * a public address. The first check runs within about 15 seconds.
+ */
+export const createTargetMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<CreateTargetMonitorData, ThrowOnError>,
+): RequestResult<
+  CreateTargetMonitorResponses,
+  CreateTargetMonitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateTargetMonitorResponses,
+    CreateTargetMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/monitors/targets",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Change a monitor of a target outside Temps
+ *
+ * Fields left out keep their value. `request` replaces every header and the
+ * body. Changing the check may change its kind; the target must fit it.
+ */
+export const updateTargetMonitor = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateTargetMonitorData, ThrowOnError>,
+): RequestResult<
+  UpdateTargetMonitorResponses,
+  UpdateTargetMonitorErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateTargetMonitorResponses,
+    UpdateTargetMonitorErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/monitors/{monitor_id}/target",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * List a merged page of observability events for a project.
  *
  * Each row carries everything the side panel needs to render — no
@@ -18914,6 +34275,194 @@ export const observabilityFullEvent = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/observe/events/{kind}/{event_id}/full",
+    ...options,
+  });
+
+/**
+ * Whether performance issues are detected for a project
+ */
+export const getPerformanceIssueStatus = <ThrowOnError extends boolean = false>(
+  options: Options<GetPerformanceIssueStatusData, ThrowOnError>,
+): RequestResult<
+  GetPerformanceIssueStatusResponses,
+  GetPerformanceIssueStatusErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPerformanceIssueStatusResponses,
+    GetPerformanceIssueStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/performance-issues/status",
+    ...options,
+  });
+
+/**
+ * Read the project's N+1 query detector thresholds
+ */
+export const getPerformanceThresholds = <ThrowOnError extends boolean = false>(
+  options: Options<GetPerformanceThresholdsData, ThrowOnError>,
+): RequestResult<
+  GetPerformanceThresholdsResponses,
+  GetPerformanceThresholdsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPerformanceThresholdsResponses,
+    GetPerformanceThresholdsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/performance-issues/thresholds",
+    ...options,
+  });
+
+/**
+ * Change the project's N+1 query detector thresholds; the next scan uses
+ * them
+ */
+export const updatePerformanceThresholds = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdatePerformanceThresholdsData, ThrowOnError>,
+): RequestResult<
+  UpdatePerformanceThresholdsResponses,
+  UpdatePerformanceThresholdsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdatePerformanceThresholdsResponses,
+    UpdatePerformanceThresholdsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/performance-issues/thresholds",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getProjectPostgresLogin = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectPostgresLoginData, ThrowOnError>,
+): RequestResult<
+  GetProjectPostgresLoginResponses,
+  GetProjectPostgresLoginErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectPostgresLoginResponses,
+    GetProjectPostgresLoginErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/postgres-login",
+    ...options,
+  });
+
+export const setProjectPostgresLogin = <ThrowOnError extends boolean = false>(
+  options: Options<SetProjectPostgresLoginData, ThrowOnError>,
+): RequestResult<
+  SetProjectPostgresLoginResponses,
+  SetProjectPostgresLoginErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetProjectPostgresLoginResponses,
+    SetProjectPostgresLoginErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/postgres-login",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the project's ProGuard and R8 mappings, newest first
+ */
+export const listProguardMappings = <ThrowOnError extends boolean = false>(
+  options: Options<ListProguardMappingsData, ThrowOnError>,
+): RequestResult<
+  ListProguardMappingsResponses,
+  ListProguardMappingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListProguardMappingsResponses,
+    ListProguardMappingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/proguard-mappings",
+    ...options,
+  });
+
+/**
+ * Delete one of the project's ProGuard and R8 mappings
+ *
+ * Crashes of that build are stored obfuscated, and say the mapping is
+ * missing, until it is uploaded again. Stored crashes are unchanged.
+ */
+export const deleteProguardMapping = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteProguardMappingData, ThrowOnError>,
+): RequestResult<
+  DeleteProguardMappingResponses,
+  DeleteProguardMappingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteProguardMappingResponses,
+    DeleteProguardMappingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/proguard-mappings/{mapping_id}",
+    ...options,
+  });
+
+/**
+ * Releases with sessions in the window, the most recently active first.
+ */
+export const listReleaseHealth = <ThrowOnError extends boolean = false>(
+  options: Options<ListReleaseHealthData, ThrowOnError>,
+): RequestResult<
+  ListReleaseHealthResponses,
+  ListReleaseHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListReleaseHealthResponses,
+    ListReleaseHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/release-health",
+    ...options,
+  });
+
+/**
+ * One release's sessions and crash-free rate per hour.
+ */
+export const getReleaseHealthSeries = <ThrowOnError extends boolean = false>(
+  options: Options<GetReleaseHealthSeriesData, ThrowOnError>,
+): RequestResult<
+  GetReleaseHealthSeriesResponses,
+  GetReleaseHealthSeriesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetReleaseHealthSeriesResponses,
+    GetReleaseHealthSeriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/release-health/series",
     ...options,
   });
 
@@ -19046,9 +34595,14 @@ export const uploadSourceMap = <ThrowOnError extends boolean = false>(
     UploadSourceMapErrors,
     ThrowOnError
   >({
+    ...formDataBodySerializer,
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/releases/{release}/source-maps",
     ...options,
+    headers: {
+      "Content-Type": null,
+      ...options.headers,
+    },
   });
 
 /**
@@ -19086,6 +34640,11 @@ export const revenueListIntegrations = <ThrowOnError extends boolean = false>(
 /**
  * Create a new revenue integration. Response contains the generated
  * webhook path that the user must paste into their provider's dashboard.
+ *
+ * Providers issue the signing secret only once an endpoint with that URL
+ * exists, so `signing_secret` may be left out and set afterwards with
+ * `update-secret`. Repeating a create without a secret while the integration
+ * is still waiting for one returns it (200) instead of failing.
  */
 export const revenueCreateIntegration = <ThrowOnError extends boolean = false>(
   options: Options<RevenueCreateIntegrationData, ThrowOnError>,
@@ -19217,8 +34776,9 @@ export const revenueRotateToken = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Replace the stored signing secret without rotating the webhook URL.
- * Use this after rotating the secret in the provider's dashboard.
+ * Set the signing secret without rotating the webhook URL: the first one of
+ * an integration created without it, or a replacement after rotating it in
+ * the provider's dashboard.
  */
 export const revenueUpdateSecret = <ThrowOnError extends boolean = false>(
   options: Options<RevenueUpdateSecretData, ThrowOnError>,
@@ -19289,8 +34849,313 @@ export const revenueMetricsSummary = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const getProjectRuntimeHealth = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectRuntimeHealthData, ThrowOnError>,
+): RequestResult<
+  GetProjectRuntimeHealthResponses,
+  GetProjectRuntimeHealthErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectRuntimeHealthResponses,
+    GetProjectRuntimeHealthErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/runtime-health",
+    ...options,
+  });
+
+export const listServiceGrants = <ThrowOnError extends boolean = false>(
+  options: Options<ListServiceGrantsData, ThrowOnError>,
+): RequestResult<
+  ListServiceGrantsResponses,
+  ListServiceGrantsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListServiceGrantsResponses,
+    ListServiceGrantsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/service-grants",
+    ...options,
+  });
+
+export const requestServiceGrant = <ThrowOnError extends boolean = false>(
+  options: Options<RequestServiceGrantData, ThrowOnError>,
+): RequestResult<
+  RequestServiceGrantResponses,
+  RequestServiceGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RequestServiceGrantResponses,
+    RequestServiceGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/service-grants",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const approveServiceGrant = <ThrowOnError extends boolean = false>(
+  options: Options<ApproveServiceGrantData, ThrowOnError>,
+): RequestResult<
+  ApproveServiceGrantResponses,
+  ApproveServiceGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApproveServiceGrantResponses,
+    ApproveServiceGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/service-grants/approve",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const revokeServiceGrant = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeServiceGrantData, ThrowOnError>,
+): RequestResult<
+  RevokeServiceGrantResponses,
+  RevokeServiceGrantErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevokeServiceGrantResponses,
+    RevokeServiceGrantErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/service-grants/{grant_id}/revoke",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listSandboxServices = <ThrowOnError extends boolean = false>(
+  options: Options<ListSandboxServicesData, ThrowOnError>,
+): RequestResult<
+  ListSandboxServicesResponses,
+  ListSandboxServicesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSandboxServicesResponses,
+    ListSandboxServicesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/services",
+    ...options,
+  });
+
+export const requestSandboxService = <ThrowOnError extends boolean = false>(
+  options: Options<RequestSandboxServiceData, ThrowOnError>,
+): RequestResult<
+  RequestSandboxServiceResponses,
+  RequestSandboxServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RequestSandboxServiceResponses,
+    RequestSandboxServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/services",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const approveSandboxService = <ThrowOnError extends boolean = false>(
+  options: Options<ApproveSandboxServiceData, ThrowOnError>,
+): RequestResult<
+  ApproveSandboxServiceResponses,
+  ApproveSandboxServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApproveSandboxServiceResponses,
+    ApproveSandboxServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/services/{access_id}/approve",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const revokeSandboxService = <ThrowOnError extends boolean = false>(
+  options: Options<RevokeSandboxServiceData, ThrowOnError>,
+): RequestResult<
+  RevokeSandboxServiceResponses,
+  RevokeSandboxServiceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RevokeSandboxServiceResponses,
+    RevokeSandboxServiceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/sandboxes/{sandbox_id}/services/{access_id}/revoke",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 /**
- * List project secrets (metadata only — values never returned).
+ * The analytics questions this project keeps, newest first.
+ *
+ * Each carries `run_operation_id` and `run_path`: the endpoint, with its
+ * window resolved to now, that answers it from current data. Example:
+ * `GET /projects/12/saved-insights?kind=retention`.
+ */
+export const listSavedInsights = <ThrowOnError extends boolean = false>(
+  options: Options<ListSavedInsightsData, ThrowOnError>,
+): RequestResult<
+  ListSavedInsightsResponses,
+  ListSavedInsightsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSavedInsightsResponses,
+    ListSavedInsightsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/saved-insights",
+    ...options,
+  });
+
+/**
+ * Save an analytics question to run again.
+ *
+ * `definition.kind` is `retention`, `impact`, `what_changed`,
+ * `funnel_drop_off` or `breakdown`, with that endpoint's parameters;
+ * windows are relative (`window_days`, `window_hours`), so it always
+ * answers from current data. Parameters are checked against the
+ * endpoint's limits; referenced funnels, goals and changes when it runs.
+ * Names are unique in the project. Example body: `{"name": "Errors this
+ * week", "definition": {"kind": "what_changed", "metric": "error_rate",
+ * "window_hours": 168}}`.
+ */
+export const createSavedInsight = <ThrowOnError extends boolean = false>(
+  options: Options<CreateSavedInsightData, ThrowOnError>,
+): RequestResult<
+  CreateSavedInsightResponses,
+  CreateSavedInsightErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateSavedInsightResponses,
+    CreateSavedInsightErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/saved-insights",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a saved insight. Only the saved question goes; no data does.
+ *
+ * Returns what was deleted. Example: `DELETE /projects/12/saved-insights/4`.
+ */
+export const deleteSavedInsight = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteSavedInsightData, ThrowOnError>,
+): RequestResult<
+  DeleteSavedInsightResponses,
+  DeleteSavedInsightErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteSavedInsightResponses,
+    DeleteSavedInsightErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/saved-insights/{saved_insight_id}",
+    ...options,
+  });
+
+/**
+ * One saved insight, with the path that answers it now.
+ *
+ * Example: `GET /projects/12/saved-insights/4`, then `GET` its `run_path`.
+ */
+export const getSavedInsight = <ThrowOnError extends boolean = false>(
+  options: Options<GetSavedInsightData, ThrowOnError>,
+): RequestResult<
+  GetSavedInsightResponses,
+  GetSavedInsightErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetSavedInsightResponses,
+    GetSavedInsightErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/saved-insights/{saved_insight_id}",
+    ...options,
+  });
+
+/**
+ * Rename, describe or redefine a saved insight.
+ *
+ * Fields left out keep their value; an empty `description` clears it.
+ * Example body: `{"definition": {"kind": "retention", "cohorts": 12}}`.
+ */
+export const updateSavedInsight = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSavedInsightData, ThrowOnError>,
+): RequestResult<
+  UpdateSavedInsightResponses,
+  UpdateSavedInsightErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateSavedInsightResponses,
+    UpdateSavedInsightErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/saved-insights/{saved_insight_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List project secrets (metadata only — values never returned), newest first.
  */
 export const listProjectSecrets = <ThrowOnError extends boolean = false>(
   options: Options<ListProjectSecretsData, ThrowOnError>,
@@ -19303,7 +35168,11 @@ export const listProjectSecrets = <ThrowOnError extends boolean = false>(
     ListProjectSecretsResponses,
     ListProjectSecretsErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/secrets", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/secrets",
+    ...options,
+  });
 
 /**
  * Create a new secret. The value is encrypted before storage and will be
@@ -19322,6 +35191,7 @@ export const createProjectSecret = <ThrowOnError extends boolean = false>(
     CreateProjectSecretErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/secrets",
     ...options,
     headers: {
@@ -19345,12 +35215,38 @@ export const deleteProjectSecret = <ThrowOnError extends boolean = false>(
     DeleteProjectSecretResponses,
     DeleteProjectSecretErrors,
     ThrowOnError
-  >({ url: "/projects/{project_id}/secrets/{secret_id}", ...options });
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/secrets/{secret_id}",
+    ...options,
+  });
 
 /**
- * Update a project secret. Value rotation requires a redeploy to take effect —
- * running containers keep their currently-mounted values until the next
- * deployment.
+ * Get one project secret (metadata only — the value is never returned).
+ */
+export const getProjectSecret = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectSecretData, ThrowOnError>,
+): RequestResult<
+  GetProjectSecretResponses,
+  GetProjectSecretErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectSecretResponses,
+    GetProjectSecretErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/secrets/{secret_id}",
+    ...options,
+  });
+
+/**
+ * Update a project secret. Only the fields in the body change: a field left
+ * out keeps its stored value, so rotating the value alone keeps the secret's
+ * environments, preview flag and compose services. Value rotation requires a
+ * redeploy to take effect — running containers keep their currently-mounted
+ * values until the next deployment.
  */
 export const updateProjectSecret = <ThrowOnError extends boolean = false>(
   options: Options<UpdateProjectSecretData, ThrowOnError>,
@@ -19364,12 +35260,64 @@ export const updateProjectSecret = <ThrowOnError extends boolean = false>(
     UpdateProjectSecretErrors,
     ThrowOnError
   >({
+    security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/secrets/{secret_id}",
     ...options,
     headers: {
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+export const detectSecretCredential = <ThrowOnError extends boolean = false>(
+  options: Options<DetectSecretCredentialData, ThrowOnError>,
+): RequestResult<
+  DetectSecretCredentialResponses,
+  DetectSecretCredentialErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    DetectSecretCredentialResponses,
+    DetectSecretCredentialErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/secrets/{secret_id}/detect",
+    ...options,
+  });
+
+export const listSecretHistory = <ThrowOnError extends boolean = false>(
+  options: Options<ListSecretHistoryData, ThrowOnError>,
+): RequestResult<
+  ListSecretHistoryResponses,
+  ListSecretHistoryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSecretHistoryResponses,
+    ListSecretHistoryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/secrets/{secret_id}/history",
+    ...options,
+  });
+
+export const accessCapability = <ThrowOnError extends boolean = false>(
+  options: Options<AccessCapabilityData, ThrowOnError>,
+): RequestResult<
+  AccessCapabilityResponses,
+  AccessCapabilityErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AccessCapabilityResponses,
+    AccessCapabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/service-access/capability",
+    ...options,
   });
 
 export const updateServiceTemplateRuntime = <
@@ -19463,6 +35411,121 @@ export const updateProjectSettings = <ThrowOnError extends boolean = false>(
     },
   });
 
+/**
+ * List a project's Shield entries
+ *
+ * Address ranges and fingerprints this project allows, logs, challenges or
+ * blocks, whatever the lists say. Not paginated: bounded by design, a project
+ * holds at most 500 entries (creating more answers 409), all returned here.
+ */
+export const listProjectShieldEntries = <ThrowOnError extends boolean = false>(
+  options: Options<ListProjectShieldEntriesData, ThrowOnError>,
+): RequestResult<
+  ListProjectShieldEntriesResponses,
+  ListProjectShieldEntriesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListProjectShieldEntriesResponses,
+    ListProjectShieldEntriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/shield/entries",
+    ...options,
+  });
+
+/**
+ * Add a Shield entry to a project
+ *
+ * One address, CIDR range or JA4 fingerprint, with the verdict it gets. It
+ * applies from the next snapshot, within minutes.
+ */
+export const createProjectShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<CreateProjectShieldEntryData, ThrowOnError>,
+): RequestResult<
+  CreateProjectShieldEntryResponses,
+  CreateProjectShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateProjectShieldEntryResponses,
+    CreateProjectShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/shield/entries",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove a project's Shield entry
+ */
+export const deleteProjectShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteProjectShieldEntryData, ThrowOnError>,
+): RequestResult<
+  DeleteProjectShieldEntryResponses,
+  DeleteProjectShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteProjectShieldEntryResponses,
+    DeleteProjectShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/shield/entries/{entry_id}",
+    ...options,
+  });
+
+/**
+ * Get one of a project's Shield entries
+ */
+export const getProjectShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<GetProjectShieldEntryData, ThrowOnError>,
+): RequestResult<
+  GetProjectShieldEntryResponses,
+  GetProjectShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetProjectShieldEntryResponses,
+    GetProjectShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/shield/entries/{entry_id}",
+    ...options,
+  });
+
+/**
+ * Change a project's Shield entry
+ */
+export const updateProjectShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateProjectShieldEntryData, ThrowOnError>,
+): RequestResult<
+  UpdateProjectShieldEntryResponses,
+  UpdateProjectShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateProjectShieldEntryResponses,
+    UpdateProjectShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/shield/entries/{entry_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 export const listSkills = <ThrowOnError extends boolean = false>(
   options: Options<ListSkillsData, ThrowOnError>,
 ): RequestResult<ListSkillsResponses, ListSkillsErrors, ThrowOnError> =>
@@ -19543,9 +35606,32 @@ export const getSkill = <ThrowOnError extends boolean = false>(
 export const updateSkill = <ThrowOnError extends boolean = false>(
   options: Options<UpdateSkillData, ThrowOnError>,
 ): RequestResult<UpdateSkillResponses, UpdateSkillErrors, ThrowOnError> =>
-  (options.client ?? client).put<
+  (options.client ?? client).patch<
     UpdateSkillResponses,
     UpdateSkillErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/skills/{slug}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Deprecated alias of `PATCH /projects/{project_id}/skills/{slug}`: a partial update, where omitted
+ * or `null` fields keep their current value.
+ *
+ * @deprecated
+ */
+export const updateSkillPut = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSkillPutData, ThrowOnError>,
+): RequestResult<UpdateSkillPutResponses, UpdateSkillPutErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    UpdateSkillPutResponses,
+    UpdateSkillPutErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -19692,6 +35778,126 @@ export const getStatusOverview = <ThrowOnError extends boolean = false>(
     url: "/projects/{project_id}/status",
     ...options,
   });
+
+export const listSurveys = <ThrowOnError extends boolean = false>(
+  options: Options<ListSurveysData, ThrowOnError>,
+): RequestResult<ListSurveysResponses, ListSurveysErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    ListSurveysResponses,
+    ListSurveysErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys",
+    ...options,
+  });
+
+export const createSurvey = <ThrowOnError extends boolean = false>(
+  options: Options<CreateSurveyData, ThrowOnError>,
+): RequestResult<CreateSurveyResponses, CreateSurveyErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    CreateSurveyResponses,
+    CreateSurveyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const deleteSurvey = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteSurveyData, ThrowOnError>,
+): RequestResult<DeleteSurveyResponses, DeleteSurveyErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    DeleteSurveyResponses,
+    DeleteSurveyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys/{survey_id}",
+    ...options,
+  });
+
+export const getSurvey = <ThrowOnError extends boolean = false>(
+  options: Options<GetSurveyData, ThrowOnError>,
+): RequestResult<GetSurveyResponses, GetSurveyErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetSurveyResponses,
+    GetSurveyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys/{survey_id}",
+    ...options,
+  });
+
+export const updateSurvey = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSurveyData, ThrowOnError>,
+): RequestResult<UpdateSurveyResponses, UpdateSurveyErrors, ThrowOnError> =>
+  (options.client ?? client).patch<
+    UpdateSurveyResponses,
+    UpdateSurveyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys/{survey_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listSurveyResponses = <ThrowOnError extends boolean = false>(
+  options: Options<ListSurveyResponsesData, ThrowOnError>,
+): RequestResult<
+  ListSurveyResponsesResponses,
+  ListSurveyResponsesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSurveyResponsesResponses,
+    ListSurveyResponsesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys/{survey_id}/responses",
+    ...options,
+  });
+
+export const getSurveyResults = <ThrowOnError extends boolean = false>(
+  options: Options<GetSurveyResultsData, ThrowOnError>,
+): RequestResult<
+  GetSurveyResultsResponses,
+  GetSurveyResultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetSurveyResultsResponses,
+    GetSurveyResultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/surveys/{survey_id}/results",
+    ...options,
+  });
+
+export const listTelemetryReleases = <ThrowOnError extends boolean = false>(
+  options: Options<ListTelemetryReleasesData, ThrowOnError>,
+): RequestResult<
+  ListTelemetryReleasesResponses,
+  ListTelemetryReleasesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListTelemetryReleasesResponses,
+    ListTelemetryReleasesErrors,
+    ThrowOnError
+  >({ url: "/projects/{project_id}/telemetry-releases", ...options });
 
 /**
  * Get unique counts over time frame
@@ -19928,7 +36134,12 @@ export const getDelivery = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Retry a failed delivery
+ * Retry a delivery
+ *
+ * Re-sends the stored payload and records the retry as the next attempt of the
+ * same delivery: `delivery_id` (and the `X-Webhook-Delivery` header) stay the
+ * same, `attempt_number` (and `X-Webhook-Attempt`) increases. `delivery_id` in
+ * the path may be the row id of any attempt of that delivery.
  */
 export const retryDelivery = <ThrowOnError extends boolean = false>(
   options: Options<RetryDeliveryData, ThrowOnError>,
@@ -19941,6 +36152,44 @@ export const retryDelivery = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/projects/{project_id}/webhooks/{webhook_id}/deliveries/{delivery_id}/retry",
     ...options,
+  });
+
+export const listWorkflowProjectKeys = <ThrowOnError extends boolean = false>(
+  options: Options<ListWorkflowProjectKeysData, ThrowOnError>,
+): RequestResult<
+  ListWorkflowProjectKeysResponses,
+  ListWorkflowProjectKeysErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListWorkflowProjectKeysResponses,
+    ListWorkflowProjectKeysErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/workflow-keys",
+    ...options,
+  });
+
+export const shredWorkflowProjectKey = <ThrowOnError extends boolean = false>(
+  options: Options<ShredWorkflowProjectKeyData, ThrowOnError>,
+): RequestResult<
+  ShredWorkflowProjectKeyResponses,
+  ShredWorkflowProjectKeyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ShredWorkflowProjectKeyResponses,
+    ShredWorkflowProjectKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/projects/{project_id}/workflow-keys/{key_id}/shred",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 export const workflowDryRun = <ThrowOnError extends boolean = false>(
@@ -20314,6 +36563,34 @@ export const getRepositoryPresetByName = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Look up one branch of a repository by exact name
+ *
+ * Reads the branch by name, so it is exact for repositories with more
+ * branches than `GET repositories/{owner}/{repo}/branches` returns. A 404
+ * is only returned once the repository itself has been read through the
+ * same connection: a provider answers 404 for every branch of a private
+ * repository the credential can no longer see, and that is reported as a
+ * failed lookup, not a missing branch. A 404 here is the only sound basis
+ * for telling a user a branch does not exist.
+ */
+export const getRepositoryBranch = <ThrowOnError extends boolean = false>(
+  options: Options<GetRepositoryBranchData, ThrowOnError>,
+): RequestResult<
+  GetRepositoryBranchResponses,
+  GetRepositoryBranchErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetRepositoryBranchResponses,
+    GetRepositoryBranchErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/repositories/{owner}/{repo}/branch",
+    ...options,
+  });
+
+/**
  * Get repository branches
  */
 export const getRepositoryBranches = <ThrowOnError extends boolean = false>(
@@ -20553,17 +36830,41 @@ export const getRestoreRun = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const cancelRestoreRun = <ThrowOnError extends boolean = false>(
+  options: Options<CancelRestoreRunData, ThrowOnError>,
+): RequestResult<
+  CancelRestoreRunResponses,
+  CancelRestoreRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CancelRestoreRunResponses,
+    CancelRestoreRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/restore-runs/{id}/cancel",
+    ...options,
+  });
+
 /**
  * Org-wide revenue events across every project. Powers the revenue
  * transactions page. Supports filtering by project, date range, and
  * event type.
+ *
+ * Instance administrators only: the feed spans every project (the optional
+ * `project_id` filter narrows the result, not the authorization).
  */
 export const revenueGlobalEvents = <ThrowOnError extends boolean = false>(
   options?: Options<RevenueGlobalEventsData, ThrowOnError>,
-): RequestResult<RevenueGlobalEventsResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  RevenueGlobalEventsResponses,
+  RevenueGlobalEventsErrors,
+  ThrowOnError
+> =>
   (options?.client ?? client).get<
     RevenueGlobalEventsResponses,
-    unknown,
+    RevenueGlobalEventsErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -20574,13 +36875,19 @@ export const revenueGlobalEvents = <ThrowOnError extends boolean = false>(
 /**
  * Org-wide MRR total, summed across every project in the install.
  * Powers the single-number MRR card on the main dashboard.
+ *
+ * Instance administrators only: the figure spans every project.
  */
 export const revenueMetricsGlobalMrr = <ThrowOnError extends boolean = false>(
   options?: Options<RevenueMetricsGlobalMrrData, ThrowOnError>,
-): RequestResult<RevenueMetricsGlobalMrrResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  RevenueMetricsGlobalMrrResponses,
+  RevenueMetricsGlobalMrrErrors,
+  ThrowOnError
+> =>
   (options?.client ?? client).get<
     RevenueMetricsGlobalMrrResponses,
-    unknown,
+    RevenueMetricsGlobalMrrErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -20592,15 +36899,21 @@ export const revenueMetricsGlobalMrr = <ThrowOnError extends boolean = false>(
  * Org-wide revenue summary: MRR, paid cash (30d + all-time), refunds,
  * active subscriptions/customers, and transaction count. Powers the
  * header on the Revenue transactions page.
+ *
+ * Instance administrators only: the figures span every project.
  */
 export const revenueMetricsGlobalSummary = <
   ThrowOnError extends boolean = false,
 >(
   options?: Options<RevenueMetricsGlobalSummaryData, ThrowOnError>,
-): RequestResult<RevenueMetricsGlobalSummaryResponses, unknown, ThrowOnError> =>
+): RequestResult<
+  RevenueMetricsGlobalSummaryResponses,
+  RevenueMetricsGlobalSummaryErrors,
+  ThrowOnError
+> =>
   (options?.client ?? client).get<
     RevenueMetricsGlobalSummaryResponses,
-    unknown,
+    RevenueMetricsGlobalSummaryErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -20622,6 +36935,78 @@ export const revenueListProviders = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/revenue/providers",
+    ...options,
+  });
+
+export const sandboxAccessVaults = <ThrowOnError extends boolean = false>(
+  options: Options<SandboxAccessVaultsData, ThrowOnError>,
+): RequestResult<
+  SandboxAccessVaultsResponses,
+  SandboxAccessVaultsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    SandboxAccessVaultsResponses,
+    SandboxAccessVaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/sandboxes/{sandbox_id}/access-vaults",
+    ...options,
+  });
+
+/**
+ * List the internal addresses one of your sandboxes may call
+ *
+ * One entry per environment its grants cover, with the `curl` command to
+ * run inside the sandbox.
+ */
+export const listSandboxInternalAddresses = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListSandboxInternalAddressesData, ThrowOnError>,
+): RequestResult<
+  ListSandboxInternalAddressesResponses,
+  ListSandboxInternalAddressesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListSandboxInternalAddressesResponses,
+    ListSandboxInternalAddressesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/sandboxes/{sandbox_id}/internal-addresses",
+    ...options,
+  });
+
+export const generalAccessCapability = <ThrowOnError extends boolean = false>(
+  options?: Options<GeneralAccessCapabilityData, ThrowOnError>,
+): RequestResult<
+  GeneralAccessCapabilityResponses,
+  GeneralAccessCapabilityErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GeneralAccessCapabilityResponses,
+    GeneralAccessCapabilityErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/service-access/capability",
+    ...options,
+  });
+
+export const serviceCatalog = <ThrowOnError extends boolean = false>(
+  options?: Options<ServiceCatalogData, ThrowOnError>,
+): RequestResult<ServiceCatalogResponses, ServiceCatalogErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    ServiceCatalogResponses,
+    ServiceCatalogErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/service-access/catalog",
     ...options,
   });
 
@@ -20875,6 +37260,136 @@ export const verifySavedAiProviderCredential = <
   });
 
 /**
+ * Installed and latest version of the provider's harness CLI in your
+ * persistent workspace, and whether an update is available.
+ */
+export const getAiProviderHarnessUpdate = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetAiProviderHarnessUpdateData, ThrowOnError>,
+): RequestResult<
+  GetAiProviderHarnessUpdateResponses,
+  GetAiProviderHarnessUpdateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAiProviderHarnessUpdateResponses,
+    GetAiProviderHarnessUpdateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/harness-update",
+    ...options,
+  });
+
+/**
+ * Install the latest release of the provider's harness CLI in your
+ * persistent workspace so newly released models become available.
+ */
+export const updateAiProviderHarness = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAiProviderHarnessData, ThrowOnError>,
+): RequestResult<
+  UpdateAiProviderHarnessResponses,
+  UpdateAiProviderHarnessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UpdateAiProviderHarnessResponses,
+    UpdateAiProviderHarnessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/harness-update",
+    ...options,
+  });
+
+/**
+ * Current sign-in state for a provider: phase, link, device code, elapsed time.
+ */
+export const getAiProviderLogin = <ThrowOnError extends boolean = false>(
+  options: Options<GetAiProviderLoginData, ThrowOnError>,
+): RequestResult<
+  GetAiProviderLoginResponses,
+  GetAiProviderLoginErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetAiProviderLoginResponses,
+    GetAiProviderLoginErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/login",
+    ...options,
+  });
+
+/**
+ * Start signing an AI provider's CLI in to a subscription.
+ *
+ * Returns immediately in the `starting` phase; poll `GET` for the link.
+ */
+export const startAiProviderLogin = <ThrowOnError extends boolean = false>(
+  options: Options<StartAiProviderLoginData, ThrowOnError>,
+): RequestResult<
+  StartAiProviderLoginResponses,
+  StartAiProviderLoginErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartAiProviderLoginResponses,
+    StartAiProviderLoginErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/login",
+    ...options,
+  });
+
+/**
+ * Cancel an in-progress sign-in and stop its CLI process.
+ */
+export const cancelAiProviderLogin = <ThrowOnError extends boolean = false>(
+  options: Options<CancelAiProviderLoginData, ThrowOnError>,
+): RequestResult<
+  CancelAiProviderLoginResponses,
+  CancelAiProviderLoginErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CancelAiProviderLoginResponses,
+    CancelAiProviderLoginErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/login/cancel",
+    ...options,
+  });
+
+/**
+ * Hand the provider's authorization code to the waiting CLI.
+ */
+export const submitAiProviderLoginCode = <ThrowOnError extends boolean = false>(
+  options: Options<SubmitAiProviderLoginCodeData, ThrowOnError>,
+): RequestResult<
+  SubmitAiProviderLoginCodeResponses,
+  SubmitAiProviderLoginCodeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SubmitAiProviderLoginCodeResponses,
+    SubmitAiProviderLoginCodeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ai-providers/{provider_id}/login/code",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Refresh exactly one provider's account-aware model inventory. This is an
  * explicit operation because it starts a CLI process (and, for Claude
  * workspaces, creates or wakes the user's persistent sandbox). Authorization
@@ -20937,6 +37452,53 @@ export const runAiProviderSmoke = <ThrowOnError extends boolean = false>(
     },
   });
 
+export const getCiBuilder = <ThrowOnError extends boolean = false>(
+  options?: Options<GetCiBuilderData, ThrowOnError>,
+): RequestResult<GetCiBuilderResponses, GetCiBuilderErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    GetCiBuilderResponses,
+    GetCiBuilderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ci-builder",
+    ...options,
+  });
+
+export const setCiBuilder = <ThrowOnError extends boolean = false>(
+  options: Options<SetCiBuilderData, ThrowOnError>,
+): RequestResult<SetCiBuilderResponses, SetCiBuilderErrors, ThrowOnError> =>
+  (options.client ?? client).put<
+    SetCiBuilderResponses,
+    SetCiBuilderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ci-builder",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const provisionCiBuilder = <ThrowOnError extends boolean = false>(
+  options?: Options<ProvisionCiBuilderData, ThrowOnError>,
+): RequestResult<
+  ProvisionCiBuilderResponses,
+  ProvisionCiBuilderErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).post<
+    ProvisionCiBuilderResponses,
+    ProvisionCiBuilderErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/ci-builder/provision",
+    ...options,
+  });
+
 /**
  * Replace a compromised cluster CA and invalidate outstanding enrollment
  * tokens. Existing workers fail closed until they are re-enrolled.
@@ -20960,6 +37522,77 @@ export const rotateClusterCa = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * The compute pool, whether it can change and what uses it, and each
+ * member's cross-node overlay state.
+ */
+export const clusterNetworkGet = <ThrowOnError extends boolean = false>(
+  options?: Options<ClusterNetworkGetData, ThrowOnError>,
+): RequestResult<
+  ClusterNetworkGetResponses,
+  ClusterNetworkGetErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ClusterNetworkGetResponses,
+    ClusterNetworkGetErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/cluster-network",
+    ...options,
+  });
+
+/**
+ * Change the cluster compute pool. Allowed while no allocation is in use;
+ * allocations handed out but never applied move to the new pool.
+ */
+export const clusterNetworkUpdate = <ThrowOnError extends boolean = false>(
+  options: Options<ClusterNetworkUpdateData, ThrowOnError>,
+): RequestResult<
+  ClusterNetworkUpdateResponses,
+  ClusterNetworkUpdateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    ClusterNetworkUpdateResponses,
+    ClusterNetworkUpdateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/cluster-network",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Give this cluster its own VXLAN network ID (ADR 062)
+ *
+ * Assigns a fresh random network ID. Every node's overlay, and the control
+ * plane's, is rebuilt on it at its next reconcile; cross-node traffic pauses
+ * until each one has. Refused while a node's agent has not reported that it
+ * can follow a new network ID.
+ */
+export const clusterNetworkIdChange = <ThrowOnError extends boolean = false>(
+  options?: Options<ClusterNetworkIdChangeData, ThrowOnError>,
+): RequestResult<
+  ClusterNetworkIdChangeResponses,
+  ClusterNetworkIdChangeErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).post<
+    ClusterNetworkIdChangeResponses,
+    ClusterNetworkIdChangeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/cluster-network/network-id",
+    ...options,
   });
 
 /**
@@ -21183,9 +37816,36 @@ export const updateGlobalMcp = <ThrowOnError extends boolean = false>(
   UpdateGlobalMcpErrors,
   ThrowOnError
 > =>
-  (options.client ?? client).put<
+  (options.client ?? client).patch<
     UpdateGlobalMcpResponses,
     UpdateGlobalMcpErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/mcp-servers/{slug}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Deprecated alias of `PATCH /settings/mcp-servers/{slug}`: a partial update, where omitted
+ * or `null` fields keep their current value.
+ *
+ * @deprecated
+ */
+export const updateGlobalMcpPut = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateGlobalMcpPutData, ThrowOnError>,
+): RequestResult<
+  UpdateGlobalMcpPutResponses,
+  UpdateGlobalMcpPutErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateGlobalMcpPutResponses,
+    UpdateGlobalMcpPutErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -21211,6 +37871,175 @@ export const revealGlobalMcpConfig = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/settings/mcp-servers/{slug}/config/{field}",
+    ...options,
+  });
+
+/**
+ * The install's first-run record.
+ *
+ * `completed_at` is `null` until the welcome flow is finished or skipped; the
+ * console sends an instance admin with no projects to `/welcome` until then.
+ */
+export const getOnboarding = <ThrowOnError extends boolean = false>(
+  options?: Options<GetOnboardingData, ThrowOnError>,
+): RequestResult<GetOnboardingResponses, GetOnboardingErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    GetOnboardingResponses,
+    GetOnboardingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/onboarding",
+    ...options,
+  });
+
+/**
+ * Update the first-run record: finish or reopen the flow, mark steps done,
+ * leave steps for later with a reason, set the default way in.
+ */
+export const updateOnboarding = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateOnboardingData, ThrowOnError>,
+): RequestResult<
+  UpdateOnboardingResponses,
+  UpdateOnboardingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateOnboardingResponses,
+    UpdateOnboardingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/onboarding",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether the preview domain can be reached.
+ *
+ * `local_only` (`localhost`, `localho.st`), `unresolved` (a name under it
+ * does not resolve), `no_way_in` (it resolves, but to nothing this install
+ * serves publicly) or `usable`. Recomputed when the setting, the tunnels or
+ * the nodes' public ingress change, and every 30 minutes.
+ */
+export const getPreviewDomainStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<GetPreviewDomainStatusData, ThrowOnError>,
+): RequestResult<
+  GetPreviewDomainStatusResponses,
+  GetPreviewDomainStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetPreviewDomainStatusResponses,
+    GetPreviewDomainStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/preview-domain/status",
+    ...options,
+  });
+
+/**
+ * Stop serving private addresses from this machine. Addresses made private
+ * here stop answering until consent is given again.
+ */
+export const deletePrivateIngress = <ThrowOnError extends boolean = false>(
+  options?: Options<DeletePrivateIngressData, ThrowOnError>,
+): RequestResult<
+  DeletePrivateIngressResponses,
+  DeletePrivateIngressErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).delete<
+    DeletePrivateIngressResponses,
+    DeletePrivateIngressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/private-ingress",
+    ...options,
+  });
+
+/**
+ * Whether this machine serves private addresses: the consent, and what the
+ * control plane last made of it (the address it serves on, or why not).
+ */
+export const getPrivateIngress = <ThrowOnError extends boolean = false>(
+  options?: Options<GetPrivateIngressData, ThrowOnError>,
+): RequestResult<
+  GetPrivateIngressResponses,
+  GetPrivateIngressErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetPrivateIngressResponses,
+    GetPrivateIngressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/private-ingress",
+    ...options,
+  });
+
+/**
+ * Serve private addresses from this machine.
+ *
+ * `listen` is `tailscale` (the Tailscale interface's address) or one of the
+ * machine's private addresses. The proxy then serves an address made
+ * private on this machine only to connections that arrive on that address
+ * from inside its range. `tailscale_serve` must be false: the control
+ * plane does not write Tailscale Serve entries (a worker's agent does).
+ * Where the console and proxy run as separate processes nothing here
+ * applies a consent, and saving one is a 409.
+ */
+export const putPrivateIngress = <ThrowOnError extends boolean = false>(
+  options: Options<PutPrivateIngressData, ThrowOnError>,
+): RequestResult<
+  PutPrivateIngressResponses,
+  PutPrivateIngressErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    PutPrivateIngressResponses,
+    PutPrivateIngressErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/private-ingress",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get where third-party callbacks are sent
+ *
+ * Returns the base URL Temps hands to third parties that call back into it
+ * (email open/click tracking, git provider webhooks, SES/SNS delivery
+ * events, revenue webhooks, the Sentry DSN) and whether Temps can tell that
+ * URL is unreachable for them. Unlike a 404, `configured: false` means the
+ * feature exists but needs setting up; `setup_path` says where.
+ */
+export const getPublicIngressStatus = <ThrowOnError extends boolean = false>(
+  options?: Options<GetPublicIngressStatusData, ThrowOnError>,
+): RequestResult<
+  GetPublicIngressStatusResponses,
+  GetPublicIngressStatusErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetPublicIngressStatusResponses,
+    GetPublicIngressStatusErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/public-ingress",
     ...options,
   });
 
@@ -21307,6 +38136,233 @@ export const deleteSecret = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/settings/secrets/{name}",
+    ...options,
+  });
+
+/**
+ * Get the platform Shield settings
+ */
+export const getShieldSettings = <ThrowOnError extends boolean = false>(
+  options?: Options<GetShieldSettingsData, ThrowOnError>,
+): RequestResult<
+  GetShieldSettingsResponses,
+  GetShieldSettingsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetShieldSettingsResponses,
+    GetShieldSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield",
+    ...options,
+  });
+
+/**
+ * Change the platform Shield settings
+ *
+ * Instance admins only; audit-logged as `SHIELD_SETTINGS_UPDATED`.
+ */
+export const updateShieldSettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateShieldSettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateShieldSettingsResponses,
+  UpdateShieldSettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateShieldSettingsResponses,
+    UpdateShieldSettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List platform Shield entries
+ *
+ * Entries that apply to every project. Not paginated: bounded by design, the
+ * platform holds at most 500 entries (creating more answers 409), all
+ * returned here.
+ */
+export const listPlatformShieldEntries = <ThrowOnError extends boolean = false>(
+  options?: Options<ListPlatformShieldEntriesData, ThrowOnError>,
+): RequestResult<
+  ListPlatformShieldEntriesResponses,
+  ListPlatformShieldEntriesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListPlatformShieldEntriesResponses,
+    ListPlatformShieldEntriesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/entries",
+    ...options,
+  });
+
+/**
+ * Add a platform Shield entry
+ */
+export const createPlatformShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<CreatePlatformShieldEntryData, ThrowOnError>,
+): RequestResult<
+  CreatePlatformShieldEntryResponses,
+  CreatePlatformShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreatePlatformShieldEntryResponses,
+    CreatePlatformShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/entries",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove a platform Shield entry
+ */
+export const deletePlatformShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<DeletePlatformShieldEntryData, ThrowOnError>,
+): RequestResult<
+  DeletePlatformShieldEntryResponses,
+  DeletePlatformShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeletePlatformShieldEntryResponses,
+    DeletePlatformShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/entries/{entry_id}",
+    ...options,
+  });
+
+/**
+ * Get one platform Shield entry
+ */
+export const getPlatformShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<GetPlatformShieldEntryData, ThrowOnError>,
+): RequestResult<
+  GetPlatformShieldEntryResponses,
+  GetPlatformShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPlatformShieldEntryResponses,
+    GetPlatformShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/entries/{entry_id}",
+    ...options,
+  });
+
+/**
+ * Change a platform Shield entry
+ */
+export const updatePlatformShieldEntry = <ThrowOnError extends boolean = false>(
+  options: Options<UpdatePlatformShieldEntryData, ThrowOnError>,
+): RequestResult<
+  UpdatePlatformShieldEntryResponses,
+  UpdatePlatformShieldEntryErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdatePlatformShieldEntryResponses,
+    UpdatePlatformShieldEntryErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/entries/{entry_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List fleet learning's proposals
+ *
+ * Addresses and fingerprints learning proposes to challenge or block. None
+ * applies until an instance admin approves it.
+ */
+export const listShieldProposals = <ThrowOnError extends boolean = false>(
+  options?: Options<ListShieldProposalsData, ThrowOnError>,
+): RequestResult<
+  ListShieldProposalsResponses,
+  ListShieldProposalsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListShieldProposalsResponses,
+    ListShieldProposalsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/proposals",
+    ...options,
+  });
+
+/**
+ * Approve a proposal
+ *
+ * The address or fingerprint is challenged or blocked on every ingress
+ * until the proposal expires. Also changes an earlier rejection.
+ */
+export const approveShieldProposal = <ThrowOnError extends boolean = false>(
+  options: Options<ApproveShieldProposalData, ThrowOnError>,
+): RequestResult<
+  ApproveShieldProposalResponses,
+  ApproveShieldProposalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ApproveShieldProposalResponses,
+    ApproveShieldProposalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/proposals/{proposal_id}/approve",
+    ...options,
+  });
+
+/**
+ * Reject a proposal
+ *
+ * Learning keeps the rejection until the proposal expires, so it is not
+ * proposed again meanwhile. Also withdraws an earlier approval.
+ */
+export const rejectShieldProposal = <ThrowOnError extends boolean = false>(
+  options: Options<RejectShieldProposalData, ThrowOnError>,
+): RequestResult<
+  RejectShieldProposalResponses,
+  RejectShieldProposalErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RejectShieldProposalResponses,
+    RejectShieldProposalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/shield/proposals/{proposal_id}/reject",
     ...options,
   });
 
@@ -21410,9 +38466,36 @@ export const updateGlobalSkill = <ThrowOnError extends boolean = false>(
   UpdateGlobalSkillErrors,
   ThrowOnError
 > =>
-  (options.client ?? client).put<
+  (options.client ?? client).patch<
     UpdateGlobalSkillResponses,
     UpdateGlobalSkillErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/skills/{slug}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Deprecated alias of `PATCH /settings/skills/{slug}`: a partial update, where omitted
+ * or `null` fields keep their current value.
+ *
+ * @deprecated
+ */
+export const updateGlobalSkillPut = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateGlobalSkillPutData, ThrowOnError>,
+): RequestResult<
+  UpdateGlobalSkillPutResponses,
+  UpdateGlobalSkillPutErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateGlobalSkillPutResponses,
+    UpdateGlobalSkillPutErrors,
     ThrowOnError
   >({
     security: [{ scheme: "bearer", type: "http" }],
@@ -21444,6 +38527,60 @@ export const downloadGlobalSkillArchive = <
     security: [{ scheme: "bearer", type: "http" }],
     url: "/settings/skills/{slug}/archive",
     ...options,
+  });
+
+/**
+ * Anonymous telemetry status and disclosure
+ *
+ * Reports whether this server sends anonymous product telemetry, what decided
+ * it (environment kill switch, admin setting or default), the random instance
+ * ID, the destination host, and every event type the binary can send.
+ */
+export const getTelemetrySettings = <ThrowOnError extends boolean = false>(
+  options?: Options<GetTelemetrySettingsData, ThrowOnError>,
+): RequestResult<
+  GetTelemetrySettingsResponses,
+  GetTelemetrySettingsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetTelemetrySettingsResponses,
+    GetTelemetrySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/telemetry",
+    ...options,
+  });
+
+/**
+ * Turn anonymous telemetry on or off
+ *
+ * Instance admins only. Persisted in the settings row, audit-logged as
+ * `TELEMETRY_SETTING_UPDATED`, and applied without a restart. When
+ * `TEMPS_TELEMETRY` forces telemetry off, the choice is still saved but has
+ * no effect until the variable is removed; the response says so via
+ * `source = environment`.
+ */
+export const updateTelemetrySettings = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateTelemetrySettingsData, ThrowOnError>,
+): RequestResult<
+  UpdateTelemetrySettingsResponses,
+  UpdateTelemetrySettingsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateTelemetrySettingsResponses,
+    UpdateTelemetrySettingsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/settings/telemetry",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -21529,6 +38666,896 @@ export const checkForUpdate = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * List status pages
+ *
+ * Every page the caller may see: pages showing a component of a project
+ * hidden from the caller are left out, and a token bound to one project only
+ * sees pages entirely inside it.
+ */
+export const listStatusPages = <ThrowOnError extends boolean = false>(
+  options?: Options<ListStatusPagesData, ThrowOnError>,
+): RequestResult<
+  ListStatusPagesResponses,
+  ListStatusPagesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListStatusPagesResponses,
+    ListStatusPagesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages",
+    ...options,
+  });
+
+/**
+ * Create a status page (unpublished)
+ *
+ * Its components may come from several projects; the caller needs
+ * `status_page:create` on every one of them.
+ */
+export const createStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<CreateStatusPageData, ThrowOnError>,
+): RequestResult<
+  CreateStatusPageResponses,
+  CreateStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateStatusPageResponses,
+    CreateStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a status page; its public URL returns 404 immediately
+ */
+export const deleteStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteStatusPageData, ThrowOnError>,
+): RequestResult<
+  DeleteStatusPageResponses,
+  DeleteStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteStatusPageResponses,
+    DeleteStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}",
+    ...options,
+  });
+
+/**
+ * Get a status page
+ */
+export const getStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<GetStatusPageData, ThrowOnError>,
+): RequestResult<GetStatusPageResponses, GetStatusPageErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetStatusPageResponses,
+    GetStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}",
+    ...options,
+  });
+
+/**
+ * Update a status page's title, description or monitor selection
+ */
+export const updateStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateStatusPageData, ThrowOnError>,
+): RequestResult<
+  UpdateStatusPageResponses,
+  UpdateStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateStatusPageResponses,
+    UpdateStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List a status page's custom domains
+ */
+export const listStatusPageDomains = <ThrowOnError extends boolean = false>(
+  options: Options<ListStatusPageDomainsData, ThrowOnError>,
+): RequestResult<
+  ListStatusPageDomainsResponses,
+  ListStatusPageDomainsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListStatusPageDomainsResponses,
+    ListStatusPageDomainsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/domains",
+    ...options,
+  });
+
+/**
+ * Attach a custom domain to a status page
+ *
+ * The hostname is checked against every hostname this instance already
+ * serves. It is served only after ownership is verified through ACME.
+ */
+export const addStatusPageDomain = <ThrowOnError extends boolean = false>(
+  options: Options<AddStatusPageDomainData, ThrowOnError>,
+): RequestResult<
+  AddStatusPageDomainResponses,
+  AddStatusPageDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AddStatusPageDomainResponses,
+    AddStatusPageDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/domains",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove a custom domain from a status page; it answers 404 immediately
+ */
+export const removeStatusPageDomain = <ThrowOnError extends boolean = false>(
+  options: Options<RemoveStatusPageDomainData, ThrowOnError>,
+): RequestResult<
+  RemoveStatusPageDomainResponses,
+  RemoveStatusPageDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    RemoveStatusPageDomainResponses,
+    RemoveStatusPageDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/domains/{domain_id}",
+    ...options,
+  });
+
+/**
+ * Renew the certificate of a status page's custom domain
+ *
+ * Starts a new ACME order while the current certificate keeps being served.
+ * HTTP-01 completes immediately. DNS-01 returns `renewal_pending` with the
+ * new `_acme-challenge` TXT record: publish it, then call verify.
+ */
+export const renewStatusPageDomain = <ThrowOnError extends boolean = false>(
+  options: Options<RenewStatusPageDomainData, ThrowOnError>,
+): RequestResult<
+  RenewStatusPageDomainResponses,
+  RenewStatusPageDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RenewStatusPageDomainResponses,
+    RenewStatusPageDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/domains/{domain_id}/renew",
+    ...options,
+  });
+
+/**
+ * Verify ownership of a status page's custom domain and issue its certificate
+ */
+export const verifyStatusPageDomain = <ThrowOnError extends boolean = false>(
+  options: Options<VerifyStatusPageDomainData, ThrowOnError>,
+): RequestResult<
+  VerifyStatusPageDomainResponses,
+  VerifyStatusPageDomainErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    VerifyStatusPageDomainResponses,
+    VerifyStatusPageDomainErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/domains/{domain_id}/verify",
+    ...options,
+  });
+
+/**
+ * Maintenance windows of a status page
+ *
+ * Newest first, cancelled and completed ones included.
+ */
+export const listStatusPageMaintenances = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ListStatusPageMaintenancesData, ThrowOnError>,
+): RequestResult<
+  ListStatusPageMaintenancesResponses,
+  ListStatusPageMaintenancesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListStatusPageMaintenancesResponses,
+    ListStatusPageMaintenancesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/maintenances",
+    ...options,
+  });
+
+/**
+ * Schedule a maintenance window
+ *
+ * While it runs, the covered monitors show "Under maintenance", their
+ * checks are left out of uptime and no outage incident or alert is raised
+ * for them. It is announced once, now, through the page's feed and
+ * subscriptions. It cannot start in the past.
+ */
+export const createStatusPageMaintenance = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CreateStatusPageMaintenanceData, ThrowOnError>,
+): RequestResult<
+  CreateStatusPageMaintenanceResponses,
+  CreateStatusPageMaintenanceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateStatusPageMaintenanceResponses,
+    CreateStatusPageMaintenanceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/maintenances",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Cancel a maintenance window
+ *
+ * A scheduled window never runs; one in progress ends now. Checks taken
+ * while it ran stay out of uptime. The window is kept, marked cancelled.
+ */
+export const cancelStatusPageMaintenance = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<CancelStatusPageMaintenanceData, ThrowOnError>,
+): RequestResult<
+  CancelStatusPageMaintenanceResponses,
+  CancelStatusPageMaintenanceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    CancelStatusPageMaintenanceResponses,
+    CancelStatusPageMaintenanceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/maintenances/{maintenance_id}",
+    ...options,
+  });
+
+/**
+ * A maintenance window
+ */
+export const getStatusPageMaintenance = <ThrowOnError extends boolean = false>(
+  options: Options<GetStatusPageMaintenanceData, ThrowOnError>,
+): RequestResult<
+  GetStatusPageMaintenanceResponses,
+  GetStatusPageMaintenanceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetStatusPageMaintenanceResponses,
+    GetStatusPageMaintenanceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/maintenances/{maintenance_id}",
+    ...options,
+  });
+
+/**
+ * Change a maintenance window
+ *
+ * Before it starts every field can change; once it has started, only the
+ * title, description and end. A cancelled or completed window cannot
+ * change. Changes are shown on the page but not announced again.
+ */
+export const updateStatusPageMaintenance = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateStatusPageMaintenanceData, ThrowOnError>,
+): RequestResult<
+  UpdateStatusPageMaintenanceResponses,
+  UpdateStatusPageMaintenanceErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateStatusPageMaintenanceResponses,
+    UpdateStatusPageMaintenanceErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/maintenances/{maintenance_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether a status page needs a password
+ */
+export const getStatusPagePassword = <ThrowOnError extends boolean = false>(
+  options: Options<GetStatusPagePasswordData, ThrowOnError>,
+): RequestResult<
+  GetStatusPagePasswordResponses,
+  GetStatusPagePasswordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetStatusPagePasswordResponses,
+    GetStatusPagePasswordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/password",
+    ...options,
+  });
+
+/**
+ * Set, change or remove a status page's password
+ *
+ * With a password (8 to 256 characters), visitors must type it to read the
+ * page, its JSON or subscribe, and the page's Atom feed is not served.
+ * `null` makes the page open again. Any change signs every visitor out.
+ */
+export const setStatusPagePassword = <ThrowOnError extends boolean = false>(
+  options: Options<SetStatusPagePasswordData, ThrowOnError>,
+): RequestResult<
+  SetStatusPagePasswordResponses,
+  SetStatusPagePasswordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetStatusPagePasswordResponses,
+    SetStatusPagePasswordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/password",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Preview what a status page shows visitors, published or not
+ */
+export const previewStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<PreviewStatusPageData, ThrowOnError>,
+): RequestResult<
+  PreviewStatusPageResponses,
+  PreviewStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    PreviewStatusPageResponses,
+    PreviewStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/preview",
+    ...options,
+  });
+
+/**
+ * Publish a status page at its public URL
+ */
+export const publishStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<PublishStatusPageData, ThrowOnError>,
+): RequestResult<
+  PublishStatusPageResponses,
+  PublishStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    PublishStatusPageResponses,
+    PublishStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/publish",
+    ...options,
+  });
+
+/**
+ * Replace a status page's public URL; the old URL returns 404 immediately
+ */
+export const rotateStatusPageUrl = <ThrowOnError extends boolean = false>(
+  options: Options<RotateStatusPageUrlData, ThrowOnError>,
+): RequestResult<
+  RotateStatusPageUrlResponses,
+  RotateStatusPageUrlErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RotateStatusPageUrlResponses,
+    RotateStatusPageUrlErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/rotate-url",
+    ...options,
+  });
+
+/**
+ * Subscribers of a status page
+ *
+ * Newest first. Addresses are personal data: only callers who may change the
+ * page see them.
+ */
+export const listStatusPageSubscribers = <ThrowOnError extends boolean = false>(
+  options: Options<ListStatusPageSubscribersData, ThrowOnError>,
+): RequestResult<
+  ListStatusPageSubscribersResponses,
+  ListStatusPageSubscribersErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListStatusPageSubscribersResponses,
+    ListStatusPageSubscribersErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/subscribers",
+    ...options,
+  });
+
+/**
+ * Export the subscribers of a status page as CSV
+ *
+ * `email,state,subscribed_at,confirmed_at`, oldest first. Audit-logged.
+ */
+export const exportStatusPageSubscribers = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<ExportStatusPageSubscribersData, ThrowOnError>,
+): RequestResult<
+  ExportStatusPageSubscribersResponses,
+  ExportStatusPageSubscribersErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ExportStatusPageSubscribersResponses,
+    ExportStatusPageSubscribersErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/subscribers/export",
+    ...options,
+  });
+
+/**
+ * Delete a subscriber
+ *
+ * Removes the address from the page. The subscriber gets no more mail.
+ */
+export const deleteStatusPageSubscriber = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<DeleteStatusPageSubscriberData, ThrowOnError>,
+): RequestResult<
+  DeleteStatusPageSubscriberResponses,
+  DeleteStatusPageSubscriberErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteStatusPageSubscriberResponses,
+    DeleteStatusPageSubscriberErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/subscribers/{subscriber_id}",
+    ...options,
+  });
+
+/**
+ * Email subscription settings of a status page
+ *
+ * Whether visitors can subscribe, the sender, whether mail and links can go
+ * out (with what is missing and where to fix it) and subscriber counts.
+ */
+export const getStatusPageSubscriptions = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetStatusPageSubscriptionsData, ThrowOnError>,
+): RequestResult<
+  GetStatusPageSubscriptionsResponses,
+  GetStatusPageSubscriptionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetStatusPageSubscriptionsResponses,
+    GetStatusPageSubscriptionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/subscriptions",
+    ...options,
+  });
+
+/**
+ * Change the email subscription settings of a status page
+ *
+ * Switching subscriptions on needs a sender at a verified email domain with
+ * an active provider, and an address for the links (a public URL or a
+ * verified custom domain); otherwise 409 says what is missing.
+ */
+export const updateStatusPageSubscriptions = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateStatusPageSubscriptionsData, ThrowOnError>,
+): RequestResult<
+  UpdateStatusPageSubscriptionsResponses,
+  UpdateStatusPageSubscriptionsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateStatusPageSubscriptionsResponses,
+    UpdateStatusPageSubscriptionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/subscriptions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Unpublish a status page; its public URL returns 404 immediately
+ */
+export const unpublishStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<UnpublishStatusPageData, ThrowOnError>,
+): RequestResult<
+  UnpublishStatusPageResponses,
+  UnpublishStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    UnpublishStatusPageResponses,
+    UnpublishStatusPageErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/unpublish",
+    ...options,
+  });
+
+/**
+ * Webhooks of a status page
+ *
+ * Newest first, each with the outcome of its last delivery.
+ */
+export const listStatusPageWebhooks = <ThrowOnError extends boolean = false>(
+  options: Options<ListStatusPageWebhooksData, ThrowOnError>,
+): RequestResult<
+  ListStatusPageWebhooksResponses,
+  ListStatusPageWebhooksErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListStatusPageWebhooksResponses,
+    ListStatusPageWebhooksErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/webhooks",
+    ...options,
+  });
+
+/**
+ * Register a webhook on a status page
+ *
+ * Each new public event of the page (an incident update or resolution, a
+ * scheduled maintenance window) is posted to the URL as JSON, signed in
+ * `X-Temps-Signature` with the secret returned here, once. The URL must be
+ * `https://` and resolve to a public address. `enabled` defaults to `true`.
+ */
+export const createStatusPageWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<CreateStatusPageWebhookData, ThrowOnError>,
+): RequestResult<
+  CreateStatusPageWebhookResponses,
+  CreateStatusPageWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    CreateStatusPageWebhookResponses,
+    CreateStatusPageWebhookErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/webhooks",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a webhook
+ *
+ * Events still waiting for it are dropped.
+ */
+export const deleteStatusPageWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteStatusPageWebhookData, ThrowOnError>,
+): RequestResult<
+  DeleteStatusPageWebhookResponses,
+  DeleteStatusPageWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    DeleteStatusPageWebhookResponses,
+    DeleteStatusPageWebhookErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/webhooks/{webhook_id}",
+    ...options,
+  });
+
+/**
+ * One webhook of a status page
+ *
+ * The same shape as in the list, with the outcome of its last delivery.
+ * The signing secret is never returned again.
+ */
+export const getStatusPageWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<GetStatusPageWebhookData, ThrowOnError>,
+): RequestResult<
+  GetStatusPageWebhookResponses,
+  GetStatusPageWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetStatusPageWebhookResponses,
+    GetStatusPageWebhookErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/webhooks/{webhook_id}",
+    ...options,
+  });
+
+/**
+ * Change a webhook's URL or switch it on or off
+ */
+export const updateStatusPageWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateStatusPageWebhookData, ThrowOnError>,
+): RequestResult<
+  UpdateStatusPageWebhookResponses,
+  UpdateStatusPageWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateStatusPageWebhookResponses,
+    UpdateStatusPageWebhookErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/status-pages/{status_page_id}/webhooks/{webhook_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Public status page (HTML)
+ */
+export const getPublicStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<GetPublicStatusPageData, ThrowOnError>,
+): RequestResult<
+  GetPublicStatusPageResponses,
+  GetPublicStatusPageErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPublicStatusPageResponses,
+    GetPublicStatusPageErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}", ...options });
+
+/**
+ * Confirmation link: asks for a click
+ */
+export const statusPageConfirmForm = <ThrowOnError extends boolean = false>(
+  options: Options<StatusPageConfirmFormData, ThrowOnError>,
+): RequestResult<
+  StatusPageConfirmFormResponses,
+  StatusPageConfirmFormErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    StatusPageConfirmFormResponses,
+    StatusPageConfirmFormErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/confirm/{token}", ...options });
+
+/**
+ * Confirm a subscription
+ */
+export const statusPageConfirm = <ThrowOnError extends boolean = false>(
+  options: Options<StatusPageConfirmData, ThrowOnError>,
+): RequestResult<
+  StatusPageConfirmResponses,
+  StatusPageConfirmErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StatusPageConfirmResponses,
+    StatusPageConfirmErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/confirm/{token}", ...options });
+
+/**
+ * Public status page (Atom feed)
+ *
+ * The page's public incident updates and maintenance announcements as an
+ * Atom feed, newest first, built with the page snapshot: it carries nothing
+ * the page does not show. A password-protected page has no feed.
+ */
+export const getPublicStatusPageFeed = <ThrowOnError extends boolean = false>(
+  options: Options<GetPublicStatusPageFeedData, ThrowOnError>,
+): RequestResult<
+  GetPublicStatusPageFeedResponses,
+  GetPublicStatusPageFeedErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPublicStatusPageFeedResponses,
+    GetPublicStatusPageFeedErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/feed.atom", ...options });
+
+/**
+ * Subscribe to a status page by email
+ */
+export const statusPageSubscribe = <ThrowOnError extends boolean = false>(
+  options: Options<StatusPageSubscribeData, ThrowOnError>,
+): RequestResult<
+  StatusPageSubscribeResponses,
+  StatusPageSubscribeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StatusPageSubscribeResponses,
+    StatusPageSubscribeErrors,
+    ThrowOnError
+  >({
+    ...urlSearchParamsBodySerializer,
+    url: "/status/{slug}/subscribe",
+    ...options,
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Public status page (JSON)
+ */
+export const getPublicStatusPageJson = <ThrowOnError extends boolean = false>(
+  options: Options<GetPublicStatusPageJsonData, ThrowOnError>,
+): RequestResult<
+  GetPublicStatusPageJsonResponses,
+  GetPublicStatusPageJsonErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPublicStatusPageJsonResponses,
+    GetPublicStatusPageJsonErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/summary.json", ...options });
+
+/**
+ * Unlock a password-protected status page
+ *
+ * The password form's post. The right password sets a cookie that opens
+ * the page for 7 days and redirects to it; a wrong one shows the form
+ * again. Repeated wrong passwords from one client are refused for a while.
+ */
+export const unlockPublicStatusPage = <ThrowOnError extends boolean = false>(
+  options: Options<UnlockPublicStatusPageData, ThrowOnError>,
+): RequestResult<unknown, UnlockPublicStatusPageErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    unknown,
+    UnlockPublicStatusPageErrors,
+    ThrowOnError
+  >({
+    ...urlSearchParamsBodySerializer,
+    url: "/status/{slug}/unlock",
+    ...options,
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Unsubscribe link: asks for a click
+ */
+export const statusPageUnsubscribeForm = <ThrowOnError extends boolean = false>(
+  options: Options<StatusPageUnsubscribeFormData, ThrowOnError>,
+): RequestResult<
+  StatusPageUnsubscribeFormResponses,
+  StatusPageUnsubscribeFormErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    StatusPageUnsubscribeFormResponses,
+    StatusPageUnsubscribeFormErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/unsubscribe/{token}", ...options });
+
+/**
+ * Unsubscribe
+ */
+export const statusPageUnsubscribe = <ThrowOnError extends boolean = false>(
+  options: Options<StatusPageUnsubscribeData, ThrowOnError>,
+): RequestResult<
+  StatusPageUnsubscribeResponses,
+  StatusPageUnsubscribeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StatusPageUnsubscribeResponses,
+    StatusPageUnsubscribeErrors,
+    ThrowOnError
+  >({ url: "/status/{slug}/unsubscribe/{token}", ...options });
+
+/**
  * List host/control-plane-wide alarms with optional filters.
  */
 export const listSystemAlarms = <ThrowOnError extends boolean = false>(
@@ -21549,7 +39576,33 @@ export const listSystemAlarms = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get alarm counts by status/severity/type for system alarms (dashboard summary widget).
+ * Acknowledge or resolve many system alarms at once — either the explicit
+ * `alarm_ids` or every system alarm matching `filter`.
+ */
+export const bulkUpdateSystemAlarms = <ThrowOnError extends boolean = false>(
+  options: Options<BulkUpdateSystemAlarmsData, ThrowOnError>,
+): RequestResult<
+  BulkUpdateSystemAlarmsResponses,
+  BulkUpdateSystemAlarmsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    BulkUpdateSystemAlarmsResponses,
+    BulkUpdateSystemAlarmsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/system/alarms/bulk",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get open alarm counts by status/severity/type/age for system alarms
+ * (dashboard summary widget), optionally only for alarms fired `since` ago.
  */
 export const getSystemAlarmsSummary = <ThrowOnError extends boolean = false>(
   options?: Options<GetSystemAlarmsSummaryData, ThrowOnError>,
@@ -21609,8 +39662,32 @@ export const resolveSystemAlarm = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Silence a system alarm (and future re-fires of the same type/scope) for a
- * chosen duration, without permanently resolving it.
+ * Lift a system alarm's silence before it expires.
+ */
+export const unsilenceSystemAlarm = <ThrowOnError extends boolean = false>(
+  options: Options<UnsilenceSystemAlarmData, ThrowOnError>,
+): RequestResult<
+  UnsilenceSystemAlarmResponses,
+  UnsilenceSystemAlarmErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    UnsilenceSystemAlarmResponses,
+    UnsilenceSystemAlarmErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/system/alarms/{alarm_id}/silence",
+    ...options,
+  });
+
+/**
+ * Silence a system alarm's scope: for the chosen duration, new alarms of the
+ * same type and scope are not raised or notified. This mutes future
+ * re-fires, not just this alarm, and does not resolve it. To clear alarms
+ * from the open backlog without muting new ones, resolve them
+ * (`POST /system/alarms/bulk` accepts `older_than`); acknowledged alarms
+ * stay open.
  */
 export const silenceSystemAlarm = <ThrowOnError extends boolean = false>(
   options: Options<SilenceSystemAlarmData, ThrowOnError>,
@@ -21629,6 +39706,61 @@ export const silenceSystemAlarm = <ThrowOnError extends boolean = false>(
     ...options,
     headers: {
       "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether deployed containers can reach this Temps instance.
+ *
+ * Every deployment is given `TEMPS_API_URL`; its telemetry and error
+ * reports go to the same address. `state` is `not_reachable` when that
+ * address cannot work from a container (no external URL is set, or it is a
+ * name for "this machine") or when a connection tried from inside a
+ * running container did not open; `reason` says which, and `fix` and
+ * `setup_path` say what to change. `unknown` means nothing could be tried
+ * yet, which is normal before the first deployment.
+ */
+export const getControlPlaneReach = <ThrowOnError extends boolean = false>(
+  options?: Options<GetControlPlaneReachData, ThrowOnError>,
+): RequestResult<
+  GetControlPlaneReachResponses,
+  GetControlPlaneReachErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetControlPlaneReachResponses,
+    GetControlPlaneReachErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/system/control-plane-reach",
+    ...options,
+  });
+
+/**
+ * Receive an SES receipt notification (SNS)
+ *
+ * Called by Amazon SNS, not by users. Confirms the subscription of a topic
+ * bound to a receiving domain and queues receipt notifications.
+ */
+export const sesInboundWebhook = <ThrowOnError extends boolean = false>(
+  options: Options<SesInboundWebhookData, ThrowOnError>,
+): RequestResult<
+  SesInboundWebhookResponses,
+  SesInboundWebhookErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SesInboundWebhookResponses,
+    SesInboundWebhookErrors,
+    ThrowOnError
+  >({
+    bodySerializer: null,
+    url: "/t/webhook/ses-inbound",
+    ...options,
+    headers: {
+      "Content-Type": "text/plain",
       ...options.headers,
     },
   });
@@ -21755,6 +39887,22 @@ export const removeTeamMember = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+/**
+ * One member of a team, as listed.
+ */
+export const getTeamMember = <ThrowOnError extends boolean = false>(
+  options: Options<GetTeamMemberData, ThrowOnError>,
+): RequestResult<GetTeamMemberResponses, GetTeamMemberErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetTeamMemberResponses,
+    GetTeamMemberErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/teams/{team_id}/members/{user_id}",
+    ...options,
+  });
+
 export const updateTeamMemberRole = <ThrowOnError extends boolean = false>(
   options: Options<UpdateTeamMemberRoleData, ThrowOnError>,
 ): RequestResult<
@@ -21857,6 +40005,36 @@ export const getProjectTemplate = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/templates/{slug}",
     ...options,
+  });
+
+/**
+ * Create a template
+ *
+ * Creates every service of a template, the databases it needs, and, for a
+ * template going into a project, its shared variables and path routes. The
+ * request is checked in full, then runs in the background: poll
+ * `GET /instantiations/{id}`. Sending the same `idempotency_key` again
+ * returns the same instantiation.
+ */
+export const instantiateTemplate = <ThrowOnError extends boolean = false>(
+  options: Options<InstantiateTemplateData, ThrowOnError>,
+): RequestResult<
+  InstantiateTemplateResponses,
+  InstantiateTemplateErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    InstantiateTemplateResponses,
+    InstantiateTemplateErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/templates/{slug}/instantiate",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -22185,6 +40363,21 @@ export const deleteUser = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * One user with their roles, as listed (deleted users included, with
+ * `deleted_at` set).
+ */
+export const getUser = <ThrowOnError extends boolean = false>(
+  options: Options<GetUserData, ThrowOnError>,
+): RequestResult<GetUserResponses, GetUserErrors, ThrowOnError> =>
+  (options.client ?? client).get<GetUserResponses, GetUserErrors, ThrowOnError>(
+    {
+      security: [{ scheme: "bearer", type: "http" }],
+      url: "/users/{user_id}",
+      ...options,
+    },
+  );
+
+/**
  * Update user information (admin only)
  */
 export const updateUser = <ThrowOnError extends boolean = false>(
@@ -22202,6 +40395,65 @@ export const updateUser = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Remove another user's second factor (admin only).
+ *
+ * The recovery path for a user who lost both their authenticator and their
+ * recovery codes: their TOTP secret, recovery codes and second-factor
+ * lockout state are deleted and every session they have is revoked, so they
+ * can sign in with their password alone and enroll again. Their password,
+ * roles and API keys are left alone.
+ *
+ * Gated exactly like `POST /users/{user_id}/password`: `users:manage`, not
+ * on yourself (use `DELETE /users/me/mfa`, which takes a code), and a recent
+ * step-up for an MFA-enrolled administrator. When the instance has no other
+ * admin to ask, `temps reset-admin-password --clear-mfa` does the same
+ * offline.
+ */
+export const resetUserMfa = <ThrowOnError extends boolean = false>(
+  options: Options<ResetUserMfaData, ThrowOnError>,
+): RequestResult<ResetUserMfaResponses, ResetUserMfaErrors, ThrowOnError> =>
+  (options.client ?? client).delete<
+    ResetUserMfaResponses,
+    ResetUserMfaErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/users/{user_id}/mfa",
+    ...options,
+  });
+
+/**
+ * Reset another user's password to a generated temporary one (admin only).
+ *
+ * The recovery path for a user who lost their password when outbound email
+ * is not configured. Every browser session of the user is revoked and they
+ * must choose a new password at next sign-in. API keys are deliberately left
+ * alone, matching `POST /users/me/password`: revoking them would silently
+ * break the user's automation. The temporary password is returned once and
+ * cannot be retrieved again.
+ *
+ * Any `users:manage` principal may reset any other user, including another
+ * admin. That is the existing trust model for this permission (it can already
+ * delete users and change their roles); only resetting yourself is refused.
+ */
+export const resetUserPassword = <ThrowOnError extends boolean = false>(
+  options: Options<ResetUserPasswordData, ThrowOnError>,
+): RequestResult<
+  ResetUserPasswordResponses,
+  ResetUserPasswordErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ResetUserPasswordResponses,
+    ResetUserPasswordErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/users/{user_id}/password",
+    ...options,
   });
 
 export const restoreUser = <ThrowOnError extends boolean = false>(
@@ -22362,6 +40614,214 @@ export const createSandbox = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Read a create's steps by the `creation_id` its `POST /v1/sandboxes` sent.
+ * Only the user who started the create can read it.
+ */
+export const getSandboxCreation = <ThrowOnError extends boolean = false>(
+  options: Options<GetSandboxCreationData, ThrowOnError>,
+): RequestResult<
+  GetSandboxCreationResponses,
+  GetSandboxCreationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetSandboxCreationResponses,
+    GetSandboxCreationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/creations/{creation_id}",
+    ...options,
+  });
+
+/**
+ * Every host that can run sandboxes, with whether its default sandbox
+ * image is pulled (with download progress while it pulls), and whether
+ * Temps keeps it prepared.
+ */
+export const getSandboxImagePreparation = <
+  ThrowOnError extends boolean = false,
+>(
+  options?: Options<GetSandboxImagePreparationData, ThrowOnError>,
+): RequestResult<
+  GetSandboxImagePreparationResponses,
+  GetSandboxImagePreparationErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetSandboxImagePreparationResponses,
+    GetSandboxImagePreparationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/image-preparation",
+    ...options,
+  });
+
+/**
+ * Pull the default sandbox image on every eligible host (or one), so the
+ * first sandbox there starts without a multi-gigabyte download, and keep
+ * those hosts prepared across upgrades. Saves the policy of every host at
+ * once and returns; the hosts are asked to pull in the background and
+ * their progress is read from the GET. Admin only.
+ */
+export const prepareSandboxImages = <ThrowOnError extends boolean = false>(
+  options?: Options<PrepareSandboxImagesData, ThrowOnError>,
+): RequestResult<
+  PrepareSandboxImagesResponses,
+  PrepareSandboxImagesErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).post<
+    PrepareSandboxImagesResponses,
+    PrepareSandboxImagesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/image-preparation",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options?.headers,
+    },
+  });
+
+/**
+ * Turn keeping one host's sandbox image prepared on or off. Admin only.
+ */
+export const updateHostImagePreparation = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<UpdateHostImagePreparationData, ThrowOnError>,
+): RequestResult<
+  UpdateHostImagePreparationResponses,
+  UpdateHostImagePreparationErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateHostImagePreparationResponses,
+    UpdateHostImagePreparationErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/image-preparation/nodes/{node_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the nodes sandboxes can be placed on and the operator allow-list.
+ */
+export const getSandboxPlacement = <ThrowOnError extends boolean = false>(
+  options?: Options<GetSandboxPlacementData, ThrowOnError>,
+): RequestResult<
+  GetSandboxPlacementResponses,
+  GetSandboxPlacementErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetSandboxPlacementResponses,
+    GetSandboxPlacementErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/placement",
+    ...options,
+  });
+
+/**
+ * Set which nodes may run new sandboxes. Admin only.
+ */
+export const updateSandboxPlacement = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSandboxPlacementData, ThrowOnError>,
+): RequestResult<
+  UpdateSandboxPlacementResponses,
+  UpdateSandboxPlacementErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdateSandboxPlacementResponses,
+    UpdateSandboxPlacementErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/placement",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List every live sandbox on one node, from all owners. Admin only: it
+ * exposes other users' sandboxes.
+ */
+export const listNodeSandboxes = <ThrowOnError extends boolean = false>(
+  options: Options<ListNodeSandboxesData, ThrowOnError>,
+): RequestResult<
+  ListNodeSandboxesResponses,
+  ListNodeSandboxesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListNodeSandboxesResponses,
+    ListNodeSandboxesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/placement/nodes/{node}",
+    ...options,
+  });
+
+/**
+ * Destroy every live sandbox on a worker node, from all owners, so the node
+ * can be removed. Works on a node that is offline for good: its sandboxes
+ * are marked destroyed even when the node cannot be reached. Admin only.
+ */
+export const evictNodeSandboxes = <ThrowOnError extends boolean = false>(
+  options: Options<EvictNodeSandboxesData, ThrowOnError>,
+): RequestResult<
+  EvictNodeSandboxesResponses,
+  EvictNodeSandboxesErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    EvictNodeSandboxesResponses,
+    EvictNodeSandboxesErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/placement/nodes/{node}/evict",
+    ...options,
+  });
+
+/**
+ * Effective resource defaults and input ceilings for the requested placement.
+ */
+export const getSandboxResourceDefaults = <
+  ThrowOnError extends boolean = false,
+>(
+  options?: Options<GetSandboxResourceDefaultsData, ThrowOnError>,
+): RequestResult<
+  GetSandboxResourceDefaultsResponses,
+  GetSandboxResourceDefaultsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetSandboxResourceDefaultsResponses,
+    GetSandboxResourceDefaultsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/resource-defaults",
+    ...options,
+  });
+
+/**
  * Inspect rootfs storage: the Firecracker digest-keyed cache (with which
  * sandboxes reference each entry) and per-VM disks. Empty on Docker-only
  * hosts. Admin/read scope — this exposes host storage layout.
@@ -22411,6 +40871,10 @@ export const getSandbox = <ThrowOnError extends boolean = false>(
  *
  * `wait=true` streams `application/x-ndjson`: the first line is the
  * running envelope, the second is the finished envelope with `exitCode`.
+ * When the command's state can no longer be read before it finishes (the
+ * caller's access to a shared workspace ended, the command is gone), the
+ * second line is `{"error": {"code", "message"}}` instead; the command may
+ * still be running.
  */
 export const cmd = <ThrowOnError extends boolean = false>(
   options: Options<CmdData, ThrowOnError>,
@@ -22438,7 +40902,9 @@ export const getCmd = <ThrowOnError extends boolean = false>(
  * Stream a command's stdout/stderr as `application/x-ndjson`
  * (`@vercel/sandbox`-compatible). Each line is either
  * `{stream:"stdout"|"stderr", data:"..."}` or
- * `{stream:"error", data:{code, message}}`.
+ * `{stream:"error", data:{code, message}}`. A project member's stream on a
+ * workspace shared with them ends with an `access_ended` error line once
+ * their access ends.
  */
 export const cmdLogs = <ThrowOnError extends boolean = false>(
   options: Options<CmdLogsData, ThrowOnError>,
@@ -22450,6 +40916,29 @@ export const cmdLogs = <ThrowOnError extends boolean = false>(
       ...options,
     },
   );
+
+/**
+ * Read the steps of the create that made a sandbox, while this server still
+ * tracks it (it is running, or finished less than 15 minutes ago).
+ */
+export const getSandboxCreationBySandbox = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<GetSandboxCreationBySandboxData, ThrowOnError>,
+): RequestResult<
+  GetSandboxCreationBySandboxResponses,
+  GetSandboxCreationBySandboxErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetSandboxCreationBySandboxResponses,
+    GetSandboxCreationBySandboxErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/creation",
+    ...options,
+  });
 
 export const destroySandbox = <ThrowOnError extends boolean = false>(
   options: Options<DestroySandboxData, ThrowOnError>,
@@ -22474,8 +40963,135 @@ export const domain = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Replace which outside destinations the sandbox may reach.
+ *
+ * `{"mode": "internet"}` allows any public destination on ports 80 and 443;
+ * `{"mode": "restricted", "rules": [{"host": "api.example.com", "ports": [443]},
+ * {"cidr": "1.1.1.0/24"}]}` allows only what a rule lists (`*.example.com`
+ * matches subdomains; `ports` defaults to 80 and 443). Private, loopback,
+ * link-local and metadata destinations are refused in every mode, and the
+ * Temps model, MCP and git relays keep working whatever the policy. A
+ * refused request gets a 403 from the sandbox's proxy naming the
+ * destination and the policy.
+ *
+ * Applied before it is stored: on a running Docker sandbox the egress proxy
+ * is replaced, which interrupts outbound connections for a second or two
+ * and closes open tunnels; a stopped sandbox gets it on its next start.
+ */
+export const setEgressPolicy = <ThrowOnError extends boolean = false>(
+  options: Options<SetEgressPolicyData, ThrowOnError>,
+): RequestResult<
+  SetEgressPolicyResponses,
+  SetEgressPolicyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetEgressPolicyResponses,
+    SetEgressPolicyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/egress-policy",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Whether the sandbox records its outbound connections, and whether it can.
+ *
+ * `configured: false` says recording cannot work for this sandbox now, with
+ * `reason_code`, `reason` and, when the console can fix it, `setup_path`.
+ * Records are OpenTelemetry log records owned by the sandbox, and by its
+ * project when it has one (`logs_path` then opens them in the project's
+ * logs, filtered to this sandbox).
+ */
+export const getEgressRecording = <ThrowOnError extends boolean = false>(
+  options: Options<GetEgressRecordingData, ThrowOnError>,
+): RequestResult<
+  GetEgressRecordingResponses,
+  GetEgressRecordingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetEgressRecordingResponses,
+    GetEgressRecordingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/egress-recording",
+    ...options,
+  });
+
+/**
+ * Turn recording of the sandbox's outbound connections on or off.
+ *
+ * With recording on, every outbound connection the sandbox makes through
+ * the per-node egress proxy produces one OpenTelemetry log record when it
+ * ends, allowed or refused: destination
+ * (`server.address`, `server.port`; method and path without the query for
+ * plain HTTP), outcome and refusal reason, bytes each way and duration.
+ * Never headers, bodies or query strings. Off by default. A sandbox needs
+ * no project to record. Turning it on fails with 422 when its node cannot
+ * record, naming the sandbox, the node and what is missing, or when the
+ * sandbox runs on a backend the recorder cannot see (only Docker sandboxes
+ * record; `reason_code` is then `not_recordable`).
+ */
+export const setEgressRecording = <ThrowOnError extends boolean = false>(
+  options: Options<SetEgressRecordingData, ThrowOnError>,
+): RequestResult<
+  SetEgressRecordingResponses,
+  SetEgressRecordingErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SetEgressRecordingResponses,
+    SetEgressRecordingErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/egress-recording",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * The sandbox's recorded outbound connections, newest first.
+ *
+ * Each record is one connection (or identical refusals collapsed into
+ * one, see `count`): destination host and port, method and path for plain
+ * HTTP (never the query string), outcome and refusal reason, bytes each
+ * way and duration. Records exist only while recording is on. These are
+ * the same OpenTelemetry log records the project's logs show when the
+ * sandbox has a project, read by sandbox.
+ */
+export const listEgressRecords = <ThrowOnError extends boolean = false>(
+  options: Options<ListEgressRecordsData, ThrowOnError>,
+): RequestResult<
+  ListEgressRecordsResponses,
+  ListEgressRecordsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    ListEgressRecordsResponses,
+    ListEgressRecordsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/egress-records",
+    ...options,
+  });
+
+/**
  * The operations timeline for a sandbox (lifecycle events only — never
- * shell/exec activity), newest first.
+ * shell/exec activity), newest first. Still readable by its owner after the
+ * sandbox is destroyed, so the last event (`destroyed` or
+ * `destroyed_by_retention`) says why it is gone.
  */
 export const listEvents = <ThrowOnError extends boolean = false>(
   options: Options<ListEventsData, ThrowOnError>,
@@ -22532,6 +41148,17 @@ export const extendTimeout = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
+
+export const listDir = <ThrowOnError extends boolean = false>(
+  options: Options<ListDirData, ThrowOnError>,
+): RequestResult<ListDirResponses, ListDirErrors, ThrowOnError> =>
+  (options.client ?? client).get<ListDirResponses, ListDirErrors, ThrowOnError>(
+    {
+      security: [{ scheme: "bearer", type: "http" }],
+      url: "/v1/sandboxes/{id}/fs/list",
+      ...options,
+    },
+  );
 
 export const mkdir = <ThrowOnError extends boolean = false>(
   options: Options<MkdirData, ThrowOnError>,
@@ -22687,7 +41314,9 @@ export const killJob = <ThrowOnError extends boolean = false>(
  *
  * A "done" sentinel event fires when the broadcast channel closes
  * (the exec task has exited and dropped the sender), signalling
- * callers they can stop reading.
+ * callers they can stop reading. A project member's stream on a workspace
+ * shared with them ends instead with an `error` event (`{code, message}`)
+ * once their access ends; the job may still be running.
  */
 export const jobLogs = <ThrowOnError extends boolean = false>(
   options: Options<JobLogsData, ThrowOnError>,
@@ -22711,6 +41340,34 @@ export const pauseSandbox = <ThrowOnError extends boolean = false>(
     security: [{ scheme: "bearer", type: "http" }],
     url: "/v1/sandboxes/{id}/pause",
     ...options,
+  });
+
+/**
+ * Set who may open the sandbox's preview URLs and from which networks.
+ *
+ * The proxy applies the change within 30 seconds (its sandbox lookup
+ * cache). A visitor refused by the allow-list gets a 403 naming their
+ * address and this endpoint.
+ */
+export const updatePreviewAccess = <ThrowOnError extends boolean = false>(
+  options: Options<UpdatePreviewAccessData, ThrowOnError>,
+): RequestResult<
+  UpdatePreviewAccessResponses,
+  UpdatePreviewAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    UpdatePreviewAccessResponses,
+    UpdatePreviewAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/preview-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -22786,6 +41443,136 @@ export const setPreviewPassword = <ThrowOnError extends boolean = false>(
       "Content-Type": "application/json",
       ...options.headers,
     },
+  });
+
+/**
+ * Attach a project to a sandbox created without one.
+ *
+ * Afterwards the sandbox is attached as if it had been created with
+ * `project_id`: `runtime-environment` issues the project's linked services,
+ * and the project's members reach a workspace through their project role.
+ * Nothing is cloned or restarted. Calling it again with the same project
+ * changes nothing (`changed: false`); a sandbox attached to another project
+ * is refused with 409.
+ */
+export const sandboxAttachProject = <ThrowOnError extends boolean = false>(
+  options: Options<SandboxAttachProjectData, ThrowOnError>,
+): RequestResult<
+  SandboxAttachProjectResponses,
+  SandboxAttachProjectErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SandboxAttachProjectResponses,
+    SandboxAttachProjectErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/project",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Read which parts of the sandbox's preview need no credential, and the
+ * address of each.
+ */
+export const sandboxGetPublicAccess = <ThrowOnError extends boolean = false>(
+  options: Options<SandboxGetPublicAccessData, ThrowOnError>,
+): RequestResult<
+  SandboxGetPublicAccessResponses,
+  SandboxGetPublicAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    SandboxGetPublicAccessResponses,
+    SandboxGetPublicAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/public-access",
+    ...options,
+  });
+
+/**
+ * Make one port — or named paths on it — public, leaving the other ports
+ * alone. Replaces that port's rule when it already had one.
+ */
+export const sandboxSetPublicPortRule = <ThrowOnError extends boolean = false>(
+  options: Options<SandboxSetPublicPortRuleData, ThrowOnError>,
+): RequestResult<
+  SandboxSetPublicPortRuleResponses,
+  SandboxSetPublicPortRuleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    SandboxSetPublicPortRuleResponses,
+    SandboxSetPublicPortRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/public-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Replace every public-access rule.
+ *
+ * The proxy applies the change within 30 seconds (its sandbox lookup
+ * cache). `{"rules": []}` puts the whole preview back behind
+ * `preview_access`.
+ */
+export const sandboxReplacePublicAccess = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<SandboxReplacePublicAccessData, ThrowOnError>,
+): RequestResult<
+  SandboxReplacePublicAccessResponses,
+  SandboxReplacePublicAccessErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    SandboxReplacePublicAccessResponses,
+    SandboxReplacePublicAccessErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/public-access",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove one port's rule, putting that port back behind
+ * `preview_access`.
+ */
+export const sandboxRemovePublicPortRule = <
+  ThrowOnError extends boolean = false,
+>(
+  options: Options<SandboxRemovePublicPortRuleData, ThrowOnError>,
+): RequestResult<
+  SandboxRemovePublicPortRuleResponses,
+  SandboxRemovePublicPortRuleErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    SandboxRemovePublicPortRuleResponses,
+    SandboxRemovePublicPortRuleErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/v1/sandboxes/{id}/public-access/{port}",
+    ...options,
   });
 
 /**
@@ -22943,6 +41730,121 @@ export const cmdKill = <ThrowOnError extends boolean = false>(
   >({
     security: [{ scheme: "bearer", type: "http" }],
     url: "/v1/sandboxes/{id}/{cmd_id}/kill",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List requests sandboxes made with vault credentials
+ *
+ * Every request a sandbox on this control plane made through the credential proxy, newest first: what it asked for, whether it was brokered or refused, and what the upstream answered. Headers, bodies, query strings and credentials are never recorded. Requests from sandboxes on worker nodes are not logged yet. Kept for 30 days.
+ */
+export const listVaultAccessEvents = <ThrowOnError extends boolean = false>(
+  options?: Options<ListVaultAccessEventsData, ThrowOnError>,
+): RequestResult<
+  ListVaultAccessEventsResponses,
+  ListVaultAccessEventsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListVaultAccessEventsResponses,
+    ListVaultAccessEventsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-access-events",
+    ...options,
+  });
+
+export const getAgentProxy = <ThrowOnError extends boolean = false>(
+  options?: Options<GetAgentProxyData, ThrowOnError>,
+): RequestResult<GetAgentProxyResponses, GetAgentProxyErrors, ThrowOnError> =>
+  (options?.client ?? client).get<
+    GetAgentProxyResponses,
+    GetAgentProxyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-agent/proxy",
+    ...options,
+  });
+
+export const updateAgentProxy = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateAgentProxyData, ThrowOnError>,
+): RequestResult<
+  UpdateAgentProxyResponses,
+  UpdateAgentProxyErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).patch<
+    UpdateAgentProxyResponses,
+    UpdateAgentProxyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-agent/proxy",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const startAgentSession = <ThrowOnError extends boolean = false>(
+  options: Options<StartAgentSessionData, ThrowOnError>,
+): RequestResult<
+  StartAgentSessionResponses,
+  StartAgentSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    StartAgentSessionResponses,
+    StartAgentSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-agent/sessions",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const endAgentSession = <ThrowOnError extends boolean = false>(
+  options: Options<EndAgentSessionData, ThrowOnError>,
+): RequestResult<
+  EndAgentSessionResponses,
+  EndAgentSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).delete<
+    EndAgentSessionResponses,
+    EndAgentSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-agent/sessions/{session_id}",
+    ...options,
+  });
+
+export const renewAgentSession = <ThrowOnError extends boolean = false>(
+  options: Options<RenewAgentSessionData, ThrowOnError>,
+): RequestResult<
+  RenewAgentSessionResponses,
+  RenewAgentSessionErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    RenewAgentSessionResponses,
+    RenewAgentSessionErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/vault-agent/sessions/{session_id}/renew",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -23147,6 +42049,260 @@ export const triggerWeeklyDigest = <ThrowOnError extends boolean = false>(
     ...options,
   });
 
+export const heartbeatRun = <ThrowOnError extends boolean = false>(
+  options: Options<HeartbeatRunData, ThrowOnError>,
+): RequestResult<HeartbeatRunResponses, HeartbeatRunErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    HeartbeatRunResponses,
+    HeartbeatRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflow-runs/{run_id}/heartbeat",
+    ...options,
+  });
+
+export const getRunJournal = <ThrowOnError extends boolean = false>(
+  options: Options<GetRunJournalData, ThrowOnError>,
+): RequestResult<GetRunJournalResponses, GetRunJournalErrors, ThrowOnError> =>
+  (options.client ?? client).get<
+    GetRunJournalResponses,
+    GetRunJournalErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflow-runs/{run_id}/journal",
+    ...options,
+  });
+
+export const reportRunOutcome = <ThrowOnError extends boolean = false>(
+  options: Options<ReportRunOutcomeData, ThrowOnError>,
+): RequestResult<
+  ReportRunOutcomeResponses,
+  ReportRunOutcomeErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    ReportRunOutcomeResponses,
+    ReportRunOutcomeErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflow-runs/{run_id}/outcome",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const recordRunStep = <ThrowOnError extends boolean = false>(
+  options: Options<RecordRunStepData, ThrowOnError>,
+): RequestResult<RecordRunStepResponses, RecordRunStepErrors, ThrowOnError> =>
+  (options.client ?? client).post<
+    RecordRunStepResponses,
+    RecordRunStepErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflow-runs/{run_id}/steps",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const listWorkflowDefinitions = <ThrowOnError extends boolean = false>(
+  options?: Options<ListWorkflowDefinitionsData, ThrowOnError>,
+): RequestResult<
+  ListWorkflowDefinitionsResponses,
+  ListWorkflowDefinitionsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListWorkflowDefinitionsResponses,
+    ListWorkflowDefinitionsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/definitions",
+    ...options,
+  });
+
+export const listAllWorkflowRuns = <ThrowOnError extends boolean = false>(
+  options?: Options<ListAllWorkflowRunsData, ThrowOnError>,
+): RequestResult<
+  ListAllWorkflowRunsResponses,
+  ListAllWorkflowRunsErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    ListAllWorkflowRunsResponses,
+    ListAllWorkflowRunsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/runs",
+    ...options,
+  });
+
+export const appSendWorkflowEvent = <ThrowOnError extends boolean = false>(
+  options: Options<AppSendWorkflowEventData, ThrowOnError>,
+): RequestResult<
+  AppSendWorkflowEventResponses,
+  AppSendWorkflowEventErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AppSendWorkflowEventResponses,
+    AppSendWorkflowEventErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/events",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const getInvocationKey = <ThrowOnError extends boolean = false>(
+  options?: Options<GetInvocationKeyData, ThrowOnError>,
+): RequestResult<
+  GetInvocationKeyResponses,
+  GetInvocationKeyErrors,
+  ThrowOnError
+> =>
+  (options?.client ?? client).get<
+    GetInvocationKeyResponses,
+    GetInvocationKeyErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/invocation-key",
+    ...options,
+  });
+
+export const appSendGrantedEvent = <ThrowOnError extends boolean = false>(
+  options: Options<AppSendGrantedEventData, ThrowOnError>,
+): RequestResult<
+  AppSendGrantedEventResponses,
+  AppSendGrantedEventErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AppSendGrantedEventResponses,
+    AppSendGrantedEventErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/projects/{project_id}/environments/{environment_id}/events",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const appStartGrantedWorkflow = <ThrowOnError extends boolean = false>(
+  options: Options<AppStartGrantedWorkflowData, ThrowOnError>,
+): RequestResult<
+  AppStartGrantedWorkflowResponses,
+  AppStartGrantedWorkflowErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AppStartGrantedWorkflowResponses,
+    AppStartGrantedWorkflowErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/projects/{project_id}/environments/{environment_id}/runs",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const appStartWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<AppStartWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  AppStartWorkflowRunResponses,
+  AppStartWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    AppStartWorkflowRunResponses,
+    AppStartWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/runs",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+export const appGetWorkflowRun = <ThrowOnError extends boolean = false>(
+  options: Options<AppGetWorkflowRunData, ThrowOnError>,
+): RequestResult<
+  AppGetWorkflowRunResponses,
+  AppGetWorkflowRunErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    AppGetWorkflowRunResponses,
+    AppGetWorkflowRunErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/workflows/v1/runs/{run_id}",
+    ...options,
+  });
+
+export const getPluginAiTools = <ThrowOnError extends boolean = false>(
+  options: Options<GetPluginAiToolsData, ThrowOnError>,
+): RequestResult<
+  GetPluginAiToolsResponses,
+  GetPluginAiToolsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).get<
+    GetPluginAiToolsResponses,
+    GetPluginAiToolsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/x/plugins/{name}/ai-tools",
+    ...options,
+  });
+
+export const putPluginAiTools = <ThrowOnError extends boolean = false>(
+  options: Options<PutPluginAiToolsData, ThrowOnError>,
+): RequestResult<
+  PutPluginAiToolsResponses,
+  PutPluginAiToolsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).put<
+    PutPluginAiToolsResponses,
+    PutPluginAiToolsErrors,
+    ThrowOnError
+  >({
+    security: [{ scheme: "bearer", type: "http" }],
+    url: "/x/plugins/{name}/ai-tools",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
 /**
  * Ingest a Sentry envelope (binary payload)
  */
@@ -23167,6 +42323,46 @@ export const ingestSentryEnvelope = <ThrowOnError extends boolean = false>(
     ...options,
     headers: {
       "Content-Type": "application/octet-stream",
+      ...options.headers,
+    },
+  });
+
+export const ingestNelReports = <ThrowOnError extends boolean = false>(
+  options: Options<IngestNelReportsData, ThrowOnError>,
+): RequestResult<
+  IngestNelReportsResponses,
+  IngestNelReportsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    IngestNelReportsResponses,
+    IngestNelReportsErrors,
+    ThrowOnError
+  >({
+    url: "/{project_id}/nel/",
+    ...options,
+    headers: {
+      "Content-Type": "application/reports+json",
+      ...options.headers,
+    },
+  });
+
+export const ingestSecurityReports = <ThrowOnError extends boolean = false>(
+  options: Options<IngestSecurityReportsData, ThrowOnError>,
+): RequestResult<
+  IngestSecurityReportsResponses,
+  IngestSecurityReportsErrors,
+  ThrowOnError
+> =>
+  (options.client ?? client).post<
+    IngestSecurityReportsResponses,
+    IngestSecurityReportsErrors,
+    ThrowOnError
+  >({
+    url: "/{project_id}/security/",
+    ...options,
+    headers: {
+      "Content-Type": "application/csp-report",
       ...options.headers,
     },
   });
@@ -23193,27 +42389,3 @@ export const ingestSentryEvent = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
-
-/**
- * List audit logs with optional filtering
- */
-export const listAuditLogs = <ThrowOnError extends boolean = false>(
-  options?: Options<ListAuditLogsData, ThrowOnError>,
-): RequestResult<ListAuditLogsResponses, ListAuditLogsErrors, ThrowOnError> =>
-  (options?.client ?? client).get<
-    ListAuditLogsResponses,
-    ListAuditLogsErrors,
-    ThrowOnError
-  >({ url: "audit/logs", ...options });
-
-/**
- * Get a specific audit log entry by ID
- */
-export const getAuditLog = <ThrowOnError extends boolean = false>(
-  options: Options<GetAuditLogData, ThrowOnError>,
-): RequestResult<GetAuditLogResponses, GetAuditLogErrors, ThrowOnError> =>
-  (options.client ?? client).get<
-    GetAuditLogResponses,
-    GetAuditLogErrors,
-    ThrowOnError
-  >({ url: "audit/logs/{id}", ...options });

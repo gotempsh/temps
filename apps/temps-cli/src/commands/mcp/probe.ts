@@ -34,3 +34,43 @@ export async function probeMcpEndpoint(apiUrl: string, timeoutMs = 5000): Promis
     clearTimeout(timer)
   }
 }
+
+/** The `initialize` an app sends first, with its key. Never follows a redirect, which would carry the key elsewhere. */
+export function postInitialize(url: string, apiKey: string, timeoutMs: number): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'temps-cli', version: '1' } },
+    }),
+  })
+}
+
+/** What the instance says of a key: `unknown` when nothing it answered tells. */
+export type McpKeyCheck = { state: 'accepted' | 'rejected' } | { state: 'unknown'; reason: string }
+
+/**
+ * Whether the MCP endpoint at `url` accepts `apiKey`. Only a 401 is a key it
+ * does not know (deleted, expired, or from before the instance was set up
+ * again): a 403, a 5xx or no answer at all says nothing about the key.
+ */
+export async function checkMcpKey(url: string, apiKey: string, timeoutMs = 10_000): Promise<McpKeyCheck> {
+  try {
+    const response = await postInitialize(url, apiKey, timeoutMs)
+    await response.body?.cancel().catch(() => undefined)
+    if (response.ok) return { state: 'accepted' }
+    if (response.status === 401) return { state: 'rejected' }
+    return { state: 'unknown', reason: `the instance answered ${response.status}` }
+  } catch (error) {
+    return { state: 'unknown', reason: error instanceof Error ? error.message : String(error) }
+  }
+}

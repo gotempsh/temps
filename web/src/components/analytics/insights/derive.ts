@@ -49,6 +49,11 @@ export interface BreakdownInsightInput {
   flavor: BreakdownFlavor
   /** What the counts measure, e.g. "visitors". */
   unitLabel?: string
+  /**
+   * The count over every value, when `rows` holds only the largest ones.
+   * Shares are of this; without it, of the rows given.
+   */
+  total?: number
 }
 
 export function deriveBreakdownInsights({
@@ -57,12 +62,16 @@ export function deriveBreakdownInsights({
   plural,
   flavor,
   unitLabel = 'visitors',
+  total: allValues = 0,
 }: BreakdownInsightInput): Insight[] {
   const sorted = rows
     .filter((r) => r.count > 0)
     .slice()
     .sort((a, b) => b.count - a.count)
-  const total = sorted.reduce((sum, r) => sum + r.count, 0)
+  const total = Math.max(
+    allValues,
+    sorted.reduce((sum, r) => sum + r.count, 0)
+  )
   if (total < MIN_BREAKDOWN_TOTAL || sorted.length === 0) return []
 
   const insights: Insight[] = []
@@ -314,4 +323,83 @@ export function deriveReturnRateInsight(
     }
   }
   return null
+}
+
+/** Below this many in the previous period a change is noise, not news. */
+const MIN_KPI_PREVIOUS = 20
+/** A change smaller than this many percent is not worth a sentence. */
+const MIN_KPI_CHANGE_PERCENT = 20
+
+/**
+ * "Visitors are up 38% on the previous 24 hours." from a tile's two
+ * periods; nothing when the change is small or the previous period thin.
+ */
+export function deriveKpiChangeInsight({
+  label,
+  current,
+  previous,
+  comparison,
+}: {
+  /** Plural noun, capitalised: "Visitors". */
+  label: string
+  current: number
+  previous: number
+  /** "the previous 24 hours". */
+  comparison: string
+}): Insight | null {
+  if (previous < MIN_KPI_PREVIOUS) return null
+  const change = ((current - previous) / previous) * 100
+  if (Math.abs(change) < MIN_KPI_CHANGE_PERCENT) return null
+  const rounded = Math.round(Math.abs(change))
+  return {
+    id: `stat-kpi-${label.toLowerCase().replace(/ /g, '-')}`,
+    source: 'stat',
+    tone: change > 0 ? 'positive' : 'negative',
+    title: `${label} are ${change > 0 ? 'up' : 'down'} ${rounded}% on ${comparison}.`,
+    value: `${change > 0 ? '+' : '-'}${rounded}%`,
+  }
+}
+
+/** One hour holding at least this share of a range reads as a burst. */
+const BURST_SHARE = 80
+/** Fewer than this many in the range is too few to call a burst. */
+const MIN_BURST_TOTAL = 10
+/** A range shorter than this many hours has no "one hour" to single out. */
+const MIN_BURST_RANGE_HOURS = 6
+
+/**
+ * "Most visitors came in one hour, around 3 PM." when one hourly bucket
+ * holds most of the range, which a flat line with one spike otherwise only
+ * hints at. Times are the viewer's local time, as the chart draws them.
+ */
+export function deriveBurstInsight(
+  points: EventTimeline[],
+  rangeHours: number,
+  unitLabel = 'visitors'
+): Insight | null {
+  if (rangeHours < MIN_BURST_RANGE_HOURS) return null
+  const buckets = new Map<number, number>()
+  for (const point of points) {
+    const iso = point.date.replace(' ', 'T')
+    const time = Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(iso) ? iso : `${iso}Z`)
+    if (!Number.isFinite(time)) continue
+    const hour = Math.floor(time / 3_600_000) * 3_600_000
+    buckets.set(hour, (buckets.get(hour) ?? 0) + point.count)
+  }
+  let total = 0
+  let peak: [number, number] | null = null
+  for (const [hour, count] of buckets) {
+    total += count
+    if (!peak || count > peak[1]) peak = [hour, count]
+  }
+  if (!peak || total < MIN_BURST_TOTAL) return null
+  const share = (peak[1] / total) * 100
+  if (share < BURST_SHARE) return null
+  return {
+    id: 'stat-burst',
+    source: 'stat',
+    tone: 'neutral',
+    title: `Most ${unitLabel} came in one hour, around ${hourLabel(new Date(peak[0]).getHours())}.`,
+    value: formatShare(share),
+  }
 }

@@ -8,6 +8,13 @@
 //! - Deploying containers to various runtimes
 //! - Managing container lifecycle (start, stop, pause, etc.)
 //! - Extracting files from images
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests read fixture configuration (database/service URLs) from the environment"
+    )
+)]
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,6 +24,21 @@ use std::pin::Pin;
 use temps_core::UtcDateTime;
 use thiserror::Error;
 
+pub use temps_docker_util::image_removal::{
+    ImageRemovalOutcome, ImageRemovalRequest, ImageRemovalStatus, LabelledImage, LabelledImages,
+    ListCursor, OwnerGuard, MAX_IMAGE_REMOVAL_BATCH, MAX_LABELLED_IMAGES,
+};
+
+/// The image label naming the Temps install that built an image (see
+/// `temps_docker_housekeeping::services::image_ownership`). A node lists
+/// images by it and [`IMAGE_PROJECT_LABEL`]:
+/// [`ContainerDeployer::list_owned_images`].
+pub const IMAGE_OWNER_LABEL: &str = "sh.temps.image.instance";
+
+/// The image label naming the project an image was built for, local to the
+/// install named by [`IMAGE_OWNER_LABEL`].
+pub const IMAGE_PROJECT_LABEL: &str = "sh.temps.image.project_id";
+
 /// Backpressure-aware byte stream used when importing an OCI image.
 ///
 /// Keeping this at the trait boundary lets remote agents forward an upload
@@ -25,13 +47,20 @@ use thiserror::Error;
 pub type ImageImportStream =
     Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>;
 
+/// Directory under the Temps data directory for the large files of a running
+/// deployment: checkouts, build contexts, images in transfer.
+pub const SCRATCH_DIR_NAME: &str = "deployment-scratch";
+
 pub mod build_gate;
+pub mod build_log_redaction;
 pub mod build_protocol;
 pub mod build_timings;
 pub mod build_verification;
 pub mod compose;
 pub mod compose_interpolation;
+pub mod compose_protocol;
 mod compose_remote;
+pub mod compose_translation;
 pub mod runner_protocol;
 
 /// Callback function type for processing build logs in real-time
@@ -49,11 +78,16 @@ mod runtime_health_coordination;
 /// on the deployer's Docker toolchain. The deployer is where it is *applied*,
 /// so it is also reachable here.
 pub use temps_core::docker_socket_grant;
+pub mod control_plane_reach;
+pub mod direct_dial;
 pub mod metadata_egress;
 pub mod platform;
 pub mod plugin;
 pub mod readiness;
 pub mod remote;
+pub mod replica_aware;
+pub mod resolver_coverage;
+pub mod resolver_reachability;
 pub mod s3_static_deployer;
 pub mod static_deployer;
 pub mod static_ingestion;
@@ -196,6 +230,12 @@ pub enum BuilderError {
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
 
+    #[error("Failed to write the build context in '{path}': {source}")]
+    ScratchUnavailable {
+        path: String,
+        source: std::io::Error,
+    },
+
     #[error("Invalid context: {0}")]
     InvalidContext(String),
 
@@ -263,8 +303,50 @@ pub enum DeployerError {
         reason: String,
     },
 
+    /// A container with the requested name already exists and is labelled as
+    /// belonging to a different deployment. The deployer replaces stale
+    /// containers of the *same* deployment (a retried deploy), but never
+    /// removes another deployment's container to take its name.
+    ///
+    /// Boxed so this rarely-built variant does not enlarge every
+    /// `Result<_, DeployerError>` (and the error types that wrap it).
+    #[error(transparent)]
+    ContainerNameOwnedByAnotherDeployment(Box<ContainerNameConflict>),
+
     #[error("Other error: {0}")]
     Other(String),
+
+    /// Images on `location` could not be checked or removed, as a worker
+    /// node's agent reported it (its answer is all there is to keep).
+    /// Nothing is removed when this is returned: per-image failures are
+    /// reported in the outcomes instead.
+    #[error("Cannot remove images on {location}: {reason}")]
+    ImageRemoval { location: String, reason: String },
+
+    /// The container's variables name internal `*.temps.local` hosts, and
+    /// this host's cluster DNS resolver is not answering, so the container
+    /// would start unable to resolve them. Nothing was created.
+    #[error(
+        "Refusing to create container {container_name}: its environment points at {hosts}, \
+         which only this node's cluster DNS resolver can resolve, and that resolver is not \
+         answering right now. Check that cluster DNS is enabled and healthy under Settings > \
+         Nodes, then deploy again"
+    )]
+    ClusterDnsUnavailable {
+        container_name: String,
+        hosts: String,
+    },
+
+    /// The Docker daemon at `location` failed to `operation`, with its
+    /// error kept whole. Nothing is removed when this is returned.
+    #[error("Cannot {operation} on {location}: {source}")]
+    ImageInventory {
+        location: String,
+        operation: &'static str,
+        /// Boxed: the Docker error is large and this variant is rare.
+        #[source]
+        source: Box<temps_docker_util::DockerUtilError>,
+    },
 
     /// The local Docker daemon is unavailable in this process. Returned when
     /// a deployment is requested on a control-plane node that runs no
@@ -272,6 +354,60 @@ pub enum DeployerError {
     /// `temps join`.
     #[error(transparent)]
     DockerUnavailable(#[from] temps_core::DockerUnavailable),
+
+    /// The file capabilities of `path` in container `container_id` could
+    /// not be read on `location`. Diagnostic only: the deploy that asked
+    /// has already failed for its own reason.
+    #[error(transparent)]
+    FileCapabilities(Box<FileCapabilitiesError>),
+}
+
+/// Why the file capabilities of a path in a container could not be read.
+/// Boxed in [`DeployerError::FileCapabilities`] to keep the error small.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "Cannot read the file capabilities of '{path}' in container {container_id} on {location}: {reason}"
+)]
+pub struct FileCapabilitiesError {
+    pub container_id: String,
+    pub path: String,
+    pub location: String,
+    pub reason: String,
+}
+
+impl DeployerError {
+    /// A [`DeployerError::FileCapabilities`] for `path` in `container_id`.
+    pub fn file_capabilities(
+        container_id: &str,
+        path: &str,
+        location: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::FileCapabilities(Box::new(FileCapabilitiesError {
+            container_id: container_id.to_string(),
+            path: path.to_string(),
+            location: location.into(),
+            reason: reason.into(),
+        }))
+    }
+}
+
+/// Why a deploy refused to replace an existing container of the same name:
+/// it is labelled as another deployment's. See
+/// [`DeployerError::ContainerNameOwnedByAnotherDeployment`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "Container name '{container_name}' is already used by container {existing_container_id} \
+     of deployment {existing_deployment_id}; refusing to replace it with a container for \
+     deployment {requested_deployment}"
+)]
+pub struct ContainerNameConflict {
+    pub container_name: String,
+    pub existing_container_id: String,
+    pub existing_deployment_id: String,
+    /// The requesting deployment's ID, or `<none>` for a request that
+    /// carries no deployment label.
+    pub requested_deployment: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,12 +422,345 @@ pub struct BuildRequest {
     pub build_args_buildkit: HashMap<String, String>,
     pub platform: Option<String>,
     pub log_path: PathBuf,
+    /// Labels to stamp on the built image, on top of `built-by=temps`. Temps
+    /// records which install, project and deployment built it here
+    /// (`sh.temps.image.*`), so housekeeping can tell its own images from anyone
+    /// else's after the database rows that named them are gone.
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+    /// Values served to the Dockerfile's `RUN --mount=type=secret` steps. Never
+    /// serialized, so they cannot travel over the worker build protocol.
+    ///
+    /// When this is not empty the whole build runs on BuildKit's default network,
+    /// including through [`ImageBuilder::build_image`], which otherwise uses the
+    /// host network: secrets are only available on a solve that cannot be granted
+    /// host networking.
+    #[serde(skip)]
+    pub build_secrets: BuildSecrets,
+    /// Credentials the daemon uses to pull the Dockerfile's `FROM` images from
+    /// a private registry. Never serialized, so they cannot travel over the
+    /// worker build protocol.
+    #[serde(skip)]
+    pub registry_credentials: BuildRegistryCredentials,
+}
+
+/// The key Docker stores Docker Hub's credentials under, and the one the
+/// daemon's legacy builder looks Docker Hub up by in `X-Registry-Config`.
+const DOCKER_HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
+
+/// The key bollard's BuildKit session looks Docker Hub's credentials up by:
+/// its auth provider maps [`DOCKER_HUB_AUTH_KEY`] to this host before the
+/// lookup, so credentials held only under [`DOCKER_HUB_AUTH_KEY`] are never
+/// found by a BuildKit build.
+const DOCKER_HUB_BUILDKIT_AUTH_KEY: &str = "registry-1.docker.io";
+
+/// Most spellings of one registry's host a build's credentials are sent
+/// under. A Dockerfile uses one or two; each costs a copy of the login.
+const MAX_REGISTRY_HOST_SPELLINGS: usize = 16;
+
+/// Registry credentials for a build's base-image pulls, by registry host.
+///
+/// `Debug` prints registry hosts only, so a logged [`BuildRequest`] cannot
+/// expose a password or token.
+#[derive(Clone, Default)]
+pub struct BuildRegistryCredentials(std::collections::BTreeMap<String, RegistryLogin>);
+
+/// One registry's credentials.
+#[derive(Clone)]
+struct RegistryLogin {
+    credentials: remote::RemotePullCredentials,
+    /// How the Dockerfile's images spell the registry's host when that has
+    /// uppercase letters (`Registry.example.com`). Both builders look the
+    /// credentials up by the host exactly as the image reference has it.
+    spellings: std::collections::BTreeSet<String>,
+}
+
+impl BuildRegistryCredentials {
+    /// Credentials for the registry at `registry_url` (`registry.example.com`,
+    /// `https://registry.example.com:5000/v2`, `localhost:5000`). Returns
+    /// `None` when the URL names no host.
+    pub fn for_registry(
+        registry_url: &str,
+        credentials: remote::RemotePullCredentials,
+    ) -> Option<Self> {
+        let key = registry_auth_key(registry_url)?;
+        let login = RegistryLogin {
+            credentials,
+            spellings: Default::default(),
+        };
+        Some(Self(std::collections::BTreeMap::from([(key, login)])))
+    }
+
+    /// Add the credentials for `other`'s registries. A registry both hold
+    /// keeps the credentials it has here.
+    pub fn merge(&mut self, other: Self) {
+        for (registry, login) in other.0 {
+            self.0.entry(registry).or_insert(login);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The registries credentials are held for, as Docker names them.
+    pub fn registries(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Only the credentials for registries one of `pulled`'s images comes
+    /// from. A build is handed a registry's credentials only when its own
+    /// Dockerfile pulls from that registry; an image whose registry is not
+    /// known before the build (see [`build_protocol::PulledImages`]) earns
+    /// none. The images' own spellings of the host are kept, for
+    /// [`Self::docker_credentials`].
+    pub fn scoped_to(&self, pulled: &build_protocol::PulledImages) -> Self {
+        let mut pulled_from: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>,
+        > = Default::default();
+        for image in &pulled.images {
+            let spellings = pulled_from
+                .entry(image_registry_auth_key(image))
+                .or_default();
+            if let Some(host) = image_registry_host(image) {
+                if has_uppercase(host) && spellings.len() < MAX_REGISTRY_HOST_SPELLINGS {
+                    spellings.insert(host.to_string());
+                }
+            }
+        }
+        Self(
+            self.0
+                .iter()
+                .filter_map(|(registry, login)| {
+                    let login = RegistryLogin {
+                        spellings: pulled_from.remove(registry)?,
+                        credentials: login.credentials.clone(),
+                    };
+                    Some((registry.clone(), login))
+                })
+                .collect(),
+        )
+    }
+
+    /// Which account pulls from which registry, without any secret: each
+    /// registry with the username used there, or `token` for an identity
+    /// token. Builds whose identities differ may resolve the same `FROM` to
+    /// different images, so an identical-build fingerprint includes it.
+    /// `None` when there are no credentials.
+    pub fn identity(&self) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut identity = String::new();
+        for (registry, RegistryLogin { credentials, .. }) in &self.0 {
+            let account = match (&credentials.username, &credentials.identity_token) {
+                (Some(username), _) => format!("user:{username}"),
+                (None, Some(_)) => "token".to_string(),
+                (None, None) => "anonymous".to_string(),
+            };
+            // Length-prefixed, so no two different sets read the same.
+            identity.push_str(&format!(
+                "{}:{registry}{}:{account}\n",
+                registry.len(),
+                account.len()
+            ));
+        }
+        Some(identity)
+    }
+
+    /// The credentials in the shape bollard sends with a build: the
+    /// `X-Registry-Config` header for the legacy builder, the session's auth
+    /// provider for BuildKit. A registry whose host the build's images spell
+    /// with uppercase letters is sent under those spellings too. `None` when
+    /// there are none.
+    pub fn docker_credentials(&self) -> Option<HashMap<String, bollard::auth::DockerCredentials>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut sent = HashMap::with_capacity(self.0.len() + 1);
+        for (registry, login) in &self.0 {
+            let credentials = &login.credentials;
+            let docker_credentials = bollard::auth::DockerCredentials {
+                username: credentials.username.clone(),
+                password: credentials.password.clone(),
+                identitytoken: credentials.identity_token.clone(),
+                serveraddress: Some(registry.clone()),
+                ..Default::default()
+            };
+            // Docker Hub goes under both the legacy builder's key and the
+            // one BuildKit looks it up by.
+            if registry == DOCKER_HUB_AUTH_KEY {
+                sent.insert(
+                    DOCKER_HUB_BUILDKIT_AUTH_KEY.to_string(),
+                    docker_credentials.clone(),
+                );
+            }
+            for spelling in &login.spellings {
+                sent.insert(spelling.clone(), docker_credentials.clone());
+            }
+            sent.insert(registry.clone(), docker_credentials);
+        }
+        Some(sent)
+    }
+}
+
+impl std::fmt::Debug for BuildRegistryCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// `url` without a leading `scheme://`. Only a scheme at the very start is
+/// one: a `://` later on (inside a query, say) is left in place, so it is
+/// never mistaken for where the host begins.
+pub fn strip_url_scheme(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => url,
+    }
+}
+
+/// The host (with its port) a registry URL names, lowercased so that every
+/// spelling of it is one registry; Docker Hub under its own fixed key.
+fn registry_auth_key(registry_url: &str) -> Option<String> {
+    let without_scheme = strip_url_scheme(registry_url.trim());
+    // The authority ends at the path, the query or the fragment.
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // `user:password@` userinfo is refused, never used as the key.
+    if authority.contains('@') || !is_registry_host(authority) {
+        return None;
+    }
+    // A password may hold the `/`, `?` or `#` the authority is cut at
+    // (`user:pa/ss@host`), leaving `user:pa`, which `is_registry_host`
+    // refuses unless the password's start is all digits and reads as a
+    // port. An `@` after an authority with a port is therefore refused
+    // rather than guessed at; one after a bare host (`host?contact=a@b`) is
+    // a query or path, not userinfo.
+    // The colons inside a bracketed IPv6 address are not a port's.
+    let after_address = authority.rsplit(']').next().unwrap_or_default();
+    if after_address.contains(':') && without_scheme[authority.len()..].contains('@') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    match host.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+            Some(DOCKER_HUB_AUTH_KEY.to_string())
+        }
+        _ => Some(host),
+    }
+}
+
+fn has_uppercase(host: &str) -> bool {
+    host.chars().any(char::is_uppercase)
+}
+
+/// The registry host (with its port) `image` names, as it is written; `None`
+/// for a Docker Hub image without one (`node:22`, `library/node`). A first part
+/// with an uppercase letter is a host even without a dot or a port, as Docker
+/// reads it: a repository name cannot have one.
+fn image_registry_host(image: &str) -> Option<&str> {
+    let (host, _) = image.split_once('/')?;
+    (has_uppercase(host) || !temps_core::registry_prefix::is_docker_hub_image(image))
+        .then_some(host)
+}
+
+/// The key an image's registry credentials are held under: its registry host,
+/// lowercased, or Docker Hub's key for an image with no registry host or one on
+/// Docker Hub. Agrees with [`registry_auth_key`] for the same registry.
+fn image_registry_auth_key(image: &str) -> String {
+    let Some(host) = image_registry_host(image) else {
+        return DOCKER_HUB_AUTH_KEY.to_string();
+    };
+    let host = host.to_ascii_lowercase();
+    match host.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => DOCKER_HUB_AUTH_KEY.to_string(),
+        _ => host,
+    }
+}
+
+/// Whether `authority` is a registry host with an optional numeric port: a
+/// DNS name or IPv4 address (`registry.example.com:5000`) or a bracketed
+/// IPv6 address (`[::1]:5000`).
+fn is_registry_host(authority: &str) -> bool {
+    fn is_port(port: &str) -> bool {
+        !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let address_ok = !address.is_empty()
+            && address
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        return address_ok && (after.is_empty() || after.strip_prefix(':').is_some_and(is_port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && port.is_none_or(is_port)
+}
+
+/// Values for BuildKit secret mounts, by secret id.
+///
+/// `Debug` prints names only, so a logged [`BuildRequest`] cannot expose them.
+#[derive(Clone, Default)]
+pub struct BuildSecrets(std::collections::BTreeMap<String, String>);
+
+impl BuildSecrets {
+    pub fn new(secrets: std::collections::BTreeMap<String, String>) -> Self {
+        Self(secrets)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter()
+    }
+}
+
+impl std::fmt::Debug for BuildSecrets {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
 }
 
 /// Build request with optional log callback for real-time log streaming
 pub struct BuildRequestWithCallback {
     pub request: BuildRequest,
     pub log_callback: Option<LogCallback>,
+    /// Secret values this build must keep out of its output. Never serialized.
+    pub output_secrets: BuildOutputSecrets,
+}
+
+/// What a build must keep out of everything it records.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOutputSecrets {
+    /// Masks secret values in the deployment log, the build's log file and
+    /// the server log.
+    pub redactor: build_log_redaction::BuildLogRedactor,
+    /// Build arguments passed with a secret value, sorted. BuildKit records
+    /// every build argument with its value in its build history, so a builder
+    /// that can removes this build's history record when any is set.
+    pub history_secret_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +818,10 @@ pub struct ImageConfig {
     /// `USER`, when the image sets one.
     #[serde(default)]
     pub user: Option<String>,
+    /// The image sets a `USER` longer than `MAX_IMAGE_CONFIG_USER_BYTES`,
+    /// which `user` leaves out: the user it runs as is unknown, not root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_omitted: bool,
     /// `ENV` entries as `NAME=value`. Values are whatever the Dockerfile
     /// baked in; callers must not persist or log them.
     #[serde(default)]
@@ -377,14 +850,14 @@ impl ImageConfig {
         exposed_ports.dedup();
         exposed_ports.truncate(MAX_IMAGE_CONFIG_PORTS);
 
-        let user = user
-            .map(str::trim)
-            .filter(|user| !user.is_empty() && user.len() <= MAX_IMAGE_CONFIG_USER_BYTES)
-            .map(str::to_string);
+        let user = user.map(str::trim).filter(|user| !user.is_empty());
+        let user_omitted = user.is_some_and(|user| user.len() > MAX_IMAGE_CONFIG_USER_BYTES);
+        let user = user.filter(|_| !user_omitted).map(str::to_string);
 
         Self {
             exposed_ports,
             user,
+            user_omitted,
             env: bounded_strings(
                 env,
                 MAX_IMAGE_CONFIG_ENV_ENTRIES,
@@ -413,6 +886,15 @@ fn bounded_strings(items: &[String], max_entries: usize, max_bytes: usize) -> Ve
         kept.push(item.clone());
     }
     kept
+}
+
+/// Body of a worker agent's `POST /agent/containers/{id}/stop`. Every field is
+/// optional so an empty body (older control planes) keeps the default stop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct StopContainerRequest {
+    /// Seconds between SIGTERM and SIGKILL; the agent's default (10) when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -449,6 +931,9 @@ pub struct DeployRequest {
     #[schema(value_type = String)]
     pub log_path: PathBuf,
     pub command: Option<Vec<String>>,
+    /// Exec-form ENTRYPOINT override. None inherits; an empty vector clears it.
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
     /// Docker log rotation config (max-size, max-file). If None, uses Docker daemon defaults.
     pub log_config: Option<ContainerLogConfig>,
     /// Docker labels to apply to the container.
@@ -489,6 +974,40 @@ pub struct DeployRequest {
     /// socket is mounted.
     #[serde(default)]
     pub control_plane_grants_socket: bool,
+    /// Linux capabilities the project allowed back on top of the hardened
+    /// host config (`projects.allowed_capabilities`), read when the deploy
+    /// job was built. Only allow-listed values are representable, so a
+    /// request cannot carry `SYS_ADMIN` or `privileged`.
+    ///
+    /// `#[serde(default)]`: a request from a control plane built before
+    /// this field is fully hardened. An agent built before it ignores the
+    /// field and starts the container without the capability, so the
+    /// image fails exactly as it did before the opt-in (and is diagnosed
+    /// the same way) rather than running with anything extra.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_capabilities: Vec<temps_workload::ContainerCapability>,
+    /// The project's read-only root filesystem opt-in
+    /// (`projects.read_only_root_paths`). A worker from before this field
+    /// would ignore it, so a request that has it goes to a route such a
+    /// worker does not serve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub read_only_root: Option<temps_workload::ReadOnlyRoot>,
+    /// Internal `*.temps.local` names the control plane wrote into this
+    /// container's variables in place of a linked service's container name.
+    ///
+    /// They resolve only through the host's cluster DNS resolver, which is
+    /// applied to a container only while it answers. When this list is not
+    /// empty and the resolver is not answering at creation, the host refuses
+    /// the container with [`DeployerError::ClusterDnsUnavailable`] instead
+    /// of starting an app that can never resolve them (its DNS settings are
+    /// fixed at creation).
+    ///
+    /// `#[serde(default)]`: a request from a control plane built before this
+    /// field carries none and is created as before; an agent built before it
+    /// ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_dns_hosts: Vec<String>,
 }
 
 /// Docker container log rotation configuration
@@ -599,6 +1118,22 @@ pub enum ContainerStatus {
     Dead,
 }
 
+/// Label naming the runtime a replica runs on when it is not a Docker
+/// container (`firecracker` for a microVM). Set only on the container info
+/// the workload plane builds for its replicas; a container without it is a
+/// Docker container.
+pub const RUNTIME_LABEL: &str = "sh.temps.runtime";
+
+/// The runtime a container runs on: [`RUNTIME_LABEL`] when present, `docker`
+/// otherwise.
+pub fn container_runtime(labels: &HashMap<String, String>) -> &str {
+    labels
+        .get(RUNTIME_LABEL)
+        .map(String::as_str)
+        .filter(|runtime| !runtime.is_empty())
+        .unwrap_or("docker")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ContainerInfo {
     pub container_id: String,
@@ -698,6 +1233,13 @@ pub struct ContainerStats {
     pub network_rx_bytes: u64,
     /// Network bytes transmitted
     pub network_tx_bytes: u64,
+    /// Cumulative bytes read from block devices. `None` when the runtime
+    /// does not report it, so a chart shows "unknown" rather than zero.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub block_read_bytes: Option<u64>,
+    /// Cumulative bytes written to block devices.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub block_write_bytes: Option<u64>,
     /// Container restart count from Docker. Lets the UI render
     /// "Restarted 3×" so a restart loop is visible at a glance.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -724,6 +1266,8 @@ impl Default for ContainerStats {
             memory_percent: None,
             network_rx_bytes: 0,
             network_tx_bytes: 0,
+            block_read_bytes: None,
+            block_write_bytes: None,
             restart_count: None,
             started_at: None,
             timestamp: chrono::Utc::now(),
@@ -1042,6 +1586,34 @@ pub trait ImageBuilder: Send + Sync {
     /// Inspect an image and return its metadata including architecture
     async fn inspect_image(&self, image_name: &str) -> Result<ImageInfo, BuilderError>;
 
+    /// Every platform `image_name` can run on from this builder's local store.
+    ///
+    /// A multi-platform image (a manifest list or OCI index) pulled for
+    /// several architectures holds a runnable image for each, while
+    /// [`Self::inspect_image`] only reports the one the daemon picks for its
+    /// own architecture. The default answers with that one platform; a
+    /// builder whose store can list an image's manifests overrides it.
+    async fn image_platforms(&self, image_name: &str) -> Result<Vec<String>, BuilderError> {
+        Ok(vec![self.inspect_image(image_name).await?.platform])
+    }
+
+    /// Every platform the registry index behind `image_name` offers.
+    ///
+    /// For an image a worker pulls from its registry itself, this — not
+    /// [`Self::image_platforms`] — is what it can run: pulling a
+    /// multi-platform tag here downloads only this daemon's architecture, so
+    /// the local store holds one runnable platform of an index that may offer
+    /// many (#1892). `credentials` authenticate a private registry. An empty
+    /// result means "unknown"; the default, for builders that cannot reach a
+    /// registry, always answers that.
+    async fn registry_image_platforms(
+        &self,
+        _image_name: &str,
+        _credentials: Option<remote::RemotePullCredentials>,
+    ) -> Result<Vec<String>, BuilderError> {
+        Ok(Vec::new())
+    }
+
     /// The identity of the image `image_name` currently resolves to.
     ///
     /// `id` is whatever the daemon reports as the image ID: the config digest
@@ -1156,6 +1728,22 @@ pub trait ContainerDeployer: Send + Sync {
     /// Stop a running container
     async fn stop_container(&self, container_id: &str) -> Result<(), DeployerError>;
 
+    /// Stop a running container, giving it `grace` between SIGTERM and
+    /// SIGKILL to finish in-flight work. Used when a superseded deployment is
+    /// torn down, where the project's stop timeout applies.
+    ///
+    /// Every deployer that stops real containers overrides this. The default
+    /// is for test doubles and deployers without a grace period to honour; it
+    /// stops the container the way [`Self::stop_container`] does.
+    async fn stop_container_with_grace(
+        &self,
+        container_id: &str,
+        grace: std::time::Duration,
+    ) -> Result<(), DeployerError> {
+        let _ = grace;
+        self.stop_container(container_id).await
+    }
+
     /// Pause a running container
     async fn pause_container(&self, container_id: &str) -> Result<(), DeployerError>;
 
@@ -1180,6 +1768,26 @@ pub trait ContainerDeployer: Send + Sync {
     /// Get container logs
     async fn get_container_logs(&self, container_id: &str) -> Result<String, DeployerError>;
 
+    /// The Linux file capabilities (`security.capability`) set on `path` in
+    /// container `container_id`'s filesystem, following symlinks. Works on a
+    /// stopped or crash-looping container and never downloads the file.
+    ///
+    /// `Ok(None)`: the file has none. `Err`: they could not be read, which
+    /// is what this default says for a runtime that cannot look; callers
+    /// treat that as "unknown", never as "none".
+    async fn file_capabilities(
+        &self,
+        container_id: &str,
+        path: &str,
+    ) -> Result<Option<temps_workload::FileCapabilities>, DeployerError> {
+        Err(DeployerError::file_capabilities(
+            container_id,
+            path,
+            "this runtime",
+            "it cannot read files from containers",
+        ))
+    }
+
     /// Stream container logs
     async fn stream_container_logs(
         &self,
@@ -1191,6 +1799,46 @@ pub trait ContainerDeployer: Send + Sync {
     /// Default implementation returns true (assumes image exists) for backward compatibility.
     async fn image_exists(&self, _image_name: &str) -> Result<bool, DeployerError> {
         Ok(true)
+    }
+
+    /// Remove each requested image that no container on this runtime uses,
+    /// running or stopped, judged by image ID (see
+    /// [`temps_docker_util::image_removal`]). One outcome per request, in
+    /// order; at most [`MAX_IMAGE_REMOVAL_BATCH`] requests per call.
+    ///
+    /// A request whose image or containers cannot be read is reported
+    /// `Failed` in its outcome and nothing is removed for it. The call fails
+    /// as a whole, removing nothing, only when the runtime cannot be reached,
+    /// the batch is too large, or the runtime cannot remove images at all,
+    /// which is what this default says.
+    async fn remove_unused_images(
+        &self,
+        _requests: &[ImageRemovalRequest],
+    ) -> Result<Vec<ImageRemovalOutcome>, DeployerError> {
+        Err(DeployerError::ImageRemoval {
+            location: "this container runtime".to_string(),
+            reason: "it does not support removing images".to_string(),
+        })
+    }
+
+    /// The images on this runtime that the Temps install `owner` built for
+    /// its project `project_id` (labelled [`IMAGE_OWNER_LABEL`]`=owner` and
+    /// [`IMAGE_PROJECT_LABEL`]`=project_id`) after `after`, oldest first and
+    /// bounded by [`MAX_LABELLED_IMAGES`], with where the next page starts,
+    /// each with a container created from it if there is one. Only labels
+    /// under the image ownership prefix are kept. Asking for one project's
+    /// images keeps the daemon's answer, which Docker cannot limit, to that
+    /// project. This default says the runtime cannot list images.
+    async fn list_owned_images(
+        &self,
+        _owner: &str,
+        _project_id: i32,
+        _after: Option<&ListCursor>,
+    ) -> Result<LabelledImages, DeployerError> {
+        Err(DeployerError::ImageRemoval {
+            location: "this container runtime".to_string(),
+            reason: "it does not support listing images".to_string(),
+        })
     }
 }
 
@@ -1257,6 +1905,350 @@ impl std::fmt::Display for RestartPolicy {
 mod tests {
     use super::*;
 
+    fn registry_login(password: &str) -> remote::RemotePullCredentials {
+        remote::RemotePullCredentials {
+            username: Some("builder".to_string()),
+            password: Some(password.to_string()),
+            identity_token: None,
+            server_address: None,
+        }
+    }
+
+    /// Docker looks a registry's credentials up by its host and port, and
+    /// Docker Hub's under its own key, whatever form the settings hold the
+    /// URL in.
+    #[test]
+    fn build_registry_credentials_are_keyed_as_docker_looks_them_up() {
+        for (url, key) in [
+            ("registry.example.com", "registry.example.com"),
+            ("https://Registry.Example.com/v2/", "registry.example.com"),
+            ("http://localhost:5000", "localhost:5000"),
+            ("localhost:5000/base", "localhost:5000"),
+            (
+                "https://registry.example.com:5000?x=1",
+                "registry.example.com:5000",
+            ),
+            (
+                "https://registry.example.com:5000#v2",
+                "registry.example.com:5000",
+            ),
+            ("registry.example.com?x=1#frag", "registry.example.com"),
+            // A `://` in the query is not the scheme.
+            (
+                "registry.example.com?redirect=https://other.example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?next=https://other.example.com",
+                "registry.example.com",
+            ),
+            // An `@` in the query or path is not userinfo.
+            (
+                "registry.example.com?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            ("https://[::1]:5000/v2", "[::1]:5000"),
+            // Nor is it after an IPv6 address, whose colons are not a port.
+            ("https://[::1]?contact=ops@example.com", "[::1]"),
+            ("[2001:db8::5]/v2?contact=ops@example.com", "[2001:db8::5]"),
+            ("docker.io", DOCKER_HUB_AUTH_KEY),
+            ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
+            ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),
+        ] {
+            let credentials = BuildRegistryCredentials::for_registry(url, registry_login("pw"))
+                .unwrap_or_else(|| panic!("{url} names a registry"));
+            assert_eq!(credentials.registries().collect::<Vec<_>>(), [key], "{url}");
+            let sent = credentials
+                .docker_credentials()
+                .expect("credentials are sent");
+            assert_eq!(sent[key].username.as_deref(), Some("builder"), "{url}");
+            assert_eq!(sent[key].password.as_deref(), Some("pw"), "{url}");
+            assert_eq!(sent[key].serveraddress.as_deref(), Some(key), "{url}");
+        }
+        for url in [
+            "",
+            "   ",
+            "https://",
+            "user@registry.example.com",
+            "https://user:secret@registry.example.com/v2",
+            // The password holds the `/`, `?` or `#` the host is otherwise
+            // cut at.
+            "user:pass/word@registry.example.com",
+            "https://user:pa?ss@registry.example.com",
+            "https://user:pa#ss@registry.example.com/v2",
+            // ... and its digits would read as a port.
+            "user:1234/word@registry.example.com",
+            "[::1]:1234/word@registry.example.com",
+            "registry example.com",
+            "registry.example.com:port",
+        ] {
+            assert!(
+                BuildRegistryCredentials::for_registry(url, registry_login("pw")).is_none(),
+                "{url:?} names no registry"
+            );
+        }
+        assert!(BuildRegistryCredentials::default()
+            .docker_credentials()
+            .is_none());
+    }
+
+    /// A BuildKit build looks Docker Hub's credentials up under
+    /// `registry-1.docker.io` (bollard's auth provider rewrites the
+    /// `https://index.docker.io/v1/` key to it before the lookup), and the
+    /// legacy builder under `https://index.docker.io/v1/`: a private Docker Hub
+    /// `FROM` image is pulled with credentials by either builder.
+    #[test]
+    fn docker_hub_credentials_are_sent_under_the_keys_both_builders_look_up() {
+        for url in [
+            "docker.io",
+            "https://index.docker.io/v1/",
+            "registry-1.docker.io",
+        ] {
+            let sent = BuildRegistryCredentials::for_registry(url, registry_login("hub-pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .unwrap_or_else(|| panic!("{url} sends credentials"));
+            let mut keys = sent.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["https://index.docker.io/v1/", "registry-1.docker.io"],
+                "{url}"
+            );
+            for key in keys {
+                assert_eq!(
+                    sent[key].username.as_deref(),
+                    Some("builder"),
+                    "{url} {key}"
+                );
+                assert_eq!(sent[key].password.as_deref(), Some("hub-pw"), "{url} {key}");
+            }
+        }
+        // Another registry is sent under its own host only.
+        let sent =
+            BuildRegistryCredentials::for_registry("registry.example.com", registry_login("pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .expect("credentials are sent");
+        assert_eq!(
+            sent.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["registry.example.com"]
+        );
+    }
+
+    fn configured(url: &str, password: &str) -> BuildRegistryCredentials {
+        BuildRegistryCredentials::for_registry(url, registry_login(password))
+            .unwrap_or_else(|| panic!("{url} names a registry"))
+    }
+
+    fn scoped(credentials: &BuildRegistryCredentials, dockerfile: &str) -> Vec<String> {
+        credentials
+            .scoped_to(&build_protocol::dockerfile_pulled_images(
+                dockerfile,
+                &HashMap::new(),
+            ))
+            .registries()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A build gets the configured registry's credentials only when its own
+    /// Dockerfile pulls from that registry: a Dockerfile that only pulls
+    /// public images, or names the registry where it is not pulled, gets
+    /// none.
+    #[test]
+    fn a_build_gets_registry_credentials_only_for_registries_its_dockerfile_pulls_from() {
+        let credentials = configured("https://Registry.Example.com:5000/v2", "pw");
+        for dockerfile in [
+            "FROM registry.example.com:5000/team/base:1\n",
+            "FROM REGISTRY.example.com:5000/team/base:1 AS build\nFROM build\n",
+            "FROM node:22\nCOPY --from=registry.example.com:5000/tools /a /b\n",
+            "ARG BASE=registry.example.com:5000/team/base\nFROM $BASE\n",
+            // A platform-dependent tag does not hide the registry.
+            "ARG BASE=registry.example.com:5000/team/base:${TARGETARCH}\nFROM ${BASE}\n",
+            "# syntax=registry.example.com:5000/frontend:1\nFROM node:22\n",
+        ] {
+            assert_eq!(
+                scoped(&credentials, dockerfile),
+                ["registry.example.com:5000"],
+                "{dockerfile}"
+            );
+        }
+        for dockerfile in [
+            "FROM node:22\n",
+            "FROM other.example.com/base\n",
+            // Another port is another registry.
+            "FROM registry.example.com/base\n",
+            // A mention that pulls nothing.
+            "FROM node:22\nRUN echo registry.example.com:5000/base\n",
+            "FROM node:22\nCOPY <<EOF /x\nFROM registry.example.com:5000/base\nEOF\n",
+            // Its registry is not known before the build.
+            "FROM ${TARGETARCH}registry.example.com:5000/base\n",
+        ] {
+            assert!(
+                scoped(&credentials, dockerfile).is_empty(),
+                "{dockerfile} gets no credentials"
+            );
+        }
+
+        // Docker Hub's credentials go with a Docker Hub image in any form.
+        let hub = configured("docker.io", "hub-pw");
+        for dockerfile in [
+            "FROM node:22\n",
+            "FROM library/node\n",
+            "FROM docker.io/team/private:1\n",
+            "FROM index.docker.io/team/private\n",
+        ] {
+            assert_eq!(
+                scoped(&hub, dockerfile),
+                [DOCKER_HUB_AUTH_KEY],
+                "{dockerfile}"
+            );
+        }
+        assert!(scoped(&hub, "FROM registry.example.com/base\n").is_empty());
+    }
+
+    /// Both builders look credentials up by the host exactly as the image
+    /// reference spells it, so a host written with uppercase letters is sent
+    /// under that spelling as well, and no other registry's ever is.
+    #[test]
+    fn credentials_are_sent_under_the_host_spelling_the_dockerfile_uses() {
+        let sent_keys = |credentials: &BuildRegistryCredentials, dockerfile: &str| {
+            let sent = credentials
+                .scoped_to(&build_protocol::dockerfile_pulled_images(
+                    dockerfile,
+                    &HashMap::new(),
+                ))
+                .docker_credentials()
+                .unwrap_or_default();
+            assert!(
+                sent.values()
+                    .all(|auth| auth.password.as_deref() == Some("pw")),
+                "{dockerfile}"
+            );
+            let mut keys = sent.into_keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        };
+        let registry = configured("https://registry.example.com:5000", "pw");
+        assert_eq!(
+            sent_keys(
+                &registry,
+                "ARG HOST=Registry.Example.com:5000\n\
+                 FROM ${HOST}/base AS build\n\
+                 FROM Other.example.com/base\n\
+                 COPY --from=REGISTRY.example.com:5000/tools /a /b\n",
+            ),
+            [
+                "REGISTRY.example.com:5000",
+                "Registry.Example.com:5000",
+                "registry.example.com:5000",
+            ]
+        );
+        assert_eq!(
+            sent_keys(&registry, "FROM registry.example.com:5000/base\n"),
+            ["registry.example.com:5000"]
+        );
+        assert!(sent_keys(&registry, "FROM Registry.example.com/base\n").is_empty());
+
+        // An uppercase first part is a host even without a dot, so the image
+        // is not Docker Hub's.
+        assert_eq!(
+            sent_keys(&configured("builds", "pw"), "FROM Builds/base\n"),
+            ["Builds", "builds"]
+        );
+        let hub = configured("docker.io", "pw");
+        assert!(sent_keys(&hub, "FROM Builds/base\n").is_empty());
+        assert_eq!(
+            sent_keys(&hub, "FROM node:22\n"),
+            [DOCKER_HUB_AUTH_KEY, DOCKER_HUB_BUILDKIT_AUTH_KEY]
+        );
+
+        // However many spellings a Dockerfile uses, the login is copied a
+        // bounded number of times.
+        let many = (0..64_u32)
+            .map(|bits| {
+                let host: String = "abcdef"
+                    .chars()
+                    .enumerate()
+                    .map(|(at, ch)| match (bits >> at) & 1 {
+                        1 => ch.to_ascii_uppercase(),
+                        _ => ch,
+                    })
+                    .collect();
+                format!("FROM {host}.example.com/base\n")
+            })
+            .collect::<String>();
+        assert_eq!(
+            sent_keys(&configured("abcdef.example.com", "pw"), &many).len(),
+            MAX_REGISTRY_HOST_SPELLINGS + 1
+        );
+    }
+
+    /// The identity names each registry and the account used there, never a
+    /// password, and differs when either changes.
+    #[test]
+    fn registry_credentials_identity_names_the_account_without_its_secret() {
+        assert_eq!(BuildRegistryCredentials::default().identity(), None);
+        let identity = configured("registry.example.com", "secret-pw-41d2")
+            .identity()
+            .expect("credentials are configured");
+        assert!(identity.contains("registry.example.com"), "{identity}");
+        assert!(identity.contains("builder"), "{identity}");
+        assert!(!identity.contains("secret-pw-41d2"), "{identity}");
+
+        // A new password for the same account pulls as the same account.
+        assert_eq!(
+            configured("registry.example.com", "rotated-pw").identity(),
+            Some(identity.clone())
+        );
+        let other_account = BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            remote::RemotePullCredentials {
+                username: Some("deployer".to_string()),
+                ..registry_login("pw")
+            },
+        )
+        .and_then(|credentials| credentials.identity());
+        assert_ne!(other_account, Some(identity.clone()));
+        assert_ne!(
+            configured("other.example.com", "pw").identity(),
+            Some(identity)
+        );
+    }
+
+    /// A logged build request names the registry, never its password.
+    #[test]
+    fn a_logged_build_request_never_shows_registry_credentials() {
+        let password = "registry-password-7f3a";
+        let credentials = BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            registry_login(password),
+        )
+        .expect("a registry");
+        let request = BuildRequest {
+            cache_from: Vec::new(),
+            image_name: "app:latest".to_string(),
+            context_path: PathBuf::from("/context"),
+            dockerfile_path: None,
+            build_args: HashMap::new(),
+            build_args_buildkit: HashMap::new(),
+            platform: None,
+            log_path: PathBuf::from("/build.log"),
+            labels: HashMap::new(),
+            build_secrets: BuildSecrets::default(),
+            registry_credentials: credentials,
+        };
+        let logged = format!("{request:?}");
+        assert!(logged.contains("registry.example.com"), "{logged}");
+        assert!(!logged.contains(password), "{logged}");
+        let serialized = serde_json::to_string(&request).expect("serialize");
+        assert!(!serialized.contains(password), "{serialized}");
+        assert!(!serialized.contains("registry_credentials"), "{serialized}");
+    }
+
     #[test]
     fn image_config_keeps_sorted_unique_ports_and_skips_unparsable_ones() {
         let config = ImageConfig::from_raw(
@@ -1303,7 +2295,14 @@ mod tests {
             &[],
         );
         assert_eq!(config.user, None);
-        assert_eq!(ImageConfig::from_raw(&[], Some("  "), &[], &[]).user, None);
+        assert!(config.user_omitted, "a dropped USER is not an unset USER");
+        let unset = ImageConfig::from_raw(&[], Some("  "), &[], &[]);
+        assert_eq!((unset.user, unset.user_omitted), (None, false));
+        let kept = ImageConfig::from_raw(&[], Some(" app "), &[], &[]);
+        assert_eq!(
+            (kept.user.as_deref(), kept.user_omitted),
+            (Some("app"), false)
+        );
     }
 
     /// The image configuration is added to a wire type older agents already
@@ -1539,6 +2538,9 @@ mod tests {
         build_args.insert("ENV".to_string(), "production".to_string());
 
         let request = BuildRequest {
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test-image:latest".to_string(),
             context_path: context_path.clone(),
@@ -1583,10 +2585,14 @@ mod tests {
             restart_policy: RestartPolicy::Always,
             log_path,
             command: Some(vec!["node".to_string(), "server.js".to_string()]),
+            entrypoint: None,
             log_config: Some(ContainerLogConfig::app_default()),
             labels: HashMap::new(),
             project_slug: None,
             control_plane_grants_socket: false,
+            allowed_capabilities: Vec::new(),
+            read_only_root: None,
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.image_name, "test-image:latest");
@@ -1772,6 +2778,9 @@ mod tests {
     #[test]
     fn test_serde_serialization() {
         let request = BuildRequest {
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test:latest".to_string(),
             context_path: PathBuf::from("/tmp/build"),
@@ -1844,6 +2853,9 @@ CMD ["echo", "Hello from container"]
         build_args.insert("RUST_VERSION".to_string(), "1.70".to_string());
 
         let request = BuildRequest {
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test-app:v1.0".to_string(),
             context_path: temp_dir.path().to_path_buf(),
@@ -1911,10 +2923,14 @@ CMD ["echo", "Hello from container"]
             restart_policy: RestartPolicy::Always,
             log_path: temp_dir.path().join("deploy.log"),
             command: None, // No custom command, use default from image
+            entrypoint: None,
             log_config: Some(ContainerLogConfig::app_default()),
             labels: HashMap::new(),
             project_slug: None,
             control_plane_grants_socket: false,
+            allowed_capabilities: Vec::new(),
+            read_only_root: None,
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.environment_vars.len(), 3);
@@ -2107,6 +3123,33 @@ CMD ["echo", "Hello from container"]
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn build_secrets_never_reach_debug_output_or_the_wire() {
+        let request = BuildRequest {
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: BuildSecrets::new(
+                [("API_KEY".to_string(), "secret-value-1725".to_string())].into(),
+            ),
+            cache_from: Vec::new(),
+            image_name: "test".to_string(),
+            context_path: PathBuf::new(),
+            dockerfile_path: None,
+            build_args: HashMap::new(),
+            build_args_buildkit: HashMap::new(),
+            platform: None,
+            log_path: PathBuf::new(),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("API_KEY"), "{debug}");
+        assert!(!debug.contains("secret-value-1725"), "{debug}");
+        let serialized = serde_json::to_string(&request).unwrap();
+        assert!(!serialized.contains("secret-value-1725"), "{serialized}");
+        assert!(!serialized.contains("API_KEY"), "{serialized}");
+        let restored: BuildRequest = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.build_secrets.is_empty());
     }
 }
 

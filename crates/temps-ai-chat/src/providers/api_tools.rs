@@ -154,7 +154,9 @@ as dates before answering. In user-facing prose, show a human-readable date \
 the raw millisecond number. Do not append, quote, parenthesize, or otherwise \
 include the raw epoch-millisecond value anywhere in the answer unless the user \
 explicitly asks for it or it is needed for debugging. Do not change, \
-round, or reinterpret ordinary numeric IDs, counts, durations, or byte values.";
+round, or reinterpret ordinary numeric IDs or counts. Durations and byte \
+values follow the Numbers rule when you show them to the user, and are passed \
+to tools exactly as the API returned them.";
 
 fn build_system_appendix(root_help: &str) -> String {
     format!(
@@ -193,6 +195,12 @@ fn temps_schema(project_selector_scope: bool, _global_scope: bool) -> Value {
 
 #[async_trait]
 impl ConversationContextProvider for ApiToolsProvider {
+    fn api_tools_revision(&self) -> Option<String> {
+        self.handle
+            .get()
+            .and_then(|caller| caller.plugin_tools_revision())
+    }
+
     fn context_type(&self) -> &'static str {
         // This provider is special — it augments ALL contexts, not a specific
         // context_type.  We use a sentinel that is never stored in a conversation
@@ -369,7 +377,10 @@ mod tests {
         assert!(appendix.contains("rather than the raw millisecond number"));
         assert!(appendix.contains("Do not append, quote, parenthesize"));
         assert!(appendix.contains("not a local executable"));
-        assert!(appendix.contains("Do not change, round, or reinterpret ordinary numeric IDs"));
+        assert!(appendix
+            .contains("Do not change, round, or reinterpret ordinary numeric IDs or counts"));
+        assert!(appendix.contains("Durations and byte values follow the Numbers rule"));
+        assert!(appendix.contains("passed to tools exactly as the API returned them"));
     }
 
     #[test]

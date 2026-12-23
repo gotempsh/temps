@@ -27,7 +27,7 @@ pub struct CliLoginRequest {
 pub struct AuthTokenResponse {
     pub access_token: String,
     pub refresh_token: String,
-    pub expires_at: i64,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -77,21 +77,17 @@ pub struct RouteUser {
     pub mfa_enabled: bool,
     pub email_verified: bool,
     pub must_change_password: bool,
-    #[schema(format = "int64", example = "1683900000000")]
-    pub created_at: i64,
-    #[schema(format = "int64", example = "1683900000000")]
-    pub updated_at: i64,
-    pub deleted_at: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct RouteRole {
     pub id: i32,
     pub name: String,
-    #[schema(format = "int64", example = "1683900000000")]
-    pub created_at: i64,
-    #[schema(format = "int64", example = "1683900000000")]
-    pub updated_at: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -100,9 +96,17 @@ pub struct RouteUserWithRoles {
     pub roles: Vec<RouteRole>,
 }
 
+/// Body of `POST /users/{user_id}/roles`. The target user comes from the
+/// path; the body names only the role.
 #[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AssignRoleRequest {
-    pub user_id: i32,
+    /// Deprecated: the target is the path's `user_id`. Still accepted for
+    /// older clients, but only when it equals the path id (otherwise 400).
+    #[serde(default)]
+    #[schema(deprecated)]
+    pub user_id: Option<i32>,
+    #[schema(example = "admin")]
     pub role_type: String,
 }
 
@@ -116,12 +120,37 @@ pub struct CreateUserRequest {
     pub must_change_password: bool,
 }
 
+/// Body of `PATCH /users/{user_id}`. Unknown fields are rejected so a
+/// misspelt field is an error instead of a silent no-op.
 #[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateUserRequest {
     #[schema(example = "john.doe@example.com")]
     pub email: Option<String>,
-    #[schema(example = "John Doe")]
+    /// The new username, as in `CreateUserRequest`.
+    #[serde(default)]
+    #[schema(example = "john.doe")]
+    pub username: Option<String>,
+    /// Deprecated: the old name of `username`, still accepted. Sending both
+    /// with different values is refused.
+    #[serde(default)]
+    #[schema(deprecated, example = "john.doe")]
     pub name: Option<String>,
+}
+
+impl UpdateUserRequest {
+    /// The username the request asks for: `username`, or the deprecated
+    /// `name`. Both set to different values is an error naming the two.
+    pub fn requested_username(&self) -> Result<Option<String>, String> {
+        match (&self.username, &self.name) {
+            (Some(username), Some(name)) if username != name => Err(format!(
+                "username '{username}' and the deprecated name '{name}' disagree; \
+                 send only username"
+            )),
+            (Some(username), _) => Ok(Some(username.clone())),
+            (None, name) => Ok(name.clone()),
+        }
+    }
 }
 
 // Add a new route for self-modification
@@ -231,9 +260,9 @@ impl From<temps_entities::users::Model> for RouteUser {
             mfa_enabled: db_user.mfa_enabled,
             email_verified: db_user.email_verified,
             must_change_password: db_user.must_change_password,
-            created_at: db_user.created_at.timestamp_millis(),
-            updated_at: db_user.updated_at.timestamp_millis(),
-            deleted_at: db_user.deleted_at.map(|d| d.timestamp_millis()),
+            created_at: db_user.created_at,
+            updated_at: db_user.updated_at,
+            deleted_at: db_user.deleted_at,
         }
     }
 }
@@ -243,8 +272,8 @@ impl From<temps_entities::roles::Model> for RouteRole {
         Self {
             id: db_role.id,
             name: db_role.name,
-            created_at: db_role.created_at.timestamp_millis(),
-            updated_at: db_role.updated_at.timestamp_millis(),
+            created_at: db_role.created_at,
+            updated_at: db_role.updated_at,
         }
     }
 }
@@ -260,9 +289,9 @@ impl From<crate::user_service::ServiceUser> for RouteUser {
             mfa_enabled: service_user.mfa_enabled,
             email_verified: service_user.email_verified,
             must_change_password: service_user.must_change_password,
-            created_at: service_user.created_at.timestamp_millis(),
-            updated_at: service_user.updated_at.timestamp_millis(),
-            deleted_at: service_user.deleted_at.map(|d| d.timestamp_millis()),
+            created_at: service_user.created_at,
+            updated_at: service_user.updated_at,
+            deleted_at: service_user.deleted_at,
         }
     }
 }
@@ -272,8 +301,8 @@ impl From<crate::user_service::ServiceRole> for RouteRole {
         Self {
             id: service_role.id,
             name: service_role.name,
-            created_at: service_role.created_at.timestamp_millis(),
-            updated_at: service_role.updated_at.timestamp_millis(),
+            created_at: service_role.created_at,
+            updated_at: service_role.updated_at,
         }
     }
 }

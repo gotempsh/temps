@@ -20,6 +20,20 @@ const STATUS: Record<string, IncidentStatusView> = {
   failed: { label: 'Failed', tone: 'error' },
 }
 
+/**
+ * Whether an issue is a crash autofix can fix: an error, not a performance
+ * issue (an N+1 query is a pattern, not a crash) and not a warning, info or
+ * debug message. An event that names no level is an error.
+ */
+export function offersCrashFix(issue: {
+  issueType?: string | null
+  level?: string | null
+}): boolean {
+  if (issue.issueType === 'performance') return false
+  const level = issue.level?.toLowerCase()
+  return level !== 'warning' && level !== 'info' && level !== 'debug'
+}
+
 export function incidentStatus(status: string): IncidentStatusView {
   return STATUS[status] ?? { label: status, tone: 'muted' }
 }

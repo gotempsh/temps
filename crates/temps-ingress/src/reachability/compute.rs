@@ -15,7 +15,7 @@ use temps_core::tailnet::{TailscaleState, TAILSCALE_SERVE_COMMAND};
 use temps_core::worker_ingress::{address_scope, AddressScope, PrivateCheckOutcome};
 
 use super::model::{
-    ActionKind, AddressReachability, AddressSource, Audience, ReachAction, ReachState,
+    ActionKind, AddressReachability, AddressSource, Audience, PrivateDns, ReachAction, ReachState,
 };
 use super::run::unrecorded_message;
 
@@ -148,6 +148,111 @@ pub struct DirectIngress {
     pub check_failed: Option<String>,
 }
 
+/// The listener of Temps the DNS answer `ips` points at: the first one with
+/// an address among them, the control plane before any worker.
+pub fn direct_for<'a>(directs: &'a [DirectIngress], ips: &[IpAddr]) -> Option<&'a DirectIngress> {
+    directs
+        .iter()
+        .find(|direct| direct.ips.iter().any(|ip| ips.contains(ip)))
+}
+
+/// A host the control plane is reached at (its edge target, or its console
+/// URL's host), and every address it resolved to. None of them public is
+/// why the control plane is no direct ingress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPlaneHost {
+    pub host: String,
+    pub ips: Vec<IpAddr>,
+}
+
+/// The address the control plane is reached at directly, as the server
+/// knows it (never what the console's hostname resolves to), or why there
+/// is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlPlaneOrigin {
+    /// A public address of this server DNS can point at.
+    Address { ip: IpAddr, source: OriginSource },
+    /// The only candidate cannot be an origin, and why.
+    Refused(String),
+    /// Neither an edge target address nor a detected one.
+    Unknown,
+}
+
+/// Where a [`ControlPlaneOrigin::Address`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginSource {
+    /// The operator set the edge target to this address.
+    EdgeTarget,
+    /// The server found its own public address.
+    Detected,
+}
+
+/// Choose the control plane's origin address (the one `A` records of a
+/// direct way in point at), from what the server itself knows:
+///
+/// 1. the edge target, when the operator set it to an address;
+/// 2. the public address the server detected for itself.
+///
+/// The console's hostname is never resolved for this: behind a CDN or a
+/// reverse proxy it resolves to the proxy's edge. An address inside a known
+/// proxy's published ranges is refused with the reason, whichever source
+/// gave it; so is a non-public edge target, which the operator chose.
+pub fn control_plane_origin(
+    edge_target: Option<&str>,
+    detected: Option<IpAddr>,
+) -> ControlPlaneOrigin {
+    let configured = edge_target
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .and_then(|t| {
+            t.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+        });
+    if let Some(ip) = configured {
+        if let Some(why) = temps_core::known_proxies::origin_refusal(ip) {
+            return ControlPlaneOrigin::Refused(format!(
+                "the edge target is {ip}. {why} Set the edge target to this server's own \
+                 public address"
+            ));
+        }
+        if address_scope(ip) != AddressScope::Public {
+            return ControlPlaneOrigin::Refused(format!(
+                "the edge target {ip} is {}",
+                match address_scope(ip) {
+                    AddressScope::Private => "a private network address",
+                    AddressScope::Cgnat => "a carrier-grade NAT address, such as Tailscale's",
+                    AddressScope::Local | AddressScope::Public => "a local address",
+                }
+            ));
+        }
+        return ControlPlaneOrigin::Address {
+            ip,
+            source: OriginSource::EdgeTarget,
+        };
+    }
+    match detected {
+        Some(ip) => {
+            if let Some(why) = temps_core::known_proxies::origin_refusal(ip) {
+                return ControlPlaneOrigin::Refused(format!(
+                    "the server's outbound address is {ip}, which reaches the internet through \
+                     a proxy. {why} Set the edge target to this server's own public address"
+                ));
+            }
+            if address_scope(ip) == AddressScope::Public {
+                ControlPlaneOrigin::Address {
+                    ip,
+                    source: OriginSource::Detected,
+                }
+            } else {
+                ControlPlaneOrigin::Unknown
+            }
+        }
+        None => ControlPlaneOrigin::Unknown,
+    }
+}
+
 /// ADR 058 D9's per-hostname tunnel state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelState {
@@ -195,6 +300,48 @@ fn ip_list(ips: &[IpAddr]) -> String {
         .join(", ")
 }
 
+/// The private range an address falls in: RFC 1918, carrier-grade NAT
+/// (RFC 6598) or IPv6 unique-local. `None` for any other address.
+fn private_range(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => match v4.octets() {
+            [10, ..] => Some("10.0.0.0/8"),
+            [172, b, ..] if (16..32).contains(&b) => Some("172.16.0.0/12"),
+            [192, 168, ..] => Some("192.168.0.0/16"),
+            [100, b, ..] if (64..128).contains(&b) => Some("100.64.0.0/10"),
+            _ => None,
+        },
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => private_range(IpAddr::V4(v4)),
+            None if v6.segments()[0] & 0xfe00 == 0xfc00 => Some("fc00::/7"),
+            None => None,
+        },
+    }
+}
+
+/// The private ranges DNS answered in, when every answer is private or
+/// carrier-grade NAT; `None` when there is none or any answer is not.
+fn private_dns(ips: &[IpAddr]) -> Option<PrivateDns> {
+    if ips.is_empty()
+        || !ips.iter().all(|ip| {
+            matches!(
+                address_scope(*ip),
+                AddressScope::Private | AddressScope::Cgnat
+            )
+        })
+    {
+        return None;
+    }
+    let mut ranges: Vec<String> = Vec::new();
+    for ip in ips {
+        let range = private_range(*ip)?;
+        if !ranges.iter().any(|r| r == range) {
+            ranges.push(range.to_string());
+        }
+    }
+    Some(PrivateDns { ranges })
+}
+
 fn make_reachable() -> ReachAction {
     ReachAction::new(ActionKind::MakeReachable, "Make it reachable")
 }
@@ -233,6 +380,8 @@ pub fn address_reachability(
         action,
         network: None,
         nothing_set_up: false,
+        private_dns: None,
+        findings: Vec::new(),
     };
     // ADR 068 D4: only these verdicts may read as "no address"; every other
     // not-reachable one is a way in that broke.
@@ -314,15 +463,16 @@ pub fn address_reachability(
                 )
             }
             "error" => {
+                // A DNS write can fail while an existing record still serves traffic.
                 return verdict(
-                    ReachState::NotReachable,
+                    ReachState::Unknown,
                     way_in,
                     tunnel.detail.clone(),
                     Some(
                         ReachAction::new(ActionKind::OpenIngress, "Open the tunnel")
                             .with_href(INGRESS_SETUP_PATH),
                     ),
-                )
+                );
             }
             // A tunnel covers it but does not publish it: that is the reason
             // if nothing else serves it either.
@@ -378,10 +528,36 @@ pub fn address_reachability(
         }
     };
 
-    if let Some(direct) = directs
-        .iter()
-        .find(|d| d.ips.iter().any(|ip| ips.contains(ip)))
-    {
+    // An address whose DNS answers only private addresses is internal,
+    // usually on purpose: it works for clients on that LAN or VPN. A DNS
+    // lookup here cannot verify their route or the listener, so the state
+    // stays unknown; `private_dns` says why, and making it public is the
+    // offer, not the fix.
+    if let Some(private_dns) = private_dns(ips) {
+        let networks = match private_dns.ranges.as_slice() {
+            [one] => format!("the private network {one}"),
+            many => format!("the private networks {}", many.join(", ")),
+        };
+        return AddressReachability {
+            private_dns: Some(private_dns),
+            ..verdict(
+                ReachState::Unknown,
+                None,
+                format!(
+                    "{address} is internal: it resolves only to {}, in {networks}, so only \
+                     clients that can route there, on that network or over a VPN, can open \
+                     it. Temps can't check it from here.",
+                    ip_list(ips)
+                ),
+                Some(ReachAction::new(
+                    ActionKind::MakeReachable,
+                    "Make it public",
+                )),
+            )
+        };
+    }
+
+    if let Some(direct) = direct_for(directs, ips) {
         let way_in = Some(format!("direct:{}", direct.name));
         return match &direct.check_failed {
             Some(why) => verdict(
@@ -558,6 +734,8 @@ fn private_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         action,
         network,
         nothing_set_up: false,
+        private_dns: None,
+        findings: Vec::new(),
     };
     let listener = binding
         .listener
@@ -832,6 +1010,8 @@ fn tailnet_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         // A tailnet name exists once a run made it: set up, so never
         // `no_address` (ADR 068 D4), like a private listener.
         nothing_set_up: false,
+        private_dns: None,
+        findings: Vec::new(),
     };
     let (Some(private), Some(tailnet)) = (
         &facts.private,
@@ -1104,6 +1284,11 @@ pub fn summary(
         many => format!(" on {}", many.join(", ")),
     };
     if let Some(address) = best(ReachState::Unknown) {
+        // An internal address is not a doubt about the address: its reason
+        // says who reaches it.
+        if address.private_dns.is_some() {
+            return format!("Deployed{place}; {}", address.reason);
+        }
         return format!(
             "Deployed{place}; Temps cannot tell whether {} is reachable: {}",
             address.address, address.reason
@@ -1121,6 +1306,66 @@ pub fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_origin_is_the_edge_target_address_before_the_detected_one() {
+        assert_eq!(
+            control_plane_origin(Some(" 93.184.215.7 "), Some(ip("93.184.215.4"))),
+            ControlPlaneOrigin::Address {
+                ip: ip("93.184.215.7"),
+                source: OriginSource::EdgeTarget
+            }
+        );
+        // A hostname edge target is a CNAME target, not an address: the
+        // server's own detected address is used, never its resolution.
+        assert_eq!(
+            control_plane_origin(Some("console.example.com"), Some(ip("93.184.215.4"))),
+            ControlPlaneOrigin::Address {
+                ip: ip("93.184.215.4"),
+                source: OriginSource::Detected
+            }
+        );
+        assert_eq!(
+            control_plane_origin(None, Some(ip("192.0.2.5"))),
+            ControlPlaneOrigin::Unknown,
+            "a detected address nobody on the internet can reach is no origin"
+        );
+        assert_eq!(
+            control_plane_origin(None, None),
+            ControlPlaneOrigin::Unknown
+        );
+    }
+
+    #[test]
+    fn a_cloudflare_address_is_never_the_origin() {
+        let ControlPlaneOrigin::Refused(why) =
+            control_plane_origin(Some("104.16.0.1"), Some(ip("93.184.215.4")))
+        else {
+            panic!("a Cloudflare edge target must be refused");
+        };
+        assert!(
+            why.contains("104.16.0.1") && why.contains("Cloudflare"),
+            "{why}"
+        );
+        assert!(why.contains("edge target"), "{why}");
+
+        let ControlPlaneOrigin::Refused(why) =
+            control_plane_origin(None, Some(ip("2606:4700:3030::6815:1")))
+        else {
+            panic!("a detected Cloudflare address must be refused");
+        };
+        assert!(why.contains("Cloudflare"), "{why}");
+    }
+
+    #[test]
+    fn a_private_edge_target_is_refused_not_replaced() {
+        let ControlPlaneOrigin::Refused(why) =
+            control_plane_origin(Some("10.0.0.5"), Some(ip("93.184.215.4")))
+        else {
+            panic!("the operator's private edge target must win over detection");
+        };
+        assert!(why.contains("private network address"), "{why}");
+    }
 
     fn input(address: &str, source: AddressSource) -> AddressInput {
         AddressInput {
@@ -1244,8 +1489,10 @@ mod tests {
             ReachState::Checking
         );
         let error = address_reachability(&tunneled("error"), &[], true, "production");
-        assert_eq!(error.state, ReachState::NotReachable);
+        assert_eq!(error.state, ReachState::Unknown);
         assert_eq!(error.reason, "error detail");
+        assert!(summary(&[error], true, "production", &[])
+            .contains("cannot tell whether app.example.com is reachable"));
         assert!(!needs_lookup(
             "app.example.com",
             true,
@@ -1313,6 +1560,119 @@ mod tests {
     }
 
     #[test]
+    fn an_address_resolving_only_privately_is_internal_not_unknown_and_public() {
+        let internal = address_reachability(
+            &facts(
+                "app.internal.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        // Temps still cannot verify it from here, but says why: the address
+        // is internal, and names the network that reaches it.
+        assert_eq!(internal.state, ReachState::Unknown);
+        assert_eq!(
+            internal.private_dns,
+            Some(PrivateDns {
+                ranges: vec!["10.0.0.0/8".into()]
+            })
+        );
+        assert_eq!(
+            internal.reason,
+            "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the \
+             private network 10.0.0.0/8, so only clients that can route there, on that \
+             network or over a VPN, can open it. Temps can't check it from here."
+        );
+        // Making it public is offered, not presented as the fix.
+        let action = internal.action.clone().expect("an action");
+        assert_eq!(action.kind, ActionKind::MakeReachable);
+        assert_eq!(action.label, "Make it public");
+        assert_eq!(
+            summary(&[internal], true, "production", &["control plane".into()]),
+            "Deployed on control plane; app.internal.example.com is internal: it resolves \
+             only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can \
+             route there, on that network or over a VPN, can open it. Temps can't check it \
+             from here."
+        );
+    }
+
+    #[test]
+    fn an_internal_address_names_each_private_range_once() {
+        let internal = address_reachability(
+            &facts(
+                "app.internal.example.com",
+                Resolution::Ips(vec![
+                    ip("192.168.1.20"),
+                    ip("100.64.3.4"),
+                    ip("192.168.7.1"),
+                    ip("fd00::1"),
+                    ip("::ffff:172.20.0.1"),
+                ]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(
+            internal.private_dns.expect("private DNS").ranges,
+            vec![
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+                "fc00::/7",
+                "172.16.0.0/12"
+            ]
+        );
+        assert!(
+            internal.reason.contains(
+                "in the private networks 192.168.0.0/16, 100.64.0.0/10, fc00::/7, 172.16.0.0/12"
+            ),
+            "{}",
+            internal.reason
+        );
+    }
+
+    #[test]
+    fn a_mixed_or_public_answer_is_not_internal() {
+        // One public answer means the internet may reach it: today's
+        // verdict stands, with no private DNS on it.
+        let mixed = address_reachability(
+            &facts(
+                "app.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5"), ip("93.184.215.14")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(mixed.state, ReachState::Unknown);
+        assert_eq!(mixed.private_dns, None);
+        assert!(!mixed.reason.contains("internal"), "{}", mixed.reason);
+
+        // A loopback answer is not a private network anyone else is on.
+        let local = address_reachability(
+            &facts(
+                "app.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5"), ip("127.0.0.1")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(local.private_dns, None);
+
+        let failed = address_reachability(
+            &facts("app.example.com", Resolution::Failed("SERVFAIL".into())),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(failed.state, ReachState::Unknown);
+        assert_eq!(failed.private_dns, None);
+    }
+
+    #[test]
     fn dns_answers_without_a_known_ingress() {
         let private = address_reachability(
             &facts("app.example.com", Resolution::Ips(vec![ip("192.168.1.20")])),
@@ -1320,8 +1680,9 @@ mod tests {
             true,
             "production",
         );
-        assert_eq!(private.state, ReachState::NotReachable);
-        assert!(private.reason.contains("private address"));
+        assert_eq!(private.state, ReachState::Unknown);
+        assert!(private.reason.contains("private network"));
+        assert!(!summary(&[private], true, "production", &[]).contains("nobody"));
 
         let elsewhere = address_reachability(
             &facts(
@@ -1371,6 +1732,8 @@ mod tests {
             action: None,
             network: None,
             nothing_set_up: false,
+            private_dns: None,
+            findings: Vec::new(),
         };
         let both = vec![
             reachable("app-production.example.com", AddressSource::Generated),

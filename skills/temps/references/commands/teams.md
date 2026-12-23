@@ -25,6 +25,7 @@ List all teams
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--page <n>` | Page of 100 teams (default: 1) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `teams create` (alias: `add`)
@@ -44,6 +45,8 @@ Create a new team
 
 Show a team with its members and projects
 
+**Usage:** `teams show <team> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -53,6 +56,8 @@ Show a team with its members and projects
 ### `teams update`
 
 Update a team name or description
+
+**Usage:** `teams update <team> [options]`
 
 **Options:**
 
@@ -66,6 +71,10 @@ Update a team name or description
 
 Delete a team (removes its members and project grants)
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `teams delete <team> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -78,14 +87,29 @@ Manage team membership
 
 **Subcommands:**
 
+- `get` - Show one member of a team
 - `list` (`ls`) - List a team's members
 - `add` - Add a user to a team
 - `set-role` - Change a member's role in the team
 - `remove` (`rm`) - Remove a user from a team
 
+#### `teams members get`
+
+Show one member of a team
+
+**Usage:** `teams members get <team-id> <user-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
 #### `teams members list` (alias: `ls`)
 
 List a team's members
+
+**Usage:** `teams members list <team> [options]`
 
 **Options:**
 
@@ -96,6 +120,8 @@ List a team's members
 #### `teams members add`
 
 Add a user to a team
+
+**Usage:** `teams members add <team> [options]`
 
 **Options:**
 
@@ -109,6 +135,8 @@ Add a user to a team
 
 Change a member's role in the team
 
+**Usage:** `teams members set-role <team> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -120,6 +148,10 @@ Change a member's role in the team
 #### `teams members remove` (alias: `rm`)
 
 Remove a user from a team
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `teams members remove <team> [options]`
 
 **Options:**
 

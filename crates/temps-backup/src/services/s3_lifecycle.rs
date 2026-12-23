@@ -103,7 +103,9 @@ static SOURCE_LOCKS: std::sync::LazyLock<
 fn get_source_lock(s3_source_id: i32) -> Arc<tokio::sync::Mutex<()>> {
     SOURCE_LOCKS
         .lock()
-        .expect("source locks poisoned")
+        // The map only holds `Arc`s handed out by `or_insert_with`; a panic
+        // while it was held cannot leave it half-updated, so keep using it.
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(s3_source_id)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
@@ -235,7 +237,7 @@ impl S3LifecycleService {
         if retentions.is_empty() {
             clear_temps_rules(&client, &source.bucket_name, s3_source_id).await
         } else {
-            let rules = build_lifecycle_rules(&retentions);
+            let rules = build_lifecycle_rules(&retentions)?;
             apply_lifecycle(&client, &source.bucket_name, rules, s3_source_id).await
         }
     }
@@ -374,13 +376,20 @@ impl S3LifecycleService {
     }
 }
 
-/// Collect distinct, positive retention values across schedules. Sorted
-/// ascending so the rule order in the S3 console is human-readable.
+/// Collect distinct retention values across schedules, from one day to the
+/// longest a schedule may be given. Sorted ascending so the rule order in the
+/// S3 console is human-readable.
+///
+/// A longer period, stored before schedules had an upper bound, gets no rule:
+/// a store that computes the expiry in nanoseconds overflows past 292 years,
+/// which can expire an object at once or fail every request that matches the
+/// rule. Without a rule the store keeps the object, and the application-side
+/// retention still applies.
 fn distinct_retentions(schedules: &[temps_entities::backup_schedules::Model]) -> Vec<i32> {
     let mut vals: Vec<i32> = schedules
         .iter()
         .map(|s| s.retention_period)
-        .filter(|n| *n > 0)
+        .filter(|n| (1..=super::backup::MAX_SCHEDULE_RETENTION_DAYS).contains(n))
         .collect();
     vals.sort_unstable();
     vals.dedup();
@@ -389,7 +398,7 @@ fn distinct_retentions(schedules: &[temps_entities::backup_schedules::Model]) ->
 
 /// Build the lifecycle rule set. One rule per distinct retention value;
 /// each rule filters on the `temps-retention-days` tag.
-pub fn build_lifecycle_rules(retentions: &[i32]) -> Vec<LifecycleRule> {
+pub fn build_lifecycle_rules(retentions: &[i32]) -> Result<Vec<LifecycleRule>, BackupError> {
     retentions
         .iter()
         .map(|days| {
@@ -397,7 +406,12 @@ pub fn build_lifecycle_rules(retentions: &[i32]) -> Vec<LifecycleRule> {
                 .key("temps-retention-days")
                 .value(days.to_string())
                 .build()
-                .expect("Tag with both key and value always builds");
+                .map_err(|e| BackupError::Internal {
+                    message: format!(
+                        "failed to build S3 lifecycle tag for retention {}d: {}",
+                        days, e
+                    ),
+                })?;
 
             let filter = LifecycleRuleFilter::builder().tag(tag).build();
 
@@ -409,7 +423,12 @@ pub fn build_lifecycle_rules(retentions: &[i32]) -> Vec<LifecycleRule> {
                 .filter(filter)
                 .expiration(expiration)
                 .build()
-                .expect("LifecycleRule with id+status+filter+expiration always builds")
+                .map_err(|e| BackupError::Internal {
+                    message: format!(
+                        "failed to build S3 lifecycle rule temps-retention-{}d: {}",
+                        days, e
+                    ),
+                })
         })
         .collect()
 }
@@ -424,7 +443,12 @@ async fn apply_lifecycle(
     let config = BucketLifecycleConfiguration::builder()
         .set_rules(Some(rules))
         .build()
-        .expect("BucketLifecycleConfiguration with rules always builds");
+        .map_err(|e| BackupError::Internal {
+            message: format!(
+                "failed to build S3 lifecycle configuration ({} rules) for bucket '{}' of source {}: {}",
+                rule_count, bucket, s3_source_id, e
+            ),
+        })?;
 
     let resp = client
         .put_bucket_lifecycle_configuration()
@@ -622,13 +646,15 @@ mod tests {
             schedule_with_retention(4, 0, true), // zero == "no retention"
             schedule_with_retention(5, -1, true), // negative defensive
             schedule_with_retention(6, 90, true),
+            schedule_with_retention(7, 3651, true), // past the bound
+            schedule_with_retention(8, i32::MAX, true),
         ];
         assert_eq!(distinct_retentions(&schedules), vec![7, 30, 90]);
     }
 
     #[test]
     fn build_lifecycle_rules_one_per_retention() {
-        let rules = build_lifecycle_rules(&[7, 30]);
+        let rules = build_lifecycle_rules(&[7, 30]).unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].id(), Some("temps-retention-7d"));
         assert_eq!(rules[1].id(), Some("temps-retention-30d"));
@@ -641,7 +667,7 @@ mod tests {
 
     #[test]
     fn build_lifecycle_rules_empty_when_no_retentions() {
-        assert!(build_lifecycle_rules(&[]).is_empty());
+        assert!(build_lifecycle_rules(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -722,7 +748,7 @@ mod tests {
         bucket: &str,
         retentions: &[i32],
     ) {
-        let rules = build_lifecycle_rules(retentions);
+        let rules = build_lifecycle_rules(retentions).expect("lifecycle rules should build");
         let outcome = apply_lifecycle(client, bucket, rules, 999)
             .await
             .expect("apply_lifecycle should succeed against test backend");
@@ -824,7 +850,7 @@ mod tests {
     async fn sources_in_scope_excludes_unscheduled_operator_buckets() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-        let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(d) => d,
             Err(e) => {
                 println!("TestDatabase unavailable, skipping: {e}");
@@ -851,6 +877,7 @@ mod tests {
                 managed_by_cloud: Set(managed_by_cloud),
                 lifecycle_reconcile_failed_at: Set(None),
                 lifecycle_reconcile_generation: Set(0),
+                worker_credentials: sea_orm::ActiveValue::Set("scoped".to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
                 backing_service_id: Set(None),
@@ -949,7 +976,7 @@ mod tests {
     async fn sources_in_scope_includes_source_with_a_pending_reconcile_retry() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-        let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(d) => d,
             Err(e) => {
                 println!("TestDatabase unavailable, skipping: {e}");
@@ -976,6 +1003,7 @@ mod tests {
             managed_by_cloud: Set(false),
             lifecycle_reconcile_failed_at: Set(None),
             lifecycle_reconcile_generation: Set(0),
+            worker_credentials: sea_orm::ActiveValue::Set("scoped".to_string()),
             created_at: Set(now),
             updated_at: Set(now),
         }
@@ -1012,6 +1040,7 @@ mod tests {
             id: Set(source.id),
             lifecycle_reconcile_failed_at: Set(Some(now)),
             lifecycle_reconcile_generation: Set(0),
+            worker_credentials: sea_orm::ActiveValue::Set("scoped".to_string()),
             ..Default::default()
         }
         .update(db.as_ref())
@@ -1052,7 +1081,7 @@ mod tests {
     async fn a_stale_reconcile_attempt_cannot_clobber_a_newer_attempts_failure() {
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-        let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(d) => d,
             Err(e) => {
                 println!("TestDatabase unavailable, skipping: {e}");
@@ -1079,6 +1108,7 @@ mod tests {
             managed_by_cloud: Set(true),
             lifecycle_reconcile_failed_at: Set(None),
             lifecycle_reconcile_generation: Set(0),
+            worker_credentials: sea_orm::ActiveValue::Set("scoped".to_string()),
             created_at: Set(now),
             updated_at: Set(now),
         }

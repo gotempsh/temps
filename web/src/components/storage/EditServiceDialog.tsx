@@ -31,7 +31,10 @@ export function EditServiceDialog({
         <DialogHeader>
           <DialogTitle>Edit {service.name}</DialogTitle>
         </DialogHeader>
+        {/* Keyed by service: an edit in progress belongs to this service and
+            must never carry over to another one this dialog is reused for. */}
         <EditServiceForm
+          key={service.id}
           service={service}
           currentParameters={currentParameters}
           onCancel={() => onOpenChange(false)}

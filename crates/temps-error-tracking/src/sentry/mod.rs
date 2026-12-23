@@ -38,18 +38,23 @@
 //! Validate on ingestion (providers/sentry.rs)
 //! ```
 
+/// Attachment items: files sent with events and feedback (ADR 111, D4).
+pub mod attachments;
 pub mod dsn_handlers;
 pub mod dsn_service;
 pub mod envelope;
+pub mod forwarding;
 pub mod handlers;
 pub mod logs;
 pub mod mapper;
+pub mod parse_budget;
+pub mod rate_limit_header;
 pub mod rate_limiter;
 pub mod service;
 pub mod types;
 
 // Re-exports for convenience
-pub use dsn_service::DSNService;
+pub use dsn_service::{build_dsn, DSNService};
 pub use envelope::{Envelope, EnvelopeError, EnvelopeItem};
 pub use handlers::SENTRY_TUNNEL_ROUTE_PATH;
 pub use service::SentryIngestionService;

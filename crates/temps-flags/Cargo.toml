@@ -5,14 +5,20 @@
 name = "temps-flags"
 version.workspace = true
 edition.workspace = true
+description = "Feature flags: per-project flags with per-environment values, evaluation and bucketing, changed without a redeploy"
 license.workspace = true
 authors.workspace = true
 
 [dependencies]
 # Internal crates
 temps-core = { path = "../temps-core" }
-temps-auth = { path = "../temps-auth" }
+temps-authz = { path = "../temps-authz" }
 temps-entities = { path = "../temps-entities" }
+temps-routes = { path = "../temps-routes" }
+temps-geo = { path = "../temps-geo" }
+# The daily visitor id of a cookieless project (ADR 109 D3), which flag
+# rollouts bucket an anonymous visitor by.
+temps-analytics = { path = "../temps-analytics" }
 
 # Web framework
 axum.workspace = true
@@ -22,7 +28,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 # Error handling & logging
-anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -40,6 +45,18 @@ sea-orm.workspace = true
 sha2.workspace = true
 hex.workspace = true
 
+# `matches` conditions: linear-time, size-limited patterns
+regex.workspace = true
+
+# Evaluation endpoints: lock-free flag cache, bounded loads, implicit context
+arc-swap.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+woothee.workspace = true
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
+temps-test-utils = { path = "../temps-test-utils" }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 async-trait.workspace = true
+
+[lints]
+workspace = true

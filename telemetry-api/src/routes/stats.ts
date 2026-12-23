@@ -2,9 +2,57 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Pool } from "pg";
+import { countLatestInventory, countUsageBreakdowns } from "../db/usage.js";
+import {
+  breakdownTriples,
+  INVENTORY_SUFFIX,
+  inventoryPairs,
+  isAllowedBreakdown,
+  isAllowedInventory,
+} from "../usage-contract.js";
 
 export function createStatsRoutes(pool: Pool) {
   return {
+    // GET /v1/stats/usage — how installs use each feature (30 days).
+    // `breakdowns`: per event and allowlisted property, events and distinct
+    // instances per label. `inventory`: from each instance's latest
+    // heartbeat, how many instances sit in each count band of each feature.
+    // Counts only; never an anonymous_id.
+    async getUsage(_req: Request): Promise<Response> {
+      const [breakdown, inventory] = await Promise.all([
+        countUsageBreakdowns(pool, breakdownTriples()),
+        countLatestInventory(pool, inventoryPairs()),
+      ]);
+
+      // The queries already match only listed values; check again here so
+      // the response never depends on the SQL alone.
+      const breakdowns = breakdown
+        .filter((r) => isAllowedBreakdown(r.event_type, r.property, r.value))
+        .map((r) => ({
+          event: r.event_type,
+          property: r.property,
+          value: r.value,
+          events: parseInt(r.events, 10),
+          instances: parseInt(r.instances, 10),
+        }))
+        .sort((a, b) =>
+          a.event.localeCompare(b.event) || a.property.localeCompare(b.property) || b.events - a.events,
+        );
+
+      return Response.json({
+        window: "last_30_days",
+        breakdowns,
+        inventory: inventory
+          .filter((r) => isAllowedInventory(r.property, r.value))
+          .map((r) => ({
+            feature: r.property.slice(0, -INVENTORY_SUFFIX.length),
+            bucket: r.value,
+            instances: parseInt(r.instances, 10),
+          }))
+          .sort((a, b) => a.feature.localeCompare(b.feature) || b.instances - a.instances),
+      });
+    },
+
     // GET /v1/stats/overview — aggregate product health numbers
     async getOverview(_req: Request): Promise<Response> {
       const { rows } = await pool.query<{

@@ -4,15 +4,18 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { nextPageHint, pageQuery, type PageFlags } from '../../lib/page-options.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
-  listAnalyticsIngestKeys,
   createAnalyticsIngestKey,
-  updateAnalyticsIngestKey,
-  rotateAnalyticsIngestKey,
-  revokeAnalyticsIngestKey,
+  getAnalyticsIngestKey,
   getProjectBySlug,
+  listAnalyticsIngestKeys,
+  revokeAnalyticsIngestKey,
+  rotateAnalyticsIngestKey,
+  updateAnalyticsIngestKey,
 } from '../../api/sdk.gen.js'
+import { endpoint } from '../../lib/endpoint.js'
 import type {
   AnalyticsIngestKey,
   CreateAnalyticsIngestKeyRequest,
@@ -31,9 +34,11 @@ import {
   info,
   warning,
   keyValue,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 
-interface ListOptions {
+interface ListOptions extends PageFlags {
   project?: string
   json?: boolean
 }
@@ -97,11 +102,19 @@ export function registerAnalyticsKeysCommands(analytics: Command): void {
       'Manage analytics ingest keys (pa_...) for apps Temps does not deploy',
     )
 
+  endpoint(keys, getAnalyticsIngestKey, {
+    name: 'get',
+    description: 'Show one analytics ingest key',
+    path: { project_id: 'project', key_id: 'int' },
+  })
+
   keys
     .command('list')
     .alias('ls')
     .description('List analytics ingest keys for a project')
     .option('-p, --project <project>', 'Project slug or ID')
+    .option('--page <n>', 'Page number (default: 1)')
+    .option('--page-size <n>', 'Items per page (default: 20, max: 100)')
     .option('--json', 'Output in JSON format')
     .action(listIngestKeysAction)
 
@@ -187,24 +200,28 @@ async function listIngestKeysAction(options: ListOptions): Promise<void> {
 
   const projectId = await resolveProjectId(options.project)
 
-  const keys = await withSpinner('Fetching analytics ingest keys...', async () => {
+  const query = pageQuery(options)
+  const result = await withSpinner('Fetching analytics ingest keys...', async () => {
     const { data, error } = await listAnalyticsIngestKeys({
       client,
       path: { project_id: projectId },
+      query,
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data ?? []
+    if (!data) throw new Error(`Failed to list analytics ingest keys of project ${projectId}: empty response`)
+    return data
   })
 
   if (options.json) {
-    json(keys)
+    json(result)
     return
   }
 
+  const keys = result.items
   newline()
-  header(`${icons.key} Analytics ingest keys (${keys.length})`)
+  header(`${icons.key} Analytics ingest keys (${keys.length} of ${result.total})`)
 
   if (keys.length === 0) {
     info('No analytics ingest keys found for this project')
@@ -240,6 +257,8 @@ async function listIngestKeysAction(options: ListOptions): Promise<void> {
   ]
 
   printTable(keys, columns, { style: 'minimal' })
+  const more = nextPageHint(result)
+  if (more) info(more)
   newline()
 }
 
@@ -253,7 +272,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.environmentId !== undefined) {
     environmentId = parseInt(options.environmentId, 10)
     if (isNaN(environmentId)) {
-      warning('Invalid environment ID')
+      failure('Invalid environment ID')
       return
     }
   }
@@ -262,7 +281,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.rateLimit !== undefined) {
     rateLimit = parseInt(options.rateLimit, 10)
     if (isNaN(rateLimit)) {
-      warning('Invalid --rate-limit: expected an integer')
+      failure('Invalid --rate-limit: expected an integer')
       return
     }
   }
@@ -271,7 +290,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.allowedOrigins !== undefined) {
     origins = parseOrigins(options.allowedOrigins)
     if (origins.length === 0) {
-      warning('--allowed-origins was empty; omit it to allow any origin')
+      failure('--allowed-origins was empty; omit it to allow any origin')
       return
     }
   }
@@ -327,13 +346,13 @@ async function updateIngestKeyAction(options: UpdateOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
   const built = buildIngestKeyUpdateBody(options)
   if (!built.ok) {
-    warning(built.error)
+    failure(built.error)
     return
   }
 
@@ -370,7 +389,7 @@ async function rotateIngestKeyAction(options: RotateOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
@@ -384,7 +403,7 @@ async function rotateIngestKeyAction(options: RotateOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -422,7 +441,7 @@ async function revokeIngestKeyAction(options: RevokeOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
@@ -438,7 +457,7 @@ async function revokeIngestKeyAction(options: RevokeOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

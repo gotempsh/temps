@@ -45,6 +45,8 @@ import {
   newline,
   success,
   warning,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 import { formatBytes } from './restore.js'
 
@@ -420,7 +422,7 @@ async function importDataAction(options: ImportDataOptions): Promise<void> {
       message: `Type '${options.target}' to confirm dropping it and importing into a fresh database`,
     })
     if (confirmTarget !== options.target) {
-      warning('The name did not match. Aborted.')
+      failure('The name did not match. Aborted.')
       return
     }
   }
@@ -441,7 +443,7 @@ async function importDataAction(options: ImportDataOptions): Promise<void> {
       default: false,
     })
     if (!go) {
-      warning('Aborted.')
+      cancelled('Aborted.')
       return
     }
   }

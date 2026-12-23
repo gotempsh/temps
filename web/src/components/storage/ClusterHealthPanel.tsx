@@ -40,6 +40,7 @@ import {
   type MemberHealthBucket,
 } from '@/lib/cluster-health'
 import { ScrollRegion } from '@/components/ui/scroll-region'
+import { SwitchoverBanner } from '@/components/storage/SwitchoverBanner'
 
 interface Props {
   serviceId: number
@@ -141,7 +142,7 @@ export function ClusterHealthPanel({
     return (
       <Card>
         <CardHeader>
-          <CardTitle>Cluster Health</CardTitle>
+          <CardTitle>Cluster health</CardTitle>
           <CardDescription>Loading per-member health…</CardDescription>
         </CardHeader>
       </Card>
@@ -155,7 +156,7 @@ export function ClusterHealthPanel({
     return (
       <Card>
         <CardHeader>
-          <CardTitle>Cluster Health</CardTitle>
+          <CardTitle>Cluster health</CardTitle>
         </CardHeader>
         <CardContent>
           <Alert variant="destructive">
@@ -175,7 +176,7 @@ export function ClusterHealthPanel({
       <CardHeader>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <CardTitle>Cluster Health</CardTitle>
+            <CardTitle>Cluster health</CardTitle>
             <CardDescription>
               Live state from pg_auto_failover monitor — polls every{' '}
               {refetchInterval ? `${refetchInterval / 1000}s` : 'manual'}
@@ -216,6 +217,10 @@ export function ClusterHealthPanel({
         {report.protection && (
           <ProtectionBanner protection={report.protection} />
         )}
+        <SwitchoverBanner
+          switchover={report.switchover}
+          fencedMembers={report.fenced_members}
+        />
         {report.monitor_error ? (
           <Alert variant="destructive">
             <AlertDescription>
@@ -284,7 +289,7 @@ function ProtectionBanner({
     )
   }
   return (
-    <Alert variant="warning">
+    <Alert variant={tone === 'no-writes' ? 'destructive' : 'warning'}>
       <ShieldAlert className="h-4 w-4" aria-hidden="true" />
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription>{body}</AlertDescription>

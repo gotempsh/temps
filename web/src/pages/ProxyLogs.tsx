@@ -3,27 +3,35 @@
 
 import { PageContainer, PageHeader } from '@/components/layout/PageContainer'
 
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { getProxyLogsQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { ProxyLogsDataTable } from '@/components/proxy-logs/ProxyLogsDataTable'
+import { RefreshButton } from '@/components/ui/refresh-button'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
 export default function ProxyLogs() {
   const { setBreadcrumbs } = useBreadcrumbs()
+  const [refreshedAt, setRefreshedAt] = useState<number>()
 
   useEffect(() => {
-    setBreadcrumbs([{ label: 'Proxy Logs' }])
+    setBreadcrumbs([{ label: 'Proxy logs' }])
   }, [setBreadcrumbs])
 
-  usePageTitle('Proxy Logs')
+  usePageTitle('Proxy logs')
 
   return (
     <PageContainer innerClassName="space-y-6">
       <PageHeader
-        title="Proxy Logs"
-        description="Advanced proxy request logs with comprehensive filtering and sorting"
+        title="Proxy logs"
+        actions={
+          <RefreshButton
+            queryKeys={[getProxyLogsQueryKey()]}
+            onRefresh={() => setRefreshedAt(Date.now())}
+          />
+        }
       />
-      <ProxyLogsDataTable />
+      <ProxyLogsDataTable refreshedAt={refreshedAt} />
     </PageContainer>
   )
 }

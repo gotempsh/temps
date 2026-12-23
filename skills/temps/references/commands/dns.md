@@ -39,26 +39,26 @@ Add a new DNS provider
 | `-t, --type <type>` | Provider type (cloudflare, bunny, route53, digitalocean, namecheap, gcp, azure, manual) | - | No |
 | `-n, --name <name>` | Provider name | - | No |
 | `-d, --description <description>` | Provider description | - | No |
-| `--api-token <token>` | API token (Cloudflare, DigitalOcean; prefer --api-token-stdin to keep it out of shell history) | - | No |
+| `--api-token <token>` | API token (Cloudflare, DigitalOcean; prefer --api-token-stdin to keep it out of shell history) (a secret: agents use `--api-token-stdin`, never this flag) | - | No |
 | `--api-token-stdin` | Read the API token from stdin | - | No |
 | `--account-id <id>` | Cloudflare account ID (optional) | - | No |
 | `--access-key-id <key>` | AWS access key ID | - | No |
-| `--secret-access-key <secret>` | AWS secret access key (prefer --secret-access-key-stdin to keep it out of shell history) | - | No |
+| `--secret-access-key <secret>` | AWS secret access key (prefer --secret-access-key-stdin to keep it out of shell history) (a secret: agents use `--secret-access-key-stdin`, never this flag) | - | No |
 | `--secret-access-key-stdin` | Read the AWS secret access key from stdin | - | No |
 | `--region <region>` | AWS region | - | No |
 | `--api-user <user>` | Namecheap API user | - | No |
-| `--api-key <key>` | API key (Bunny, Namecheap; prefer --api-key-stdin to keep it out of shell history) | - | No |
+| `--api-key <key>` | API key (Bunny, Namecheap; prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the Bunny or Namecheap API key from stdin | - | No |
 | `--username <username>` | Namecheap username | - | No |
 | `--client-ip <ip>` | Namecheap whitelisted client IP | - | No |
 | `--project-id <id>` | GCP project ID | - | No |
 | `--service-account-email <email>` | GCP service account email | - | No |
 | `--private-key-id <id>` | GCP private key ID | - | No |
-| `--private-key <key>` | GCP private key (prefer --private-key-stdin to keep it out of shell history) | - | No |
+| `--private-key <key>` | GCP private key (prefer --private-key-stdin to keep it out of shell history) (a secret: agents use `--private-key-stdin`, never this flag) | - | No |
 | `--private-key-stdin` | Read the GCP private key from stdin | - | No |
 | `--tenant-id <id>` | Azure tenant ID | - | No |
 | `--client-id <id>` | Azure client ID | - | No |
-| `--client-secret <secret>` | Azure client secret (prefer --client-secret-stdin to keep it out of shell history) | - | No |
+| `--client-secret <secret>` | Azure client secret (prefer --client-secret-stdin to keep it out of shell history) (a secret: agents use `--client-secret-stdin`, never this flag) | - | No |
 | `--client-secret-stdin` | Read the Azure client secret from stdin | - | No |
 | `--subscription-id <id>` | Azure subscription ID | - | No |
 | `--resource-group <name>` | Azure resource group | - | No |
@@ -78,6 +78,8 @@ Show DNS provider details
 ### `dns remove` (alias: `rm`)
 
 Remove a DNS provider
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -169,6 +171,8 @@ Adopt an existing DNS record into Temps management
 #### `dns records remove` (alias: `rm`, `delete`)
 
 Delete a Temps-owned DNS record
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

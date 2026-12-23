@@ -306,6 +306,7 @@ export async function startRunner(options: RunnerOptions) {
       actorId,
       effectiveGrants.filter((p) => (m.host_permissions ?? []).includes(p)),
       fixtures,
+      (m.api_permissions ?? []).map((asked) => asked.permission),
     );
     await saveState(statePath, {
       actorId,
@@ -320,6 +321,11 @@ export async function startRunner(options: RunnerOptions) {
       "x-temps-user-permissions": previewPermissions[role as "admin" | "reader"].join(","),
       "x-temps-user-id": "1",
       "x-temps-user-email": "developer@example.invalid",
+      // Temps hands out a signed one to a plugin that asks for API access.
+      // This one opens nothing outside this simulation.
+      ...(m.api_permissions?.length
+        ? { "x-temps-actor-token": "local-preview" }
+        : {}),
     });
     ws = new WebSocket(`ws+unix://${paths.socket}:/_temps/channel`, {
       headers: authHeaders(),
@@ -381,6 +387,9 @@ export async function startRunner(options: RunnerOptions) {
                   error instanceof DevError
                     ? error.message
                     : "Local host simulation failed.",
+                ...(error instanceof DevError && error.reason
+                  ? { reason: error.reason }
+                  : {}),
               },
             });
             log("host_call", { actor_id: actorId, method, outcome: code });
@@ -433,12 +442,16 @@ export async function startRunner(options: RunnerOptions) {
               "set-cookie": `temps_dev_session=${cookie}; HttpOnly; SameSite=Strict; Path=/`,
             },
           });
-        const routePrefix = url.pathname.startsWith(`/api${proxyPrefix}/`)
+        const below = (prefix: string) =>
+          url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+        const routePrefix = below(`/api${proxyPrefix}`)
           ? `/api${proxyPrefix}`
           : proxyPrefix;
-        if (!url.pathname.startsWith(`${routePrefix}/`))
+        if (!below(routePrefix))
           return new Response("Not found", { status: 404 });
-        const path = url.pathname.slice(routePrefix.length);
+        // The prefix alone is the plugin's root, as it is in Temps: the page
+        // `plugin init` writes asks for it that way.
+        const path = url.pathname.slice(routePrefix.length) || "/";
         let decoded: string;
         try {
           decoded = decodeURIComponent(path);

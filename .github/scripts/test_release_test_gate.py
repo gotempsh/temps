@@ -2,15 +2,25 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 import argparse
+import http.client
 import os
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import io
 from contextlib import redirect_stderr, redirect_stdout
 
-from release_test_gate import fetch_runs, classify, guidance, print_state, wait
+from release_test_gate import (
+    classify,
+    fetch_passing_shas,
+    fetch_runs,
+    guidance,
+    newest_passing,
+    print_newest_passing,
+    print_state,
+    wait,
+)
 
 SHA = "a" * 40
 
@@ -48,6 +58,28 @@ class FakeClock:
 
     def sleep(self, seconds):
         self.now += seconds
+
+
+# Every way a query can fail: while connecting, while reading the body, and
+# with a body that is not JSON.
+API_ERRORS = (
+    urllib.error.URLError("boom"),
+    TimeoutError("timed out"),
+    ConnectionResetError("reset by peer"),
+    http.client.IncompleteRead(b'{"workflow_runs": ['),
+    ValueError("not JSON"),
+)
+
+
+class CutOffResponse(io.BytesIO):
+    """A response whose headers arrived and whose body did not."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def read(self, *_):
+        raise self.error
 
 
 class FetchTests(unittest.TestCase):
@@ -186,10 +218,12 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(clock.now, 600)
 
     def test_api_errors_are_retried_not_treated_as_success(self):
-        code, _, _ = self.drive([urllib.error.URLError("boom"), [run()]])
-        self.assertEqual(code, 0)
-        code, _, _ = self.drive([urllib.error.URLError("boom")])
-        self.assertEqual(code, 1)
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                code, _, _ = self.drive([error, [run()]])
+                self.assertEqual(code, 0)
+                code, _, _ = self.drive([error])
+                self.assertEqual(code, 1)
 
     def test_missing_token_is_an_error(self):
         with patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}), patch(
@@ -215,10 +249,68 @@ class PrintStateTests(unittest.TestCase):
         )
 
     def test_api_error_is_unknown_not_failed(self):
-        def fetch(*_):
-            raise urllib.error.URLError("boom")
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(
+                    self.query(Mock(side_effect=error)), (0, "tests_state=unknown")
+                )
 
-        self.assertEqual(self.query(fetch), (0, "tests_state=unknown"))
+
+class NewestPassingTests(unittest.TestCase):
+    def pick(self, shas, fetch):
+        out = io.StringIO()
+        with patch.dict(os.environ, {"GH_TOKEN": "token"}), redirect_stdout(
+            out
+        ), redirect_stderr(io.StringIO()):
+            code = print_newest_passing(
+                args(newest_passing_on="main"), shas, fetch=fetch
+            )
+        return code, out.getvalue().strip()
+
+    def test_the_first_passing_commit_wins(self):
+        self.assertEqual(newest_passing(["c", "b", "a"], {"a", "b"}), "b")
+        self.assertIsNone(newest_passing(["c", "b"], {"a"}))
+        self.assertIsNone(newest_passing([], {"a"}))
+
+    def test_prints_the_commit_or_nothing(self):
+        self.assertEqual(self.pick(["c", "b"], lambda *a: {"b"}), (0, "b"))
+        self.assertEqual(self.pick(["c"], lambda *a: {"b"}), (0, ""))
+
+    def test_api_error_prints_nothing(self):
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.pick(["c"], Mock(side_effect=error)), (0, ""))
+
+    def test_a_response_cut_off_while_it_is_read_prints_nothing(self):
+        for error in API_ERRORS:
+            with self.subTest(error=repr(error)), patch(
+                "urllib.request.urlopen", side_effect=[CutOffResponse(error)]
+            ):
+                self.assertEqual(self.pick(["c"], fetch_passing_shas), (0, ""))
+
+    def test_missing_token_is_an_error(self):
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(
+            io.StringIO()
+        ), redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                print_newest_passing(args(newest_passing_on="main"), ["c"]), 2
+            )
+
+    def test_only_qualifying_successes_on_the_branch_count(self):
+        import json
+
+        runs = [
+            dict(run(), head_sha="pushed"),
+            dict(run(event="pull_request"), head_sha="pull-request"),
+            dict(run(conclusion="failure"), head_sha="failed"),
+        ]
+        response = io.BytesIO(json.dumps({"workflow_runs": runs}).encode())
+        with patch("urllib.request.urlopen", side_effect=[response]) as fetch:
+            passing = fetch_passing_shas("owner/repo", "rust-tests.yml", "main", "t")
+        self.assertEqual(passing, {"pushed"})
+        url = fetch.call_args.args[0].full_url
+        self.assertIn("branch=main", url)
+        self.assertIn("status=success", url)
 
 
 class GuidanceTests(unittest.TestCase):

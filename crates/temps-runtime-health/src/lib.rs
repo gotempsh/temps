@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, time::Duration};
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 /// Limits are implementation bounds, independent of any future API settings.
@@ -42,6 +43,44 @@ pub enum Probe {
     Process { stable_for_secs: u64 },
     Http { path: String, expected_status: u16 },
     Tcp {},
+}
+
+/// `health.status` when nobody chose one: the default, and what the console
+/// stored without asking. It cannot be told apart from a deliberate 200.
+const UNSET_HTTP_STATUS: u16 = 200;
+
+/// The one status an HTTP probe insists on, or `None` when any answer below
+/// 500 is healthy: no status was chosen, or the stored one is not a 2xx, which
+/// [`Assignment`] validation refuses. Decided here, when a status is sent,
+/// compared or described, so saved revisions and the wire format do not change.
+pub fn exact_http_status(expected_status: u16) -> Option<u16> {
+    (expected_status != UNSET_HTTP_STATUS && (200..300).contains(&expected_status))
+        .then_some(expected_status)
+}
+
+impl Probe {
+    /// The probe as sent to a node. A status no node accepts becomes the one
+    /// meaning "not chosen", so the replica is checked instead of refused.
+    pub fn for_node(self) -> Self {
+        match self {
+            Self::Http {
+                path,
+                expected_status,
+            } => Self::Http {
+                path,
+                expected_status: exact_http_status(expected_status).unwrap_or(UNSET_HTTP_STATUS),
+            },
+            other => other,
+        }
+    }
+}
+
+fn http_status_is_healthy(expected_status: u16, status: u16) -> bool {
+    match exact_http_status(expected_status) {
+        Some(exact) => status == exact,
+        // A probe never follows a redirect, and a 4xx came from a live server.
+        None => (200..500).contains(&status),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -148,6 +187,41 @@ pub trait RuntimeInspector: Send + Sync {
         Ok(Box::new(()))
     }
     async fn inspect(&self, assignment: &Assignment) -> Result<RuntimeSnapshot, InspectFailure>;
+
+    /// How network probes reach the endpoints [`Self::inspect`] derives.
+    /// Hosts where the probing process shares the network namespace the
+    /// ports are published in keep the default, [`TcpDialer`].
+    fn dialer(&self) -> &dyn ProbeDialer {
+        &TcpDialer
+    }
+}
+
+/// An open connection a network probe runs over.
+pub trait ProbeConnection: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> ProbeConnection for T {}
+
+/// Opens a network probe's connection to a container endpoint.
+///
+/// The endpoint always comes from the trusted inspector, never from a
+/// caller. A dialer only decides the route: a Mac worker publishes ports in
+/// its Docker app's VM, which macOS, where the agent runs, cannot route to,
+/// so its dialer connects from inside that VM. A dialer must resolve only
+/// once the connection is established, and fail if it cannot be: the TCP
+/// probe passes on a connection that stays open.
+#[async_trait]
+pub trait ProbeDialer: Send + Sync {
+    async fn connect(&self, endpoint: SocketAddr) -> std::io::Result<Box<dyn ProbeConnection>>;
+}
+
+/// Dials the endpoint directly, from this process's network namespace.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpDialer;
+
+#[async_trait]
+impl ProbeDialer for TcpDialer {
+    async fn connect(&self, endpoint: SocketAddr) -> std::io::Result<Box<dyn ProbeConnection>> {
+        Ok(Box::new(tokio::net::TcpStream::connect(endpoint).await?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -234,6 +308,7 @@ mod docker_tests {
         net::{IpAddr, Ipv4Addr},
         sync::Arc,
     };
+    use temps_test_containers::TestContainerExt;
     use testcontainers::{
         core::{IntoContainerPort, WaitFor},
         runners::AsyncRunner,
@@ -288,19 +363,23 @@ mod docker_tests {
             eprintln!("Docker unavailable; skipping runtime probe integration");
             return;
         }
+        let request = GenericImage::new("busybox", "1.37.0")
+            .with_entrypoint("sh")
+            .with_exposed_port(8080.tcp())
+            .with_wait_for(WaitFor::message_on_stdout("runtime-probe-fixture-ready"))
+            .with_container_name(format!("temps-runtime-probe-{}", Uuid::new_v4()))
+            .with_cmd(["-c", "mkdir -p /tmp/site; printf ready > /tmp/site/index.html; httpd -f -p 8080 -h /tmp/site & echo runtime-probe-fixture-ready; exec sleep 120"])
+            .with_test_labels();
         // Separate Docker VMs can allocate a published port already occupied
         // on the host. Select a host-free port for this owned fixture.
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let requested_port = listener.local_addr().unwrap().port();
         drop(listener);
-        let fixture = GenericImage::new("busybox", "1.37.0")
-            .with_entrypoint("sh")
-            .with_exposed_port(8080.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("runtime-probe-fixture-ready"))
+        let fixture = request
             .with_mapped_port(requested_port, 8080.tcp())
-            .with_container_name(format!("temps-runtime-probe-{}", Uuid::new_v4()))
-            .with_cmd(["-c", "mkdir -p /tmp/site; printf ready > /tmp/site/index.html; httpd -f -p 8080 -h /tmp/site & echo runtime-probe-fixture-ready; exec sleep 120"])
-            .start().await.unwrap();
+            .start()
+            .await
+            .unwrap();
         let container_id = fixture.id().to_string();
         let host = fixture
             .get_host()
@@ -353,6 +432,13 @@ mod docker_tests {
                 Probe::Http {
                     path: "/missing".into(),
                     expected_status: 200,
+                },
+                HealthState::Healthy,
+            ),
+            (
+                Probe::Http {
+                    path: "/missing".into(),
+                    expected_status: 204,
                 },
                 HealthState::Unhealthy,
             ),

@@ -29,13 +29,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use temps_core::{AppSettings, EncryptionService};
+use temps_config::{AppSettings, OnDemandZoneUnavailable};
+use temps_core::EncryptionService;
 use temps_database::DbConnection;
 use temps_domains::{DefaultCertificateRepository, DomainService, LetsEncryptProvider};
 use temps_entities::{domains, settings};
 use temps_proxy::on_demand_cert::{
-    CertProvisionFailure, OnDemandCertConfig, OnDemandCertManager, OnDemandCertProvisioner,
-    OnDemandCertState,
+    attempt_may_run_until, AcmeOrderBudget, CertProvisionFailure, OnDemandCertConfig,
+    OnDemandCertManager, OnDemandCertProvisioner, OnDemandCertState,
 };
 use temps_proxy::CachedPeerTable;
 use tracing::{info, warn};
@@ -101,13 +102,18 @@ fn acme_email_from_settings_json(data: serde_json::Value) -> Option<String> {
 
 #[async_trait]
 impl OnDemandCertProvisioner for DomainServiceProvisioner {
-    async fn provision(&self, hostname: &str, _email: &str) -> Result<(), CertProvisionFailure> {
+    async fn provision(
+        &self,
+        hostname: &str,
+        _email: &str,
+        budget: &dyn AcmeOrderBudget,
+    ) -> Result<(), CertProvisionFailure> {
         // The manager hands us the boot-time email it was configured with, but
         // the stored setting is re-read here so an email set after boot is
         // honored without a proxy restart.
         let email = self.resolve_email().await;
         self.domain_service
-            .provision_on_demand(hostname, &email)
+            .provision_on_demand(hostname, &email, budget)
             .await
             .map_err(map_provision_error)
     }
@@ -129,13 +135,31 @@ impl OnDemandCertProvisioner for DomainServiceProvisioner {
     }
 }
 
+/// Convert a stored backoff deadline to the whole epoch second the proxy's
+/// negative cache compares against, rounding any fraction **up**. The cache
+/// holds a host while `backoff_until_epoch > now_secs`; rounding down would
+/// open it up to a second before the stored deadline, and every attempt in
+/// that window is refused by the stored-deadline check in `temps-domains` and
+/// re-cached at the same already-elapsed second, so connections keep queuing
+/// jobs until the deadline actually passes.
+fn deadline_epoch_secs(deadline: chrono::DateTime<chrono::Utc>) -> u64 {
+    let secs = deadline.timestamp();
+    let secs = if deadline.timestamp_subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs
+    };
+    secs.max(0) as u64
+}
+
 /// Map a `DomainServiceError` from the on-demand flow into the proxy-side
 /// [`CertProvisionFailure`]. `temps-domains` already persisted the authoritative
-/// `on_demand_backoff_until` on the `domains` row; here we only mirror the coarse
-/// category and the rate-limit `Retry-After` deadline (the one deadline the
-/// orchestration layer surfaces to us). When no precise deadline is available we
-/// return `None`, and the manager's negative cache falls back to its short first
-/// rung — the authoritative DB ladder reasserts itself on the next request.
+/// `on_demand_backoff_until` on the `domains` row and returns that deadline with
+/// every failure (the rate-limit `Retry-After`, or the ladder rung); the
+/// manager's negative cache must wait exactly that long, because it is what
+/// holds the host back. Only when no deadline was stored (the failure state
+/// could not be written) do we return `None`, and the manager falls back to its
+/// short first rung.
 fn map_provision_error(err: temps_domains::DomainServiceError) -> CertProvisionFailure {
     use temps_domains::DomainServiceError as E;
     let error_chain = err.to_string();
@@ -143,12 +167,28 @@ fn map_provision_error(err: temps_domains::DomainServiceError) -> CertProvisionF
         E::OnDemandRateLimited { retry_after, .. } => CertProvisionFailure {
             error_chain,
             category: "rate_limited".to_string(),
-            backoff_until_epoch: retry_after.map(|d| d.timestamp().max(0) as u64),
+            backoff_until_epoch: retry_after.map(deadline_epoch_secs),
         },
-        E::OnDemandIssuanceFailed { category, .. } => CertProvisionFailure {
+        // Nothing was attempted; the manager holds the host until the cap's
+        // window rolls over (it owns the cap, so it knows when).
+        E::OnDemandOrderCapReached { .. } => CertProvisionFailure {
+            error_chain,
+            category: "order_cap_reached".to_string(),
+            backoff_until_epoch: None,
+        },
+        E::OnDemandBackoffActive { backoff_until, .. } => CertProvisionFailure {
+            error_chain,
+            category: "backoff_active".to_string(),
+            backoff_until_epoch: Some(deadline_epoch_secs(*backoff_until)),
+        },
+        E::OnDemandIssuanceFailed {
+            category,
+            backoff_until,
+            ..
+        } => CertProvisionFailure {
             error_chain,
             category: category.clone(),
-            backoff_until_epoch: None,
+            backoff_until_epoch: backoff_until.map(deadline_epoch_secs),
         },
         _ => CertProvisionFailure {
             error_chain,
@@ -156,123 +196,6 @@ fn map_provision_error(err: temps_domains::DomainServiceError) -> CertProvisionF
             backoff_until_epoch: None,
         },
     }
-}
-
-/// Returns true if `external_url` resolves to a loopback host (local mode).
-/// On-demand TLS is purposeless there — Let's Encrypt cannot reach `127.0.0.1`
-/// for the HTTP-01 challenge (ADR §6).
-fn external_url_is_loopback(external_url: &str) -> bool {
-    let trimmed = external_url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // Prefer the typed `url::Host` so a bracketed IPv6 literal (`[::1]`) parses as
-    // an address rather than a string with brackets. Fall back to a best-effort
-    // substring check on the raw input if URL parsing fails entirely.
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        match parsed.host() {
-            Some(url::Host::Ipv4(addr)) => return addr.is_loopback(),
-            Some(url::Host::Ipv6(addr)) => return addr.is_loopback(),
-            Some(url::Host::Domain(host)) => {
-                let host_lc = host.to_ascii_lowercase();
-                if host_lc == "localhost" || host_lc.ends_with(".localhost") {
-                    return true;
-                }
-                // 127.0.0.1.sslip.io and friends — local-mode sslip.io maps to
-                // loopback (both dotted and dashed sslip.io encodings).
-                return host_lc.starts_with("127.0.0.1") || host_lc.contains("127-0-0-1");
-            }
-            None => {}
-        }
-    }
-
-    let host_lc = trimmed.to_ascii_lowercase();
-    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
-        return true;
-    }
-    if host_lc.starts_with("127.0.0.1") || host_lc.contains("127-0-0-1") {
-        return true;
-    }
-    host_lc
-        .parse::<std::net::IpAddr>()
-        .map(|addr| addr.is_loopback())
-        .unwrap_or(false)
-}
-
-/// Derive the on-demand zone (the allowlist suffix the gate matches direct
-/// subdomains against). Resolution order (ADR §2 / §6):
-///   1. explicit `settings.on_demand_tls.zone` (operator opt-in for custom
-///      domains, or a precomputed sslip.io zone written by `temps setup`);
-///   2. auto-derived `<ip>.sslip.io` suffix from a `*.sslip.io` `external_url`;
-///   3. the `preview_domain`, when it is a public name. Environment URLs are
-///      direct subdomains of it, so a custom base domain works without a
-///      separate zone setting. Loopback names (`localho.st`, `localhost`,
-///      `127.0.0.1…`) never qualify: Let's Encrypt cannot reach them.
-///
-/// Returns `None` when no zone can be derived — the caller then disables the
-/// feature (an empty zone makes the gate reject all SNI anyway).
-fn derive_zone(settings: &OnDemandZoneInputs) -> Option<String> {
-    if let Some(zone) = settings
-        .configured_zone
-        .as_ref()
-        .map(|z| z.trim().trim_end_matches('.'))
-        .filter(|z| !z.is_empty())
-    {
-        return Some(zone.to_ascii_lowercase());
-    }
-
-    // Auto-derive from external_url when it is a sslip.io URL.
-    if let Some(zone) = sslip_zone_from_external_url(settings.external_url.as_deref()) {
-        return Some(zone);
-    }
-
-    public_preview_domain(settings.preview_domain.as_deref())
-}
-
-/// The console/base host on a sslip.io install IS the zone itself
-/// (`<ip>.sslip.io`), e.g. external_url `https://1.2.3.4.sslip.io` → zone
-/// `1.2.3.4.sslip.io`. App hostnames are `<app>.1.2.3.4.sslip.io`.
-fn sslip_zone_from_external_url(external_url: Option<&str>) -> Option<String> {
-    let external = external_url?.trim();
-    if external.is_empty() {
-        return None;
-    }
-    let host = match url::Url::parse(external) {
-        Ok(u) => u.host_str().map(|h| h.to_string()),
-        Err(_) => Some(external.to_string()),
-    }?;
-    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
-    host_lc.ends_with("sslip.io").then_some(host_lc)
-}
-
-/// The preview domain as a zone, or `None` when it cannot be a public one.
-fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
-    let domain = preview_domain?
-        .trim()
-        .trim_start_matches("*.")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let is_loopback = domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain == "localho.st"
-        || domain.ends_with(".localho.st")
-        || domain.starts_with("127.")
-        || domain.contains("127-0-0-1");
-    let is_bare_dns_name = domain.contains('.')
-        && !domain.is_empty()
-        && domain.split('.').all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-    (is_bare_dns_name && !is_loopback).then_some(domain)
-}
-
-/// Inputs to [`derive_zone`], extracted so zone derivation is unit-testable
-/// without an `AppSettings` value.
-struct OnDemandZoneInputs {
-    configured_zone: Option<String>,
-    external_url: Option<String>,
-    preview_domain: Option<String>,
 }
 
 /// Derive the conventional console host (`console.<zone>`) for the gate's
@@ -312,31 +235,20 @@ pub async fn build_on_demand_cert_manager(
     encryption_service: Arc<EncryptionService>,
     route_table: Arc<CachedPeerTable>,
 ) -> Option<Arc<OnDemandCertManager>> {
-    let cfg = &settings.on_demand_tls;
-    if !cfg.enabled {
-        return None;
-    }
-
-    // Local-mode guard (ADR §6): refuse to enable on loopback and warn.
-    if let Some(external) = settings.external_url.as_deref() {
-        if external_url_is_loopback(external) {
+    let zone = match settings.on_demand_zone() {
+        Ok(zone) => zone,
+        Err(OnDemandZoneUnavailable::Disabled) => return None,
+        Err(OnDemandZoneUnavailable::LoopbackExternalUrl) => {
+            // Local-mode guard (ADR §6): refuse to enable on loopback and warn.
             warn!(
-                external_url = %external,
+                external_url = settings.external_url.as_deref().unwrap_or_default(),
                 "on-demand TLS is enabled but external_url is loopback (local mode); \
                  Let's Encrypt cannot reach 127.0.0.1 for the HTTP-01 challenge. \
                  Disabling on-demand TLS for this process."
             );
             return None;
         }
-    }
-
-    let zone = match derive_zone(&OnDemandZoneInputs {
-        configured_zone: cfg.zone.clone(),
-        external_url: settings.external_url.clone(),
-        preview_domain: Some(settings.preview_domain.clone()),
-    }) {
-        Some(zone) => zone,
-        None => {
+        Err(OnDemandZoneUnavailable::NoZone) => {
             warn!(
                 "on-demand TLS is enabled but no zone could be derived \
                  (set on_demand_tls.zone, use a *.sslip.io external_url, or set a public \
@@ -346,6 +258,7 @@ pub async fn build_on_demand_cert_manager(
             return None;
         }
     };
+    let cfg = &settings.on_demand_tls;
 
     let email = settings
         .letsencrypt
@@ -371,12 +284,16 @@ pub async fn build_on_demand_cert_manager(
     // Build the DomainService that drives the ACME flow. Reuses the same
     // repository + LetsEncryptProvider construction as the domains plugin so
     // on-demand issuance is byte-for-byte the same code path as manual
-    // provisioning (LETSENCRYPT_MODE env still selects staging vs production).
+    // provisioning (`letsencrypt.environment` selects staging vs production;
+    // read from this startup snapshot, so a change applies at restart).
     let repository = Arc::new(DefaultCertificateRepository::new(
         db.clone(),
         encryption_service.clone(),
     ));
-    let cert_provider = Arc::new(LetsEncryptProvider::new(repository.clone()));
+    let cert_provider = Arc::new(
+        LetsEncryptProvider::new(repository.clone())
+            .with_environment(settings.letsencrypt.environment.clone()),
+    );
     // The DNS preflight keeps an environment URL whose hostname has no DNS
     // record yet (e.g. a base domain with only an apex record, no wildcard)
     // from sending an order that cannot validate and spending the CA's
@@ -451,6 +368,7 @@ async fn seed_state_from_db(
     let cutoff = Utc::now() - ChronoDuration::hours(STATE_SEED_LOOKBACK_HOURS);
 
     let rows = domains::Entity::find()
+        .filter(domains::live())
         .filter(domains::Column::Status.is_in([
             "on_demand_pending",
             "on_demand_issuing",
@@ -462,32 +380,101 @@ async fn seed_state_from_db(
 
     let mut seeds = Vec::with_capacity(rows.len());
     for row in rows {
-        let state = match row.status.as_str() {
-            "on_demand_pending" => OnDemandCertState::Pending,
-            "on_demand_issuing" => OnDemandCertState::Issuing,
-            "on_demand_failed" => {
-                // Mirror the persisted backoff; a failed row with no backoff (or
-                // one already elapsed) seeds epoch 0 so the gate treats it as
-                // "retry allowed" rather than blocking forever.
-                let backoff_until_epoch = row
-                    .on_demand_backoff_until
-                    .map(|d| d.timestamp().max(0) as u64)
-                    .unwrap_or(0);
-                OnDemandCertState::Failed {
-                    backoff_until_epoch,
-                }
-            }
-            // Filtered out above; defensively skip anything else.
-            _ => continue,
+        let Some(state) = seed_for_row(&row.status, row.updated_at, row.on_demand_backoff_until)
+        else {
+            continue;
         };
         seeds.push((row.domain, state));
     }
     Ok(seeds)
 }
 
+/// The in-process state a stored on-demand row seeds, or `None` for a status
+/// that is not an on-demand one.
+///
+/// A row still `on_demand_pending` or `on_demand_issuing` at startup belongs
+/// to an attempt that died with the previous process: the job queue and the
+/// task are in memory, and nothing now running will ever finish it. Seeding it
+/// as in progress would hold its host for good, since nothing clears an
+/// in-progress state. It is seeded as a failure that holds the host only until
+/// any attempt that could still be running elsewhere has timed out; starting a
+/// new attempt overwrites the row, so retrying it is safe.
+fn seed_for_row(
+    status: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    backoff_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<OnDemandCertState> {
+    match status {
+        "on_demand_pending" | "on_demand_issuing" => Some(OnDemandCertState::Failed {
+            backoff_until_epoch: attempt_may_run_until(deadline_epoch_secs(updated_at)),
+        }),
+        "on_demand_failed" => {
+            // Mirror the persisted backoff; a failed row with no backoff (or
+            // one already elapsed) seeds epoch 0 so the gate treats it as
+            // "retry allowed" rather than blocking forever.
+            let backoff_until_epoch = backoff_until.map(deadline_epoch_secs).unwrap_or(0);
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded_backoff(status: &str, updated_ago_secs: i64) -> u64 {
+        let updated_at = Utc::now() - ChronoDuration::seconds(updated_ago_secs);
+        match seed_for_row(status, updated_at, None) {
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch,
+            }) => backoff_until_epoch,
+            other => panic!("{status} seeded {other:?}, not a failure with a deadline"),
+        }
+    }
+
+    /// A row left `pending` or `issuing` by a process that is gone must not
+    /// seed an in-progress state: nothing running now would ever clear it,
+    /// and the host would stay blocked.
+    #[test]
+    fn a_row_left_in_progress_by_a_dead_process_does_not_block_its_host_for_good() {
+        let now = Utc::now().timestamp() as u64;
+        for status in ["on_demand_pending", "on_demand_issuing"] {
+            // Abandoned long ago: the host may be retried straight away.
+            assert!(
+                seeded_backoff(status, 3600) <= now,
+                "{status} row from an hour ago still blocks its host"
+            );
+            // Updated just now: held only until its attempt could have timed out.
+            let fresh = seeded_backoff(status, 0);
+            assert!(fresh > now, "{status} row from now does not hold its host");
+            assert!(
+                fresh <= attempt_may_run_until(now) + 1,
+                "{status} row from now holds its host past an attempt's timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_row_seeds_its_stored_backoff_and_other_statuses_seed_nothing() {
+        let now = Utc::now();
+        let until = now + ChronoDuration::minutes(30);
+        assert_eq!(
+            seed_for_row("on_demand_failed", now, Some(until)),
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch: deadline_epoch_secs(until)
+            })
+        );
+        assert_eq!(
+            seed_for_row("on_demand_failed", now, None),
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch: 0
+            })
+        );
+        assert_eq!(seed_for_row("active", now, None), None);
+    }
 
     #[test]
     fn acme_email_is_read_trimmed_from_stored_settings() {
@@ -587,117 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn loopback_detection() {
-        assert!(external_url_is_loopback("http://127.0.0.1.sslip.io"));
-        assert!(external_url_is_loopback("https://127.0.0.1.sslip.io:8080"));
-        assert!(external_url_is_loopback("http://localhost"));
-        assert!(external_url_is_loopback("http://localhost:3000"));
-        assert!(external_url_is_loopback("http://127.0.0.1"));
-        assert!(external_url_is_loopback("http://127.0.0.1:8080"));
-        assert!(external_url_is_loopback("http://[::1]:8080"));
-
-        assert!(!external_url_is_loopback("https://1.2.3.4.sslip.io"));
-        assert!(!external_url_is_loopback("https://paas.example.com"));
-        assert!(!external_url_is_loopback(""));
-    }
-
-    #[test]
-    fn zone_from_explicit_setting_wins() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: Some("  Apps.Example.COM. ".to_string()),
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        // Trimmed, trailing-dot-stripped, lowercased.
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
-    fn zone_auto_derived_from_sslip_external_url() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_auto_derived_strips_port_and_lowercases() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("http://1.2.3.4.SSLIP.IO:8080".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_none_for_custom_domain_without_explicit_setting() {
-        // A custom domain with no explicit zone cannot be auto-derived — the
-        // operator must opt in. The caller disables the feature in this case.
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://paas.example.com".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone, None);
-    }
-
-    #[test]
-    fn zone_falls_back_to_a_public_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://paas.example.com".to_string()),
-            preview_domain: Some(" Apps.Example.com ".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
-    fn zone_prefers_sslip_external_url_over_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: Some("apps.example.com".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_never_derived_from_a_loopback_preview_domain() {
-        for preview in [
-            "localho.st",
-            "apps.localho.st",
-            "localhost",
-            "app.localhost",
-            "127.0.0.1.sslip.io",
-            "127-0-0-1.sslip.io",
-            "",
-            "no-dot",
-            "bad host.example.com",
-            "https://apps.example.com",
-        ] {
-            let zone = derive_zone(&OnDemandZoneInputs {
-                configured_zone: None,
-                external_url: None,
-                preview_domain: Some(preview.to_string()),
-            });
-            assert_eq!(zone, None, "preview domain {preview:?} must not be a zone");
-        }
-    }
-
-    #[test]
-    fn zone_strips_wildcard_prefix_from_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: None,
-            preview_domain: Some("*.apps.example.com".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
     fn console_host_derived_from_zone() {
         assert_eq!(
             derive_console_host("1.2.3.4.sslip.io").as_deref(),
@@ -720,30 +596,10 @@ mod tests {
     }
 
     #[test]
-    fn zone_none_when_nothing_configured() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: None,
-            preview_domain: None,
-        });
-        assert_eq!(zone, None);
-    }
-
-    #[test]
-    fn zone_empty_explicit_falls_through_to_external_url() {
-        // An empty/whitespace explicit zone is treated as "not set", so a
-        // sslip.io external_url still auto-derives.
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: Some("   ".to_string()),
-            external_url: Some("https://5.6.7.8.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("5.6.7.8.sslip.io"));
-    }
-
-    #[test]
     fn map_rate_limited_error_carries_retry_after_epoch() {
-        let deadline = Utc::now() + ChronoDuration::hours(2);
+        // A Retry-After with a fraction of a second: the cache must not
+        // reopen before it, so the epoch rounds up.
+        let deadline = chrono::DateTime::from_timestamp(4_102_444_800, 250_000_000).unwrap();
         let err = temps_domains::DomainServiceError::OnDemandRateLimited {
             hostname: "app.1.2.3.4.sslip.io".to_string(),
             detail: "too many certs".to_string(),
@@ -751,21 +607,96 @@ mod tests {
         };
         let failure = map_provision_error(err);
         assert_eq!(failure.category, "rate_limited");
-        assert_eq!(
-            failure.backoff_until_epoch,
-            Some(deadline.timestamp().max(0) as u64)
-        );
+        assert_eq!(failure.backoff_until_epoch, Some(4_102_444_801));
     }
 
     #[test]
-    fn map_issuance_failed_error_preserves_category_no_deadline() {
+    fn map_issuance_failed_error_carries_the_persisted_ladder_deadline() {
+        // The ladder deadline must reach the proxy's negative cache: without
+        // it the cache retried every 5 minutes whatever the ladder said.
+        let deadline = chrono::DateTime::from_timestamp(4_102_444_800, 900_000).unwrap();
         let err = temps_domains::DomainServiceError::OnDemandIssuanceFailed {
             hostname: "app.1.2.3.4.sslip.io".to_string(),
             category: "challenge_mismatch".to_string(),
             error_chain: "challenge token not served".to_string(),
+            backoff_until: Some(deadline),
         };
         let failure = map_provision_error(err);
         assert_eq!(failure.category, "challenge_mismatch");
+        assert_eq!(failure.backoff_until_epoch, Some(4_102_444_801));
+    }
+
+    #[test]
+    fn map_issuance_failed_error_without_a_stored_deadline_has_none() {
+        let err = temps_domains::DomainServiceError::OnDemandIssuanceFailed {
+            hostname: "app.1.2.3.4.sslip.io".to_string(),
+            category: "internal".to_string(),
+            error_chain: "no ACME contact email configured".to_string(),
+            backoff_until: None,
+        };
+        let failure = map_provision_error(err);
+        assert_eq!(failure.category, "internal");
         assert_eq!(failure.backoff_until_epoch, None);
+    }
+
+    #[test]
+    fn map_order_cap_reached_leaves_the_deadline_to_the_manager() {
+        // F-tls-1: nothing was attempted; the manager owns the cap and holds
+        // the host until its window rolls over.
+        let err = temps_domains::DomainServiceError::OnDemandOrderCapReached {
+            hostname: "app.1.2.3.4.sslip.io".to_string(),
+        };
+        let failure = map_provision_error(err);
+        assert_eq!(failure.category, "order_cap_reached");
+        assert_eq!(failure.backoff_until_epoch, None);
+    }
+
+    #[test]
+    fn map_backoff_active_error_holds_the_host_until_the_stored_deadline() {
+        // A refusal because another process's backoff still runs must hand
+        // the proxy that deadline, not let it fall back to the first rung.
+        let until = chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap();
+        let err = temps_domains::DomainServiceError::OnDemandBackoffActive {
+            hostname: "app.1.2.3.4.sslip.io".to_string(),
+            backoff_until: until,
+        };
+        let failure = map_provision_error(err);
+        assert_eq!(failure.category, "backoff_active");
+        assert_eq!(failure.backoff_until_epoch, Some(4_102_444_800));
+    }
+
+    #[test]
+    fn a_fractional_backoff_deadline_never_reopens_the_cache_early() {
+        // Regression: rounding down let the proxy retry up to a second before
+        // the stored deadline; temps-domains refused each of those attempts
+        // and the same elapsed second was cached again, so every connection
+        // in that window queued another job.
+        let stored = chrono::DateTime::from_timestamp(4_102_444_800, 900_000_000).unwrap();
+        let epoch = deadline_epoch_secs(stored);
+        assert_eq!(epoch, 4_102_444_801);
+        // The proxy holds while `epoch > now_secs`; at the stored deadline's
+        // own second the host is still held.
+        assert!(epoch > stored.timestamp() as u64);
+
+        let err = temps_domains::DomainServiceError::OnDemandBackoffActive {
+            hostname: "app.1.2.3.4.sslip.io".to_string(),
+            backoff_until: stored,
+        };
+        assert_eq!(
+            map_provision_error(err).backoff_until_epoch,
+            Some(4_102_444_801)
+        );
+    }
+
+    #[test]
+    fn a_whole_second_deadline_is_not_pushed_back() {
+        let stored = chrono::DateTime::from_timestamp(4_102_444_800, 0).unwrap();
+        assert_eq!(deadline_epoch_secs(stored), 4_102_444_800);
+    }
+
+    #[test]
+    fn a_deadline_before_the_epoch_clamps_to_zero() {
+        let stored = chrono::DateTime::from_timestamp(-10, 500_000_000).unwrap();
+        assert_eq!(deadline_epoch_secs(stored), 0);
     }
 }

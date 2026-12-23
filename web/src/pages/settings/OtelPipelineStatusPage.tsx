@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PageHeader } from '@temps-sdk/ds'
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
+import { RefreshButton } from '@/components/ui/refresh-button'
+import { queryKeyPrefix } from '@/lib/refresh'
 import { resolveTimeRange } from '@/lib/time-range-filter'
 
 import { ACTIVATION_SECTION_ANCHOR } from '@/components/observe/CloudTelemetryActivationSection'
@@ -24,6 +27,7 @@ import {
 } from '@/components/ui/collapsible'
 
 import { Skeleton } from '@/components/ui/skeleton'
+import { StatCard } from '@/components/settings/StatCard'
 import {
   Table,
   TableBody,
@@ -37,8 +41,11 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   getCurrentBulkActivationJobOptions,
   getIngestErrorsOptions,
+  getIngestErrorsQueryKey,
   getPipelineHistoryOptions,
+  getPipelineHistoryQueryKey,
   getPipelineStatsOptions,
+  getPipelineStatsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
   BulkActivationJobResponse,
@@ -58,13 +65,13 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
-  Activity,
   ChevronDown,
   CheckCircle2,
   Rocket,
 } from 'lucide-react'
 import { type MouseEvent, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router'
+import { scrollElementToTop } from '@/lib/scroll-to-element'
 
 // ---------------------------------------------------------------------------
 // Trend chart
@@ -453,40 +460,6 @@ function IngestErrorList({
   )
 }
 
-function StatCard({
-  label,
-  value,
-  warn,
-  description,
-}: {
-  label: string
-  value: number | undefined
-  warn?: boolean
-  description?: string
-}) {
-  return (
-    <div
-      className={`rounded-lg border p-4 ${warn && value ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/30' : 'bg-card'}`}
-    >
-      <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-        {label}
-      </p>
-      {value === undefined ? (
-        <Skeleton className="mt-2 h-7 w-20" />
-      ) : (
-        <p
-          className={`mt-1 text-2xl font-semibold tabular-nums ${warn && value > 0 ? 'text-amber-700 dark:text-amber-400' : ''}`}
-        >
-          {value.toLocaleString()}
-        </p>
-      )}
-      {description && (
-        <p className="mt-1 text-xs text-muted-foreground">{description}</p>
-      )}
-    </div>
-  )
-}
-
 function SignalSection({
   label,
   received,
@@ -540,7 +513,7 @@ function scrollToActivation(event: MouseEvent<HTMLAnchorElement>) {
   const target = document.getElementById(ACTIVATION_SECTION_ANCHOR)
   if (!target) return
   event.preventDefault()
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  scrollElementToTop(target, { behavior: 'smooth' })
 }
 
 /**
@@ -551,7 +524,7 @@ function scrollToActivation(event: MouseEvent<HTMLAnchorElement>) {
  * not have to scroll past four charts to discover that an activation is moving
  * them to Cloud right now.
  */
-function ActivationJumpLink({
+export function ActivationJumpLink({
   job,
 }: {
   job: BulkActivationJobResponse | null | undefined
@@ -587,11 +560,11 @@ export function OtelPipelineStatusPage() {
   useEffect(() => {
     setBreadcrumbs([
       { label: 'Settings', href: '/settings' },
-      { label: 'OTel Pipeline Status' },
+      { label: 'OTel pipeline' },
     ])
   }, [setBreadcrumbs])
 
-  usePageTitle('OTel Pipeline Status')
+  usePageTitle('OTel pipeline')
 
   const [range, setRange] = useState<string>('24h')
   const [errorsOpen, setErrorsOpen] = useState(false)
@@ -664,18 +637,27 @@ export function OtelPipelineStatusPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-1">
-        <div className="flex items-center gap-2">
-          <Activity className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-xl font-semibold">OTel Pipeline Status</h1>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          Throughput and failures for the OTLP ingest pipeline. The trend charts
-          cover the selected window; the counters below are cumulative since the
-          last server restart. All counters are written to the metrics store
-          every {sampleIntervalSeconds}&nbsp;s and can trigger alarms.
-        </p>
-      </div>
+      <PageHeader
+        title="OTel pipeline"
+        description={
+          <>
+            Throughput and failures for the OTLP ingest pipeline. The trend
+            charts cover the selected window; the counters below are cumulative
+            since the last server restart. All counters are written to the
+            metrics store every {sampleIntervalSeconds}&nbsp;s and can trigger
+            alarms.
+          </>
+        }
+        actions={
+          <RefreshButton
+            queryKeys={[
+              queryKeyPrefix(getPipelineStatsQueryKey),
+              queryKeyPrefix(getPipelineHistoryQueryKey),
+              queryKeyPrefix(getIngestErrorsQueryKey),
+            ]}
+          />
+        }
+      />
 
       <ActivationJumpLink job={activationJob} />
 

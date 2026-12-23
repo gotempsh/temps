@@ -29,7 +29,7 @@ struct RegisterResponse {
 pub async fn register_with_origin(config: &mut EdgeConfig) -> Result<(), EdgeError> {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| EdgeError::RegistrationFailed(format!("HTTP client error: {}", e)))?;
@@ -112,7 +112,7 @@ async fn sync_routes(
     table: &EdgeRouteTable,
     cert_store: &crate::tls::EdgeCertStore,
 ) -> Result<(), EdgeError> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| EdgeError::RouteSync(format!("HTTP client error: {}", e)))?;
@@ -166,7 +166,7 @@ async fn send_heartbeat(config: &EdgeConfig, cache_stats: CacheStats) {
         None => return,
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -370,13 +370,8 @@ pub fn start_edge(config: EdgeConfig) -> Result<(), EdgeError> {
             );
         }
 
-        let tls_callbacks: Box<dyn pingora_core::listeners::TlsAccept + Send + Sync> =
-            Box::new(crate::tls::EdgeTlsAccept::new(cert_store));
-        let mut tls_settings = pingora_core::listeners::tls::TlsSettings::with_callbacks(
-            tls_callbacks,
-        )
-        .map_err(|e| EdgeError::ServerError(format!("Failed to create TLS settings: {}", e)))?;
-        tls_settings.enable_h2();
+        let tls_settings = crate::tls::listener_tls_settings(cert_store)
+            .map_err(|e| EdgeError::ServerError(format!("Failed to create TLS settings: {}", e)))?;
 
         proxy_service.add_tls_with_settings(tls_addr, None, tls_settings);
         info!("Edge proxy TLS listening on {}", tls_addr);

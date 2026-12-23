@@ -68,30 +68,51 @@ pub(crate) fn spawn(
     config_service: Arc<ConfigService>,
     encryption_service: Arc<EncryptionService>,
     api: Router,
+    gates: temps_core::HandoffGates,
 ) {
-    let app = api.layer(axum::middleware::from_fn(only_node_routes));
-    tokio::spawn(async move {
-        let mut connections = ConnectionLimits::default();
-        loop {
-            let bound = match current_address(&db).await {
-                Some(address) => {
-                    serve_while_unchanged(
-                        &db,
-                        &config_service,
-                        &encryption_service,
-                        &app,
-                        address,
-                        &mut connections,
-                    )
-                    .await
+    // Wraps the shared router instead of layering it, which would copy every
+    // route of the console API for a listener most installs never bind.
+    let app = Router::new()
+        .fallback_service(api)
+        .layer(axum::middleware::from_fn(only_node_routes));
+    // ADR-130: the mesh port can only be held by one process. A successor
+    // waits for its predecessor to give it up; a predecessor gives it up when
+    // an update hands over, and reports that it has.
+    let release = gates.stop.clone();
+    tokio::spawn(crate::commands::serve::self_update::handoff::gated(
+        &gates,
+        "node API on the mesh",
+        async move {
+            let mut connections = ConnectionLimits::default();
+            loop {
+                if release.is_fired() {
+                    info!("node API: released the mesh listener for the new version");
+                    return;
                 }
-                None => false,
-            };
-            if !bound {
-                tokio::time::sleep(SETTINGS_POLL).await;
+                let bound = match current_address(&db).await {
+                    Some(address) => {
+                        serve_while_unchanged(
+                            &db,
+                            &config_service,
+                            &encryption_service,
+                            &app,
+                            address,
+                            &mut connections,
+                            &release,
+                        )
+                        .await
+                    }
+                    None => false,
+                };
+                if !bound {
+                    tokio::select! {
+                        () = tokio::time::sleep(SETTINGS_POLL) => {}
+                        () = release.wait() => {}
+                    }
+                }
             }
-        }
-    });
+        },
+    ));
 }
 
 /// Where the node API belongs now: `None` while the mesh is off or the
@@ -126,6 +147,7 @@ async fn serve_while_unchanged(
     app: &Router,
     address: SocketAddr,
     connections: &mut ConnectionLimits,
+    release: &temps_core::ReleaseSignal,
 ) -> bool {
     let tls = match tls_config(config_service, encryption_service, address.ip()).await {
         Ok(tls) => tls,
@@ -183,6 +205,13 @@ async fn serve_while_unchanged(
                     info!(%address, "node API: the mesh settings changed; moving the listener");
                     return true;
                 }
+            }
+            // Returning drops the listener, which is what frees the port for
+            // the successor. Connections already accepted finish in their own
+            // tasks.
+            () = release.wait() => {
+                info!(%address, "node API: releasing the mesh listener for the new version");
+                return false;
             }
         }
     }
@@ -375,7 +404,7 @@ fn server_config(
     // Name the provider rather than rely on a process-wide default, which
     // only `temps serve` installs and which rustls cannot infer when more
     // than one provider is compiled in.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = temps_core::tls_provider::crypto_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
@@ -418,15 +447,35 @@ fn is_node_route(path: &str) -> bool {
                 | "ingress/status"
                 | "public-ingress/key"
                 | "public-ingress/report"
-        ) || route.strip_prefix("s3-credentials/").is_some_and(is_id))
+                | "network-policy"
+                | "egress-records"
+                | "dns/changes"
+                | "dns/ack"
+                | "state"
+                | "state/ack"
+                | "postgres/primary-endpoints"
+        ) || route
+            .strip_prefix("instances/")
+            .and_then(|rest| rest.strip_suffix("/env"))
+            .is_some_and(is_big_id)
+            // An edge asks for the assets of a deployment it now routes to
+            // (ADR-119 D3).
+            || route.strip_prefix("ingress/prewarm/").is_some_and(is_id))
 }
 
 /// A database id as it appears in a path: ASCII digits that fit an `i32`
 /// (no sign, no percent-encoding).
 fn is_id(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment.bytes().all(|byte| byte.is_ascii_digit())
-        && segment.parse::<i32>().is_ok()
+    is_digits(segment) && segment.parse::<i32>().is_ok()
+}
+
+/// [`is_id`] for tables keyed by `i64`, such as workload instances.
+fn is_big_id(segment: &str) -> bool {
+    is_digits(segment) && segment.parse::<i64>().is_ok()
+}
+
+fn is_digits(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 async fn only_node_routes(request: Request, next: Next) -> Response {
@@ -554,6 +603,10 @@ mod tests {
                 "/internal/nodes/{node_id}/s3-credentials/{source_id}",
                 get(|| async { "s3" }),
             )
+            .route(
+                "/internal/nodes/{node_id}/ingress/prewarm/{deployment_id}",
+                get(|| async { "prewarm" }),
+            )
             .route("/internal/nodes", get(|| async { "admin list" }))
             .route(
                 "/internal/nodes/{node_id}",
@@ -590,7 +643,8 @@ mod tests {
             (Method::POST, "/api/internal/nodes/register"),
             (Method::POST, "/api/internal/nodes/7/heartbeat"),
             (Method::PUT, "/api/internal/nodes/7/network/wireguard"),
-            (Method::GET, "/api/internal/nodes/7/s3-credentials/2"),
+            // An edge's pre-warm manifest (ADR-119 D3).
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41"),
             (
                 Method::POST,
                 "/api/internal/nodes/7/heartbeat?after=../drain",
@@ -613,6 +667,8 @@ mod tests {
             (Method::DELETE, "/api/internal/nodes/8"),
             (Method::POST, "/api/internal/nodes/8/drain"),
             (Method::GET, "/api/settings"),
+            // ADR-102: a node never fetches a source's own S3 credential.
+            (Method::GET, "/api/internal/nodes/7/s3-credentials/2"),
             // Dotted and encoded escapes from an allowed prefix.
             (Method::POST, "/api/internal/nodes/7/../8/drain"),
             (
@@ -638,6 +694,19 @@ mod tests {
             (Method::POST, "/api/internal/nodes/+7/heartbeat"),
             (Method::POST, "/api/internal/nodes/-7/heartbeat"),
             (Method::POST, "/api/internal/nodes/99999999999/heartbeat"),
+            // The pre-warm manifest takes a deployment id and nothing else.
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/-41"),
+            (Method::GET, "/api/internal/nodes/7/ingress/prewarm/41/x"),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/99999999999",
+            ),
+            (
+                Method::GET,
+                "/api/internal/nodes/7/ingress/prewarm/..%2F..%2F8",
+            ),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/"),
             (Method::GET, "/api/internal/nodes/7/s3-credentials/2/x"),
         ] {
@@ -673,7 +742,7 @@ mod tests {
 
         // `temps` installs this at startup; a test process has to do it itself,
         // since rustls cannot pick one when both ring and aws-lc-rs are linked.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
@@ -691,9 +760,9 @@ mod tests {
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca_der.clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let client = rustls::ClientConfig::builder_with_provider(
+            temps_core::tls_provider::crypto_provider(),
+        )
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -737,7 +806,7 @@ mod tests {
     async fn nodes_verify_the_node_api_by_the_reserved_name() {
         use rustls::pki_types::ServerName;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
@@ -759,6 +828,111 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// How long a key exchange over loopback may take. It finishes in
+    /// milliseconds, so reaching this means an end stalled.
+    const KEY_EXCHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Connect `client` to the node API's own TLS configuration and return
+    /// the key exchange group each end reports, client first. An exchange
+    /// that stalls fails the test at the deadline, it does not hang it.
+    async fn node_api_key_exchange(
+        ca: &temps_core::node_pki::ClusterCa,
+        client: rustls::ClientConfig,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        use rustls::pki_types::ServerName;
+
+        let address: IpAddr = "127.0.0.1".parse().unwrap();
+        let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
+        let listener = tokio::net::TcpListener::bind((address, 0)).await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let group = tls.get_ref().1.negotiated_key_exchange_group();
+            group.expect("a finished handshake has a group").name()
+        });
+        let stop_server = server.abort_handle();
+        let exchange = async {
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect(ServerName::IpAddress(address.into()), stream)
+                .await
+                .expect("the node API accepts the connection");
+            let group = tls.get_ref().1.negotiated_key_exchange_group();
+            (
+                group.expect("a finished handshake has a group").name(),
+                server.await.unwrap(),
+            )
+        };
+        match tokio::time::timeout(KEY_EXCHANGE_DEADLINE, exchange).await {
+            Ok(groups) => groups,
+            Err(_) => {
+                stop_server.abort();
+                panic!(
+                    "the key exchange with the node API on {bound} did not finish within \
+                     {KEY_EXCHANGE_DEADLINE:?}"
+                );
+            }
+        }
+    }
+
+    /// A node and the node API, both on this release, exchange keys with the
+    /// post-quantum hybrid (ADR-129).
+    #[tokio::test]
+    async fn a_node_and_the_node_api_agree_on_the_hybrid_key_exchange() {
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let client =
+            temps_core::node_pki::control_plane_client_config(ca.cert_pem.as_bytes()).unwrap();
+        assert_eq!(
+            node_api_key_exchange(&ca, client).await,
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+    }
+
+    /// The hybrid is preferred, not required: a node on a release from before
+    /// the switch offers classical groups only and must still get through,
+    /// which is what a cluster looks like while it is being upgraded.
+    #[tokio::test]
+    async fn a_node_on_the_previous_release_still_reaches_the_node_api() {
+        use rustls::pki_types::CertificateDer;
+
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let ca_der: CertificateDer<'static> = rustls_pemfile::certs(&mut ca.cert_pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            deprecated,
+            reason = "the stand-in for a node on a release that still used ring"
+        )]
+        let previous_release = Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        });
+        let client = rustls::ClientConfig::builder_with_provider(previous_release)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        assert_eq!(
+            node_api_key_exchange(&ca, client).await,
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519)
+        );
+    }
+
     #[test]
     fn the_node_api_config_needs_the_ca_key() {
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
@@ -778,16 +952,54 @@ mod tests {
             "/api/internal/nodes/7/routes/snapshot",
             "/api/internal/nodes/7/routes/ack",
             "/api/internal/nodes/7/acme-challenge",
-            "/api/internal/nodes/7/s3-credentials/2",
+            "/api/internal/nodes/7/ingress/connectors",
+            "/api/internal/nodes/7/ingress/status",
+            "/api/internal/nodes/7/ingress/prewarm/5",
+            "/api/internal/nodes/7/public-ingress/key",
+            "/api/internal/nodes/7/public-ingress/report",
+            "/api/internal/nodes/7/network-policy",
+            "/api/internal/nodes/7/egress-records",
+            "/api/internal/nodes/7/dns/changes",
+            "/api/internal/nodes/7/dns/ack",
+            // The node runtime's state sync (`HttpControlPlaneLink`), whose
+            // base URL is this listener on a node registered over the mesh.
+            "/api/internal/nodes/7/state",
+            "/api/internal/nodes/7/state/ack",
+            "/api/internal/nodes/7/instances/12/env",
+            "/api/internal/nodes/7/instances/3000000000/env",
+            // The agent's PostgreSQL HA primary endpoint sync.
+            "/api/internal/nodes/7/postgres/primary-endpoints",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
+            // The proxy lets these through on an unused application hostname.
+            assert!(temps_proxy::is_worker_api_path(allowed), "{allowed}");
         }
         for denied in [
+            // ADR-102: removed; a worker only receives scoped credentials.
+            "/api/internal/nodes/7/s3-credentials/2",
             "/api/internal/nodes",
             "/api/internal/nodes/7",
             "/api/internal/nodes/7/drain",
             "/api/internal/nodes/7/containers",
             "/api/internal/nodes/abc/heartbeat",
+            "/api/internal/nodes/7/network-policy/x",
+            "/api/internal/nodes/7/egress-records/x",
+            "/api/internal/nodes/7/dns",
+            "/api/internal/nodes/7/dns/changes/x",
+            "/api/internal/nodes/abc/state",
+            "/api/internal/nodes/7/state/",
+            "/api/internal/nodes/7/state/x",
+            "/api/internal/nodes/7/state/ack/x",
+            "/api/internal/nodes/7/instances",
+            "/api/internal/nodes/7/instances/12",
+            "/api/internal/nodes/7/instances/env",
+            "/api/internal/nodes/7/instances//env",
+            "/api/internal/nodes/7/instances/abc/env",
+            "/api/internal/nodes/7/instances/-1/env",
+            "/api/internal/nodes/7/instances/%31/env",
+            "/api/internal/nodes/7/instances/../8/env",
+            "/api/internal/nodes/7/instances/12/env/x",
+            "/api/internal/nodes/7/instances/9223372036854775808/env",
             "/api/nodes/pairings",
             "/api/settings",
             "/",

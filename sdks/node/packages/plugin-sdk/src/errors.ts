@@ -5,7 +5,7 @@
  * Typed error hierarchy for the plugin SDK.
  */
 
-import type { ChannelErrorCode } from "./types.js";
+import type { ChannelError, ChannelErrorCode } from "./types.js";
 
 export class PluginSdkError extends Error {
   constructor(message: string) {
@@ -66,11 +66,18 @@ export class ChannelClosedError extends PluginSdkError {
 
 export class PlatformError extends PluginSdkError {
   public readonly code: ChannelErrorCode;
+  /** Which step of the authorization refused the call, when one did. */
+  public readonly reason: ChannelError["reason"];
 
-  constructor(code: ChannelErrorCode, message: string) {
+  constructor(
+    code: ChannelErrorCode,
+    message: string,
+    reason?: ChannelError["reason"],
+  ) {
     super(`Platform error (${code}): ${message}`);
     this.name = "PlatformError";
     this.code = code;
+    this.reason = reason;
   }
 }
 

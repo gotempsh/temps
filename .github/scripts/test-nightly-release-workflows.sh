@@ -112,18 +112,25 @@ abort "the server image must get a registry-pushed provenance attestation by dig
 abort "public release can precede required daemon images" unless
   publish.fetch("needs").include?("runtime-image-manifest") &&
   publish.fetch("needs").include?("promote-runtime-images") && !publish.key?("if")
-%w[daemon-images build-and-push-sandbox-images build-and-push-preview-gateway].each do |name|
-  abort "#{name} publishes before tests" unless Array(release.dig("jobs", name, "needs")).include?("require-tests")
+# The runtime images are staged while the tests run, under this commit's
+# revision tag only (see the tag and daemon checks below). Waiting for the
+# tests first added their whole duration to every release.
+staging_jobs = %w[daemon-images build-and-push-sandbox-images build-and-push-preview-gateway]
+staging_jobs.each do |name|
+  abort "#{name} waits for the tests before building" if
+    Array(release.dig("jobs", name, "needs")).include?("require-tests")
 end
+# The only condition a server job may carry skips it for a libraries-only tag.
+server_gate = "needs.validate-release-ref.outputs.server == 'true'"
 database_call = release.dig("jobs", "database-images")
 abort "a release can publish without its managed-database images being pullable" unless
   database_call && database_call["uses"] == "./.github/workflows/database-images.yml" &&
   database_call["needs"].sort == %w[validate-release-ref require-tests].sort &&
-  database_call.dig("with", "ensure") == true && !database_call.key?("if") &&
+  database_call.dig("with", "ensure") == true && database_call["if"] == server_gate &&
   !database_call.key?("continue-on-error") && publish.fetch("needs").include?("database-images")
 daemon_call = release.dig("jobs", "daemon-images")
 abort "daemon staging must follow ref validation without moving channel tags" unless
-  daemon_call["needs"].sort == %w[validate-release-ref require-tests].sort &&
+  daemon_call["needs"] == "validate-release-ref" &&
   daemon_call.dig("with", "revision_only") == true && !daemon_call.key?("continue-on-error")
 manifest = release.dig("jobs", "runtime-image-manifest")
 abort "manifest can precede one of the required image sets" unless
@@ -152,12 +159,127 @@ abort "release test gate does not wait for rust-tests.yml on the released SHA" u
 abort "the test gate bypass must be an explicit, default-off dispatch input" unless
   # Psych reads the bare `on:` key as YAML 1.1 boolean true.
   (release["on"] || release[true]).dig("workflow_dispatch", "inputs", "skip_test_gate", "default") == false
-%w[promote-runtime-images create-release].each do |name|
+%w[promote-runtime-images database-images create-release publish-sdks].each do |name|
   abort "#{name} can publish before the test gate passes" unless
     Array(release.dig("jobs", name, "needs")).include?("require-tests")
 end
+# Staging is the only thing that may push before the gate: every other job
+# that can write to a registry, a release or a tag sits behind it.
+behind_gate = lambda do |name|
+  needs = Array(release.dig("jobs", name, "needs"))
+  needs.include?("require-tests") || needs.any? { |need| behind_gate.call(need) }
+end
+release.fetch("jobs").each do |name, job|
+  writes = job.fetch("permissions").values.include?("write")
+  abort "#{name} can publish before the test gate passes" if
+    writes && !staging_jobs.include?(name) && !behind_gate.call(name)
+end
+# A release commit's tests must not wait behind, or be dropped for, other merges.
+abort "a release commit's tests share the queue of main" unless
+  rust_tests.dig("concurrency", "group").include?(
+    "startsWith(github.event.head_commit.message, 'chore: bump version to v') && format('-{0}', github.sha)")
+abort "release.sh no longer writes the commit message rust-tests.yml looks for" unless
+  File.read(File.join(repository_root, "scripts/release.sh")).include?('git commit -s -m "chore: bump version to v${VERSION}"')
+# The release reads the cargo cache the beta workflow saves on main, so both
+# must compute the same key: shared-key, and the CARGO_* and RUST_* variables.
+cargo_caches = [release.dig("jobs", "prepare-sandbox-context"), sandbox.dig("jobs", "prepare-context")].map do |job|
+  job.fetch("steps").find { |step| step.fetch("uses", "").start_with?("Swatinem/rust-cache@") }.fetch("with")
+end
+abort "the release cannot read the sandbox helper cache main saves" unless
+  cargo_caches.map { |with| with["shared-key"] } == %w[sandbox-image-builder sandbox-image-builder] &&
+  cargo_caches.none? { |with| with.key?("key") } && release["env"] == sandbox["env"]
+# Nightlies tag the commit that was checked, not whatever main points at.
+nightly_steps = nightly.dig("jobs", "check-and-tag", "steps")
+nightly_check = nightly_steps.find { |step| step["id"] == "check" }.fetch("run")
+abort "nightlies are not cut from the newest commit with passing tests" unless
+  nightly_check.include?("--newest-passing-on main") && nightly_check.include?('echo "sha=$head_sha" >> "$GITHUB_OUTPUT"')
+nightly_tag = nightly_steps.find { |step| step["name"] == "Create and push nightly tag" }
+abort "nightlies tag a commit other than the one that was checked" unless
+  nightly_tag.dig("env", "RELEASE_SHA") == "${{ steps.check.outputs.sha }}" &&
+  nightly_tag.fetch("run").include?('git tag -a "$TAG" -m "Nightly build $TAG" "$RELEASE_SHA"')
+# Run the step that names the tag against a manifest larger than a pipe holds:
+# a reader that stops at the first match kills `git show` and fails the step.
+nightly_name = nightly_steps.find { |step| step["id"] == "tag" }
+Dir.mktmpdir("nightly-tag-test-") do |directory|
+  output = File.join(directory, "outputs")
+  manifest = File.join(directory, "manifest")
+  File.write(manifest, "[workspace.package]\nversion = \"1.2.3-beta.4\"\n" + "# padding\n" * 100_000 + "version = \"9.9.9\"\n")
+  File.write(File.join(directory, "git"), <<~SH)
+    #!/bin/sh
+    case "$1 $2" in
+      "show abc123:Cargo.toml") exec cat "$MANIFEST" ;;
+      "rev-parse --short") echo abc ;;
+      *) echo "unexpected git $*" >&2; exit 2 ;;
+    esac
+  SH
+  File.chmod(0700, File.join(directory, "git"))
+  environment = {"PATH" => directory + File::PATH_SEPARATOR + ENV.fetch("PATH"), "GITHUB_OUTPUT" => output,
+    "MANIFEST" => manifest, "RELEASE_SHA" => "abc123", "EXISTING_TAG" => ""}
+  _, error, status = Open3.capture3(environment, "bash", "-euo", "pipefail", "-c", nightly_name.fetch("run"), chdir: directory)
+  abort "naming a nightly tag failed: #{error}" unless status.success?
+  tag = File.read(output)
+  abort "wrong nightly tag: #{tag}" unless tag.match?(/\Atag=v1\.2\.3-nightly\.\d{8}\.abc\n\z/)
+end
 abort "the server image can be pushed before the test gate passes" unless
   Array(release.dig("jobs", "build-and-push-docker", "needs")).include?("create-release")
+
+# crates.io trusted publishing: the token the auth step mints must reach
+# Cargo under the only name it reads for crates.io (`registry.token`).
+# CARGO_REGISTRIES_CRATES_IO_TOKEN is the alternate-registry form and is
+# ignored, which left `cargo publish` with "no token found".
+publish_steps = release.dig("jobs", "publish-sdks", "steps")
+crates_auth = publish_steps.find { |step| step.fetch("uses", "").start_with?("rust-lang/crates-io-auth-action@") }
+crate_publish = publish_steps.find { |step| step["name"] == "Publish verified Rust packages" }
+abort "crates.io publication must take its token from the trusted-publishing step" unless
+  crates_auth && crate_publish && crates_auth["id"] == "crates-auth" &&
+  publish_steps.index(crates_auth) < publish_steps.index(crate_publish) &&
+  crate_publish["env"] == {"CARGO_REGISTRY_TOKEN" => "${{ steps.crates-auth.outputs.token }}"} &&
+  crate_publish.fetch("run").include?("sdk_release.py publish --tag \"$RELEASE_TAG\" --kind crate")
+Dir.glob(File.join(repository_root, ".github/workflows/*.{yml,yaml}")).each do |path|
+  abort "#{File.basename(path)} sets CARGO_REGISTRIES_CRATES_IO_TOKEN, which Cargo ignores; use CARGO_REGISTRY_TOKEN" if
+    File.read(path).match?(/^\s*(?:-\s+)?(?:export\s+)?CARGO_REGISTRIES_CRATES[_-]IO_TOKEN\s*[:=]/i)
+end
+
+# Libraries-only tags (libraries/v*) publish SDKs and nothing of the server.
+release_on = release["on"] || release[true]
+abort "release.yml must run for libraries-only tags next to the server tags" unless
+  release_on.dig("push", "tags") == ["v*.*.*", "v*.*.*-*", "libraries/v*.*.*-beta.*"]
+abort "libraries-only mode must come from the validated ref, not an input" unless
+  release.dig("jobs", "validate-release-ref", "outputs", "server") == "${{ steps.ref.outputs.server }}" &&
+  release.dig("jobs", "validate-release-ref", "steps").any? { |step| step["id"] == "ref" && step.fetch("run", "").include?("validate-release-ref.sh") } &&
+  !release_on.dig("workflow_dispatch", "inputs").keys.any? { |name| name.include?("librar") }
+number_check = release.dig("jobs", "validate-release-ref", "steps").find { |step| step["name"] == "Refuse a release number another release already took" }
+abort "a server and a libraries release can share a number" unless
+  number_check && number_check["run"].include?("sdk_release.py check-release-tag --tag \"$RELEASE_TAG\" --at-tag") &&
+  !number_check.key?("continue-on-error")
+sdk_jobs = %w[validate-release-ref require-tests build-web-assets publish-sdks]
+jobs = release.fetch("jobs")
+gated = %w[daemon-images database-images prepare-sandbox-context build-and-push-sandbox-images build-and-push-preview-gateway]
+gated.each { |name| abort "#{name} runs for libraries-only tags" unless jobs.dig(name, "if") == server_gate }
+# Every other server job must be skipped through a gated dependency: no
+# status function (always(), !cancelled()) may let it run past a skipped one.
+skipped = lambda do |name, seen = []|
+  job = jobs.fetch(name)
+  next true if job["if"] == server_gate
+  next false if seen.include?(name) || job["if"].to_s.match?(/always\(\)|cancelled\(\)|failure\(\)/)
+  Array(job["needs"]).any? { |need| skipped.call(need, seen + [name]) }
+end
+(jobs.keys - sdk_jobs).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
+sdk_jobs.each { |name| abort "#{name} would be skipped for a libraries-only tag" if skipped.call(name) }
+web = jobs.fetch("build-web-assets").fetch("steps")
+first_sdk_step = web.index { |step| step["name"] == "Install pinned SDK Bun" }
+web[0...first_sdk_step].each do |step|
+  next if step["uses"].to_s.start_with?("actions/checkout@", "dtolnay/rust-toolchain@")
+  abort "web build step '#{step["name"]}' runs for libraries-only tags" unless step["if"] == server_gate
+end
+abort "SDK packaging must run in both modes" if web[first_sdk_step..].any? { |step| step["if"].to_s.include?("outputs.server") }
+publish_if = jobs.dig("publish-sdks", "if")
+["!cancelled()", "inputs.dry_run != true", "needs.validate-release-ref.result == 'success'",
+ "needs.require-tests.result == 'success'", "needs.build-web-assets.result == 'success'",
+ "needs.validate-release-ref.outputs.sdk_selected == 'true'", "needs.create-release.result == 'success' ||",
+ "(needs.validate-release-ref.outputs.server == 'false' && needs.create-release.result == 'skipped')"].each do |clause|
+  abort "publish-sdks does not require: #{clause}" unless publish_if.include?(clause)
+end
 
 # Mutable package repositories must be refreshed even if the pinned base and
 # Dockerfile haven't changed. Scan each published candidate by digest before
@@ -266,7 +388,74 @@ Dir.mktmpdir("scanned-server-test-") do |directory|
       File.readlines(environment["PROMOTED"], chomp: true) == [refs["amd64_ref"], refs["arm64_ref"]]
   end
 end
+# The published nightly's ARM64 binary is tested after publication, in a run
+# whose result cannot reach the release.
+workflow = ->(name) { YAML.safe_load(File.read(File.join(repository_root, ".github/workflows", name)), aliases: true) }
+arm64_dispatch = release.dig("jobs", "test-nightly-linux-arm64")
+abort "a published nightly does not start the Linux ARM64 tests" unless
+  arm64_dispatch && arm64_dispatch["needs"] == "create-release" &&
+  arm64_dispatch["if"] == "inputs.dry_run != true && contains(github.ref_name, '-nightly.')" &&
+  arm64_dispatch.fetch("steps").any? { |step|
+    step.dig("env", "RELEASE_TAG") == "${{ github.ref_name }}" &&
+    step.fetch("run", "").include?("gh workflow run linux-arm64-nightly.yml") &&
+    step.fetch("run", "").include?('--field tag="$RELEASE_TAG"') }
+abort "starting the ARM64 tests can fail a release that is already published" unless
+  arm64_dispatch["continue-on-error"] == true && arm64_dispatch["permissions"] == {"actions" => "write"} &&
+  jobs.none? { |_, job| Array(job["needs"]).include?("test-nightly-linux-arm64") }
+arm64 = workflow.call("linux-arm64-nightly.yml")
+abort "the ARM64 nightly tests must stay read-only" if
+  [arm64, *arm64.fetch("jobs").values].any? { |scope| scope.fetch("permissions", {}).values.include?("write") }
+resolved_tag = "${{ needs.resolve.outputs.tag }}"
+abort "the ARM64 suites do not test the one resolved release" unless
+  arm64.dig("jobs", "first-run", "with") == {"arch" => "arm64", "release-tag" => resolved_tag} &&
+  arm64.dig("jobs", "upgrade", "with") ==
+    {"arch" => "arm64", "candidate-version" => resolved_tag, "source-ref" => "refs/tags/#{resolved_tag}"}
+%w[first-run.yml upgrade-tests.yml].each do |name|
+  suite = workflow.call(name)
+  triggers = suite["on"] || suite[true]
+  %w[workflow_call workflow_dispatch].each do |event|
+    abort "#{name} must default to amd64 on #{event}" unless
+      triggers.dig(event, "inputs", "arch", "default") == "amd64"
+  end
+end
+# A fork's pull request has the release tag resolved here, not in the fork.
+suite_env = workflow.call("first-run.yml").dig("jobs", "first-run", "steps")
+  .find { |step| step["name"] == "Run the first-run suite" }.fetch("env")
+abort "a release's sample app must be cloned from this repository at the release tag" unless
+  suite_env["FIRST_RUN_GIT_URL"].include?("!inputs.release-tag && github.event.pull_request.head.repo.full_name || github.repository") &&
+  suite_env["FIRST_RUN_GIT_BRANCH"].start_with?("${{ inputs.release-tag ||")
+upgrade_call = rust_tests.fetch("jobs").values.find { |job| job["uses"] == "./.github/workflows/upgrade-tests.yml" }
+abort "pull requests must run the amd64 upgrade test on the binary they built" unless
+  upgrade_call && upgrade_call.fetch("with").keys == ["binary-artifact"]
+
 dependency_scan = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/dependency-scan.yml")), aliases: true)
+audit_job = dependency_scan.fetch("jobs").fetch("cargo-audit")
+audit_steps = audit_job.fetch("steps")
+pr_audit = audit_steps.find { |step| step["name"] == "Audit pull request dependencies" }
+abort "PR audit must run without Check API reporting" unless pr_audit &&
+  pr_audit["if"] == "github.event_name == 'pull_request'" && !pr_audit["continue-on-error"]
+report_audit = audit_steps.find { |step| step.fetch("uses", "").start_with?("rustsec/audit-check@") }
+abort "scheduled audit reporting must retain the shared advisory policy" unless report_audit &&
+  report_audit["if"] == "github.event_name != 'pull_request'" &&
+  report_audit.dig("with", "ignore") == '${{ env.AUDIT_IGNORE }}'
+Dir.mktmpdir do |directory|
+  File.write(File.join(directory, "cargo"), <<~SH)
+    #!/bin/bash
+    printf '%s\\n' "$@" > "$AUDIT_ARGS"
+    exit "$AUDIT_EXIT"
+  SH
+  File.chmod(0700, File.join(directory, "cargo"))
+  environment = {"PATH" => directory + File::PATH_SEPARATOR + ENV.fetch("PATH"),
+    "AUDIT_IGNORE" => audit_job.fetch("env").fetch("AUDIT_IGNORE"),
+    "AUDIT_ARGS" => File.join(directory, "args")}
+  [0, 1, 2].each do |exit_code|
+    _, error, status = Open3.capture3(environment.merge("AUDIT_EXIT" => exit_code.to_s),
+      "bash", "-euo", "pipefail", "-c", pr_audit.fetch("run"), chdir: directory)
+    abort "audit exit status was masked: #{error}" unless status.exitstatus == exit_code
+    expected = ["audit", "--file", "Cargo.lock"] + environment["AUDIT_IGNORE"].split(",").flat_map { |id| ["--ignore", id] }
+    abort "audit changed advisory policy" unless File.readlines(environment["AUDIT_ARGS"], chomp: true) == expected
+  end
+end
 channels = dependency_scan.dig("jobs", "container-scan", "strategy", "matrix", "include")
 abort "published channel scans must retain existing SARIF categories and cover nightly" unless
   channels == [
@@ -299,42 +488,80 @@ release.fetch("jobs").each_key { |name| visit.call(name, []) }
 end
 abort "daemon channel must match release stable/prerelease/dry-run policy" unless
   daemon_call.dig("with", "channel") == "${{ (inputs.dry_run == true || contains(github.ref_name, '-')) && 'beta' || 'stable' }}"
-images = daemon.dig("jobs", "images")
+# Each daemon architecture is built and smoke-tested on a runner of its own
+# architecture (QEMU crashed Node while building arm64), pushed by digest only,
+# and tagged only once both architectures of a flavor have passed.
+daemon_jobs = daemon.fetch("jobs")
+abort "daemon images must resolve inputs, build per architecture, then publish" unless
+  daemon_jobs.keys.sort == %w[build images resolve]
+abort "daemon images must never run under QEMU emulation" if
+  daemon_jobs.values.flat_map { |job| job.fetch("steps") }.any? { |step| step.fetch("uses", "").start_with?("docker/setup-qemu-action@") }
+resolve = daemon_jobs.fetch("resolve")
+abort "coding-agent CLI releases must be resolved once for every build" unless
+  resolve.dig("outputs", "cli_build_args") == "${{ steps.cli.outputs.cli_build_args }}" &&
+  resolve.fetch("steps").any? { |step| step["id"] == "cli" && step["run"].include?("tools/sandbox-runtime/cli_versions.py") }
+
+build = daemon_jobs.fetch("build")
+build_matrix = build.dig("strategy", "matrix")
+runners = build_matrix.fetch("include").to_h { |entry| [entry.fetch("arch"), entry.fetch("runner")] }
+abort "every daemon flavor and architecture must be built on a native runner" unless
+  build_matrix["flavor"] == ["nodejs", "python", "all"] && build_matrix["arch"] == ["amd64", "arm64"] &&
+  build["runs-on"] == "${{ matrix.runner }}" && build["needs"] == "resolve" &&
+  runners.fetch("amd64") !~ /arm/ && runners.fetch("arm64").end_with?("-arm") &&
+  !build.key?("continue-on-error") && build.dig("strategy", "fail-fast") == false
+build_steps = build.fetch("steps")
+daemon_cache = "type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache-${{ matrix.arch }}"
+daemon_builds = build_steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
+abort "every daemon build must read its persistent flavor- and architecture-specific registry cache" unless
+  daemon_builds.length == 2 && daemon_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache } &&
+  daemon_builds.all? { |step| step.dig("with", "build-args") == "${{ needs.resolve.outputs.cli_build_args }}" }
+load_index = build_steps.index { |step| step["name"] == "Load image for lifecycle verification" }
+verify_index = build_steps.index { |step| step["name"] == "Verify daemon lifecycle without provider credentials" }
+push_index = build_steps.index { |step| step["name"] == "Push verified architecture by digest" }
+upload_index = build_steps.index { |step| step["name"] == "Upload architecture digest" }
+abort "each architecture must be loaded and verified unconditionally before it is pushed" unless
+  load_index && verify_index && push_index && upload_index &&
+  load_index < verify_index && verify_index < push_index && push_index < upload_index &&
+  [load_index, verify_index, push_index, upload_index].all? { |index| !build_steps[index].key?("if") && !build_steps[index].key?("continue-on-error") } &&
+  build_steps[load_index].dig("with", "platforms") == "linux/${{ matrix.arch }}" &&
+  build_steps[load_index].dig("with", "load") == true &&
+  build_steps[load_index].dig("with", "push") == false &&
+  build_steps[load_index].dig("with", "tags") == "temps-daemon-release:check" &&
+  build_steps[verify_index].dig("env", "DOCKER_DEFAULT_PLATFORM") == "linux/${{ matrix.arch }}" &&
+  build_steps[verify_index]["run"].include?("docker info >/dev/null\n") &&
+  build_steps[verify_index]["run"].include?("bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check")
+abort "daemon verification can use an overwritten image tag" if
+  build_steps[(load_index + 1)...verify_index].any? { |step| step.dig("with", "load") == true }
+push = build_steps[push_index]
+abort "a verified architecture must be pushed by digest only, and only by a publishing run" unless
+  push["id"] == "image" && push.dig("with", "platforms") == "linux/${{ matrix.arch }}" && push.dig("with", "push") == false &&
+  push.dig("with", "outputs") ==
+    "${{ steps.metadata.outputs.publish == 'true' && format('type=image,name=ghcr.io/gotempsh/temps-sandbox-{0},push-by-digest=true,name-canonical=true,push=true', matrix.flavor) || 'type=oci,dest=/tmp/daemon-image.oci.tar' }}" &&
+  !push.fetch("with").key?("tags")
+abort "only validated publishing runs may export the daemon cache after lifecycle checks" unless
+  push.dig("with", "cache-to") ==
+    "${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache-{1},mode=max,ignore-error=true', matrix.flavor, matrix.arch) || '' }}" &&
+  build_steps.each_with_index.all? { |step, index| index == push_index || !step.fetch("with", {}).key?("cache-to") }
+
+images = daemon_jobs.fetch("images")
 abort "all required daemon flavors must be verified" unless
   images.dig("strategy", "matrix", "flavor") == ["nodejs", "python", "all"] &&
-  !images.key?("continue-on-error")
+  images["needs"] == "build" && !images.key?("continue-on-error") &&
+  # A failed flavor must not block the others; each still needs both its digests.
+  images["if"] == "${{ !cancelled() }}"
 steps = images.fetch("steps")
 publish_index = steps.index { |step| step["name"] == "Build and publish daemon image" }
 abort "daemon publication step is missing or bypasses failed checks" unless
-  publish_index && !steps[publish_index].key?("if") && !steps[publish_index].key?("continue-on-error")
-published_platforms = steps[publish_index].fetch("with").fetch("platforms").split(",")
-daemon_cache = "type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache"
-daemon_builds = steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
-abort "every daemon build must read the persistent flavor-specific registry cache" unless
-  daemon_builds.length == 3 && daemon_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache }
-abort "only validated publishing runs may export the daemon cache after lifecycle checks" unless
-  steps[publish_index].dig("with", "cache-to") ==
-    "${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache,mode=max,ignore-error=true', matrix.flavor) || '' }}" &&
-  steps.each_with_index.all? { |step, index| index == publish_index || !step.fetch("with", {}).key?("cache-to") }
-abort "daemon publication must cover both supported architectures" unless
-  published_platforms.sort == %w[linux/amd64 linux/arm64]
-published_platforms.each do |platform|
-  arch = platform.split("/").last
-  load_index = steps.index { |step| step["name"] == "Load #{arch} image for lifecycle verification" }
-  verify_index = steps.index { |step| step["name"] == "Verify #{arch} daemon lifecycle without provider credentials" }
-  abort "#{platform} must be loaded and verified unconditionally before publication" unless
-    load_index && verify_index && load_index < verify_index && verify_index < publish_index &&
-    [load_index, verify_index].all? { |index| !steps[index].key?("if") && !steps[index].key?("continue-on-error") } &&
-    steps[load_index].dig("with", "platforms") == platform &&
-    steps[load_index].dig("with", "load") == true &&
-    steps[load_index].dig("with", "push") == false &&
-    steps[load_index].dig("with", "tags") == "temps-daemon-release:check" &&
-    steps[verify_index].dig("env", "DOCKER_DEFAULT_PLATFORM") == platform &&
-    steps[verify_index]["run"].include?("docker info >/dev/null\n") &&
-    steps[verify_index]["run"].include?("bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check")
-  abort "#{platform} verification can use an overwritten image tag" if
-    steps[(load_index + 1)...verify_index].any? { |step| step.dig("with", "load") == true }
-end
+  publish_index && !steps[publish_index].key?("if") && !steps[publish_index].key?("continue-on-error") &&
+  steps[publish_index]["id"] == "image" &&
+  steps[publish_index]["run"] == "bash .github/scripts/daemon-image-index.sh arch-digest"
+download_index = steps.index { |step| step.fetch("uses", "").start_with?("actions/download-artifact@") }
+abort "daemon publication must combine the digests both architectures recorded" unless
+  download_index && download_index < publish_index &&
+  steps[download_index].dig("with", "pattern") == "daemon-arch-digest-${{ matrix.flavor }}-*" &&
+  steps[download_index].dig("with", "path") == "arch-digest"
+abort "daemon publication must not rebuild an image" if
+  steps.any? { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
 
 daemon_check = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/daemon-images-check.yml")), aliases: true)
 check_job = daemon_check.dig("jobs", "build")
@@ -342,8 +569,14 @@ abort "PR checks must exercise every published flavor and architecture" unless
   check_job.dig("strategy", "matrix", "flavor") == ["nodejs", "python", "all"] &&
   check_job.dig("strategy", "matrix", "arch") == ["amd64", "arm64"] &&
   !check_job.key?("continue-on-error")
+check_runners = check_job.dig("strategy", "matrix", "include").to_h { |entry| [entry.fetch("arch"), entry.fetch("runner")] }
+abort "PR checks must build each architecture on a native runner" unless
+  check_job["runs-on"] == "${{ matrix.runner }}" &&
+  check_runners.fetch("amd64") !~ /arm/ && check_runners.fetch("arm64").end_with?("-arm")
 check_steps = check_job.fetch("steps")
 check_builds = check_steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
+abort "PR checks must never run under QEMU emulation" if
+  check_steps.any? { |step| step.fetch("uses", "").start_with?("docker/setup-qemu-action@") }
 abort "PR builds must consume daemon cache without registry login or cache writes" unless
   check_builds.length == 1 && check_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache } &&
   check_steps.all? { |step| !step.fetch("with", {}).key?("cache-to") && !step.fetch("uses", "").start_with?("docker/login-action@") }
@@ -410,11 +643,14 @@ expected_release_permissions = {
   "runtime-image-manifest" => {"contents" => "read", "packages" => "read"},
   "promote-runtime-images" => publish_packages,
   "build-web-assets" => read_contents,
+  # OIDC uploads plus immutable package tags, isolated from SDK builds.
+  "publish-sdks" => {"contents" => "write", "id-token" => "write"},
   "build-linux-amd64" => read_contents,
   "build-linux-arm64" => read_contents,
   "build-darwin-amd64" => read_contents,
   "build-darwin-arm64" => read_contents,
   "create-release" => {"contents" => "write", "id-token" => "write", "attestations" => "write"},
+  "test-nightly-linux-arm64" => {"actions" => "write"},
   "build-and-push-docker" => publish_packages,
   "create-docker-manifest" => publish_packages.merge("id-token" => "write", "attestations" => "write"),
   "prepare-sandbox-context" => read_contents,
@@ -428,6 +664,46 @@ unless actual_release_permissions == expected_release_permissions
   abort "release job permissions differ from the least-privilege allowlist:\n" \
     "expected #{expected_release_permissions.inspect}\nactual #{actual_release_permissions.inspect}"
 end
+
+# A full disk in this job must leave evidence of what filled it.
+# The three unit groups share one list of steps, written under unit-a.
+unit_test_steps = rust_tests.fetch("jobs").fetch("unit-a").fetch("steps").map { |step| step["name"] }
+["Free up disk space", "Start disk usage samples", "Run unit tests", "Report disk usage"].each_cons(2) do |first, second|
+  abort "unit tests must run #{first} before #{second}" unless
+    unit_test_steps.index(first) && unit_test_steps.index(second) &&
+    unit_test_steps.index(first) < unit_test_steps.index(second)
+end
+%w[unit-b unit-integration].each do |group|
+  abort "#{group} must run the same steps as unit-a" unless
+    rust_tests.fetch("jobs").fetch(group).fetch("steps") == rust_tests.fetch("jobs").fetch("unit-a").fetch("steps")
+end
+unit_test_report = rust_tests.fetch("jobs").fetch("unit-a").fetch("steps").find { |step| step["name"] == "Report disk usage" }
+abort "the unit test disk report must still run after failed tests" unless
+  unit_test_report["if"].to_s.include?("!cancelled()")
+abort "the unit test disk report must not fail the job" unless unit_test_report["continue-on-error"] == true
+abort "the unit test disk report must keep going after a failed command" unless
+  unit_test_report.fetch("run").lines.first.strip == "set +e"
+
+arm64_build = release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").find do |step|
+  step["name"] == "Build release binary"
+end
+abort "the Linux ARM64 release build must exist" unless arm64_build
+# Unrestricted parallelism stopped this runner mid-build on every attempt.
+abort "the Linux ARM64 release build must limit parallel crates to 2" unless
+  arm64_build.fetch("env", {})["CARGO_BUILD_JOBS"] == 2
+arm64_run = arm64_build.fetch("run", "")
+arm64_probes = %w[MemAvailable SwapFree df]
+abort "the Linux ARM64 release build must log memory and disk while it compiles" unless
+  arm64_probes.all? { |probe| arm64_run.include?(probe) }
+arm64_first_sleep = arm64_run.index("sleep 60")
+abort "the Linux ARM64 release build must log resources before its first sleep" unless
+  arm64_first_sleep && arm64_probes.all? { |probe| arm64_run.index(probe) < arm64_first_sleep }
+abort "the Linux ARM64 release build must link with lld (GNU ld overflows AArch64 call range)" unless
+  arm64_build.fetch("env", {})["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"].to_s.include?("-fuse-ld=lld") &&
+  arm64_run.match?(/readelf -p \.comment target\/release\/temps \| grep -q 'LLD' \\\n\s*\|\| \{ echo "::error::target\/release\/temps was not linked with lld"; exit 1; \}/) &&
+  release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").any? { |step|
+    step["name"] == "Install build dependencies" && step.fetch("run", "").split.include?("lld")
+  }
 
 otel_protobuf_compat = rust_tests.fetch("jobs").fetch("otel-protobuf-compat")
 abort "OTEL protobuf compatibility must use the release runner image" unless
@@ -443,7 +719,7 @@ abort "OTEL protobuf compatibility must compile temps-otel" unless
 release_steps = release.fetch("jobs").values.flat_map { |job| job.fetch("steps", []) }
 bun_versions = release_steps.map { |step| step.dig("with", "bun-version") }.compact
 abort "release workflow uses an unpinned Bun version" unless
-  bun_versions == ["1.3.14"]
+  bun_versions == ["1.3.14", "1.4.2"]
 wasm_pack_installs = release_steps.flat_map do |step|
   step.fetch("run", "").lines.map(&:strip).select { |line| line.include?("cargo install wasm-pack") }
 end
@@ -542,6 +818,31 @@ grep -Fq '.github/scripts/release-channel.sh "$DRY_RUN" "$RELEASE_TAG"' "$releas
 "$validation_script" false tag v0.1.0 >/dev/null
 "$validation_script" false tag v0.1.0-beta.55 >/dev/null
 "$validation_script" false tag v0.1.0-nightly.20260729.abc12345 >/dev/null
+"$validation_script" false tag libraries/v0.1.0-beta.64 >/dev/null
+
+expect_server_output() {
+  local expected="$1" output
+  shift
+  output="$(mktemp)"
+  GITHUB_OUTPUT="$output" "$validation_script" "$@" >/dev/null
+  if [[ "$(cat "$output")" != "server=$expected" ]]; then
+    rm -f "$output"
+    fail "ref '$*' must set server=$expected"
+  fi
+  rm -f "$output"
+}
+expect_server_output true false tag v0.1.0-beta.64
+expect_server_output false false tag libraries/v0.1.0-beta.64
+expect_server_output false true tag libraries/v0.1.0-beta.64
+expect_server_output true true branch libraries/v0.1.0-beta.64
+
+for malformed in libraries/v0.1.0 libraries/v0.1.0-rc.1 libraries/v0.1.0-beta.01 libraries/0.1.0-beta.1 libraries/v0.1.0-beta.1/x; do
+  for dry_run in true false; do
+    if "$validation_script" "$dry_run" tag "$malformed" >/dev/null 2>&1; then
+      fail "a malformed libraries-only tag was accepted: $malformed (dry run: $dry_run)"
+    fi
+  done
+done
 
 if "$validation_script" false branch main >/dev/null 2>&1; then
   fail "a non-dry branch dispatch was accepted for publishing"

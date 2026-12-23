@@ -357,7 +357,14 @@ impl ProbeEngine {
                         }
                     }
                 }
-                _ => match network_probe(&assignment.probe, &snapshot, deadline).await {
+                _ => match network_probe(
+                    &assignment.probe,
+                    &snapshot,
+                    deadline,
+                    self.inspector.dialer(),
+                )
+                .await
+                {
                     Ok(()) => (HealthState::Healthy, HealthReason::Passed),
                     Err(HealthReason::EndpointUnavailable) => {
                         (HealthState::Unknown, HealthReason::EndpointUnavailable)
@@ -915,7 +922,8 @@ mod tests {
         for (status, expected) in [
             (200, HealthReason::Passed),
             (503, HealthReason::HttpStatusMismatch),
-            (302, HealthReason::HttpStatusMismatch),
+            (302, HealthReason::Passed),
+            (404, HealthReason::Passed),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = listener.local_addr().unwrap();

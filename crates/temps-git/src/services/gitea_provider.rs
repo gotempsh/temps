@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    AuthMethod, Branch, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
-    GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService,
+    GitProviderTag, GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User,
+    WebhookConfig,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
+
+/// Memory bound on one branch listing. A repository with more branches than
+/// this yields a truncated [`BranchList`], never a list that looks exhaustive.
+const MAX_GITEA_BRANCHES: usize = 1_000;
 
 /// Gitea (and Forgejo) REST API provider.
 ///
@@ -48,21 +52,25 @@ impl GiteaProvider {
     }
 
     /// Standard API client: 30-second timeout, no redirects (SSRF defense).
-    fn get_client(&self) -> reqwest::Client {
+    fn get_client(&self) -> Result<reqwest::Client, GitProviderError> {
         super::git_provider::guarded_client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
             // SSRF defense-in-depth: never follow redirects automatically.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to build reqwest client with static config")
+            .map_err(|e| GitProviderError::HttpClientBuild {
+                provider: "Gitea".to_string(),
+                purpose: "API".to_string(),
+                reason: e.to_string(),
+            })
     }
 
     /// Archive download client: 15-minute total timeout, no redirects.
     ///
     /// The generous total timeout allows large archives to stream fully while
     /// the connect/read timeouts bound stalled connections.
-    fn get_archive_client(&self) -> reqwest::Client {
+    fn get_archive_client(&self) -> Result<reqwest::Client, GitProviderError> {
         super::git_provider::guarded_client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(15 * 60))
@@ -70,7 +78,11 @@ impl GiteaProvider {
             .read_timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to build reqwest archive client with static config")
+            .map_err(|e| GitProviderError::HttpClientBuild {
+                provider: "Gitea".to_string(),
+                purpose: "archive download".to_string(),
+                reason: e.to_string(),
+            })
     }
 
     /// SSRF guard for archive-download redirects.
@@ -168,20 +180,26 @@ impl GiteaProvider {
         }
     }
 
-    fn get_headers(&self, access_token: &str) -> reqwest::header::HeaderMap {
+    fn get_headers(
+        &self,
+        access_token: &str,
+    ) -> Result<reqwest::header::HeaderMap, GitProviderError> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
-            reqwest::header::HeaderValue::from_str(&self.auth_header_value(access_token))
-                .expect("PAT token must be a valid header value"),
+            super::git_provider::credential_header_value(
+                "Gitea",
+                "Authorization",
+                &self.auth_header_value(access_token),
+            )?,
         );
-        headers
+        Ok(headers)
     }
 
     /// Validate the access token by calling `GET /api/v1/user`.
     async fn validate_token_internal(&self, access_token: &str) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!("{}/user", self.api_base());
 
         let response = self
@@ -302,8 +320,6 @@ struct GiteaTag {
 
 #[derive(Deserialize)]
 struct GiteaFileContent {
-    #[allow(dead_code)]
-    name: String,
     path: String,
     content: Option<String>,
     encoding: Option<String>,
@@ -411,8 +427,8 @@ impl GitProviderService for GiteaProvider {
     }
 
     async fn get_user(&self, access_token: &str) -> Result<User, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!("{}/user", self.api_base());
 
         let response = self
@@ -467,11 +483,11 @@ impl GitProviderService for GiteaProvider {
         organization: Option<&str>,
         page: u32,
     ) -> Result<RepositoryPage, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         const LIMIT: u32 = 50;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page_u32(page);
 
         // Gitea 1.12+ has `/repos/search`; fall back to `/user/repos` on 404.
         // We always try search first because it handles both user and org repos.
@@ -584,8 +600,8 @@ impl GitProviderService for GiteaProvider {
         owner: &str,
         repo: &str,
     ) -> Result<Repository, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!("{}/repos/{}/{}", self.api_base(), owner, repo);
 
         let response = self
@@ -613,9 +629,9 @@ impl GitProviderService for GiteaProvider {
         access_token: &str,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<Branch>, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+    ) -> Result<BranchList, GitProviderError> {
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let mut all_branches: Vec<Branch> = Vec::new();
         let mut page: u32 = 1;
@@ -645,24 +661,102 @@ impl GitProviderService for GiteaProvider {
                 )));
             }
 
+            // How many branches the repository has. Gitea clamps `limit` to
+            // the instance's `[api] MAX_RESPONSE_ITEMS`, so a page shorter
+            // than we asked for is not proof it is the last one.
+            let total = response
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+
             let branches: Vec<GiteaBranch> = response.json().await.map_err(|e| {
                 GitProviderError::ApiError(format!("Failed to parse branches: {}", e))
             })?;
 
             let count = branches.len();
-            all_branches.extend(branches.into_iter().map(|b| Branch {
+            // Keep the cap a real memory bound whatever the page size the
+            // instance actually answers with.
+            let remaining = MAX_GITEA_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(branches.into_iter().take(remaining).map(|b| Branch {
                 name: b.name,
                 commit_sha: b.commit.id,
                 protected: false, // Gitea branch API doesn't return protection status inline
             }));
 
-            if count < per_page || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(BranchList::truncated(all_branches));
+            }
+            // An empty page, or as many branches as the instance says it has,
+            // ends the listing. Without the total a short page proves
+            // nothing (the instance may cap pages below `per_page`), so ask
+            // for the next one and let an empty page end it.
+            if count == 0 || total.is_some_and(|total| all_branches.len() >= total) {
                 break;
+            }
+            // A full page with no budget left: more may follow, and saying so
+            // costs one exact lookup where claiming completeness would cost a
+            // false "branch not found".
+            if all_branches.len() >= MAX_GITEA_BRANCHES {
+                return Ok(BranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(BranchList::complete(all_branches))
+    }
+
+    /// One request to `GET /repos/{owner}/{repo}/branches/{branch}`, so it is
+    /// exact however many branches the repository has.
+    async fn get_branch(
+        &self,
+        access_token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<Branch>, GitProviderError> {
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
+
+        let url = format!(
+            "{}/repos/{}/{}/branches/{}",
+            self.api_base(),
+            urlencoding::encode(owner),
+            urlencoding::encode(repo),
+            urlencoding::encode(branch)
+        );
+
+        let response = self
+            .send_with_retry(|| client.get(&url).headers(headers.clone()))
+            .await?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(GitProviderError::ApiError(format!(
+                "Failed to read branch '{}' of {}/{}: {}",
+                branch,
+                owner,
+                repo,
+                response.status()
+            )));
+        }
+
+        let found: GiteaBranch = response.json().await.map_err(|e| {
+            GitProviderError::ApiError(format!(
+                "Failed to parse branch '{branch}' of {owner}/{repo}: {e}"
+            ))
+        })?;
+
+        Ok(Some(Branch {
+            name: found.name,
+            commit_sha: found.commit.id,
+            protected: false, // Gitea's branch API doesn't report protection inline
+        }))
     }
 
     async fn list_tags(
@@ -671,8 +765,8 @@ impl GitProviderService for GiteaProvider {
         owner: &str,
         repo: &str,
     ) -> Result<Vec<GitProviderTag>, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let mut all_tags: Vec<GitProviderTag> = Vec::new();
         let mut page: u32 = 1;
@@ -730,8 +824,8 @@ impl GitProviderService for GiteaProvider {
         path: &str,
         branch: Option<&str>,
     ) -> Result<FileContent, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let mut url = format!(
             "{}/repos/{}/{}/contents/{}",
@@ -763,9 +857,11 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        let file: GiteaFileContent = response.json().await.map_err(|e| {
-            GitProviderError::ApiError(format!("Failed to parse file content: {}", e))
-        })?;
+        let file: GiteaFileContent = super::git_provider::read_json_limited(
+            response,
+            super::git_provider::MAX_FILE_RESPONSE_BYTES,
+        )
+        .await?;
 
         Ok(FileContent {
             path: file.path,
@@ -782,8 +878,8 @@ impl GitProviderService for GiteaProvider {
         path: &str,
         reference: Option<&str>,
     ) -> Result<Vec<RepoDirEntry>, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         // Percent-encode each path segment individually so `/` separators are
         // preserved but user-supplied characters can't break the URL.
@@ -878,57 +974,11 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         branch: &str,
     ) -> Result<Commit, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
-
-        let url = format!(
-            "{}/repos/{}/{}/commits?sha={}&limit=1",
-            self.api_base(),
-            owner,
-            repo,
-            urlencoding::encode(branch)
-        );
-
-        let response = self
-            .send_with_retry(|| client.get(&url).headers(headers.clone()))
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(GitProviderError::ApiError(format!(
-                "Failed to get latest commit for {}/{} on {}: {}",
-                owner,
-                repo,
-                branch,
-                response.status()
-            )));
-        }
-
-        let commits: Vec<GiteaCommit> = response
-            .json()
-            .await
-            .map_err(|e| GitProviderError::ApiError(format!("Failed to parse commits: {}", e)))?;
-
-        commits
-            .into_iter()
-            .next()
-            .map(|c| {
-                let date = chrono::DateTime::parse_from_rfc3339(&c.commit.committer.date)
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now());
-                Commit {
-                    sha: c.sha,
-                    message: c.commit.message,
-                    author: c.commit.author.name,
-                    author_email: c.commit.author.email,
-                    date,
-                }
-            })
-            .ok_or_else(|| {
-                GitProviderError::ApiError(format!(
-                    "No commits found for {}/{} on branch {}",
-                    owner, repo, branch
-                ))
-            })
+        // The single-commit endpoint resolves a branch or tag name and answers
+        // 404 for a missing ref. `/commits?sha=<ref>` answers 500 for one on
+        // Gitea 1.22, which would surface as an opaque provider failure
+        // instead of the "ref not found" error callers map to a 400.
+        self.get_commit(access_token, owner, repo, branch).await
     }
 
     async fn get_commit(
@@ -938,8 +988,8 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         reference: &str,
     ) -> Result<Commit, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let url = format!(
             "{}/repos/{}/{}/git/commits/{}",
@@ -970,34 +1020,21 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        #[derive(Deserialize)]
-        struct GiteaGitCommit {
-            sha: String,
-            message: String,
-            author: GiteaGitCommitActor,
-            committer: GiteaGitCommitActor,
-        }
-
-        #[derive(Deserialize)]
-        struct GiteaGitCommitActor {
-            name: String,
-            email: String,
-            date: String,
-        }
-
-        let commit: GiteaGitCommit = response.json().await.map_err(|e| {
+        // The single-commit endpoint answers with the same nested shape as
+        // the commit list: `message`, `author` and `committer` sit under `commit`.
+        let commit: GiteaCommit = response.json().await.map_err(|e| {
             GitProviderError::ApiError(format!("Failed to parse commit response: {}", e))
         })?;
 
-        let date = chrono::DateTime::parse_from_rfc3339(&commit.committer.date)
+        let date = chrono::DateTime::parse_from_rfc3339(&commit.commit.committer.date)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now());
 
         Ok(Commit {
             sha: commit.sha,
-            message: commit.message,
-            author: commit.author.name,
-            author_email: commit.author.email,
+            message: commit.commit.message,
+            author: commit.commit.author.name,
+            author_email: commit.commit.author.email,
             date,
         })
     }
@@ -1009,8 +1046,8 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         commit_sha: &str,
     ) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!(
             "{}/repos/{}/{}/git/commits/{}",
             self.api_base(),
@@ -1044,8 +1081,8 @@ impl GitProviderService for GiteaProvider {
         branch: &str,
         per_page: u32,
     ) -> Result<Vec<Commit>, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!(
             "{}/repos/{}/{}/commits?sha={}&limit={}",
             self.api_base(),
@@ -1097,8 +1134,8 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         config: WebhookConfig,
     ) -> Result<String, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!("{}/repos/{}/{}/hooks", self.api_base(), owner, repo);
 
         #[derive(Serialize)]
@@ -1123,6 +1160,9 @@ impl GitProviderService for GiteaProvider {
         }
         if config.events.contains(&"pull_request".to_string()) {
             events.push("pull_request".to_string());
+        }
+        if config.events.contains(&"delete".to_string()) {
+            events.push("delete".to_string());
         }
         if events.is_empty() {
             events.push("push".to_string()); // default to push
@@ -1165,8 +1205,8 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         webhook_id: &str,
     ) -> Result<(), GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
         let url = format!(
             "{}/repos/{}/{}/hooks/{}",
             self.api_base(),
@@ -1236,7 +1276,7 @@ impl GitProviderService for GiteaProvider {
         owner: &str,
         repo: &str,
     ) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!("{}/repos/{}/{}", self.api_base(), owner, repo);
         let response = self.send_with_retry(|| client.get(&url)).await?;
         Ok(response.status().is_success())
@@ -1316,8 +1356,8 @@ impl GitProviderService for GiteaProvider {
             encoded_ref
         );
 
-        let client = self.get_archive_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_archive_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let response = self
             .send_with_retry(|| client.get(&url).headers(headers.clone()))
@@ -1375,56 +1415,7 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
-        if let Some(len) = response.content_length() {
-            if len > MAX_ARCHIVE_BYTES {
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive too large: Content-Length {} exceeds limit {} bytes",
-                    len, MAX_ARCHIVE_BYTES
-                )));
-            }
-        }
-
-        let total_bytes = response.content_length();
-
-        let mut file = tokio::fs::File::create(target_path)
-            .await
-            .map_err(|e| GitProviderError::Other(format!("Failed to create file: {}", e)))?;
-
-        const PROGRESS_STEP: u64 = 512 * 1024;
-        let mut next_progress_at: u64 = PROGRESS_STEP;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| GitProviderError::ApiError(format!("Failed to read chunk: {}", e)))?;
-            written = written.saturating_add(chunk.len() as u64);
-
-            if written > MAX_ARCHIVE_BYTES {
-                drop(file);
-                let _ = tokio::fs::remove_file(target_path).await;
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive exceeded maximum size of {} bytes mid-stream",
-                    MAX_ARCHIVE_BYTES
-                )));
-            }
-
-            if let Some(tx) = progress {
-                if written >= next_progress_at {
-                    let _ = tx.send(crate::services::git_provider::ArchiveProgress {
-                        downloaded_bytes: written,
-                        total_bytes,
-                    });
-                    next_progress_at = written.saturating_add(PROGRESS_STEP);
-                }
-            }
-
-            use tokio::io::AsyncWriteExt;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| GitProviderError::Other(format!("Failed to write chunk: {}", e)))?;
-        }
+        crate::services::archive_download::save_archive(response, target_path, progress).await?;
 
         info!("Successfully downloaded Gitea archive to {:?}", target_path);
         Ok(())
@@ -1438,7 +1429,7 @@ impl GitProviderService for GiteaProvider {
         reference: &str,
     ) -> Result<Box<dyn temps_presets::source::ProjectSource>, GitProviderError> {
         Ok(Box::new(crate::sources::GiteaSource::new(
-            std::sync::Arc::new(self.get_client()),
+            std::sync::Arc::new(self.get_client()?),
             self.base_url.clone(),
             owner.to_string(),
             repo.to_string(),
@@ -1468,8 +1459,8 @@ impl GitProviderService for GiteaProvider {
         description: Option<&str>,
         private: bool,
     ) -> Result<Repository, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         // Choose the endpoint: org repo or user repo.
         let url = if let Some(org) = owner {
@@ -1526,8 +1517,8 @@ impl GitProviderService for GiteaProvider {
     ) -> Result<Commit, GitProviderError> {
         use base64::{engine::general_purpose::STANDARD, Engine};
 
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         info!(
             "Pushing {} files to Gitea {}/{} on branch {}",
@@ -1585,8 +1576,6 @@ impl GitProviderService for GiteaProvider {
                 sha: String,
                 message: String,
                 author: Option<GiteaCommitAuthor>,
-                #[allow(dead_code)]
-                committer: Option<GiteaCommitCommitter>,
                 created: Option<String>,
             }
 
@@ -1625,8 +1614,8 @@ impl GitProviderService for GiteaProvider {
         head_branch: &str,
         base_branch: &str,
     ) -> Result<PullRequest, GitProviderError> {
-        let client = self.get_client();
-        let headers = self.get_headers(access_token);
+        let client = self.get_client()?;
+        let headers = self.get_headers(access_token)?;
 
         let url = format!("{}/repos/{}/{}/pulls", self.api_base(), owner, repo);
 
@@ -1703,6 +1692,115 @@ mod tests {
                 token: "test-token".to_string(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn created_webhook_subscribes_to_branch_deletions() {
+        let mut server = mockito::Server::new_async().await;
+        let hook = server
+            .mock("POST", mockito::Matcher::Regex("/hooks$".to_string()))
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "events": ["push", "pull_request", "delete"]
+            })))
+            .with_status(201)
+            .with_body(r#"{"id":7}"#)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let id = provider
+            .create_webhook(
+                "test-token",
+                "temps",
+                "example",
+                WebhookConfig {
+                    url: "https://example.com/hook".to_string(),
+                    secret: Some("secret".to_string()),
+                    events: vec!["push".into(), "pull_request".into(), "delete".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(id, "7");
+        hook.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_uses_the_single_commit_endpoint_and_is_commit_not_found(
+    ) {
+        let mut server = mockito::Server::new_async().await;
+        // Gitea 1.22 answers 500 for an unknown ref on `/commits?sha=`; the
+        // list endpoint must not be used at all.
+        let list = server
+            .mock("GET", "/api/v1/repos/example/app/commits")
+            .match_query(mockito::Matcher::Any)
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+        let single = server
+            .mock(
+                "GET",
+                "/api/v1/repos/example/app/git/commits/no-such-branch",
+            )
+            .with_status(404)
+            .with_body(r#"{"message":"object does not exist"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        list.assert_async().await;
+        single.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_an_existing_ref_parses_the_nested_commit_shape() {
+        let mut server = mockito::Server::new_async().await;
+        let sha = "a".repeat(40);
+        let found = server
+            .mock("GET", "/api/v1/repos/example/app/git/commits/main")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "sha": sha,
+                    "commit": {
+                        "message": "Initial commit",
+                        "author": {"name": "Example Author", "email": "author@example.test"},
+                        "committer": {"name": "Example Author", "email": "author@example.test",
+                                      "date": "2026-01-02T03:04:05Z"}
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let commit = provider
+            .get_latest_commit("test-token", "example", "app", "main")
+            .await
+            .expect("an existing ref resolves");
+
+        assert_eq!(commit.sha, sha);
+        assert_eq!(commit.message, "Initial commit");
+        assert_eq!(commit.author, "Example Author");
+        assert_eq!(commit.author_email, "author@example.test");
+        assert_eq!(commit.date.to_rfc3339(), "2026-01-02T03:04:05+00:00");
+        found.assert_async().await;
     }
 
     #[tokio::test]
@@ -1909,4 +2007,72 @@ mod tests {
         let t2 = generate_gitea_signing_token().unwrap();
         assert_ne!(t1, t2);
     }
+
+    /// A logger that never drains the progress channel must not stall the
+    /// archive download: once the 32 buffered updates fill it, further
+    /// updates are dropped and the whole body still lands on disk.
+    #[tokio::test]
+    async fn archive_progress_beyond_the_buffer_is_dropped_without_blocking_the_download() {
+        // 96 progress steps of 512 KiB, streamed in 64 KiB writes: about
+        // twice as many updates as the buffer holds, whatever the chunking.
+        const WRITE_BYTES: usize = 64 * 1024;
+        const BODY_BYTES: usize = 96 * 512 * 1024;
+        let mut server = mockito::Server::new_async().await;
+        let archive = server
+            .mock("GET", "/api/v1/repos/temps/example/archive/main.tar.gz")
+            .with_status(200)
+            .with_chunked_body(|writer| {
+                let block = [b'a'; WRITE_BYTES];
+                for _ in 0..BODY_BYTES / WRITE_BYTES {
+                    writer.write_all(&block)?;
+                }
+                Ok(())
+            })
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target.path().join("source.tar.gz");
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(
+            crate::services::git_provider::ARCHIVE_PROGRESS_CHANNEL_CAPACITY,
+        );
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            provider.download_archive(
+                "test-token",
+                "temps",
+                "example",
+                "main",
+                &target_path,
+                Some(&progress_tx),
+            ),
+        )
+        .await
+        .expect("a full progress channel does not block the download")
+        .expect("the archive downloads");
+        archive.assert_async().await;
+        assert_eq!(
+            std::fs::metadata(&target_path).unwrap().len(),
+            BODY_BYTES as u64,
+            "the whole body is written"
+        );
+
+        let mut updates = Vec::new();
+        while let Ok(update) = progress_rx.try_recv() {
+            updates.push(update.downloaded_bytes);
+        }
+        assert_eq!(updates.len(), 32, "the buffer holds exactly 32 updates");
+        assert!(
+            updates.windows(2).all(|pair| pair[0] < pair[1]),
+            "the earliest updates are kept in order: {updates:?}"
+        );
+        assert!(
+            updates.last().is_some_and(|last| *last < BODY_BYTES as u64),
+            "updates past the buffer were dropped: {updates:?}"
+        );
+    }
 }
+
+#[cfg(test)]
+mod branch_lookup_tests;

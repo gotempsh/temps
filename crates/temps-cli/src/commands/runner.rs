@@ -9,7 +9,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use temps_deployer::{
     build_protocol::{safe_extract_context, MAX_BUILD_CONTEXT_BYTES},
     build_verification::ImageDigest,
-    runner_protocol::{RunnerClaim, RunnerFailure, RunnerResult, RunnerWork},
+    runner_protocol::{
+        RunnerClaim, RunnerFailure, RunnerResult, RunnerWork, MAX_RUNNER_FAILURE_CHARS,
+        MAX_RUNNER_LOG_LINE_CHARS,
+    },
     BuildRequest, BuildRequestWithCallback, ImageBuilder,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,7 +41,7 @@ impl RunnerCommand {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             anyhow::bail!("Runner control plane requires HTTPS without URL credentials");
         }
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -142,7 +145,11 @@ impl RunnerCommand {
                     .post(format!("{base}/failure"))
                     .bearer_auth(&token)
                     .json(&RunnerFailure {
-                        message: error.to_string().chars().take(1024).collect(),
+                        message: error
+                            .to_string()
+                            .chars()
+                            .take(MAX_RUNNER_FAILURE_CHARS)
+                            .collect(),
                     })
                     .send()
                     .await;
@@ -212,7 +219,9 @@ async fn build_and_push(
     let log_callback: temps_deployer::LogCallback = Arc::new(move |line| {
         let tx = log_tx.clone();
         Box::pin(async move {
-            let _ = tx.send(line.chars().take(2048).collect()).await;
+            let _ = tx
+                .send(line.chars().take(MAX_RUNNER_LOG_LINE_CHARS).collect())
+                .await;
         })
     });
     let upload_logs = async {
@@ -243,6 +252,9 @@ async fn build_and_push(
     };
     let build = builder.build_image_with_callback(BuildRequestWithCallback {
         request: BuildRequest {
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
             context_path: context.clone(),
             dockerfile_path: Some(context.join(&work.spec.dockerfile)),
             image_name: work.registry_tag.clone(),
@@ -253,6 +265,7 @@ async fn build_and_push(
             log_path: scratch.path().join("build.log"),
         },
         log_callback: Some(log_callback),
+        output_secrets: Default::default(),
     });
     let (built, ()) = tokio::try_join!(
         async { build.await.map_err(anyhow::Error::from) },

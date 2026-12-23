@@ -13,12 +13,15 @@ Configure CLI settings (AWS-style wizard)
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--api-url <url>` | API URL | - | No |
-| `--api-token <token>` | API token for authentication | - | No |
+| `--api-token <token>` | API token for authentication (a secret: agents use `--api-token-file` or `--api-token-stdin`, never this flag) | - | No |
 | `--output-format <format>` | Output format (table, json, minimal) | - | No |
 | `--enable-colors` | Enable colored output in config | - | No |
 | `--disable-colors` | Disable colored output in config | - | No |
 | `-i, --interactive` | Force interactive mode even in non-TTY | - | No |
 | `-y, --no-interactive` | Non-interactive mode (uses defaults for unspecified options) | - | No |
+| `--api-token-file <path>` | Read the API token from a file (- reads stdin) instead of --api-token | - | No |
+| `--api-token-stdin` | Read the API token from stdin instead of --api-token | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
 
 **Subcommands:**
 
@@ -32,9 +35,13 @@ Configure CLI settings (AWS-style wizard)
 
 Get a configuration value
 
+**Usage:** `configure get <key>`
+
 ### `configure set`
 
 Set a configuration value
+
+**Usage:** `configure set <key> <value>`
 
 ### `configure list`
 
@@ -53,3 +60,5 @@ Show current configuration and authentication status
 ### `configure reset`
 
 Reset configuration to defaults
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.

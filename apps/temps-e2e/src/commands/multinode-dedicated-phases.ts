@@ -12,8 +12,8 @@
  *
  * Phases (each a PASS/FAIL step line in the scenario's output):
  *   1. add `temps.sh/role=dedicated` to the worker's `agent.json` labels and
- *      restart it; the control plane reports the label after a fresh
- *      heartbeat (the agent sends its labels on every beat)
+ *      restart it; a fresh heartbeat only asks for the label (the node keeps
+ *      its own), and approving the request gives it to the node (ADR-124)
  *   2. reactivate the drained worker
  *   3. an UNPINNED 2-replica deployment with anti-affinity lands entirely on
  *      the control plane: without the dedicated role, anti-affinity would put
@@ -115,6 +115,16 @@ export function withDedicatedRole(agentJson: string): string {
 export function hasDedicatedRole(labels: unknown): boolean {
   if (!labels || typeof labels !== 'object' || Array.isArray(labels)) return false
   return (labels as Record<string, unknown>)[NODE_ROLE_LABEL] === DEDICATED_NODE_ROLE
+}
+
+/**
+ * The labels a node asks for and has not been given (`reported_labels` in
+ * GET /internal/nodes). Read here because the committed `@temps-sdk/api`
+ * snapshot predates the field.
+ */
+export function requestedLabels(node: unknown): unknown {
+  if (!node || typeof node !== 'object') return undefined
+  return (node as { reported_labels?: unknown }).reported_labels ?? undefined
 }
 
 /** Containers on a node that belong to `projectSlug`. */
@@ -228,7 +238,7 @@ export async function runMultinodeDedicatedPhases(ctx: DedicatedPhaseContext): P
 
   const body = async () => {
     await step(
-      `mark '${workerName}' dedicated: add ${NODE_ROLE_LABEL}=${DEDICATED_NODE_ROLE} to its agent.json labels and restart its agent`,
+      `'${workerName}' asks to be dedicated: add ${NODE_ROLE_LABEL}=${DEDICATED_NODE_ROLE} to its agent.json labels and restart its agent`,
       async () => {
         const before = (await workerNode())?.last_heartbeat ?? ''
         const agentJson = '/root/.temps/agent.json'
@@ -250,24 +260,44 @@ export async function runMultinodeDedicatedPhases(ctx: DedicatedPhaseContext): P
         if (restart.code !== 0) {
           throw new Error(`docker restart ${ctx.workerContainer} failed: ${restart.stderr.trim()}`)
         }
-        await pollUntil(
+        const asking = await pollUntil(
           workerNode,
           (node) =>
             node !== undefined &&
-            hasDedicatedRole(node.labels) &&
+            hasDedicatedRole(requestedLabels(node)) &&
             (before === '' || isNewerTimestamp(node.last_heartbeat ?? '', before)),
           {
             timeoutMs: RELABEL_TIMEOUT_MS,
             intervalMs: 5000,
             onPoll: (node, elapsed) =>
               log(
-                `    ...${workerName} status=${node?.status ?? '(missing)'} labels=${JSON.stringify(node?.labels ?? null)} (${Math.round(elapsed / 1000)}s)`,
+                `    ...${workerName} status=${node?.status ?? '(missing)'} labels=${JSON.stringify(node?.labels ?? null)} requested=${JSON.stringify(requestedLabels(node) ?? null)} (${Math.round(elapsed / 1000)}s)`,
               ),
-            label: `${workerName} to heartbeat with ${NODE_ROLE_LABEL}=${DEDICATED_NODE_ROLE}`,
+            label: `${workerName} to ask for ${NODE_ROLE_LABEL}=${DEDICATED_NODE_ROLE}`,
           },
         )
+        if (hasDedicatedRole(asking?.labels)) {
+          throw new Error(`${workerName} has the label before it was approved: ${JSON.stringify(asking?.labels)}`)
+        }
       },
     )
+
+    await step(`approve the labels '${workerName}' asks for`, async () => {
+      const labels = requestedLabels(await workerNode())
+      const approved = await client.post({
+        url: '/internal/nodes/{node_id}/labels/approve',
+        path: { node_id: workerNodeId },
+        body: { labels },
+        headers: { 'Content-Type': 'application/json' },
+      })
+      unwrap(approved, 'approve node labels')
+      const node = await workerNode()
+      if (!hasDedicatedRole(node?.labels) || requestedLabels(node) !== undefined) {
+        throw new Error(
+          `after the approval ${workerName} has ${JSON.stringify(node?.labels)} and asks for ${JSON.stringify(requestedLabels(node))}`,
+        )
+      }
+    })
 
     await step(`reactivate the drained, now dedicated '${workerName}'`, async () => {
       const undrain = await adminUndrainNode({ client, path: { node_id: workerNodeId } })

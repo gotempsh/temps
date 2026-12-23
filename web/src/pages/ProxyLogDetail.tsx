@@ -4,6 +4,7 @@
 import { ProxyLogDetail } from '@/components/proxy-logs/ProxyLogDetail'
 import { Button } from '@/components/ui/button'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
+import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { ArrowLeft } from 'lucide-react'
 import { useEffect } from 'react'
@@ -28,24 +29,28 @@ export default function ProxyLogDetailPage() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: 'Proxy Logs', href: '/proxy-logs' },
+      { label: 'Proxy logs', href: '/proxy-logs' },
       { label: `Log ${logId}` },
     ])
   }, [setBreadcrumbs, logId])
 
   usePageTitle(`Proxy Log ${logId}`)
 
+  // Declare what is on the page once, for "Hand off to agent" and the
+  // built-in assistant alike.
+  usePageSubject(logId ? { kind: 'proxy_log', logId, projectId } : null)
+
   if (!logId) {
     return (
       <div className="w-full py-8">
         <div className="text-center">
-          <h2 className="text-2xl font-bold">Invalid Log ID</h2>
+          <h2 className="text-2xl font-bold">Invalid log ID</h2>
           <p className="text-muted-foreground mt-2">
             Please provide a valid log ID
           </p>
           <Button onClick={() => navigate('/proxy-logs')} className="mt-4">
             <ArrowLeft className="mr-2 h-4 w-4" />
-            Back to Proxy Logs
+            Back to proxy logs
           </Button>
         </div>
       </div>
@@ -68,7 +73,7 @@ export default function ProxyLogDetailPage() {
             </Button>
             <div>
               <h2 className="text-2xl font-bold tracking-tight">
-                Proxy Log Details
+                Proxy log details
               </h2>
               <p className="text-muted-foreground">
                 Detailed information about proxy request {logId}

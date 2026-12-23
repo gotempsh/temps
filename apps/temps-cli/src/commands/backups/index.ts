@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { nextPageHint, pageQuery, type PageFlags } from '../../lib/page-options.js'
 import {
   listBackupSchedules,
   createBackupSchedule,
@@ -26,8 +27,11 @@ import {
 import type { BackupScheduleResponse, BackupResponse, S3SourceResponse, SourceBackupEntry } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { promptConfirm, promptText, promptSelect } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime } from '../../ui/output.js'
+import { promptConfirm, promptText } from '../../ui/prompts.js'
+import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
+import { addCredentialSources } from '../../lib/value-source.js'
+import { fieldFlags } from '../../lib/endpoint.js'
+import type { CreateBackupScheduleRequest, CreateS3SourceRequest, ListSourceBackupsData, UpdateS3SourceRequest } from '../../api/types.gen.js'
 
 interface CreateScheduleOptions {
   name?: string
@@ -54,7 +58,7 @@ interface DeleteScheduleOptions {
   yes?: boolean
 }
 
-interface ListBackupsOptions {
+interface ListBackupsOptions extends PageFlags {
   scheduleId: string
   json?: boolean
 }
@@ -139,20 +143,36 @@ interface RunServiceBackupOptions {
 }
 
 type ScheduleAutomationInput = {
-  type: string
+  type?: string
   retention: string
   s3SourceId: string
 }
 
 type ScheduleAutomationResult =
-  | { ok: true; backupType: string; retentionDays: number; s3SourceId: number }
+  | { ok: true; backupType: 'full'; retentionDays: number; s3SourceId: number }
   | { ok: false; error: string }
 
-export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
-  const backupType = options.type
-  if (backupType !== 'full' && backupType !== 'incremental') {
-    return { ok: false, error: `Invalid backup type: ${backupType}. Supported: full, incremental` }
+/**
+ * The backup type a new schedule is created with. Every scheduled run takes a
+ * full backup and the server refuses any other type, so `--type` may be left
+ * out and only `full` is accepted.
+ */
+export function scheduleBackupType(type: string | undefined): { ok: true; backupType: 'full' } | { ok: false; error: string } {
+  if (type === undefined || type === 'full') {
+    return { ok: true, backupType: 'full' }
   }
+  return {
+    ok: false,
+    error: `Invalid backup type: ${type}. Schedules take full backups only: omit --type or pass --type full`,
+  }
+}
+
+export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
+  const type = scheduleBackupType(options.type)
+  if (!type.ok) {
+    return type
+  }
+  const backupType = type.backupType
 
   const retentionDays = parseInt(options.retention, 10)
   if (isNaN(retentionDays) || retentionDays <= 0) {
@@ -186,17 +206,18 @@ export function registerBackupsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(listSchedules)
 
-  schedules
-    .command('create')
-    .description('Create a backup schedule')
-    .option('-n, --name <name>', 'Schedule name')
-    .option('-t, --type <type>', 'Backup type (full, incremental)')
-    .option('-s, --schedule <cron>', 'Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *"')
-    .option('-r, --retention <days>', 'Retention period in days')
-    .option('-d, --description <desc>', 'Description')
-    .option('--s3-source-id <id>', 'S3 Source ID')
-    .option('-y, --yes', 'Skip confirmation prompts (for automation)')
-    .action(createSchedule)
+  SCHEDULE_EXTRA.addTo(
+    schedules
+      .command('create')
+      .description('Create a backup schedule')
+      .option('-n, --name <name>', 'Schedule name')
+      .option('-t, --type <type>', 'Backup type: only "full", the default')
+      .option('-s, --schedule <cron>', 'Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *"')
+      .option('-r, --retention <days>', 'Retention period in days')
+      .option('-d, --description <desc>', 'Description')
+      .option('--s3-source-id <id>', 'S3 Source ID')
+      .option('-y, --yes', 'Skip confirmation prompts (for automation)'),
+  ).action(createSchedule)
 
   schedules
     .command('show')
@@ -239,7 +260,7 @@ export function registerBackupsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(listSources)
 
-  sources
+  const createSourceCommand = sources
     .command('create')
     .description('Create an S3 source')
     .option('-n, --name <name>', 'Source name')
@@ -251,6 +272,8 @@ export function registerBackupsCommands(program: Command): void {
     .option('--prefix <prefix>', 'Bucket path/prefix')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createSource)
+  SOURCE_EXTRA.addTo(createSourceCommand)
+  addCredentialSources(createSourceCommand, [{ flag: 'secret-key', what: 'the S3 secret access key' }])
 
   sources
     .command('show')
@@ -259,7 +282,7 @@ export function registerBackupsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(showSource)
 
-  sources
+  const updateSourceCommand = sources
     .command('update')
     .description('Update an S3 source')
     .requiredOption('--id <id>', 'S3 source ID')
@@ -271,6 +294,8 @@ export function registerBackupsCommands(program: Command): void {
     .option('--secret-key <key>', 'New secret access key')
     .option('--prefix <prefix>', 'New bucket path/prefix')
     .action(updateSource)
+  SOURCE_UPDATE_EXTRA.addTo(updateSourceCommand)
+  addCredentialSources(updateSourceCommand, [{ flag: 'secret-key', what: 'the S3 secret access key' }])
 
   sources
     .command('remove')
@@ -281,12 +306,13 @@ export function registerBackupsCommands(program: Command): void {
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
     .action(deleteSource)
 
-  sources
-    .command('backups')
-    .description('List backups for an S3 source')
-    .requiredOption('--id <id>', 'S3 source ID')
-    .option('--json', 'Output in JSON format')
-    .action(listSourceBackupsFn)
+  SOURCE_BACKUPS_QUERY.addTo(
+    sources
+      .command('backups')
+      .description('List backups for an S3 source')
+      .requiredOption('--id <id>', 'S3 source ID')
+      .option('--json', 'Output in JSON format'),
+  ).action(listSourceBackupsFn)
 
   sources
     .command('run')
@@ -300,6 +326,8 @@ export function registerBackupsCommands(program: Command): void {
     .alias('ls')
     .description('List backups for a schedule')
     .requiredOption('--schedule-id <id>', 'Schedule ID')
+    .option('--page <n>', 'Page number (default: 1)')
+    .option('--page-size <n>', 'Items per page (default: 20, max: 100)')
     .option('--json', 'Output in JSON format')
     .action(listBackups)
 
@@ -364,7 +392,7 @@ async function listSchedules(options: { json?: boolean }): Promise<void> {
 
   if (schedules.length === 0) {
     info('No backup schedules configured')
-    info('Run: temps backups schedules create --name daily-backup --type full --schedule "0 0 2 * * *" --retention 30 --s3-source-id 1 -y')
+    info('Run: temps backups schedules create --name daily-backup --schedule "0 0 2 * * *" --retention 30 --s3-source-id 1 -y')
     newline()
     return
   }
@@ -382,28 +410,36 @@ async function listSchedules(options: { json?: boolean }): Promise<void> {
   newline()
 }
 
+const SCHEDULE_EXTRA = fieldFlags<CreateBackupScheduleRequest>({
+  target_all_services: { kind: 'bool', help: 'Back up every external service (the default when no --service-ids)' },
+  service_ids: { kind: 'ints', help: 'Back up only these external services (repeatable)' },
+  include_control_plane: { kind: 'bool', help: "Also back up Temps' own database" },
+  max_runtime_secs: { kind: 'int', help: 'Cancel a run that takes longer than this' },
+})
+
 async function createSchedule(options: CreateScheduleOptions): Promise<void> {
+  const extra = await SCHEDULE_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
   let name: string
-  let backupType: string
+  let backupType: 'full'
   let scheduleExpression: string
   let retentionDays: number
   let description: string | null = null
   let s3SourceId: number
 
   // Check if automation mode (all required params provided)
-  const isAutomation = options.yes && options.name && options.type && options.schedule && options.retention && options.s3SourceId
+  const isAutomation = options.yes && options.name && options.schedule && options.retention && options.s3SourceId
 
   if (isAutomation) {
     const validated = validateCreateScheduleAutomation({
-      type: options.type!,
+      type: options.type,
       retention: options.retention!,
       s3SourceId: options.s3SourceId!,
     })
     if (!validated.ok) {
-      warning(validated.error)
+      failure(validated.error)
       return
     }
 
@@ -420,13 +456,12 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
       required: true,
     })
 
-    backupType = options.type || await promptSelect({
-      message: 'Backup type',
-      choices: [
-        { name: 'Full', value: 'full' },
-        { name: 'Incremental', value: 'incremental' },
-      ],
-    })
+    const type = scheduleBackupType(options.type)
+    if (!type.ok) {
+      failure(type.error)
+      return
+    }
+    backupType = type.backupType
 
     scheduleExpression = options.schedule || await promptText({
       message: 'Schedule expression (cron with seconds first, e.g., 0 0 2 * * * for daily at 2 AM)',
@@ -464,6 +499,7 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
         s3_source_id: s3SourceId,
         enabled: true,
         tags: [],
+        ...extra,
       },
     })
     if (error) {
@@ -482,7 +518,7 @@ async function showSchedule(options: ShowScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -514,10 +550,10 @@ async function showSchedule(options: ShowScheduleOptions): Promise<void> {
   }
   console.log(`  ${colors.muted('S3 Source ID:')} ${schedule.s3_source_id}`)
   if (schedule.last_run) {
-    console.log(`  ${colors.muted('Last Run:')} ${formatRelativeTime(new Date(schedule.last_run * 1000).toISOString())}`)
+    console.log(`  ${colors.muted('Last Run:')} ${formatRelativeTime(schedule.last_run)}`)
   }
   if (schedule.next_run) {
-    console.log(`  ${colors.muted('Next Run:')} ${formatRelativeTime(new Date(schedule.next_run * 1000).toISOString())}`)
+    console.log(`  ${colors.muted('Next Run:')} ${formatRelativeTime(schedule.next_run)}`)
   }
   newline()
 }
@@ -528,7 +564,7 @@ async function enableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -551,7 +587,7 @@ async function disableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -574,7 +610,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -586,7 +622,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -646,27 +682,45 @@ async function listSources(options: { json?: boolean }): Promise<void> {
   newline()
 }
 
+const S3_SOURCE_FIELDS = {
+  use_tls: { kind: 'bool', help: 'Connect to the endpoint over TLS (default true)' },
+  worker_credentials: { kind: 'json', help: 'Separate credentials the backup workers use, as JSON' },
+} as const
+
+const SOURCE_EXTRA = fieldFlags<CreateS3SourceRequest>({
+  ...S3_SOURCE_FIELDS,
+  backing_service_id: { kind: 'int', help: 'The external service (S3/MinIO) that hosts this bucket' },
+  is_default: { kind: 'bool', help: 'Make this the default backup destination' },
+})
+
+const SOURCE_UPDATE_EXTRA = fieldFlags<UpdateS3SourceRequest>(S3_SOURCE_FIELDS)
+
 async function createSource(options: CreateSourceOptions): Promise<void> {
+  const extra = await SOURCE_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
+  // A source backed by a managed store gets its endpoint, keys and region
+  // from that service, so they are only asked for when given no service.
+  const backed = typeof extra.backing_service_id === 'number'
   let name: string
   let bucketName: string
-  let region: string
-  let endpoint: string | null = null
-  let accessKeyId: string
-  let secretKey: string
+  let region: string | undefined
+  let endpoint: string | null | undefined
+  let accessKeyId: string | undefined
+  let secretKey: string | undefined
   let bucketPath: string
 
-  const isAutomation = options.yes && options.name && options.bucket && options.region && options.accessKey && options.secretKey
+  const isAutomation =
+    options.yes && options.name && options.bucket && (backed || (options.region && options.accessKey && options.secretKey))
 
   if (isAutomation) {
     name = options.name!
     bucketName = options.bucket!
-    region = options.region!
-    endpoint = options.endpoint || null
-    accessKeyId = options.accessKey!
-    secretKey = options.secretKey!
+    region = options.region || undefined
+    endpoint = options.endpoint || (backed ? undefined : null)
+    accessKeyId = options.accessKey || undefined
+    secretKey = options.secretKey || undefined
     bucketPath = options.prefix || ''
   } else {
     name = options.name || await promptText({
@@ -679,26 +733,33 @@ async function createSource(options: CreateSourceOptions): Promise<void> {
       required: true,
     })
 
-    region = options.region || await promptText({
-      message: 'S3 region',
-      default: 'us-east-1',
-      required: true,
-    })
+    if (backed) {
+      region = options.region || undefined
+      endpoint = options.endpoint || undefined
+      accessKeyId = options.accessKey || undefined
+      secretKey = options.secretKey || undefined
+    } else {
+      region = options.region || await promptText({
+        message: 'S3 region',
+        default: 'us-east-1',
+        required: true,
+      })
 
-    endpoint = options.endpoint || await promptText({
-      message: 'S3 endpoint (optional, for S3-compatible services)',
-      default: '',
-    }) || null
+      endpoint = options.endpoint || await promptText({
+        message: 'S3 endpoint (optional, for S3-compatible services)',
+        default: '',
+      }) || null
 
-    accessKeyId = options.accessKey || await promptText({
-      message: 'Access key ID',
-      required: true,
-    })
+      accessKeyId = options.accessKey || await promptText({
+        message: 'Access key ID',
+        required: true,
+      })
 
-    secretKey = options.secretKey || await promptText({
-      message: 'Secret access key',
-      required: true,
-    })
+      secretKey = options.secretKey || await promptText({
+        message: 'Secret access key',
+        required: true,
+      })
+    }
 
     bucketPath = options.prefix || await promptText({
       message: 'Bucket path/prefix (optional)',
@@ -717,6 +778,7 @@ async function createSource(options: CreateSourceOptions): Promise<void> {
         access_key_id: accessKeyId,
         secret_key: secretKey,
         bucket_path: bucketPath,
+        ...extra,
       },
     })
     if (error) {
@@ -735,7 +797,7 @@ async function showSource(options: ShowSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -768,24 +830,25 @@ async function showSource(options: ShowSourceOptions): Promise<void> {
   if (source.force_path_style !== null && source.force_path_style !== undefined) {
     console.log(`  ${colors.muted('Force Path Style:')} ${source.force_path_style}`)
   }
-  console.log(`  ${colors.muted('Created:')} ${formatRelativeTime(new Date(source.created_at * 1000).toISOString())}`)
-  console.log(`  ${colors.muted('Updated:')} ${formatRelativeTime(new Date(source.updated_at * 1000).toISOString())}`)
+  console.log(`  ${colors.muted('Created:')} ${formatRelativeTime(source.created_at)}`)
+  console.log(`  ${colors.muted('Updated:')} ${formatRelativeTime(source.updated_at)}`)
   newline()
 }
 
 async function updateSource(options: UpdateSourceOptions): Promise<void> {
+  const extra = await SOURCE_UPDATE_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
   const hasChanges = options.name || options.bucket || options.region || options.endpoint || options.accessKey || options.secretKey || options.prefix
   if (!hasChanges) {
-    warning('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
+    failure('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
     return
   }
 
@@ -801,6 +864,7 @@ async function updateSource(options: UpdateSourceOptions): Promise<void> {
         access_key_id: options.accessKey || null,
         secret_key: options.secretKey || null,
         bucket_path: options.prefix || null,
+        ...extra,
       },
     })
     if (error) {
@@ -818,7 +882,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -830,7 +894,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -848,13 +912,18 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
   success(`S3 source #${options.id} deleted`)
 }
 
+const SOURCE_BACKUPS_QUERY = fieldFlags<NonNullable<ListSourceBackupsData['query']>>(
+  { include_s3_scan: { kind: 'bool', help: 'Also list backups found in the bucket that this server has no record of' } },
+  'query',
+)
+
 async function listSourceBackupsFn(options: SourceBackupsOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -862,6 +931,7 @@ async function listSourceBackupsFn(options: SourceBackupsOptions): Promise<void>
     const { data, error } = await listSourceBackups({
       client,
       path: { id },
+      query: await SOURCE_BACKUPS_QUERY.read(options),
     })
     if (error) {
       throw new Error(getErrorMessage(error))
@@ -909,7 +979,7 @@ async function runSourceBackup(options: RunSourceBackupOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -938,13 +1008,13 @@ async function runServiceBackup(options: RunServiceBackupOptions): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid external service ID')
+    failure('Invalid external service ID')
     return
   }
 
   const s3SourceId = parseInt(options.s3SourceId, 10)
   if (isNaN(s3SourceId)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -1002,28 +1072,32 @@ async function listBackups(options: ListBackupsOptions): Promise<void> {
 
   const id = parseInt(options.scheduleId, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
-  const backups = await withSpinner('Fetching backups...', async () => {
+  const query = pageQuery(options)
+  const result = await withSpinner('Fetching backups...', async () => {
     const { data, error } = await listBackupsForSchedule({
       client,
       path: { id },
+      query,
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data ?? []
+    if (!data) throw new Error(`Failed to list backups of schedule ${id}: empty response`)
+    return data
   })
 
   if (options.json) {
-    json(backups)
+    json(result)
     return
   }
 
+  const backups = result.items
   newline()
-  header(`${icons.package} Backups for Schedule #${options.scheduleId} (${backups.length})`)
+  header(`${icons.package} Backups for Schedule #${options.scheduleId} (${backups.length} of ${result.total})`)
 
   if (backups.length === 0) {
     info('No backups found for this schedule')
@@ -1036,10 +1110,12 @@ async function listBackups(options: ListBackupsOptions): Promise<void> {
     { header: 'Type', key: 'backup_type' },
     { header: 'State', key: 'state', color: (v) => statusBadge(v) },
     { header: 'Size', accessor: (b) => formatBytes(b.size_bytes) },
-    { header: 'Started', accessor: (b) => formatRelativeTime(new Date(b.started_at * 1000).toISOString()), color: (v) => colors.muted(v) },
+    { header: 'Started', accessor: (b) => formatRelativeTime(b.started_at), color: (v) => colors.muted(v) },
   ]
 
   printTable(backups, columns, { style: 'minimal' })
+  const more = nextPageHint(result)
+  if (more) info(more)
   newline()
 }
 
@@ -1073,9 +1149,9 @@ async function showBackup(options: ShowBackupOptions): Promise<void> {
   if (backup.checksum) {
     console.log(`  ${colors.muted('Checksum:')} ${backup.checksum}`)
   }
-  console.log(`  ${colors.muted('Started:')} ${formatRelativeTime(new Date(backup.started_at * 1000).toISOString())}`)
+  console.log(`  ${colors.muted('Started:')} ${formatRelativeTime(backup.started_at)}`)
   if (backup.completed_at) {
-    console.log(`  ${colors.muted('Completed:')} ${formatRelativeTime(new Date(backup.completed_at * 1000).toISOString())}`)
+    console.log(`  ${colors.muted('Completed:')} ${formatRelativeTime(backup.completed_at)}`)
   }
   if (backup.schedule_id) {
     console.log(`  ${colors.muted('Schedule ID:')} ${backup.schedule_id}`)
@@ -1097,7 +1173,7 @@ async function deleteBackup(options: DeleteBackupOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1128,18 +1204,25 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return data
   })
 
+  const skipped = previewFailureWarnings(preview)
   if (options.dryRun) {
     if (options.json) {
       json(preview)
       return
     }
+    for (const line of skipped) warning(line)
     info(`Dry run: ${preview.expired} backup${preview.expired === 1 ? '' : 's'} would be deleted`)
     for (const backupId of preview.candidate_backup_ids) info(backupId)
     if (preview.candidate_backup_ids_truncated) warning('More candidates remain beyond this 100-backup batch')
     return
   }
 
+  if (!options.json) for (const line of skipped) warning(line)
   if (preview.candidate_backup_ids.length === 0) {
+    if (options.json) {
+      json(initialCleanupReport(preview))
+      return
+    }
     info('No expired backups found')
     return
   }
@@ -1152,21 +1235,12 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
 
-  const report: RetentionCleanupReport = {
-    ...preview,
-    dry_run: false,
-    expired: 0,
-    deleted: 0,
-    failed: 0,
-    failures: [],
-    candidate_backup_ids: [],
-    candidate_backup_ids_truncated: false,
-  }
+  const report = initialCleanupReport(preview)
   let batch = preview
   while (batch.candidate_backup_ids.length > 0) {
     const current = batch
@@ -1201,10 +1275,10 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return
   }
   success(`Cleanup finished: ${report.deleted} deleted, ${report.failed} failed`)
-  if (report.failed > 0) {
-    for (const failure of report.failures) {
-      warning(`${failure.backup_id}: ${failure.reason}`)
-    }
+  // The skipped schedules at the start of `failures` were printed before
+  // anything was deleted.
+  for (const failure of report.failures.slice(preview.failures.length)) {
+    warning(`${failure.backup_id}: ${failure.reason}`)
   }
 }
 
@@ -1260,6 +1334,35 @@ export function parseCleanupScheduleId(value?: string): number | undefined {
     throw new Error('--schedule-id must be a positive integer')
   }
   return scheduleId
+}
+
+/**
+ * What a cleanup preview could not evaluate. The server skips a schedule
+ * whose retention period it cannot evaluate, keeps all of its backups and
+ * reports it here with the fix, while the other schedules are still
+ * previewed; without these lines the skip would go unnoticed.
+ */
+export function previewFailureWarnings(preview: RetentionCleanupReport): string[] {
+  return preview.failures.map((failure) => `${failure.backup_id}: ${failure.reason}`)
+}
+
+/**
+ * The report a real cleanup starts from: nothing deleted yet, and the
+ * schedules the first preview skipped (kept, never deleted) already listed as
+ * failures. Later previews in the batch loop report the same schedules again
+ * and are not merged.
+ */
+export function initialCleanupReport(preview: RetentionCleanupReport): RetentionCleanupReport {
+  return {
+    ...preview,
+    dry_run: false,
+    expired: 0,
+    deleted: 0,
+    failed: preview.failed,
+    failures: [...preview.failures],
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  }
 }
 
 /**

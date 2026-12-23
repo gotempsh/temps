@@ -22,8 +22,10 @@ import type { DnsProviderResponse, DnsProviderType, ManagedDomainResponse } from
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { readSecretFromStdin } from '../delivery-profiles/index.js'
+import { fieldFlags } from '../../lib/endpoint.js'
+import type { AddManagedDomainApiRequest } from '../../api/types.gen.js'
 
 const PROVIDER_TYPES: { name: string; value: DnsProviderType }[] = [
   { name: 'Cloudflare', value: 'cloudflare' },
@@ -34,11 +36,24 @@ const PROVIDER_TYPES: { name: string; value: DnsProviderType }[] = [
   { name: 'deSEC', value: 'desec' },
   { name: 'Google Cloud DNS', value: 'gcp' },
   { name: 'Azure DNS', value: 'azure' },
+  { name: 'PowerDNS (self-hosted)', value: 'powerdns' },
   { name: 'Manual', value: 'manual' },
   { name: 'Pebble (local ACME test server only)', value: 'pebble' },
 ]
 
 // --- Option interfaces ---
+
+/**
+ * A `--record-scope` value as the API takes it: the domains, split on commas
+ * or whitespace, blanks dropped. An empty value is an empty list, which
+ * removes the limit (whole zones).
+ */
+export function parseRecordScope(value: string): string[] {
+  return value
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+}
 
 interface ListOptions {
   json?: boolean
@@ -67,11 +82,14 @@ interface CreateOptions {
   subscriptionId?: string
   resourceGroup?: string
   managementUrl?: string
+  apiUrl?: string
+  serverId?: string
   apiKeyStdin?: boolean
   apiTokenStdin?: boolean
   secretAccessKeyStdin?: boolean
   clientSecretStdin?: boolean
   privateKeyStdin?: boolean
+  recordScope?: string
   yes?: boolean
 }
 
@@ -87,6 +105,7 @@ interface UpdateOptions {
   apiKey?: string
   apiKeyStdin?: boolean
   active?: string
+  recordScope?: string
 }
 
 interface RemoveOptions {
@@ -305,6 +324,23 @@ export function resolveDnsProviderCredentials(
       return undefined
     }
 
+    case 'powerdns': {
+      if (options.apiUrl && options.apiKey) {
+        return {
+          type: 'powerdns',
+          api_url: options.apiUrl,
+          api_key: options.apiKey,
+          ...(options.serverId && { server_id: options.serverId }),
+        }
+      }
+      if (options.yes) {
+        throw new Error(
+          '--api-url and --api-key-stdin (recommended) or --api-key are required for PowerDNS when using --yes flag',
+        )
+      }
+      return undefined
+    }
+
     case 'manual':
       return { type: 'manual' }
 
@@ -343,7 +379,7 @@ export function registerDnsProvidersCommands(program: Command): void {
     .alias('add')
     .description('Create a new DNS provider')
     .option('-n, --name <name>', 'Provider name')
-    .option('-t, --type <type>', 'Provider type (cloudflare, bunny, route53, digitalocean, desec, namecheap, gcp, azure, manual, pebble)')
+    .option('-t, --type <type>', 'Provider type (cloudflare, bunny, route53, digitalocean, desec, namecheap, gcp, azure, powerdns, manual, pebble)')
     .option('-d, --description <description>', 'Provider description')
     .option(
       '--api-token <token>',
@@ -361,9 +397,11 @@ export function registerDnsProvidersCommands(program: Command): void {
     .option('--api-user <user>', 'Namecheap API user')
     .option(
       '--api-key <key>',
-      'API key (Bunny, Namecheap; prefer --api-key-stdin to keep it out of shell history)',
+      'API key (Bunny, Namecheap, PowerDNS; prefer --api-key-stdin to keep it out of shell history)',
     )
-    .option('--api-key-stdin', 'Read the Bunny or Namecheap API key from stdin')
+    .option('--api-key-stdin', 'Read the Bunny, Namecheap or PowerDNS API key from stdin')
+    .option('--api-url <url>', 'PowerDNS webserver URL, e.g. http://10.0.0.5:8081')
+    .option('--server-id <id>', 'PowerDNS server ID (default: localhost)')
     .option('--username <username>', 'Namecheap username')
     .option('--client-ip <ip>', 'Namecheap whitelisted client IP')
     .option('--project-id <id>', 'GCP project ID')
@@ -384,6 +422,10 @@ export function registerDnsProvidersCommands(program: Command): void {
     .option('--subscription-id <id>', 'Azure subscription ID')
     .option('--resource-group <name>', 'Azure resource group')
     .option('--management-url <url>', 'pebble-challtestsrv management API URL (local ACME test server only)')
+    .option(
+      '--record-scope <domains>',
+      'Only manage records under these domains, comma-separated (e.g. apps.example.com). Default: whole zones',
+    )
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createAction)
 
@@ -406,6 +448,10 @@ export function registerDnsProvidersCommands(program: Command): void {
     )
     .option('--api-key-stdin', 'Read the new API key/token from stdin')
     .option('--active <boolean>', 'Set active status (true/false)')
+    .option(
+      '--record-scope <domains>',
+      'Only manage records under these domains, comma-separated (e.g. apps.example.com); "" removes the limit',
+    )
     .action(updateAction)
 
   dnsProviders
@@ -443,13 +489,14 @@ export function registerDnsProvidersCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(domainsListAction)
 
-  domains
-    .command('add')
-    .description('Add a managed domain to a provider')
-    .requiredOption('--id <id>', 'Provider ID')
-    .requiredOption('-d, --domain <domain>', 'Domain name')
-    .option('--auto-manage', 'Enable auto-management for DNS records')
-    .action(domainsAddAction)
+  MANAGED_DOMAIN_EXTRA.addTo(
+    domains
+      .command('add')
+      .description('Add a managed domain to a provider')
+      .requiredOption('--id <id>', 'Provider ID')
+      .requiredOption('-d, --domain <domain>', 'Domain name')
+      .option('--auto-manage', 'Enable auto-management for DNS records'),
+  ).action(domainsAddAction)
 
   domains
     .command('remove')
@@ -779,6 +826,37 @@ async function createAction(rawOptions: CreateOptions): Promise<void> {
         break
       }
 
+      case 'powerdns': {
+        info('\nPowerDNS needs its HTTP API enabled (api=yes, webserver=yes) and the api-key setting.')
+        info('A private or loopback API address must be listed under Settings > Security > Trusted private networks.')
+        newline()
+
+        const pdnsApiUrl =
+          options.apiUrl ??
+          (await promptText({
+            message: 'API URL',
+            required: true,
+            default: 'http://127.0.0.1:8081',
+          }))
+
+        const pdnsApiKey = options.apiKey ?? (await promptPassword({ message: 'API Key' }))
+
+        const pdnsServerId =
+          options.serverId ??
+          (await promptText({
+            message: 'Server ID',
+            default: 'localhost',
+          }))
+
+        credentials = {
+          type: 'powerdns',
+          api_url: pdnsApiUrl,
+          api_key: pdnsApiKey,
+          ...(pdnsServerId && { server_id: pdnsServerId }),
+        }
+        break
+      }
+
       case 'pebble': {
         const pebbleManagementUrl = await promptText({
           message: 'pebble-challtestsrv management API URL',
@@ -806,6 +884,9 @@ async function createAction(rawOptions: CreateOptions): Promise<void> {
         provider_type: providerType,
         credentials: credentials as never,
         ...(description && { description }),
+        ...(options.recordScope !== undefined && {
+          record_scope: parseRecordScope(options.recordScope),
+        }),
       },
     })
     if (error) {
@@ -823,7 +904,7 @@ async function showAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -848,6 +929,10 @@ async function showAction(options: ShowOptions): Promise<void> {
   keyValue('ID', provider.id)
   keyValue('Type', provider.provider_type)
   keyValue('Status', provider.is_active ? colors.success('enabled') : colors.muted('disabled'))
+  keyValue(
+    'Record Scope',
+    provider.record_scope.length > 0 ? provider.record_scope.join(', ') : colors.muted('whole zones'),
+  )
   if (provider.description) {
     keyValue('Description', provider.description)
   }
@@ -862,6 +947,73 @@ async function showAction(options: ShowOptions): Promise<void> {
   newline()
 }
 
+/**
+ * The complete credentials to send when `update --api-key` rotates a
+ * provider's key. The update endpoint replaces the stored credentials as a
+ * whole and needs the `type` tag, so the body is rebuilt from the provider's
+ * masked credentials with the new key in place. Only providers whose other
+ * fields come back unmasked can be rebuilt this way; for the rest a key-only
+ * body would silently drop stored values, so this refuses with what to do.
+ */
+export function rotatedCredentials(
+  providerType: string,
+  maskedCredentials: unknown,
+  newKey: string,
+): Record<string, unknown> {
+  const stored =
+    maskedCredentials && typeof maskedCredentials === 'object'
+      ? (maskedCredentials as Record<string, unknown>)
+      : {}
+  const present = (value: unknown) => value !== undefined && value !== null && value !== ''
+
+  switch (providerType) {
+    case 'bunny':
+      return { type: 'bunny', api_key: newKey }
+    case 'digitalocean':
+      return { type: 'digitalocean', api_token: newKey }
+    case 'cloudflare':
+      if (present(stored.account_id)) {
+        throw new Error(
+          'This Cloudflare provider has an account ID, which the API only returns masked, so --api-key would erase it. ' +
+            'Update the token from the provider page in the console instead.',
+        )
+      }
+      return { type: 'cloudflare', api_token: newKey }
+    case 'powerdns': {
+      if (typeof stored.api_url !== 'string' || !present(stored.api_url)) {
+        throw new Error('The stored PowerDNS credentials have no API URL; update them from the console instead.')
+      }
+      return {
+        type: 'powerdns',
+        api_url: stored.api_url,
+        api_key: newKey,
+        ...(typeof stored.server_id === 'string' && present(stored.server_id) && { server_id: stored.server_id }),
+      }
+    }
+    case 'namecheap': {
+      if (typeof stored.api_user !== 'string' || !present(stored.api_user)) {
+        throw new Error('The stored Namecheap credentials have no API user; update them from the console instead.')
+      }
+      return {
+        type: 'namecheap',
+        api_user: stored.api_user,
+        api_key: newKey,
+        ...(typeof stored.client_ip === 'string' && present(stored.client_ip) && { client_ip: stored.client_ip }),
+        sandbox: stored.sandbox === true,
+      }
+    }
+    case 'route53':
+    case 'gcp':
+    case 'azure':
+      throw new Error(
+        `${providerType} credentials have more than one secret, so a single --api-key cannot replace them. ` +
+          'Update them from the provider page in the console instead.',
+      )
+    default:
+      throw new Error(`--api-key does not apply to ${providerType} providers, which have no API key.`)
+  }
+}
+
 async function updateAction(rawOptions: UpdateOptions): Promise<void> {
   const options = await resolveStdinSecret(rawOptions)
 
@@ -870,7 +1022,7 @@ async function updateAction(rawOptions: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -885,15 +1037,25 @@ async function updateAction(rawOptions: UpdateOptions): Promise<void> {
   }
 
   if (options.apiKey) {
-    body.credentials = { api_token: options.apiKey }
+    const { data: existing, error: getError } = await getDnsProvider({ client, path: { id } })
+    if (getError || !existing) {
+      throw new Error(
+        `Failed to load DNS provider ${id} to rotate its key: ${getErrorMessage(getError) ?? 'not found'}`,
+      )
+    }
+    body.credentials = rotatedCredentials(existing.provider_type, existing.credentials, options.apiKey)
   }
 
   if (options.active !== undefined) {
     body.is_active = options.active === 'true'
   }
 
+  if (options.recordScope !== undefined) {
+    body.record_scope = parseRecordScope(options.recordScope)
+  }
+
   if (Object.keys(body).length === 0) {
-    warning('No fields to update. Provide at least one of --name, --description, --api-key, or --active')
+    failure('No fields to update. Provide at least one of --name, --description, --api-key, --active, or --record-scope')
     return
   }
 
@@ -931,7 +1093,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -942,7 +1104,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !provider) {
-    warning(`Provider ${options.id} not found`)
+    failure(`Provider ${options.id} not found`)
     return
   }
 
@@ -954,7 +1116,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -978,7 +1140,7 @@ async function testAction(options: TestOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1010,7 +1172,7 @@ async function zonesAction(options: ZonesOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1057,7 +1219,7 @@ async function domainsListAction(options: DomainsListOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1100,13 +1262,20 @@ async function domainsListAction(options: DomainsListOptions): Promise<void> {
   newline()
 }
 
+const MANAGED_DOMAIN_EXTRA = fieldFlags<AddManagedDomainApiRequest>({
+  generated_hostname_mode: { kind: 'string', help: 'Layout of generated hostnames', values: ['standard', 'flat'] },
+  proxied_by_default: { kind: 'bool', help: 'Create records proxied through the provider (Cloudflare) by default' },
+  sync_generated_records: { kind: 'bool', help: "Keep generated hostnames' DNS records in this zone in sync" },
+})
+
 async function domainsAddAction(options: DomainsAddOptions): Promise<void> {
+  const extra = await MANAGED_DOMAIN_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1117,6 +1286,7 @@ async function domainsAddAction(options: DomainsAddOptions): Promise<void> {
       body: {
         domain: options.domain,
         ...(options.autoManage !== undefined && { auto_manage: options.autoManage }),
+        ...extra,
       },
     })
     if (error) {
@@ -1137,7 +1307,7 @@ async function domainsRemoveAction(options: DomainsRemoveOptions): Promise<void>
 
   const providerId = parseInt(options.providerId, 10)
   if (isNaN(providerId)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1149,7 +1319,7 @@ async function domainsRemoveAction(options: DomainsRemoveOptions): Promise<void>
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1175,7 +1345,7 @@ async function domainsVerifyAction(options: DomainsVerifyOptions): Promise<void>
 
   const providerId = parseInt(options.providerId, 10)
   if (isNaN(providerId)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 

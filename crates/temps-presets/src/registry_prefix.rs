@@ -11,6 +11,13 @@
 //! This tracks stage names declared via `AS <name>` as it walks the file and
 //! only rewrites `FROM` references that are neither a known stage nor already
 //! qualified to some other registry (see [`temps_core::registry_prefix`]).
+//!
+//! The `# syntax=` parser directive names an image too: the Dockerfile
+//! frontend BuildKit pulls before it reads the file. Generated Dockerfiles
+//! carry one (autopack pins it, and secret mounts need a recent one), so it
+//! is rewritten by the same rule, but only as a directive: at the top of the
+//! file, before the first comment, empty line or instruction. A `# syntax=`
+//! comment later in the file is just a comment.
 
 use temps_core::registry_prefix::qualify_with_registry_prefix;
 
@@ -23,7 +30,20 @@ pub fn apply_registry_prefix(dockerfile: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(dockerfile.len());
     let ends_with_newline = dockerfile.ends_with('\n');
 
+    let mut in_directives = true;
     for line in dockerfile.lines() {
+        if in_directives {
+            match parser_directive(line) {
+                Some((key, value_start)) => {
+                    if key.eq_ignore_ascii_case("syntax") {
+                        out.push_str(&rewrite_syntax(line, value_start, prefix));
+                        out.push('\n');
+                        continue;
+                    }
+                }
+                None => in_directives = false,
+            }
+        }
         out.push_str(&rewrite_line(line, prefix, &mut stage_names));
         out.push('\n');
     }
@@ -32,6 +52,40 @@ pub fn apply_registry_prefix(dockerfile: &str, prefix: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// A parser directive (`# syntax=...`, `# escape=...`, `# check=...`): its
+/// key and where its value starts in `line`. `None` for anything else, which
+/// ends the directives at the top of a Dockerfile.
+pub(super) fn parser_directive(line: &str) -> Option<(&str, usize)> {
+    let rest = line.trim_start().strip_prefix('#')?;
+    let (key, _) = rest.split_once('=')?;
+    let key = key.trim();
+    if !["syntax", "escape", "check"]
+        .iter()
+        .any(|known| key.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    let equals = line.find('=')?;
+    let value = &line[equals + 1..];
+    Some((key, equals + 1 + (value.len() - value.trim_start().len())))
+}
+
+/// The `# syntax=` directive `line` with its frontend image qualified through
+/// `prefix`, by the rule `FROM` images follow.
+fn rewrite_syntax(line: &str, value_start: usize, prefix: &str) -> String {
+    let value = &line[value_start..];
+    let image = value.trim_end();
+    if image.is_empty() || image.starts_with('$') {
+        return line.to_string();
+    }
+    let trailing = &value[image.len()..];
+    format!(
+        "{}{}{trailing}",
+        &line[..value_start],
+        qualify_with_registry_prefix(image, Some(prefix))
+    )
 }
 
 /// Rewrite a single line if it is a `FROM` directive, recording any stage
@@ -93,6 +147,57 @@ fn strip_from_prefix(trimmed: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Dockerfile frontend is an implicit Docker Hub image as well, so a
+    /// mirror-only host pulls it through the prefix.
+    #[test]
+    fn rewrites_the_syntax_directive_at_the_top() {
+        let dockerfile = "# syntax=docker/dockerfile:1.14\n# escape=\\\nFROM node:22-slim\n";
+        assert_eq!(
+            apply_registry_prefix(dockerfile, "registry.example.com/docker"),
+            "# syntax=registry.example.com/docker/docker/dockerfile:1.14\n# escape=\\\n\
+             FROM registry.example.com/docker/node:22-slim\n"
+        );
+        // After another directive, with spacing kept.
+        assert_eq!(
+            apply_registry_prefix(
+                "# check=skip=all\n#  syntax = docker/dockerfile:1\nFROM node:22-slim\n",
+                "registry.example.com/docker"
+            ),
+            "# check=skip=all\n#  syntax = registry.example.com/docker/docker/dockerfile:1\n\
+             FROM registry.example.com/docker/node:22-slim\n"
+        );
+    }
+
+    #[test]
+    fn leaves_a_qualified_syntax_image_alone() {
+        let dockerfile = "# syntax=ghcr.io/example/frontend:1\nFROM node:22-slim\n";
+        assert_eq!(
+            apply_registry_prefix(dockerfile, "registry.example.com/docker"),
+            "# syntax=ghcr.io/example/frontend:1\nFROM registry.example.com/docker/node:22-slim\n"
+        );
+    }
+
+    /// Only the directive position counts: a `# syntax=` line after a
+    /// comment, an empty line or an instruction is a comment.
+    #[test]
+    fn leaves_a_later_syntax_comment_alone() {
+        for dockerfile in [
+            "FROM node:22-slim\n# syntax=docker/dockerfile:1\n",
+            "# generated\n# syntax=docker/dockerfile:1\nFROM node:22-slim\n",
+            "\n# syntax=docker/dockerfile:1\nFROM node:22-slim\n",
+        ] {
+            let rewritten = apply_registry_prefix(dockerfile, "registry.example.com/docker");
+            assert!(
+                rewritten.contains("# syntax=docker/dockerfile:1\n"),
+                "{rewritten}"
+            );
+            assert!(
+                rewritten.contains("FROM registry.example.com/docker/node:22-slim"),
+                "{rewritten}"
+            );
+        }
+    }
 
     #[test]
     fn rewrites_a_single_stage_dockerfile() {

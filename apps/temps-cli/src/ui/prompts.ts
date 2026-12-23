@@ -31,6 +31,8 @@ export interface PasswordPromptOptions {
 export interface ConfirmPromptOptions {
   message: string
   default?: boolean
+  /** Render the prompt on stderr so stdout stays machine-readable (`--json`). */
+  toStderr?: boolean
 }
 
 export interface SelectOption<T = string> {
@@ -93,13 +95,16 @@ export async function promptConfirm(options: ConfirmPromptOptions): Promise<bool
         'Run the command from a terminal, or pass --yes if the command supports it.'
     )
   }
-  const result = await confirm({
-    message: options.message,
-    default: options.default ?? false,
-    theme: {
-      prefix: colors.primary('?'),
+  const result = await confirm(
+    {
+      message: options.message,
+      default: options.default ?? false,
+      theme: {
+        prefix: colors.primary('?'),
+      },
     },
-  })
+    options.toStderr ? { output: process.stderr } : undefined
+  )
   return result
 }
 
@@ -115,16 +120,26 @@ export async function promptSelect<T = string>(options: SelectPromptOptions<T>):
   return result
 }
 
-export async function promptCheckbox<T = string>(options: CheckboxPromptOptions<T>): Promise<T[]> {
-  const result = await checkbox({
-    message: options.message,
-    choices: options.choices,
-    required: options.required,
-    // Note: validate is not passed as inquirer expects different signature
-    theme: {
-      prefix: colors.primary('?'),
+/**
+ * `context` lets a caller prompt on another stream than stdin, e.g. the
+ * controlling terminal when stdin carries piped data.
+ */
+export async function promptCheckbox<T = string>(
+  options: CheckboxPromptOptions<T>,
+  context?: { input: NodeJS.ReadableStream; output: NodeJS.WritableStream }
+): Promise<T[]> {
+  const result = await checkbox(
+    {
+      message: options.message,
+      choices: options.choices,
+      required: options.required,
+      // Note: validate is not passed as inquirer expects different signature
+      theme: {
+        prefix: colors.primary('?'),
+      },
     },
-  })
+    context
+  )
   return result
 }
 

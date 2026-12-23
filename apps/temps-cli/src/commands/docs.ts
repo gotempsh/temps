@@ -4,6 +4,7 @@
 import type { Command } from 'commander'
 import { writeFile } from 'node:fs/promises'
 import { createProgram } from '../cli.js'
+import { safeSecretFlags, safetyNotes } from '../lib/command-safety.js'
 import { colors, newline, header } from '../ui/output.js'
 
 interface CommandInfo {
@@ -12,6 +13,8 @@ interface CommandInfo {
   aliases: string[]
   options: OptionInfo[]
   subcommands: CommandInfo[]
+  /** Positional arguments as Commander shows them: `<release>`, `[path...]`. */
+  arguments: string
   usage?: string
 }
 
@@ -70,8 +73,19 @@ function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
     aliases,
     options,
     subcommands,
+    arguments: commandArguments(cmd),
     usage: cmd.usage(),
   }
+}
+
+/** A command's positional arguments, `<required>` and `[optional]`. */
+export function commandArguments(cmd: Command): string {
+  return cmd.registeredArguments
+    .map((arg) => {
+      const name = `${arg.name()}${arg.variadic ? '...' : ''}`
+      return arg.required ? `<${name}>` : `[${name}]`
+    })
+    .join(' ')
 }
 
 function escapeForMdx(text: string): string {
@@ -85,12 +99,23 @@ function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown'
 
   for (const cmd of commands) {
     const heading = '#'.repeat(level)
-    const aliasText = cmd.aliases.length > 0 ? ` (alias: \`${cmd.aliases.join('`, `')}\`)` : ''
 
-    md += `${heading} \`${cmd.name}\`${aliasText}\n\n`
+    md += `${heading} ${headingTitle(cmd)}\n\n`
 
     if (cmd.description) {
       md += `${cmd.description}\n\n`
+    }
+
+    // The Markdown reference is the one agents read; the MDX page is for people.
+    if (format === 'markdown') {
+      for (const note of safetyNotes(cmd.name)) md += `${note}\n\n`
+    }
+
+    // Headings stay the bare command name (they name the routed reference
+    // files and anchors), so positional arguments are shown here.
+    if (cmd.arguments) {
+      const options = cmd.options.length > 0 ? ' [options]' : ''
+      md += `**Usage:** \`${cmd.name} ${cmd.arguments}${options}\`\n\n`
     }
 
     if (cmd.options.length > 0) {
@@ -104,8 +129,16 @@ function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown'
         let escapedDesc = opt.description.replace(/\|/g, '\\|')
         if (format === 'mdx') {
           escapedDesc = escapeForMdx(escapedDesc)
+        } else {
+          const safer = safeSecretFlags(
+            opt.flags,
+            cmd.options.map((other) => other.flags),
+          )
+          if (safer.length > 0) {
+            escapedDesc += ` (a secret: agents use \`${safer.join('` or `')}\`, never this flag)`
+          }
         }
-        md += `| \`${opt.flags}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
+        md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }
       md += '\n'
     }
@@ -126,7 +159,14 @@ function generateMarkdown(commands: CommandInfo[], level = 2, format: 'markdown'
   return md
 }
 
-function markdownAnchor(name: string): string {
+/** A command's heading text: its name and, when it has any, its aliases. */
+function headingTitle(cmd: Pick<CommandInfo, 'name' | 'aliases'>): string {
+  const aliasText = cmd.aliases.length > 0 ? ` (alias: \`${cmd.aliases.join('`, `')}\`)` : ''
+  return `\`${cmd.name}\`${aliasText}`
+}
+
+/** The fragment GitHub gives a heading: lowercase, punctuation dropped, spaces as hyphens. */
+export function markdownAnchor(name: string): string {
   return name
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, '')
@@ -139,16 +179,27 @@ function generateCommandIndex(commands: CommandInfo[]): string {
   index += 'Use this index or search for a top-level command heading to load only the relevant group.\n\n'
 
   for (const command of commands) {
-    index += `- [\`${command.name}\`](#${markdownAnchor(command.name)}) - ${command.description}\n`
+    // Link the heading's own fragment, which includes its aliases.
+    index += `- [\`${command.name}\`](#${markdownAnchor(headingTitle(command))}) - ${command.description}\n`
   }
 
   return `${index}\n## Commands\n\n`
+}
+
+/**
+ * The npm dist-tag that publishes `version`: a prerelease ships on `beta`, a
+ * release on `latest`. The examples use it so they run the CLI the reference
+ * documents, and SDK release preparation moves the skills' pins with it.
+ */
+export function npmChannel(version: string): 'beta' | 'latest' {
+  return version.includes('-') ? 'beta' : 'latest'
 }
 
 function generateHeader(
   format: 'markdown' | 'mdx' = 'markdown',
   version: string,
 ): string {
+  const channel = npmChannel(version)
   const mdxMetadata = `export const metadata = {
   title: 'CLI Reference',
   description: 'Complete reference for the Temps CLI - all commands, options, and usage examples.',
@@ -168,10 +219,10 @@ function generateHeader(
 ## Installation
 
 \`\`\`bash
-bunx @temps-sdk/cli@${version} [command]
+bunx @temps-sdk/cli@${channel} [command]
 
 # Fallback when Bun is unavailable
-npx @temps-sdk/cli@${version} [command]
+npx @temps-sdk/cli@${channel} [command]
 \`\`\`
 
 ## Authentication
@@ -180,10 +231,10 @@ Before using most commands, you need to authenticate:
 
 \`\`\`bash
 # Login interactively
-bunx @temps-sdk/cli@${version} login
+bunx @temps-sdk/cli@${channel} login
 
 # Or configure with wizard
-bunx @temps-sdk/cli@${version} configure
+bunx @temps-sdk/cli@${channel} configure
 \`\`\`
 
 ## Global Options
@@ -200,6 +251,7 @@ bunx @temps-sdk/cli@${version} configure
 }
 
 function generateFooter(version: string): string {
+  const channel = npmChannel(version)
   return `
 ---
 
@@ -209,51 +261,55 @@ function generateFooter(version: string): string {
 
 \`\`\`bash
 # Login to Temps
-bunx @temps-sdk/cli@${version} login
+bunx @temps-sdk/cli@${channel} login
 
 # Create a new project on the intended server
-bunx @temps-sdk/cli@${version} --target-context production projects create --name my-app
+bunx @temps-sdk/cli@${channel} --target-context production projects create --name my-app
 
 # Deploy to production
-bunx @temps-sdk/cli@${version} --target-context production deploy --project my-app --environment production
+bunx @temps-sdk/cli@${channel} --target-context production deploy --project my-app --environment production
 
 # View deployment logs
-bunx @temps-sdk/cli@${version} deployments logs --project my-app --follow
+bunx @temps-sdk/cli@${channel} deployments logs --project my-app --follow
 
 # Stream runtime container logs
-bunx @temps-sdk/cli@${version} runtime-logs --project my-app
+bunx @temps-sdk/cli@${channel} runtime-logs --project my-app
 
 # List containers
-bunx @temps-sdk/cli@${version} containers list --project-id 1 --environment-id 1
+bunx @temps-sdk/cli@${channel} containers list --project-id 1 --environment-id 1
 \`\`\`
 
 ### Managing Environments
 
 \`\`\`bash
 # List environments
-bunx @temps-sdk/cli@${version} environments list --project my-app
+bunx @temps-sdk/cli@${channel} environments list --project my-app
 
 # Set an environment variable on the intended server (prompts for the value)
-bunx @temps-sdk/cli@${version} --target-context production environments vars set --project my-app DATABASE_URL --environments production
+bunx @temps-sdk/cli@${channel} --target-context production environments vars set --project my-app DATABASE_URL --environments production
+
+# Store a secret from a file, or pipe it from a password manager (never type it on the command line)
+bunx @temps-sdk/cli@${channel} --target-context production environments vars set --project my-app DB_PASSWORD --secret --value-file ./db-password.txt --environments production
+op read --no-newline op://vault/db/password | bunx @temps-sdk/cli@${channel} --target-context production environments vars set --project my-app DB_PASSWORD --secret --value-stdin --environments production
 
 # View environment variables
-bunx @temps-sdk/cli@${version} environments vars list --project my-app
+bunx @temps-sdk/cli@${channel} environments vars list --project my-app
 \`\`\`
 
 ### Managing Domains
 
 \`\`\`bash
 # Request a certificate for a domain on the intended server
-bunx @temps-sdk/cli@${version} --target-context production domains add --domain app.example.com
+bunx @temps-sdk/cli@${channel} --target-context production domains add --domain app.example.com
 
 # Route the domain to a project environment
-bunx @temps-sdk/cli@${version} --target-context production custom-domains create --project-id 1 --environment-id 1 --domain app.example.com
+bunx @temps-sdk/cli@${channel} --target-context production custom-domains create --project-id 1 --environment-id 1 --domain app.example.com
 
 # List domains
-bunx @temps-sdk/cli@${version} domains list
+bunx @temps-sdk/cli@${channel} domains list
 
 # Remove a domain from the intended server
-bunx @temps-sdk/cli@${version} --target-context production domains remove --domain app.example.com
+bunx @temps-sdk/cli@${channel} --target-context production domains remove --domain app.example.com
 \`\`\`
 
 ## Environment Variables
@@ -273,7 +329,7 @@ Configuration is stored in:
 - **Config file**: \`~/.temps/config.json\`
 - **Credentials**: Stored securely in \`~/.temps/\` with restricted file permissions
 
-Use \`bunx @temps-sdk/cli@${version} configure show\` to view current configuration.
+Use \`bunx @temps-sdk/cli@${channel} configure show\` to view current configuration.
 
 ## Support
 

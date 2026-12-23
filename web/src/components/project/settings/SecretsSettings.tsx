@@ -6,9 +6,11 @@ import {
   createProjectSecretMutation,
   deleteProjectSecretMutation,
   getEnvironmentsOptions,
+  getProjectSecretQueryKey,
   listProjectSecretsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
+import { PageHeader } from '@temps-sdk/ds'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import {
@@ -25,7 +27,13 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { KbdBadge } from '@/components/ui/kbd-badge'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ResponsivePagination } from '@/components/ui/responsive-pagination'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { FileLock2, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router'
@@ -34,6 +42,7 @@ import { useVariableChangeRedeploy } from '@/hooks/useVariableChangeRedeploy'
 import type { VariableChangeScope } from '@/lib/variable-change-redeploy'
 import { toast } from 'sonner'
 import { useKeyboardShortcut } from '@/hooks/useKeyboardShortcut'
+import { usePageInRange } from '@/hooks/usePageInRange'
 import {
   EnvironmentVariableChecks,
   type EnvironmentVariableCheck,
@@ -50,6 +59,7 @@ interface SecretsSettingsProps {
 // authoritative; this just lets us surface errors before a round-trip.
 const MAX_SECRET_BYTES = 1_048_576 // 1 MiB
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,254}$/
+const SECRETS_PER_PAGE = 20
 
 export function SecretsSettings({ project }: SecretsSettingsProps) {
   const queryClient = useQueryClient()
@@ -64,12 +74,24 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
   const secretPath = (id: number) =>
     `/projects/${project.slug}/settings/secrets/${id}`
 
+  const [page, setPage] = useState(1)
   const secretsQuery = useQuery({
     ...listProjectSecretsOptions({
       path: { project_id: project.id },
-      query: {},
+      query: { page, page_size: SECRETS_PER_PAGE },
     }),
+    placeholderData: keepPreviousData,
   })
+  const secretsTotal = secretsQuery.data?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(secretsTotal / SECRETS_PER_PAGE))
+  // Deleting the last secret of the last page leaves that page empty.
+  usePageInRange(
+    page,
+    secretsQuery.data && !secretsQuery.isPlaceholderData
+      ? { rows: secretsQuery.data.items.length, totalPages }
+      : undefined,
+    setPage
+  )
 
   const environmentsQuery = useQuery({
     ...getEnvironmentsOptions({
@@ -87,19 +109,18 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
     callback: () => setIsCreateOpen(true),
   })
 
+  // Every page of the list: the key without `query` matches them all.
   const refetchSecrets = () => {
     queryClient.invalidateQueries({
       queryKey: listProjectSecretsOptions({
         path: { project_id: project.id },
-        query: {},
       }).queryKey,
     })
   }
 
-  const secrets = secretsQuery.data ?? []
+  const secrets = secretsQuery.data?.items ?? []
   const editingSecret: ProjectSecretResponse | null =
     secrets.find((s) => s.id === editingSecretId) ?? null
-  const environments = environmentsQuery.data ?? []
   const liveEnvironmentIds = useMemo(
     () =>
       environmentsQuery.data
@@ -112,32 +133,29 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <p className="text-sm text-muted-foreground max-w-2xl">
-            Secrets are mounted into your containers as files at{' '}
-            <code className="text-xs bg-muted px-1.5 py-0.5 rounded">
+      <PageHeader
+        title="Secrets"
+        description={
+          <>
+            Mounted read-only at{' '}
+            <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
               /run/secrets/&lt;KEY&gt;
             </code>{' '}
-            as a read-only mount. They are never visible via{' '}
-            <code className="text-xs bg-muted px-1.5 py-0.5 rounded">
+            in every container, never as environment variables or in{' '}
+            <code className="rounded bg-muted px-1.5 py-0.5 text-xs">
               docker inspect
-            </code>{' '}
-            and never injected as environment variables. Read with e.g.{' '}
-            <code className="text-xs bg-muted px-1.5 py-0.5 rounded">
-              fs.readFileSync(&apos;/run/secrets/DB_PASSWORD&apos;,
-              &apos;utf8&apos;)
             </code>
-            . Docker Compose services get the same mount in every container. A
-            redeploy is required for new or updated secrets to take effect.
-          </p>
-        </div>
-        <Button onClick={() => setIsCreateOpen(true)}>
-          <Plus className="h-4 w-4 mr-1" />
-          New secret
-          <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
-        </Button>
-      </div>
+            . Redeploy to apply changes.
+          </>
+        }
+        actions={
+          <Button onClick={() => setIsCreateOpen(true)}>
+            <Plus className="h-4 w-4 mr-1" />
+            New secret
+            <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
+          </Button>
+        }
+      />
 
       {secretsQuery.isPending ? (
         <div className="space-y-2">
@@ -146,19 +164,13 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
         </div>
       ) : secrets.length === 0 ? (
         <EmptyState
+          size="compact"
           icon={FileLock2}
           title="No secrets yet"
-          description="Secrets are mounted into your containers as read-only files. Add one to get started."
-          action={
-            <Button onClick={() => setIsCreateOpen(true)}>
-              <Plus className="h-4 w-4 mr-1" />
-              New secret
-              <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
-            </Button>
-          }
+          description="Read one in your app as a file, e.g. /run/secrets/DB_PASSWORD."
         />
       ) : (
-        <div className="border rounded-md divide-y">
+        <div className="divide-y border-y">
           {secrets.map((s) => (
             <SecretRow
               key={s.id}
@@ -178,6 +190,12 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
               }
               onDeleted={() => {
                 refetchSecrets()
+                // Its detail page must not show it from the cache.
+                queryClient.removeQueries({
+                  queryKey: getProjectSecretQueryKey({
+                    path: { project_id: project.id, secret_id: s.id },
+                  }),
+                })
                 void notifyChange(
                   `Secret ${s.key} deleted`,
                   secretScope(s.environments)
@@ -186,6 +204,16 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
             />
           ))}
         </div>
+      )}
+      {secretsTotal > SECRETS_PER_PAGE && (
+        <ResponsivePagination
+          page={page}
+          pageSize={SECRETS_PER_PAGE}
+          total={secretsTotal}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          ariaLabel="Secret list pagination"
+        />
       )}
 
       <SecretEditDialog
@@ -196,10 +224,13 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
       />
 
       <CreateSecretDialog
+        key={project.id}
         open={isCreateOpen}
         onOpenChange={setIsCreateOpen}
         projectId={project.id}
-        environments={environments}
+        environments={environmentsQuery.data}
+        environmentsError={environmentsQuery.isError}
+        retryEnvironments={() => void environmentsQuery.refetch()}
         composeServiceNames={composeServiceNames}
         isComposeProject={isComposeProject}
         onCreated={(key, environmentIds) => {
@@ -251,8 +282,8 @@ interface SecretRowProps {
     id: number
     key: string
     include_in_preview: boolean
-    created_at: number
-    updated_at: number
+    created_at: string
+    updated_at: string
     environments: Array<{ id: number; name: string; main_url: string }>
     compose_services?: string[]
   }
@@ -354,7 +385,9 @@ interface CreateSecretDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   projectId: number
-  environments: Array<{ id: number; name: string }>
+  environments: Array<{ id: number; name: string }> | undefined
+  environmentsError: boolean
+  retryEnvironments: () => void
   composeServiceNames: string[]
   isComposeProject: boolean
   /** Called with the new secret's key and the environments it was scoped to. */
@@ -379,15 +412,19 @@ function CreateSecretDialog({
   onOpenChange,
   projectId,
   environments,
+  environmentsError,
+  retryEnvironments,
   composeServiceNames,
   isComposeProject,
   onCreated,
 }: CreateSecretDialogProps) {
   const [key, setKey] = useState('')
   const [value, setValue] = useState('')
-  const [environmentIds, setEnvironmentIds] = useState<number[]>(() =>
-    defaultEnvironmentSelection(environments)
-  )
+  // A null draft follows the defaults as the query resolves. An explicit
+  // empty selection means every environment and must survive refetches.
+  const [environmentIds, setEnvironmentIds] = useState<number[] | null>(null)
+  const effectiveEnvironmentIds =
+    environmentIds ?? defaultEnvironmentSelection(environments ?? [])
   const [includeInPreview, setIncludeInPreview] = useState(false)
   // Empty means every service, matching the API. Restricting is opt-in so an
   // untouched form never withholds a secret from the service that needs it.
@@ -395,22 +432,13 @@ function CreateSecretDialog({
   const [keyError, setKeyError] = useState<string | null>(null)
   const [valueError, setValueError] = useState<string | null>(null)
 
-  // Re-sync the default selection when the environments list resolves after
-  // the dialog has already mounted. Only applies before the user has touched
-  // the selection — once they've made an explicit choice, leave it alone.
-  const [hasUserEditedEnvs, setHasUserEditedEnvs] = useState(false)
-  const effectiveEnvironmentIds = hasUserEditedEnvs
-    ? environmentIds
-    : defaultEnvironmentSelection(environments)
-
   const createMutation = useMutation({
     ...createProjectSecretMutation(),
     onSuccess: (_data, request) => {
       onCreated(request.body.key, request.body.environment_ids ?? [])
       setKey('')
       setValue('')
-      setEnvironmentIds(defaultEnvironmentSelection(environments))
-      setHasUserEditedEnvs(false)
+      setEnvironmentIds(null)
       setIncludeInPreview(false)
       setComposeServices([])
       setKeyError(null)
@@ -440,7 +468,7 @@ function CreateSecretDialog({
     } else {
       setValueError(null)
     }
-    if (!ok) return
+    if (!ok || !environments || environmentsError) return
     createMutation.mutate({
       path: { project_id: projectId },
       body: {
@@ -499,7 +527,20 @@ function CreateSecretDialog({
           <div>
             <Label>Environments</Label>
             <div className="mt-2 space-y-2">
-              {environments.length === 0 ? (
+              {environmentsError ? (
+                <div role="alert" className="text-sm text-destructive">
+                  Could not load environments.{' '}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={retryEnvironments}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : !environments ? (
+                <Skeleton className="h-8 w-full" />
+              ) : environments.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   No environments yet — secret will apply to all environments
                   once created.
@@ -513,21 +554,25 @@ function CreateSecretDialog({
                     <Checkbox
                       checked={effectiveEnvironmentIds.includes(env.id)}
                       onCheckedChange={(checked) => {
-                        setHasUserEditedEnvs(true)
-                        setEnvironmentIds((prev) =>
-                          checked
-                            ? [...prev, env.id]
-                            : prev.filter((id) => id !== env.id)
-                        )
+                        setEnvironmentIds((prev) => {
+                          const selected = prev ?? effectiveEnvironmentIds
+                          return checked
+                            ? [...selected, env.id]
+                            : selected.filter((id) => id !== env.id)
+                        })
                       }}
                     />
                     {env.name}
                   </label>
                 ))
               )}
-              <p className="text-xs text-muted-foreground">
-                Leave empty to apply to all environments.
-              </p>
+              {environments &&
+                environments.length > 0 &&
+                !environmentsError && (
+                  <p className="text-xs text-muted-foreground">
+                    Leave empty to apply to all environments.
+                  </p>
+                )}
             </div>
           </div>
           {isComposeProject && composeServiceNames.length === 0 && (
@@ -586,7 +631,13 @@ function CreateSecretDialog({
           </Button>
           <Button
             onClick={validateAndSubmit}
-            disabled={!key || !value || createMutation.isPending}
+            disabled={
+              !key ||
+              !value ||
+              !environments ||
+              environmentsError ||
+              createMutation.isPending
+            }
           >
             {createMutation.isPending ? 'Saving…' : 'Create secret'}
           </Button>

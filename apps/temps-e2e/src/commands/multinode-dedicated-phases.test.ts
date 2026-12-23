@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   hasDedicatedRole,
   projectContainers,
+  requestedLabels,
   teardownTracked,
   withDedicatedRole,
   type TrackedResources,
@@ -49,6 +50,17 @@ describe('withDedicatedRole', () => {
     expect(() => withDedicatedRole('null')).toThrow('not a JSON object')
     expect(() => withDedicatedRole('{"labels":["gpu"]}')).toThrow('"labels" is not an object')
     expect(() => withDedicatedRole('{"labels":"gpu=true"}')).toThrow('"labels" is not an object')
+  })
+})
+
+describe('requestedLabels', () => {
+  test('is what a node asks for, and undefined when it asks for nothing', () => {
+    const labels = { 'temps.sh/role': 'dedicated' }
+    expect(requestedLabels({ labels: {}, reported_labels: labels })).toEqual(labels)
+    expect(requestedLabels({ labels, reported_labels: {} })).toEqual({})
+    for (const node of [{ labels, reported_labels: null }, { labels }, undefined, null]) {
+      expect(requestedLabels(node)).toBeUndefined()
+    }
   })
 })
 

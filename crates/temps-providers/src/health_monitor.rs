@@ -17,15 +17,23 @@ use crate::continuous_archive;
 use crate::externalsvc::mariadb::{BinlogArchiveInterval, MariaDbConfig, MariaDbService};
 use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
-use crate::services::ExternalServiceManager;
+use crate::services::{
+    abandoned_cluster_claim, record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline,
+    ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailoverAudit, WalProbeOutcome, MEMBER_RESTART_CLAIM_STATUS,
+};
 use chrono::Utc;
 use futures::{stream, StreamExt};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use temps_alarms::alarm_service::{
+    AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest, ObservedService,
+};
 use temps_core::DockerHandle;
 use temps_core::EncryptionService;
 use temps_entities::{
@@ -33,15 +41,9 @@ use temps_entities::{
     external_service_health_checks, external_services, project_services, s3_sources,
 };
 use temps_metrics::{MetricKind, MetricPoint, MetricsStore, SourceKind};
-use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
-
-/// Key under `external_services.health_metadata` for Postgres WAL probe output.
-/// Future engines add sibling keys (e.g., `redis_memory`, `mongo_oplog`) so
-/// the column stays generic.
-const POSTGRES_WAL_KEY: &str = "postgres_wal";
 
 /// How many failed probes in a row before we raise an alert.
 pub(crate) const CONSECUTIVE_FAILURES_BEFORE_ALERT: i32 = 3;
@@ -78,6 +80,13 @@ pub enum HealthMonitorError {
     #[error("External service {id} not found")]
     ServiceNotFound { id: i32 },
 
+    #[error("Failed to decrypt the {credential} of S3 source {s3_source_id}: {reason}")]
+    S3CredentialDecryption {
+        s3_source_id: i32,
+        credential: &'static str,
+        reason: String,
+    },
+
     /// The MariaDB binlog-retention anchor could not be established, so no
     /// archived segment may be deleted this run. Carries the service and the
     /// concrete reason because the only signal an operator gets is the log
@@ -92,9 +101,75 @@ pub enum HealthMonitorError {
     },
 }
 
+/// How long before a scoped credential's own expiry the monitor stops
+/// reusing it, so a run never starts with one about to lapse.
+const BINLOG_CREDENTIAL_EXPIRY_MARGIN: Duration = Duration::from_secs(10 * 60);
+
+/// What a worker MariaDB's binary-log credential was minted for: reused
+/// only while every part still matches, so a change to the source (its
+/// bucket, base path, keys or worker credentials setting all bump
+/// `updated_at`), the service's name or its node mints a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinlogCredentialGrant {
+    s3_source_id: i32,
+    s3_source_updated_at: chrono::DateTime<Utc>,
+    node_id: i32,
+    bucket: String,
+    prefix: String,
+}
+
+impl BinlogCredentialGrant {
+    fn of(service_name: &str, node_id: i32, s3_source: &s3_sources::Model) -> Self {
+        Self {
+            s3_source_id: s3_source.id,
+            s3_source_updated_at: s3_source.updated_at,
+            node_id,
+            bucket: s3_source.bucket_name.clone(),
+            prefix: crate::externalsvc::mariadb_node::binlog_key_prefix(
+                &s3_source.bucket_path,
+                service_name,
+            ),
+        }
+    }
+}
+
+/// A worker MariaDB's binary-log archiving credential, what it was minted
+/// for, and until when it may be reused.
+struct BinlogArchiveCredential {
+    grant: BinlogCredentialGrant,
+    reuse_until: Instant,
+    destination: crate::remote_service_client::WorkerS3Destination,
+}
+
+/// How long a freshly minted binary-log credential may be reused: the
+/// refresh interval, cut short [`BINLOG_CREDENTIAL_EXPIRY_MARGIN`] before
+/// its own expiry (a store may grant less than asked). `None` for one not
+/// worth keeping: the source's full credential (never cached, so a source
+/// switched to scoped stops receiving it on the next run) or one already
+/// about to expire.
+fn binlog_credential_reuse_window(
+    scope: &crate::worker_s3_scope::WorkerCredentialScope,
+    now: chrono::DateTime<Utc>,
+) -> Option<Duration> {
+    use crate::worker_s3_scope::{WorkerCredentialScope, ARCHIVE_CREDENTIAL_REFRESH_INTERVAL};
+    let WorkerCredentialScope::Scoped { expires_at, .. } = scope else {
+        return None;
+    };
+    let window = match expires_at {
+        Some(expires_at) => (*expires_at - now)
+            .to_std()
+            .ok()?
+            .checked_sub(BINLOG_CREDENTIAL_EXPIRY_MARGIN)?
+            .min(ARCHIVE_CREDENTIAL_REFRESH_INTERVAL),
+        None => ARCHIVE_CREDENTIAL_REFRESH_INTERVAL,
+    };
+    (!window.is_zero()).then_some(window)
+}
+
 /// Background loop that keeps `external_services.health_status` in sync with
 /// reality and sends alerts when a service stays down for 3+ consecutive checks.
 pub struct ExternalServiceHealthMonitor {
+    telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
     db: Arc<DatabaseConnection>,
     manager: Arc<ExternalServiceManager>,
     alarm_service: Arc<AlarmService>,
@@ -109,20 +184,167 @@ pub struct ExternalServiceHealthMonitor {
     /// service id. The health loop ticks every `poll_interval_secs`; we gate
     /// archiving so it only fires once per service's `binlog_archive_interval`.
     last_binlog_archive: Arc<Mutex<HashMap<i32, Instant>>>,
+    /// The scoped credential each worker MariaDB ships its binary logs with
+    /// (ADR-102), keyed by service id: reused across archive runs and minted
+    /// again every [`ARCHIVE_CREDENTIAL_REFRESH_INTERVAL`], when the service
+    /// moves to another node or source, or after a run that failed.
+    ///
+    /// [`ARCHIVE_CREDENTIAL_REFRESH_INTERVAL`]: crate::worker_s3_scope::ARCHIVE_CREDENTIAL_REFRESH_INTERVAL
+    binlog_archive_credentials: Arc<Mutex<HashMap<i32, BinlogArchiveCredential>>>,
     /// Optional metrics store. When set, container CPU/memory samples for
     /// running services with `metrics_enabled` are written to it on every
-    /// health tick (`container.cpu_percent`, `container.memory_used_bytes`,
-    /// `container.memory_percent` with `source_kind = database`).
+    /// health tick (see `container_metric_points`, `source_kind = database`).
     metrics_store: Option<Arc<dyn MetricsStore>>,
-    /// Previous raw docker-stats sample per service (`service_id` →
-    /// `container_name` → sample). The 30s poll interval is the CPU delta
-    /// window; the first tick per container seeds the baseline and emits
-    /// memory only.
-    stats_baselines:
-        Arc<Mutex<HashMap<i32, HashMap<String, bollard::models::ContainerStatsResponse>>>>,
+    /// Previous docker-stats tick per service (`service_id` →
+    /// `container_name` → CPU counters and cached CPU limit). The poll
+    /// interval is the CPU rate window; the first tick per container seeds
+    /// the baseline and emits memory only. Holds entries only for services
+    /// that are sampled (`samples_container_metrics`), and per service only
+    /// for its current containers.
+    stats_baselines: Arc<StatsBaselines>,
+    /// Restart backoff of cluster members found not running, shared by the
+    /// services checked concurrently in a cycle (see
+    /// `ExternalServiceManager::watch_cluster_members`).
+    member_restarts: Arc<MemberRestartBackoff>,
+    /// Each cluster's member watch, run off the health cycle (see
+    /// [`MemberWatches`]).
+    member_watches: Arc<MemberWatches>,
+    /// One lock per service, held for a whole check (see
+    /// [`ServiceCheckLocks`]).
+    check_locks: Arc<ServiceCheckLocks>,
+    /// Clusters whose primary takes no writes, and when Temps last asked
+    /// the monitor to fail over (F-ha-20, see
+    /// `ExternalServiceManager::fail_over_unwritable_primary`).
+    unwritable_primaries: Arc<UnwritablePrimaryEpisodes>,
+    /// Records the failovers Temps asks for on its own.
+    audit: Arc<dyn temps_core::AuditLogger>,
+}
+
+/// The clusters' member watches, which run on their own tasks: reading
+/// every member and starting the ones that are down can take minutes on a
+/// slow Docker daemon or worker, and the health cycle waits for every
+/// service before the next one, so running them inline would delay every
+/// other service's checks and outage alerts. At most one watch per cluster
+/// runs at a time, and a cluster's health check uses the report of its last
+/// finished watch.
+///
+/// Bounded by the number of clusters: reports of clusters no longer
+/// checked are dropped every cycle. The locks are only held for map
+/// operations, never across an `await`.
+#[derive(Debug, Default)]
+pub(crate) struct MemberWatches {
+    running: std::sync::Mutex<std::collections::HashSet<i32>>,
+    reports: std::sync::Mutex<HashMap<i32, ClusterMemberWatchReport>>,
+}
+
+/// Marks a cluster's member watch as running until dropped, even if the
+/// watch panics, so a later one can start.
+#[derive(Debug)]
+pub(crate) struct MemberWatchRun {
+    watches: Arc<MemberWatches>,
+    service_id: i32,
+}
+
+impl Drop for MemberWatchRun {
+    fn drop(&mut self) {
+        self.watches
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.service_id);
+    }
+}
+
+impl MemberWatchRun {
+    /// Record the finished watch's report for the cluster's next checks.
+    pub(crate) fn finish(self, report: ClusterMemberWatchReport) {
+        self.watches
+            .reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.service_id, report);
+    }
+}
+
+impl MemberWatches {
+    /// Start a watch of cluster `service_id`, unless one is running.
+    pub(crate) fn try_start(self: &Arc<Self>, service_id: i32) -> Option<MemberWatchRun> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(service_id)
+            .then(|| MemberWatchRun {
+                watches: Arc::clone(self),
+                service_id,
+            })
+    }
+
+    /// The report of cluster `service_id`'s last finished watch, or an
+    /// empty one.
+    pub(crate) fn latest(&self, service_id: i32) -> ClusterMemberWatchReport {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&service_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keep only the reports of `service_ids`.
+    pub(crate) fn retain(&self, service_ids: &std::collections::HashSet<i32>) {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| service_ids.contains(id));
+    }
+}
+
+/// Idle polls are not backup operations; one event per completed shipping batch.
+fn binlog_archive_outcome(
+    outcome: Result<bool, &str>,
+    elapsed: Duration,
+) -> Option<temps_core::telemetry::TelemetryEvent> {
+    use temps_core::telemetry::{TelemetryEvent, TelemetryEventKind};
+    let event = match outcome {
+        Ok(false) => return None,
+        Ok(true) => TelemetryEvent::new(TelemetryEventKind::BackupSucceeded),
+        Err(message) => {
+            TelemetryEvent::new(TelemetryEventKind::BackupFailed).with_failure_from_message(message)
+        }
+    };
+    Some(
+        event
+            .with("engine", "mariadb_binlog")
+            .with_duration(elapsed),
+    )
+}
+
+#[cfg(test)]
+mod archive_telemetry_tests {
+    use super::*;
+    #[test]
+    fn reports_shipping_once_and_skips_idle_ticks() {
+        assert!(binlog_archive_outcome(Ok(false), Duration::ZERO).is_none());
+        let success = binlog_archive_outcome(Ok(true), Duration::from_secs(90)).unwrap();
+        assert_eq!(success.event_type, "backup_succeeded");
+        assert_eq!(success.properties["engine"], "mariadb_binlog");
+        assert_eq!(success.properties["duration_bucket"], "1-5m");
+        let failure =
+            binlog_archive_outcome(Err("private.example AccessDenied"), Duration::ZERO).unwrap();
+        assert_eq!(failure.event_type, "backup_failed");
+        assert!(!serde_json::to_string(&failure).unwrap().contains("private"));
+    }
 }
 
 impl ExternalServiceHealthMonitor {
+    pub fn with_telemetry(
+        mut self,
+        telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
+    ) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     pub fn new(
         db: Arc<DatabaseConnection>,
         manager: Arc<ExternalServiceManager>,
@@ -130,8 +352,10 @@ impl ExternalServiceHealthMonitor {
         config: ExternalServiceHealthConfig,
         docker: Arc<DockerHandle>,
         encryption_service: Arc<EncryptionService>,
+        audit: Arc<dyn temps_core::AuditLogger>,
     ) -> Self {
         Self {
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             db,
             manager,
             alarm_service,
@@ -139,8 +363,14 @@ impl ExternalServiceHealthMonitor {
             docker,
             encryption_service,
             last_binlog_archive: Arc::new(Mutex::new(HashMap::new())),
+            binlog_archive_credentials: Arc::new(Mutex::new(HashMap::new())),
             metrics_store: None,
-            stats_baselines: Arc::new(Mutex::new(HashMap::new())),
+            stats_baselines: Arc::new(StatsBaselines::default()),
+            member_restarts: Arc::new(MemberRestartBackoff::default()),
+            member_watches: Arc::new(MemberWatches::default()),
+            check_locks: Arc::new(ServiceCheckLocks::default()),
+            unwritable_primaries: Arc::new(UnwritablePrimaryEpisodes::default()),
+            audit,
         }
     }
 
@@ -166,6 +396,8 @@ impl ExternalServiceHealthMonitor {
             if let Err(e) = self.run_cycle().await {
                 error!("External service health check cycle failed: {}", e);
             }
+            self.resolve_alarms_of_deleted_services().await;
+            self.resolve_alarms_of_recovered_services().await;
 
             // Once an hour, prune old check rows.
             prune_counter = prune_counter.wrapping_add(1);
@@ -194,7 +426,19 @@ impl ExternalServiceHealthMonitor {
 
         debug!("Health-checking {} external service(s)", services.len());
 
-        let service_ids: Vec<i32> = services.iter().map(|s| s.id).collect();
+        // Services whose container stats are sampled this cycle. Baselines of
+        // every other service (deleted, stopped, metrics off) are dropped
+        // below, so the map stays bounded by the
+        // sampled containers and a stopped service restarts from a fresh
+        // baseline instead of one from before it stopped.
+        let sampled_ids: std::collections::HashSet<i32> = services
+            .iter()
+            .filter(|s| samples_container_metrics(s))
+            .map(|s| s.id)
+            .collect();
+
+        let watched_clusters = member_watched_clusters(&services);
+        let checked_ids: std::collections::HashSet<i32> = services.iter().map(|s| s.id).collect();
 
         const MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
         stream::iter(services)
@@ -208,12 +452,11 @@ impl ExternalServiceHealthMonitor {
             })
             .await;
 
-        // Drop stats baselines for services that no longer exist so the map
-        // doesn't grow forever as services are created and deleted.
-        {
-            let mut baselines = self.stats_baselines.lock().await;
-            baselines.retain(|id, _| service_ids.contains(id));
-        }
+        self.stats_baselines.retain(&sampled_ids).await;
+        self.check_locks.retain(&checked_ids).await;
+        self.member_restarts.prune(Instant::now());
+        self.member_watches.retain(&watched_clusters);
+        self.unwritable_primaries.retain(&watched_clusters);
 
         Ok(())
     }
@@ -231,15 +474,113 @@ impl ExternalServiceHealthMonitor {
         self.check_service(&service).await
     }
 
-    /// Check one service and record the result.
+    /// Start a watch of cluster `service`'s members on its own task, unless
+    /// one is already running. Returns its task, if one was started.
+    fn spawn_member_watch(
+        &self,
+        service: &external_services::Model,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let run = self.member_watches.try_start(service.id)?;
+        let manager = self.manager.clone();
+        let backoff = self.member_restarts.clone();
+        let service = service.clone();
+        Some(tokio::spawn(async move {
+            let report = manager.watch_cluster_members(&service, &backoff).await;
+            run.finish(report);
+        }))
+    }
+
+    /// Check Postgres cluster `service`, found without a writer, for a
+    /// primary that takes no writes while its keeper keeps reporting, and
+    /// ask the monitor to fail over once that has lasted long enough
+    /// (F-ha-20). Runs on its own task: a failover request waits for the
+    /// standby to take over, which must not hold up the health cycle.
+    /// At most one request per cluster per
+    /// [`crate::services::UNWRITABLE_PRIMARY_RETRY_AFTER`]; the others
+    /// only read the monitor.
+    fn spawn_unwritable_primary_check(
+        &self,
+        service: &external_services::Model,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = self.manager.clone();
+        let episodes = self.unwritable_primaries.clone();
+        let audit = self.audit.clone();
+        let service = service.clone();
+        tokio::spawn(async move {
+            let Some(failover) = manager
+                .fail_over_unwritable_primary(&service, &episodes)
+                .await
+            else {
+                return;
+            };
+            let record = UnwritablePrimaryFailoverAudit::new(&service, &failover);
+            if let Err(e) = audit.create_audit_log(&record).await {
+                error!(
+                    service_id = service.id,
+                    primary = %failover.primary,
+                    standby = %failover.standby,
+                    error = %e,
+                    "Could not audit-log the failover Temps asked for"
+                );
+            }
+        })
+    }
+
+    /// Check one service and record the result, holding the service's
+    /// check lock: the background loop and an on-demand check of the same
+    /// service never interleave their read, alarm and write of its failure
+    /// counter.
     async fn check_service(
         &self,
         service: &external_services::Model,
     ) -> Result<(), HealthMonitorError> {
+        let lock = self.check_locks.for_service(service.id).await;
+        let _held = lock.lock().await;
+        // Decide on the row as it is now, not on the cycle's snapshot: while
+        // this check waited for the lock, a restore or another check may have
+        // changed the status the lifecycle branch is chosen from.
+        let Some(service) = external_services::Entity::find_by_id(service.id)
+            .one(self.db.as_ref())
+            .await?
+        else {
+            debug!(
+                service_id = service.id,
+                "Service deleted before its health check"
+            );
+            return Ok(());
+        };
+        self.check_service_locked(&service).await
+    }
+
+    /// [`Self::check_service`], with the service's check lock held.
+    async fn check_service_locked(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<(), HealthMonitorError> {
+        // A running cluster's members are checked against their containers:
+        // one that is not running is recorded `exited` and started again
+        // (with backoff). That runs on its own task (see `MemberWatches`);
+        // the verdict below says what its last finished run found.
+        let mut failed_drops = Vec::new();
+        let member_watch = if lifecycle_probe(&service.status) == LifecycleProbe::Probe
+            && service.topology == "cluster"
+        {
+            self.spawn_member_watch(service);
+            // Before the probe, so it sees the cluster after the drop.
+            failed_drops = self.sweep_lost_members(service).await;
+            self.member_watches.latest(service.id)
+        } else {
+            ClusterMemberWatchReport::default()
+        };
+
         let (mut status, response_time_ms, mut error_message) =
             match lifecycle_probe(&service.status) {
                 LifecycleProbe::Probe => self.probe_service(service).await,
                 LifecycleProbe::NotApplicable => {
+                    // F-ha-20: a cluster not running (a member restart, a
+                    // Stop) ends any unwritable-primary episode, so time
+                    // from before it never counts towards a failover.
+                    self.unwritable_primaries.clear(service.id);
                     // Still being provisioned, or deliberately stopped: there
                     // is nothing that should be answering yet, so this is
                     // neither a failed check nor downtime. Write no history
@@ -248,13 +589,37 @@ impl ExternalServiceHealthMonitor {
                     // down, and after three ticks of a slow image pull, fire
                     // a "Service down" alert). Clear any verdict left over
                     // from before, so the first real probe after `running`
-                    // is the first one the UI shows.
-                    self.clear_health_verdict(service).await;
+                    // is the first one the UI shows. Not while a member
+                    // restart holds the cluster (see
+                    // `clears_health_verdict`).
+                    if clears_health_verdict(&service.status) {
+                        self.clear_health_verdict(service).await;
+                    }
                     // A `starting` service waits on a readiness watch, which
                     // a restart of Temps loses; pick it back up so the
                     // service still reaches `running` or `failed`.
                     if service.status == crate::readiness::STARTING_STATUS {
                         self.manager.resume_readiness_watch(service).await;
+                    }
+                    // A cluster's `starting`/`restarting` is a claim, not a
+                    // readiness wait: one whose owner died is recovered so
+                    // the cluster is checked and healed again. Finishing an
+                    // interrupted Start can take minutes, so it runs on its
+                    // own task; it refreshes the claim at once, so the next
+                    // tick does not start a second one.
+                    if abandoned_cluster_claim(
+                        &service.topology,
+                        &service.status,
+                        crate::services::cluster_claim_refreshed_at(service),
+                        Utc::now(),
+                    )
+                    .is_some()
+                    {
+                        let manager = self.manager.clone();
+                        let service = service.clone();
+                        tokio::spawn(async move {
+                            manager.recover_abandoned_cluster_claim(&service).await;
+                        });
                     }
                     return Ok(());
                 }
@@ -268,21 +633,62 @@ impl ExternalServiceHealthMonitor {
                 ),
             };
 
+        (status, error_message) = with_member_watch(status, error_message, &member_watch);
+        (status, error_message) = with_failed_drops(status, error_message, &failed_drops);
+
+        // F-ha-20: a cluster without a writer may have a primary that takes
+        // no writes while its keeper keeps reporting, which pg_auto_failover
+        // does not fail over from. Any other verdict ends such an episode.
+        if checks_for_unwritable_primary(service, status) {
+            self.spawn_unwritable_primary_check(service);
+        } else {
+            self.unwritable_primaries.clear(service.id);
+        }
+
         // Postgres standalone services get an additional WAL/archive probe.
         // The result is persisted under `health_metadata.postgres_wal` so the
         // UI can render warnings. WAL warnings downgrade Operational to
         // Degraded but never escalate Down upward — liveness wins.
-        let wal_snapshot = if service.service_type == "postgres"
+        //
+        // A database on a worker publishes its port on that worker, behind a
+        // host recorded as `localhost`, so this process cannot connect: the
+        // probe runs on the worker through its agent. When it cannot run,
+        // the reason is recorded (`postgres_wal_unchecked`) so the page says
+        // the check is not happening instead of showing nothing.
+        let wal_outcome = if service.service_type == "postgres"
             && service.topology == "standalone"
-            && service.node_id.is_none()
             && !matches!(status, HealthProbeStatus::Down)
         {
-            self.run_postgres_wal_probe(service).await
+            match service.node_id {
+                None => self
+                    .run_postgres_wal_probe(service)
+                    .await
+                    .map(WalProbeOutcome::Snapshot),
+                Some(node_id) => {
+                    let outcome = self
+                        .manager
+                        .probe_worker_postgres_wal(service, node_id)
+                        .await;
+                    if let WalProbeOutcome::Unchecked(reason) = &outcome {
+                        debug!(
+                            service_id = service.id,
+                            service = %service.name,
+                            node_id,
+                            "WAL probe on worker produced no snapshot: {reason}"
+                        );
+                    }
+                    Some(outcome)
+                }
+            }
         } else {
             None
         };
+        let wal_snapshot = match &wal_outcome {
+            Some(WalProbeOutcome::Snapshot(snapshot)) => Some(snapshot),
+            _ => None,
+        };
 
-        if let Some(snapshot) = &wal_snapshot {
+        if let Some(snapshot) = wal_snapshot {
             if snapshot.has_warnings() && matches!(status, HealthProbeStatus::Operational) {
                 status = HealthProbeStatus::Degraded;
                 if error_message.is_none() {
@@ -296,73 +702,121 @@ impl ExternalServiceHealthMonitor {
 
         let now = Utc::now();
 
-        // 1. Append history row
-        let history = external_service_health_checks::ActiveModel {
-            service_id: Set(service.id),
-            checked_at: Set(now),
-            status: Set(status.as_str().to_string()),
-            response_time_ms: Set(response_time_ms),
-            error_message: Set(error_message.clone()),
-            ..Default::default()
+        // 1. Update denormalized fields on external_services. The counter
+        // is read now, under the check lock, not from the cycle's snapshot:
+        // an on-demand check may have moved it since, and closing the alarm
+        // on a stale count would leave a failing service with no alarm.
+        let was_failing = match current_health_failures(self.db.as_ref(), service.id).await {
+            Ok(Some(failures)) => failures,
+            Ok(None) => {
+                debug!(
+                    service_id = service.id,
+                    "Service deleted during its health check"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(
+                    service_id = service.id,
+                    "Failed to read the health failure count, using the cycle's: {}", e
+                );
+                service.consecutive_health_failures
+            }
         };
-        if let Err(e) = history.insert(self.db.as_ref()).await {
-            warn!(
-                "Failed to record health check for service {}: {}",
-                service.id, e
-            );
-        }
-
-        // 2. Update denormalized fields on external_services
-        let was_failing = service.consecutive_health_failures;
-        let recovering = !matches!(status, HealthProbeStatus::Down)
-            && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
-        let alarm_resolved = !recovering || self.send_recovered_alert(service).await;
+        let ends_outage = ends_outage(status, error_message.as_deref());
+        let recovering = ends_outage && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
+        let alarm_resolved = !recovering || self.send_observed_recovery(service, was_failing).await;
         let now_failing = if matches!(status, HealthProbeStatus::Down) {
             was_failing + 1
-        } else if !alarm_resolved {
-            // Keep the recovery marker until resolution succeeds, so a
-            // transient database failure cannot strand the active alarm.
+        } else if !ends_outage || !alarm_resolved {
+            // Keep the count while a cluster is still without a writer, and
+            // the recovery marker until resolution succeeds, so neither a
+            // failover in flight nor a transient database failure can
+            // strand the active alarm.
             was_failing
         } else {
             0
         };
 
-        let merged_metadata = merge_health_metadata(
-            service.health_metadata.as_ref(),
-            POSTGRES_WAL_KEY,
-            wal_snapshot.as_ref(),
-        );
+        let merged_metadata = wal_outcome.as_ref().and_then(|outcome| {
+            record_wal_outcome(service.health_metadata.as_ref(), outcome, now)
+                .map_err(|e| {
+                    warn!(
+                        "Failed to serialize WAL health for service {}: {}",
+                        service.id, e
+                    )
+                })
+                .ok()
+        });
 
-        // Partial update, not `service.clone().into()`: that stamps every
+        // Partial update, not a full-model save: that would stamp every
         // column from this cycle's snapshot, including
-        // `continuous_archive_s3_source_id`/`continuous_archive_pinned_at`.
-        // Since those can be written concurrently (by this same tick's own
+        // `continuous_archive_s3_source_id`/`continuous_archive_pinned_at`,
+        // which can be written concurrently (by this same tick's own
         // binlog-archive step below, by a backup run's pin, or by a
-        // deliberate repoint), a full-model save here would silently revert
-        // a pin set after this cycle's snapshot was fetched but before this
-        // update runs.
-        let mut active = external_services::ActiveModel {
-            id: Set(service.id),
-            ..Default::default()
+        // deliberate repoint). Written only if the failure counter is still
+        // the one this cycle read (see [`write_health_result`]).
+        let recorded = match write_health_result(
+            self.db.as_ref(),
+            service.id,
+            was_failing,
+            &service.status,
+            service.updated_at,
+            &HealthResult {
+                status: status.as_str().to_string(),
+                error_message: error_message.clone(),
+                consecutive_failures: now_failing,
+                metadata: merged_metadata,
+                checked_at: now,
+            },
+        )
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                debug!(
+                    service_id = service.id,
+                    was_failing,
+                    "Health counter or lifecycle status changed since this check read the \
+                     service (a lost-node restore or a reset); its result is dropped and the \
+                     next probe decides"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to update health_status on service {}: {}",
+                    service.id, e
+                );
+                true
+            }
         };
-        active.health_status = Set(Some(status.as_str().to_string()));
-        active.last_health_check_at = Set(Some(now));
-        active.last_health_error = Set(error_message.clone());
-        active.consecutive_health_failures = Set(now_failing);
-        if let Some(metadata) = merged_metadata {
-            active.health_metadata = Set(Some(metadata));
-        }
-        if let Err(e) = active.update(self.db.as_ref()).await {
-            warn!(
-                "Failed to update health_status on service {}: {}",
-                service.id, e
-            );
+
+        // 2. Append the history row, only for a result that was stored: one
+        //    dropped above (the service changed under this check) is not a
+        //    probe of the service as it is, and must not count in its uptime.
+        if recorded {
+            let history = external_service_health_checks::ActiveModel {
+                service_id: Set(service.id),
+                checked_at: Set(now),
+                status: Set(status.as_str().to_string()),
+                response_time_ms: Set(response_time_ms),
+                error_message: Set(error_message.clone()),
+                ..Default::default()
+            };
+            if let Err(e) = history.insert(self.db.as_ref()).await {
+                warn!(
+                    "Failed to record health check for service {}: {}",
+                    service.id, e
+                );
+            }
         }
 
         // 3. Fire alerts on state transitions
         //    - Down for the Nth consecutive time → alert
         //    - Just recovered from N+ failures → recovery notice
-        if matches!(status, HealthProbeStatus::Down)
+        if recorded
+            && matches!(status, HealthProbeStatus::Down)
             && now_failing == CONSECUTIVE_FAILURES_BEFORE_ALERT
         {
             self.send_down_alert(service, error_message.as_deref())
@@ -373,9 +827,12 @@ impl ExternalServiceHealthMonitor {
         //    service's configured cadence. Only for running standalone
         //    MariaDB services that have a backup schedule (→ S3 destination).
         //    Failures here never affect health monitoring of other services.
+        //
+        //    A MariaDB on a worker node is shipped by the same archiver, run
+        //    by its node's agent (ADR-099); the destination, its pin and the
+        //    cadence are decided here either way.
         if service.service_type == "mariadb"
             && service.topology == "standalone"
-            && service.node_id.is_none()
             && service.status == "running"
             && !matches!(status, HealthProbeStatus::Down)
         {
@@ -385,9 +842,10 @@ impl ExternalServiceHealthMonitor {
         // 5. Container resource metrics: sample docker stats for every
         //    member container and write CPU/memory points to the metrics
         //    store. Gated on the same per-service `metrics_enabled` flag the
-        //    engine-metrics scraper uses. Failures are logged and swallowed —
+        //    engine-metrics scraper uses. A container on a worker is sampled
+        //    through that node's agent. Failures are logged and swallowed —
         //    metrics must never disrupt health monitoring.
-        if service.status == "running" && service.node_id.is_none() && service.metrics_enabled {
+        if samples_container_metrics(service) {
             if let Some(store) = self.metrics_store.clone() {
                 self.record_container_metrics(&store, service).await;
             }
@@ -415,14 +873,7 @@ impl ExternalServiceHealthMonitor {
         {
             return;
         }
-        let active = external_services::ActiveModel {
-            id: Set(service.id),
-            health_status: Set(None),
-            last_health_error: Set(None),
-            consecutive_health_failures: Set(0),
-            ..Default::default()
-        };
-        if let Err(e) = active.update(self.db.as_ref()).await {
+        if let Err(e) = write_cleared_health_verdict(self.db.as_ref(), service.id).await {
             warn!(
                 "Failed to clear health_status on service {} ('{}', status '{}'): {}",
                 service.id, service.name, service.status, e
@@ -431,77 +882,49 @@ impl ExternalServiceHealthMonitor {
     }
 
     /// Sample container stats for one service and write the resulting
-    /// CPU/memory points to the metrics store.
+    /// CPU/memory points (`container_metric_points`) to the metrics store.
     ///
-    /// Written points (all `Gauge`, `source_kind = database`,
-    /// `source_id = external_services.id`):
-    /// - `container.cpu_percent` — docker-CLI formula, 100% == one core.
-    ///   Absent on the first tick per container (no delta baseline yet).
-    /// - `container.memory_used_bytes` — RSS excluding page cache.
-    /// - `container.memory_percent` — usage relative to the container's
-    ///   memory limit (host RAM when no limit is set — same semantics as
-    ///   the live stats endpoint).
-    ///
-    /// Cluster members are distinguished by the `role` / `container_name`
-    /// labels. Containers whose sample failed (stopped, remote node) emit
-    /// no points rather than zeros.
+    /// Containers whose sample failed (stopped, agent unreachable) emit no
+    /// points rather than zeros.
     async fn record_container_metrics(
         &self,
         store: &Arc<dyn MetricsStore>,
         service: &external_services::Model,
     ) {
-        let report = {
-            let mut baselines = self.stats_baselines.lock().await;
-            let service_baselines = baselines.entry(service.id).or_default();
-            match self
-                .manager
-                .sample_service_stats(service, service_baselines)
+        // Hold only this service's lock across the Docker and agent calls: a manual
+        // check and the periodic loop sampling the same service take turns,
+        // other services are sampled meanwhile, and the baselines stay in the
+        // map if this future is dropped (a manual check whose client left).
+        let service_baselines = self.stats_baselines.for_service(service.id).await;
+        let sampled = {
+            let mut baselines = service_baselines.lock().await;
+            self.manager
+                .sample_service_stats(service, &mut baselines)
                 .await
-            {
-                Ok(report) => report,
-                Err(e) => {
-                    debug!(
-                        service_id = service.id,
-                        service = %service.name,
-                        "Container stats sampling failed: {}", e
-                    );
-                    return;
-                }
-            }
         };
 
-        let now = Utc::now();
-        let mut points = Vec::with_capacity(report.members.len() * 3);
-
-        for member in &report.members {
-            let mut labels = HashMap::new();
-            labels.insert("role".to_string(), member.role.clone());
-            labels.insert("container_name".to_string(), member.container_name.clone());
-
-            let make_point = |name: &str, value: f64| MetricPoint {
-                time: now,
-                source_kind: SourceKind::Database,
-                source_id: service.id,
-                name: name.to_string(),
-                value,
-                kind: MetricKind::Gauge,
-                engine: Some(service.service_type.clone()),
-                environment: None,
-                node_id: service.node_id,
-                labels: labels.clone(),
-            };
-
-            if let Some(cpu) = member.cpu_percent {
-                points.push(make_point("container.cpu_percent", cpu));
+        let members = match sampled {
+            Ok(members) => members,
+            Err(e) => {
+                debug!(
+                    service_id = service.id,
+                    service = %service.name,
+                    "Container stats sampling failed: {}", e
+                );
+                return;
             }
-            if let Some(mem) = member.memory_usage_bytes {
-                points.push(make_point("container.memory_used_bytes", mem as f64));
-            }
-            if let Some(mem_pct) = member.memory_percent {
-                points.push(make_point("container.memory_percent", mem_pct));
+        };
+        for member in &members {
+            if let Some(reason) = &member.sample.unavailable_reason {
+                debug!(
+                    service_id = service.id,
+                    container = %member.sample.container_name,
+                    "Container stats unavailable: {reason}"
+                );
             }
         }
 
+        let points = container_metric_points(service, &members, Utc::now());
         if points.is_empty() {
             return;
         }
@@ -636,21 +1059,40 @@ impl ExternalServiceHealthMonitor {
         };
         let s3_client = creds.build_s3_client().await;
 
-        let docker_client = match self.docker.get() {
-            Some(d) => d,
-            None => {
-                info!(
-                    service_id = service.id,
-                    "Docker unavailable on this process; skipping MariaDB binlog archiving"
-                );
-                return;
-            }
+        let worker_node = match crate::services::service_execution_route(service.node_id) {
+            crate::services::ServiceExecutionRoute::Remote(node_id) => Some(node_id),
+            _ => None,
         };
-        let mariadb = MariaDbService::new(service.name.clone(), docker_client.clone());
-        match mariadb
-            .archive_binlogs(&s3_client, &s3_source, &mariadb_config)
-            .await
-        {
+        let archive_started = Instant::now();
+        let shipped = match worker_node {
+            None => {
+                let Some(docker_client) = self.docker.get() else {
+                    info!(
+                        service_id = service.id,
+                        "Docker unavailable on this process; skipping MariaDB binlog archiving"
+                    );
+                    return;
+                };
+                MariaDbService::new(service.name.clone(), docker_client.clone())
+                    .archive_binlogs(&s3_client, &s3_source, &mariadb_config)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Some(node_id) => self
+                .archive_worker_mariadb_binlogs(service, node_id, &s3_source)
+                .await
+                .map_err(|reason| format!("on worker node {node_id}: {reason}")),
+        };
+        if let Some(event) = binlog_archive_outcome(
+            shipped
+                .as_ref()
+                .map(|count| *count > 0)
+                .map_err(String::as_str),
+            archive_started.elapsed(),
+        ) {
+            self.telemetry.report(event);
+        }
+        match shipped {
             Ok(shipped) => {
                 if shipped > 0 {
                     info!(
@@ -662,8 +1104,21 @@ impl ExternalServiceHealthMonitor {
                     // Retention counterpart to the ship. Only after something
                     // new landed — a no-op tick cannot have made an older
                     // segment newly unreachable, so there is nothing to prune.
-                    self.prune_mariadb_binlogs(service, &mariadb, &s3_client, &s3_source)
-                        .await;
+                    // The prune reads and deletes S3 objects only; the engine
+                    // handle it goes through is built on this host's Docker.
+                    match self.docker.get() {
+                        Some(docker_client) => {
+                            let mariadb =
+                                MariaDbService::new(service.name.clone(), docker_client.clone());
+                            self.prune_mariadb_binlogs(service, &mariadb, &s3_client, &s3_source)
+                                .await;
+                        }
+                        None => debug!(
+                            service_id = service.id,
+                            "No Docker handle on this process; archived MariaDB binlogs are \
+                             pruned on a later run of a server that has one"
+                        ),
+                    }
                 }
             }
             Err(e) => {
@@ -883,30 +1338,94 @@ impl ExternalServiceHealthMonitor {
     fn build_s3_credentials(
         &self,
         s3_source: &s3_sources::Model,
-    ) -> Result<S3Credentials, anyhow::Error> {
-        let access_key_id = self
-            .encryption_service
-            .decrypt_string(&s3_source.access_key_id)
-            .map_err(|e| anyhow::anyhow!("Failed to decrypt S3 access key: {}", e))?;
-        let secret_key = self
-            .encryption_service
-            .decrypt_string(&s3_source.secret_key)
-            .map_err(|e| anyhow::anyhow!("Failed to decrypt S3 secret key: {}", e))?;
+    ) -> Result<S3Credentials, HealthMonitorError> {
+        s3_credentials_from_source(&self.encryption_service, s3_source)
+    }
 
-        let session_token =
-            temps_entities::s3_sources::decrypt_session_token(&self.encryption_service, s3_source)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt S3 session token: {}", e))?;
+    /// Ship the closed binary logs of `service`, a MariaDB on worker
+    /// `node_id`, to `s3_source` with the control plane's archiver run by the
+    /// node's agent, under a credential scoped to the service's `binlog/`
+    /// prefix (ADR-102), never the source's own. Returns how many segments
+    /// were shipped.
+    async fn archive_worker_mariadb_binlogs(
+        &self,
+        service: &external_services::Model,
+        node_id: i32,
+        s3_source: &s3_sources::Model,
+    ) -> Result<usize, String> {
+        use crate::remote_service_client::MariadbBinlogArchiveResult;
+        let destination = self
+            .binlog_archive_destination(service, node_id, s3_source)
+            .await?;
+        let result = self
+            .manager
+            .mariadb_binlog_archive_worker(service.id, destination, s3_source.bucket_path.clone())
+            .await;
+        let shipped = match result {
+            Ok(MariadbBinlogArchiveResult::Completed { shipped }) => Ok(shipped),
+            Ok(
+                MariadbBinlogArchiveResult::Refused { reason }
+                | MariadbBinlogArchiveResult::Failed { reason },
+            ) => {
+                debug!(service_id = service.id, node_id, %reason, "Worker binlog archive did not complete");
+                Err(reason)
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if shipped.is_err() {
+            // The credential may be what failed (revoked, expired early):
+            // the next run mints another instead of repeating the failure
+            // for the rest of the refresh interval.
+            self.binlog_archive_credentials
+                .lock()
+                .await
+                .remove(&service.id);
+        }
+        shipped
+    }
 
-        Ok(S3Credentials {
-            access_key_id,
-            secret_key,
-            session_token,
-            region: s3_source.region.clone(),
-            endpoint: s3_source.endpoint.clone(),
-            bucket_name: s3_source.bucket_name.clone(),
-            bucket_path: s3_source.bucket_path.clone(),
-            force_path_style: s3_source.force_path_style.unwrap_or(false),
-        })
+    /// The cached binary-log archiving credential of `service` on `node_id`
+    /// for `s3_source`, or a new one from the manager when there is none,
+    /// its reuse window has passed, or it was minted for anything else
+    /// ([`BinlogCredentialGrant`]).
+    async fn binlog_archive_destination(
+        &self,
+        service: &external_services::Model,
+        node_id: i32,
+        s3_source: &s3_sources::Model,
+    ) -> Result<crate::remote_service_client::WorkerS3Destination, String> {
+        let grant = BinlogCredentialGrant::of(&service.name, node_id, s3_source);
+        if let Some(cached) = self
+            .binlog_archive_credentials
+            .lock()
+            .await
+            .get(&service.id)
+            .filter(|cached| cached.grant == grant && Instant::now() < cached.reuse_until)
+        {
+            return Ok(cached.destination.clone());
+        }
+        let scoped = self
+            .manager
+            .mariadb_binlog_archive_destination(service, node_id, s3_source)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut cache = self.binlog_archive_credentials.lock().await;
+        match binlog_credential_reuse_window(&scoped.scope, Utc::now()) {
+            Some(window) => {
+                cache.insert(
+                    service.id,
+                    BinlogArchiveCredential {
+                        grant,
+                        reuse_until: Instant::now() + window,
+                        destination: scoped.destination.clone(),
+                    },
+                );
+            }
+            None => {
+                cache.remove(&service.id);
+            }
+        }
+        Ok(scoped.destination)
     }
 
     /// Run the WAL/archive probe for a standalone Postgres service.
@@ -962,9 +1481,13 @@ impl ExternalServiceHealthMonitor {
     /// Resolve the project a service belongs to, for scoping its alarm.
     /// External services have no `project_id` column of their own — it's
     /// only known via the `project_services` join table.
+    /// The project a service's health alarms are scoped to: its first linked
+    /// project. Ordered, so firing and resolving always pick the same one,
+    /// here and for the alarm a lost node raises.
     async fn resolve_project_id(&self, service_id: i32) -> Option<i32> {
         project_services::Entity::find()
             .filter(project_services::Column::ServiceId.eq(service_id))
+            .order_by_asc(project_services::Column::ProjectId)
             .one(self.db.as_ref())
             .await
             .ok()
@@ -999,6 +1522,7 @@ impl ExternalServiceHealthMonitor {
             title,
             message,
             metadata: Some(serde_json::json!({
+                "service_id": service.id,
                 "service_name": service.name,
                 "service_type": service.service_type,
             })),
@@ -1020,31 +1544,274 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
-    async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
-        let project_id = self.resolve_project_id(service.id).await;
-        if let Err(e) = self
+    /// Drop the members of cluster `service` lost with their node from its
+    /// monitor, so the remaining members can elect a primary (F-ha-11); not
+    /// while a member is a writable primary, as a lost member left
+    /// registered rejoins when its node returns (F-ha-18). The
+    /// node failover already raised the alarm naming them (F-ha-12). Returns
+    /// the drops that failed, for the check's verdict. Bounded by
+    /// [`LOST_MEMBER_SWEEP_TIMEOUT`]: a stuck sweep never holds up the
+    /// health check, and what it did not finish is retried next time.
+    async fn sweep_lost_members(&self, service: &external_services::Model) -> Vec<FailedDrop> {
+        // The drops share the budget and report what they had no time for;
+        // the outer bound only catches a stuck read before them.
+        let sweep = match tokio::time::timeout(
+            LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE,
+            self.manager
+                .drop_lost_cluster_members(service, LOST_MEMBER_SWEEP_TIMEOUT),
+        )
+        .await
+        {
+            Ok(Ok(sweep)) => sweep,
+            Ok(Err(error)) => {
+                warn!(
+                    service_id = service.id,
+                    error = %error,
+                    "Could not check the cluster for members lost with their node"
+                );
+                return Vec::new();
+            }
+            Err(_) => {
+                warn!(
+                    service_id = service.id,
+                    timeout_secs = LOST_MEMBER_SWEEP_TIMEOUT.as_secs(),
+                    "The sweep for cluster members lost with their node did not finish in \
+                     time; probing the cluster anyway and retrying on the next check"
+                );
+                return vec![FailedDrop {
+                    member: "(not yet identified)".to_string(),
+                    error: format!(
+                        "the sweep for lost members did not finish within {}s",
+                        (LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE).as_secs()
+                    ),
+                }];
+            }
+        };
+        if let Some(error) = &sweep.monitor_error {
+            debug!(
+                service_id = service.id,
+                error = %error,
+                "A cluster member's node is lost, but the monitor could not be read to \
+                 drop it; retrying on the next check"
+            );
+        }
+        sweep
+            .failed
+            .into_iter()
+            .map(|(lost, error)| FailedDrop {
+                member: lost.container_name,
+                error,
+            })
+            .collect()
+    }
+
+    /// Close every open down alarm of the service, whichever project it
+    /// was scoped to and even once acknowledged: the lowest linked project
+    /// the monitor scopes new alarms to can differ from the one an older
+    /// alarm (or a lost-node alarm raised before a link changed) was raised
+    /// under, and an acknowledgement does not end the outage. `false` when
+    /// they could not be closed, so the recovery marker stays and the next
+    /// probe retries.
+    /// [`Self::send_recovered_alert`] for a healthy probe of `service`, read
+    /// with `was_failing` failures: the alarms close only while the row is
+    /// still the one read (status, count and `updated_at`). A probe that read
+    /// the service before failover marked it lost cannot close the alarm that
+    /// outage raised, even once a restore has put status and count back;
+    /// the result is then dropped too (see [`write_health_result`]). `false`
+    /// only when the alarms could not be closed, keeping the recovery marker.
+    async fn send_observed_recovery(
+        &self,
+        service: &external_services::Model,
+        was_failing: i32,
+    ) -> bool {
+        match self
             .alarm_service
-            .resolve_alarms_by_scope(
-                project_id,
-                None,
-                None,
-                None,
-                Some(service.id),
+            .resolve_service_alarms_observed(
+                service.id,
                 AlarmType::ExternalServiceDown,
+                ObservedService {
+                    status: &service.status,
+                    failures: was_failing,
+                    updated_at: service.updated_at,
+                },
             )
             .await
         {
-            error!(
-                "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
-                service.id, e
-            );
-            false
-        } else {
-            info!(
-                "Service {} ({}) recovered — resolved its down alarm(s)",
-                service.id, service.name
-            );
-            true
+            Ok(closed) => {
+                if !closed.is_empty() {
+                    info!(
+                        "Service {} ({}) recovered — resolved its down alarm(s)",
+                        service.id, service.name
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                error!(
+                    "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
+                    service.id, e
+                );
+                false
+            }
+        }
+    }
+
+    async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
+        match self
+            .alarm_service
+            .resolve_service_alarms(service.id, AlarmType::ExternalServiceDown)
+            .await
+        {
+            Ok(_) => {
+                info!(
+                    "Service {} ({}) recovered — resolved its down alarm(s)",
+                    service.id, service.name
+                );
+                true
+            }
+            Err(e) => {
+                error!(
+                    "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
+                    service.id, e
+                );
+                false
+            }
+        }
+    }
+
+    /// Close the down alarms of every deleted service, each cycle: one the
+    /// delete could not close (the alarm store failed then), or raised before
+    /// alarms recorded their service in their metadata, is closed here. A
+    /// down alarm is always raised about a service, so one whose service the
+    /// foreign key cleared belongs to a deleted service. One indexed query
+    /// per cycle.
+    async fn resolve_alarms_of_deleted_services(&self) {
+        match self
+            .alarm_service
+            .resolve_alarms_of_deleted_services(AlarmType::ExternalServiceDown)
+            .await
+        {
+            Ok(closed) if !closed.is_empty() => info!(
+                alarms = closed.len(),
+                "Resolved the down alarms of deleted services"
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                "Failed to resolve the down alarms of deleted services; retrying next cycle: {}",
+                e
+            ),
+        }
+    }
+
+    /// Close the down alarms of running services probed healthy since the
+    /// alarm fired, with no failure counted, each cycle. A check that counted
+    /// the third failure of a service on a lost node can raise its alarm
+    /// after the node came back and the restore reset the count; later
+    /// healthy probes then see no failures to recover from and would leave
+    /// it open. A failure is logged and retried next cycle. One indexed
+    /// query per cycle.
+    async fn resolve_alarms_of_recovered_services(&self) {
+        let healthy = [
+            HealthProbeStatus::Operational.as_str(),
+            HealthProbeStatus::Degraded.as_str(),
+        ];
+        let open = match self
+            .alarm_service
+            .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
+            .await
+        {
+            Ok(open) => open,
+            Err(e) => {
+                warn!(
+                    "Failed to read the down alarms of recovered services; retrying next cycle: {}",
+                    e
+                );
+                return;
+            }
+        };
+        let mut by_service: HashMap<i32, Vec<temps_entities::alarms::Model>> = HashMap::new();
+        for alarm in open {
+            if let Some(service_id) = alarm.service_id {
+                by_service.entry(service_id).or_default().push(alarm);
+            }
+        }
+        for (service_id, alarms) in by_service {
+            // Under the service's check lock, so no check stores a result
+            // between the condition being checked and the alarm closing;
+            // the close checks the condition again.
+            let lock = self.check_locks.for_service(service_id).await;
+            let _held = lock.lock().await;
+            match self
+                .alarm_service
+                .resolve_alarms_if_service_recovered(
+                    alarms,
+                    AlarmType::ExternalServiceDown,
+                    &healthy,
+                )
+                .await
+            {
+                Ok(closed) if !closed.is_empty() => info!(
+                    service_id,
+                    alarms = closed.len(),
+                    "Resolved the down alarms of a service probed healthy since"
+                ),
+                Ok(_) => {}
+                Err(e) => warn!(
+                    service_id,
+                    "Failed to resolve the down alarms of a recovered service; retrying next \
+                     cycle: {}",
+                    e
+                ),
+            }
+        }
+    }
+
+    /// Record the service in its open down alarms before it is deleted, so
+    /// they can still be matched to it once the foreign key clears their
+    /// `service_id` (alarms raised before they carried it in their
+    /// metadata). `false` when that failed: the caller must not delete the
+    /// service then, or such an alarm could never be told apart from one
+    /// about a live service, and would stay open.
+    pub async fn prepare_service_deletion(&self, service_id: i32) -> bool {
+        match self
+            .alarm_service
+            .record_service_in_alarms(service_id, AlarmType::ExternalServiceDown)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    "Failed to record the service in its down alarms before deleting it; the \
+                     deletion is refused: {}",
+                    e
+                );
+                false
+            }
+        }
+    }
+
+    /// Close the open down alarms of a service that was just deleted: they
+    /// describe a service that no longer exists (a lost-node alarm tells the
+    /// operator to delete it), and with the row gone no probe will ever
+    /// close them. Matched by the service ID the alarms recorded. Returns
+    /// whether they were closed; on a failure the deletion stands and the
+    /// cycle's sweep ([`Self::resolve_alarms_of_deleted_services`]) closes
+    /// them later.
+    pub async fn resolve_deleted_service_alarms(&self, service_id: i32) -> bool {
+        match self
+            .alarm_service
+            .resolve_service_alarms(service_id, AlarmType::ExternalServiceDown)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    "Failed to resolve the down alarms of deleted service: {}", e
+                );
+                false
+            }
         }
     }
 
@@ -1064,40 +1831,6 @@ impl ExternalServiceHealthMonitor {
     }
 }
 
-/// Merge a single engine snapshot into the existing `health_metadata` JSON
-/// object under `key`. Preserves sibling keys that other engines may have
-/// written, so future engines can plug in without coordinating writes.
-///
-/// Returns:
-/// - `Some(updated)` when the merged object differs from the input or when a
-///   new snapshot is being recorded.
-/// - `None` when `snapshot` is `None` AND nothing in the input needs touching
-///   (avoids gratuitous UPDATEEs on services with no metadata).
-fn merge_health_metadata<T: serde::Serialize>(
-    existing: Option<&sea_orm::JsonValue>,
-    key: &str,
-    snapshot: Option<&T>,
-) -> Option<sea_orm::JsonValue> {
-    let snapshot = snapshot?;
-    let snapshot_value = match serde_json::to_value(snapshot) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(
-                "Failed to serialize health metadata snapshot for key '{}': {}",
-                key, e
-            );
-            return None;
-        }
-    };
-
-    let mut map = match existing {
-        Some(serde_json::Value::Object(m)) => m.clone(),
-        _ => serde_json::Map::new(),
-    };
-    map.insert(key.to_string(), snapshot_value);
-    Some(serde_json::Value::Object(map))
-}
-
 /// What the health monitor does with a service, given its lifecycle
 /// `external_services.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1112,6 +1845,409 @@ enum LifecycleProbe {
     Down,
 }
 
+/// One lock per service, held for the whole of a health check.
+///
+/// The background loop and an on-demand check (`run_check_for`) can check
+/// the same service at once. Each reads the failure counter, may close the
+/// down alarm, then writes the counter; interleaved, a healthy check could
+/// close the alarm on a count a failing check had already raised past the
+/// alert threshold, and no alarm would fire again. The outer lock is only
+/// held to look the entry up.
+#[derive(Default)]
+struct ServiceCheckLocks {
+    services: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+}
+
+impl ServiceCheckLocks {
+    /// The check lock of `service_id`, created on first use.
+    async fn for_service(&self, service_id: i32) -> Arc<Mutex<()>> {
+        self.services
+            .lock()
+            .await
+            .entry(service_id)
+            .or_default()
+            .clone()
+    }
+
+    /// Keep the locks of the services in `checked`, and any still held.
+    async fn retain(&self, checked: &std::collections::HashSet<i32>) {
+        self.services
+            .lock()
+            .await
+            .retain(|id, lock| checked.contains(id) || Arc::strong_count(lock) > 1);
+    }
+}
+
+/// One service's stats baselines (`container_name` → previous tick).
+type ServiceStatsBaselines = Arc<Mutex<HashMap<String, ContainerStatsBaseline>>>;
+
+/// The health monitor's stats baselines, one entry per sampled service.
+///
+/// Each service has its own lock, held for the whole of that service's
+/// sampling pass. The outer lock is only held to look the entry up, never
+/// across Docker calls. Entries are never taken out of the map while a
+/// service is sampled, so a sampler whose future is dropped cannot lose them.
+#[derive(Default)]
+struct StatsBaselines {
+    services: Mutex<HashMap<i32, ServiceStatsBaselines>>,
+}
+
+impl StatsBaselines {
+    /// The baselines of `service_id`, created empty on first use.
+    async fn for_service(&self, service_id: i32) -> ServiceStatsBaselines {
+        self.services
+            .lock()
+            .await
+            .entry(service_id)
+            .or_default()
+            .clone()
+    }
+
+    /// Keep only the services in `sampled`.
+    async fn retain(&self, sampled: &std::collections::HashSet<i32>) {
+        self.services
+            .lock()
+            .await
+            .retain(|id, _| sampled.contains(id));
+    }
+}
+
+/// Whether the health loop samples this service's container stats: a
+/// running service with metrics enabled (the same per-service flag the
+/// engine-metrics scraper uses), on this host's Docker or on a worker,
+/// whose agent samples it.
+fn samples_container_metrics(service: &external_services::Model) -> bool {
+    service.status == "running" && service.metrics_enabled
+}
+
+/// The metric points for one tick of a service's containers. All `Gauge`,
+/// `source_kind = database`, `source_id = external_services.id`, one series
+/// per container (`role` / `container_name` labels):
+/// - `container.cpu_percent`: cores used × 100 (Docker's convention, 100 ==
+///   one core), averaged since the previous tick. Absent on the first tick
+///   per container (no rate baseline yet).
+/// - `container.cpu_utilization_percent`: the same usage as a percentage of
+///   the cores the container may use, its CPU limit or else every host core
+///   (100 == saturated). What CPU alert rules threshold. Absent while the
+///   limit is unknown.
+/// - `container.cpu_limit_cores`: the applied CPU limit in cores, `0` when
+///   uncapped, so a tile can read "used / limit cores". Written on every tick
+///   where the limit is known, uncapped included: written only while capped,
+///   the last capped value would stay the "latest" for the store's whole
+///   latest-values window after a cap was removed.
+/// - `container.memory_used_bytes`: RSS excluding page cache.
+/// - `container.memory_percent`: usage relative to the container's memory
+///   limit (host RAM when no limit is set, as on the live stats endpoint).
+///
+/// The names and meanings match what deployment containers record.
+///
+/// A service with more than one container (a cluster) also gets an
+/// unlabelled `cpu_limit_cores` and `cpu_utilization_percent`, and
+/// `container.cluster_cpu_percent` (cores used × 100): its busiest
+/// container's reading, all three from one tick; see `busiest_member`. The
+/// store reads the series with the fewest label keys for latest values and
+/// charts, so that set is what tiles, charts and alerts see. Without it, the
+/// latest usage and limit could each come from a different member and pair
+/// into a reading that belongs to no container.
+///
+/// The busiest member's cores go under their own name rather than an
+/// unlabelled `container.cpu_percent`: that is the one CPU metric with
+/// history from before these were recorded, all of it labelled, and a chart
+/// follows the fewest-label series, so an unlabelled one would hide that
+/// history until it ages out.
+fn container_metric_points(
+    service: &external_services::Model,
+    members: &[PolledContainerStats],
+    now: chrono::DateTime<Utc>,
+) -> Vec<MetricPoint> {
+    let mut points = Vec::with_capacity(members.len() * 5);
+
+    for member in members {
+        let sample = &member.sample;
+        let mut labels = HashMap::new();
+        labels.insert("role".to_string(), sample.role.clone());
+        labels.insert("container_name".to_string(), sample.container_name.clone());
+
+        let make_point = |name: &str, value: f64| MetricPoint {
+            time: now,
+            source_kind: SourceKind::Database,
+            source_id: service.id,
+            name: name.to_string(),
+            value,
+            kind: MetricKind::Gauge,
+            engine: Some(service.service_type.clone()),
+            environment: None,
+            node_id: service.node_id,
+            labels: labels.clone(),
+        };
+
+        if let Some(cpu) = sample.cpu_percent {
+            points.push(make_point("container.cpu_percent", cpu));
+        }
+        if let Some(utilization) = member.cpu_utilization_percent() {
+            points.push(make_point("container.cpu_utilization_percent", utilization));
+        }
+        if let Some(limit) = member.cpu_limit {
+            let cores = limit.cores().unwrap_or(0.0);
+            points.push(make_point("container.cpu_limit_cores", cores));
+        }
+        if let Some(mem) = sample.memory_usage_bytes {
+            points.push(make_point("container.memory_used_bytes", mem as f64));
+        }
+        if let Some(mem_pct) = sample.memory_percent {
+            points.push(make_point("container.memory_percent", mem_pct));
+        }
+    }
+
+    if let Some(busiest) = busiest_member(members) {
+        let make_point = |name: &str, value: f64| MetricPoint {
+            time: now,
+            source_kind: SourceKind::Database,
+            source_id: service.id,
+            name: name.to_string(),
+            value,
+            kind: MetricKind::Gauge,
+            engine: Some(service.service_type.clone()),
+            environment: None,
+            node_id: service.node_id,
+            labels: HashMap::new(),
+        };
+        points.push(make_point(
+            "container.cluster_cpu_percent",
+            busiest.cpu_percent,
+        ));
+        points.push(make_point("container.cpu_limit_cores", busiest.limit_cores));
+        points.push(make_point(
+            "container.cpu_utilization_percent",
+            busiest.utilization_percent,
+        ));
+    }
+
+    points
+}
+
+/// The service-level CPU reading of a cluster: one container's own values,
+/// from one tick.
+#[derive(Debug, PartialEq)]
+struct BusiestMemberCpu {
+    /// Cores used × 100 by that container.
+    cpu_percent: f64,
+    /// Its CPU limit in cores; 0 when uncapped.
+    limit_cores: f64,
+    /// Its share of the cores it may use.
+    utilization_percent: f64,
+}
+
+/// For a service with more than one container, the reading of the container
+/// using the largest share of the cores it may use, among the containers that
+/// reported a rate and a known limit this tick.
+///
+/// - One container's values, never a sum: usage and limit always pair up,
+///   and a threshold keeps its per-container meaning however many members
+///   the service has.
+/// - The busiest, so one saturated member (a primary taking all writes)
+///   still crosses an alert threshold.
+/// - From whichever members reported: a stopped or unreadable member is left
+///   out rather than holding the whole reading back, so the set is written
+///   on every tick any member reports and never goes stale as "latest"
+///   while the service runs degraded.
+///
+/// `None` for a single container (its own series already pair up) and on a
+/// tick where no member reported both a rate and a limit.
+fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> {
+    if members.len() < 2 {
+        return None;
+    }
+    members
+        .iter()
+        .filter_map(|member| {
+            Some(BusiestMemberCpu {
+                cpu_percent: member.sample.cpu_percent?,
+                limit_cores: member.cpu_limit?.cores().unwrap_or(0.0),
+                utilization_percent: member.cpu_utilization_percent()?,
+            })
+        })
+        .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// Service `service_id`'s `consecutive_health_failures` now; `None` when it
+/// no longer exists.
+async fn current_health_failures(
+    db: &DatabaseConnection,
+    service_id: i32,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+    use sea_orm::QuerySelect;
+    external_services::Entity::find_by_id(service_id)
+        .select_only()
+        .column(external_services::Column::ConsecutiveHealthFailures)
+        .into_tuple::<i32>()
+        .one(db)
+        .await
+}
+
+/// One probe's verdict for a service, as [`write_health_result`] stores it.
+pub(crate) struct HealthResult {
+    pub status: String,
+    pub error_message: Option<String>,
+    pub consecutive_failures: i32,
+    /// Merged `health_metadata`; `None` leaves the stored value alone.
+    pub metadata: Option<serde_json::Value>,
+    pub checked_at: chrono::DateTime<Utc>,
+}
+
+/// Store `result` on service `service_id` if its failure counter is still
+/// `read_failures`, the value the probe's cycle read. Returns whether it
+/// was stored.
+///
+/// The counter decides the down alert and its recovery, so a cycle that
+/// read the service before another writer changed the counter must not
+/// overwrite it from its snapshot. A lost-node restore raises it to the
+/// alert threshold so the next healthy probe closes the lost-node alarm; a
+/// stale cycle writing `1` over that would leave the alarm open for good.
+/// The lifecycle status the check decided on (`read_status`) must also be
+/// unchanged: a synthetic `Down` for an `unavailable` service is not stored
+/// on a service a restore put back to `running` meanwhile. So must the row's
+/// `read_updated_at`: a lost node marked and restored meanwhile can put the
+/// status and count back as they were, and a healthy result from before
+/// that outage stored over it would let the down-alarm sweep close the
+/// outage's alarm as if a later probe had found the service healthy.
+pub(crate) async fn write_health_result(
+    db: &DatabaseConnection,
+    service_id: i32,
+    read_failures: i32,
+    read_status: &str,
+    read_updated_at: chrono::DateTime<Utc>,
+    result: &HealthResult,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::sea_query::Expr;
+    let mut update = external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::HealthStatus,
+            Expr::value(Some(result.status.clone())),
+        )
+        .col_expr(
+            external_services::Column::LastHealthCheckAt,
+            Expr::value(Some(result.checked_at)),
+        )
+        .col_expr(
+            external_services::Column::LastHealthError,
+            Expr::value(result.error_message.clone()),
+        )
+        .col_expr(
+            external_services::Column::ConsecutiveHealthFailures,
+            Expr::value(result.consecutive_failures),
+        )
+        .col_expr(
+            external_services::Column::UpdatedAt,
+            Expr::value(result.checked_at),
+        );
+    if let Some(metadata) = &result.metadata {
+        update = update.col_expr(
+            external_services::Column::HealthMetadata,
+            Expr::value(Some(metadata.clone())),
+        );
+    }
+    let written = update
+        .filter(external_services::Column::Id.eq(service_id))
+        .filter(external_services::Column::ConsecutiveHealthFailures.eq(read_failures))
+        .filter(external_services::Column::Status.eq(read_status))
+        .filter(external_services::Column::UpdatedAt.eq(read_updated_at))
+        .exec(db)
+        .await?;
+    Ok(written.rows_affected > 0)
+}
+
+/// Clear service `service_id`'s health verdict and failure count.
+///
+/// `update_many`, not a model save: the save stamps `updated_at`, and a
+/// cluster's `starting` claim is judged abandoned by its age, which a
+/// health reset must not extend.
+pub(crate) async fn write_cleared_health_verdict(
+    db: &DatabaseConnection,
+    service_id: i32,
+) -> Result<(), sea_orm::DbErr> {
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::HealthStatus,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::LastHealthError,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::ConsecutiveHealthFailures,
+            sea_orm::sea_query::Expr::value(0),
+        )
+        .filter(external_services::Column::Id.eq(service_id))
+        .exec(db)
+        .await
+        .map(|_| ())
+}
+
+/// The clusters whose member-watch reports are kept this cycle: running
+/// ones, and ones a member restart holds (`restarting`), whose watch
+/// publishes its report during the cycle for the next one.
+/// Whether a check of `service` that found it `status` looks for a
+/// primary that takes no writes (F-ha-20): only a running Postgres cluster
+/// found down, the verdict a primary failing the monitor's health check
+/// gives. Any other verdict ends an episode.
+fn checks_for_unwritable_primary(
+    service: &external_services::Model,
+    status: HealthProbeStatus,
+) -> bool {
+    service.topology == "cluster"
+        && service.service_type == "postgres"
+        && lifecycle_probe(&service.status) == LifecycleProbe::Probe
+        && matches!(status, HealthProbeStatus::Down)
+}
+
+fn member_watched_clusters(
+    services: &[external_services::Model],
+) -> std::collections::HashSet<i32> {
+    services
+        .iter()
+        .filter(|s| {
+            s.topology == "cluster"
+                && matches!(s.status.as_str(), "running" | MEMBER_RESTART_CLAIM_STATUS)
+        })
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Fold what the member watch found into a cluster's probe verdict: a
+/// member that was not running makes an otherwise operational cluster
+/// `degraded` (never better than the probe said), and its message, which
+/// says what Temps did about it, leads the health error.
+fn with_member_watch(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    watch: &ClusterMemberWatchReport,
+) -> (HealthProbeStatus, Option<String>) {
+    let Some(summary) = watch.summary() else {
+        return (status, error_message);
+    };
+    let status = match status {
+        HealthProbeStatus::Operational => HealthProbeStatus::Degraded,
+        other => other,
+    };
+    let message = match error_message {
+        Some(probe) => format!("{summary}; {probe}"),
+        None => summary,
+    };
+    (status, Some(message))
+}
+
+/// Whether a service skipped as [`LifecycleProbe::NotApplicable`] in
+/// `status` has its last verdict cleared. A cluster the health monitor
+/// holds (`restarting`) to start members that exited is still meant to be
+/// running: clearing would resolve an active outage alarm and reset the
+/// failure counter without any probe succeeding. Its verdict stays until
+/// the next probe, once the claim is released, decides.
+fn clears_health_verdict(status: &str) -> bool {
+    status != MEMBER_RESTART_CLAIM_STATUS
+}
+
 fn lifecycle_probe(status: &str) -> LifecycleProbe {
     match status {
         "running" => LifecycleProbe::Probe,
@@ -1124,88 +2260,101 @@ fn lifecycle_probe(status: &str) -> LifecycleProbe {
 
 // ── Tests ────────────────────────────────────────────────────────────
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Decrypt an `s3_sources` row into the `S3Credentials` the binary-log
+/// archiver uploads with.
+///
+/// An unset `force_path_style` means path style, as it does for every other
+/// client built from a source (the backup engines, WAL-G, the S3 source
+/// response), so binary logs reach the same store the same way its backups
+/// do.
+fn s3_credentials_from_source(
+    encryption_service: &EncryptionService,
+    s3_source: &s3_sources::Model,
+) -> Result<S3Credentials, HealthMonitorError> {
+    let decrypt_failed =
+        |credential: &'static str, error: String| HealthMonitorError::S3CredentialDecryption {
+            s3_source_id: s3_source.id,
+            credential,
+            reason: error,
+        };
+    let access_key_id = encryption_service
+        .decrypt_string(&s3_source.access_key_id)
+        .map_err(|e| decrypt_failed("access key", e.to_string()))?;
+    let secret_key = encryption_service
+        .decrypt_string(&s3_source.secret_key)
+        .map_err(|e| decrypt_failed("secret key", e.to_string()))?;
 
-    #[test]
-    fn health_status_strings() {
-        assert_eq!(HealthProbeStatus::Operational.as_str(), "operational");
-        assert_eq!(HealthProbeStatus::Degraded.as_str(), "degraded");
-        assert_eq!(HealthProbeStatus::Down.as_str(), "down");
-    }
+    let session_token =
+        temps_entities::s3_sources::decrypt_session_token(encryption_service, s3_source)
+            .map_err(|e| decrypt_failed("session token", e.to_string()))?;
 
-    #[test]
-    fn running_services_are_probed() {
-        assert_eq!(lifecycle_probe("running"), LifecycleProbe::Probe);
-    }
-
-    /// A service that is still being created must not produce a failed check:
-    /// that is what made a brand-new Redis read "Down" with "failed 1 check
-    /// ... status is 'pending'" and then sit at 50% uptime.
-    #[test]
-    fn provisioning_and_stopped_services_are_not_checks() {
-        for status in [
-            "pending",
-            "creating",
-            "starting",
-            "restarting",
-            "stopping",
-            "stopped",
-        ] {
-            assert_eq!(
-                lifecycle_probe(status),
-                LifecycleProbe::NotApplicable,
-                "status '{status}' must not count as a failed check"
-            );
-        }
-    }
-
-    #[test]
-    fn failed_and_unknown_services_are_down() {
-        assert_eq!(lifecycle_probe("failed"), LifecycleProbe::Down);
-        assert_eq!(lifecycle_probe("something-new"), LifecycleProbe::Down);
-    }
-
-    #[test]
-    fn merge_writes_new_key_into_empty_metadata() {
-        let merged =
-            merge_health_metadata(None, "postgres_wal", Some(&serde_json::json!({"a": 1})));
-        let merged = merged.expect("expected merged value");
-        assert_eq!(merged["postgres_wal"]["a"], 1);
-    }
-
-    #[test]
-    fn merge_preserves_sibling_keys() {
-        let existing = serde_json::json!({"redis_memory": {"used_bytes": 42}});
-        let merged = merge_health_metadata(
-            Some(&existing),
-            "postgres_wal",
-            Some(&serde_json::json!({"pg_wal_bytes": 100})),
-        )
-        .expect("expected merged value");
-        assert_eq!(merged["redis_memory"]["used_bytes"], 42);
-        assert_eq!(merged["postgres_wal"]["pg_wal_bytes"], 100);
-    }
-
-    #[test]
-    fn merge_overwrites_same_key() {
-        let existing = serde_json::json!({"postgres_wal": {"old": true}});
-        let merged = merge_health_metadata(
-            Some(&existing),
-            "postgres_wal",
-            Some(&serde_json::json!({"new": true})),
-        )
-        .expect("expected merged value");
-        assert!(merged["postgres_wal"].get("old").is_none());
-        assert_eq!(merged["postgres_wal"]["new"], true);
-    }
-
-    #[test]
-    fn merge_returns_none_when_snapshot_missing() {
-        let existing = serde_json::json!({"postgres_wal": {"old": true}});
-        let merged =
-            merge_health_metadata::<serde_json::Value>(Some(&existing), "postgres_wal", None);
-        assert!(merged.is_none());
-    }
+    Ok(S3Credentials {
+        access_key_id,
+        secret_key,
+        session_token,
+        region: s3_source.region.clone(),
+        endpoint: s3_source.endpoint.clone(),
+        bucket_name: s3_source.bucket_name.clone(),
+        bucket_path: s3_source.bucket_path.clone(),
+        force_path_style: s3_source.effective_path_style(true).force_path_style,
+    })
 }
+
+/// Whether a check verdict ends an outage, resolving its down alarm. Not
+/// `down`, and not a cluster still without a writable primary while a member
+/// is failing over: its apps still cannot write, so the outage goes on.
+pub(crate) fn ends_outage(status: HealthProbeStatus, message: Option<&str>) -> bool {
+    !matches!(status, HealthProbeStatus::Down)
+        && !message
+            .is_some_and(|message| message.contains(crate::services::FAILOVER_WITHOUT_WRITER))
+}
+
+/// How long the lost-member sweep's drops may hold up a cluster's health
+/// check.
+const LOST_MEMBER_SWEEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Beyond [`LOST_MEMBER_SWEEP_TIMEOUT`], how long the sweep's reads may take
+/// before the health check gives up on it.
+const LOST_MEMBER_SWEEP_GRACE: Duration = Duration::from_secs(5);
+
+/// A lost member the sweep could not drop from the monitor, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedDrop {
+    pub member: String,
+    pub error: String,
+}
+
+/// A check's verdict with the drops that failed this check: at least
+/// `degraded`, as the monitor may wait for those members before promoting
+/// another, and saying which and why. Rewritten every check, so a drop
+/// that succeeds later clears it.
+pub(crate) fn with_failed_drops(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    failed: &[FailedDrop],
+) -> (HealthProbeStatus, Option<String>) {
+    if failed.is_empty() {
+        return (status, error_message);
+    }
+    let status = match status {
+        HealthProbeStatus::Operational => HealthProbeStatus::Degraded,
+        other => other,
+    };
+    let listed = failed
+        .iter()
+        .map(|drop| format!("{} ({})", drop.member, drop.error))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let note = format!(
+        "Could not drop lost member(s) {listed} from the failover monitor; while listed, the \
+         monitor may wait for them before promoting another member. Retrying on every check"
+    );
+    let message = match error_message {
+        Some(message) => format!("{note}. {message}"),
+        None => note,
+    };
+    (status, Some(message))
+}
+
+#[cfg(test)]
+mod tests;

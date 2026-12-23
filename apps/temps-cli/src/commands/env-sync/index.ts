@@ -6,6 +6,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { parseEnvFile as parseSharedEnvFile } from '../../lib/env-file.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
@@ -13,8 +15,8 @@ import {
   getEnvironmentVariables,
   createEnvironmentVariable,
   updateEnvironmentVariable,
-  getEnvironmentVariableValue,
 } from '../../api/sdk.gen.js'
+import { resolveEnvVarValues } from '../environments/values.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptSelect, promptConfirm, promptCheckbox } from '../../ui/prompts.js'
 import {
@@ -24,6 +26,8 @@ import {
   newline,
   colors,
   error as errorOutput,
+  cancelled,
+  failure,
 } from '../../ui/output.js'
 
 export function findEnvironment<T extends { name: string; slug: string }>(
@@ -83,6 +87,7 @@ async function pull(
   })
 
   let filteredVars = result.vars
+  let targetEnvironmentId: number | undefined
 
   // Filter by environment
   if (options.environment) {
@@ -92,6 +97,7 @@ async function pull(
       info(`Available: ${result.envs.map(e => e.name).join(', ')}`)
       return
     }
+    targetEnvironmentId = targetEnv.id
     filteredVars = result.vars.filter(v =>
       v.environments.some(e => e.id === targetEnv.id)
     )
@@ -107,6 +113,7 @@ async function pull(
     })
     const targetEnv = result.envs.find(e => e.name === envName)
     if (targetEnv) {
+      targetEnvironmentId = targetEnv.id
       filteredVars = result.vars.filter(v =>
         v.environments.some(e => e.id === targetEnv.id)
       )
@@ -132,30 +139,18 @@ async function pull(
   }
 
   // The list endpoint masks every value as `***`; plaintext only comes from the
-  // audited per-key reveal endpoint. Without this the pull would overwrite the
-  // developer's .env with a file full of `***`.
+  // audited reveal. Without this the pull would overwrite the developer's
+  // .env with a file full of `***`.
   // Keyed by row id: the same name can exist in several environments.
-  const resolvedValues = new Map<number, string>()
-  const unreadable: string[] = []
-  await withSpinner('Resolving values...', async () => {
-    for (const v of exportableVars) {
-      const valueResult = await getEnvironmentVariableValue({
-        client,
-        path: { project_id: result.projectId, key: v.key },
-        query: { var_id: v.id },
-      })
-      if (valueResult.error || !valueResult.data) {
-        unreadable.push(v.key)
-        continue
-      }
-      resolvedValues.set(v.id, valueResult.data.value)
-    }
-  })
+  const { resolved: resolvedValues, failed: unreadable } = await withSpinner(
+    'Resolving values...',
+    () => resolveEnvVarValues(result.projectId, exportableVars, targetEnvironmentId)
+  )
 
   if (unreadable.length > 0) {
     errorOutput(
       `Could not read ${unreadable.length} value(s): ${unreadable.join(', ')}. ` +
-        'Reading plaintext needs the secrets:read permission. Nothing was written — ' +
+        'Reading plaintext needs the secrets:read or environments:write permission. Nothing was written — ' +
         `overwriting ${outputFile} with partial values would blank these variables.`
     )
     process.exitCode = 1
@@ -178,7 +173,7 @@ async function pull(
       default: false,
     })
     if (!overwrite) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -264,76 +259,42 @@ async function push(
     })
     environmentIds = selected
   }
-
-  let created = 0
-  let updated = 0
-  let skipped = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = result.vars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: result.projectId, var_id: existing.id },
-            body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-          })
-          updated++
-        } catch (e) {
-          warning(`Failed to update ${key}: ${getErrorMessage(e)}`)
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
-          client,
-          path: { project_id: result.projectId },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        })
-        created++
-      } catch (e) {
-        warning(`Failed to create ${key}: ${getErrorMessage(e)}`)
-      }
-    }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
   }
 
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    result.vars,
+    Boolean(options.overwrite),
+    result.envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(result.projectId, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
+    failure,
+  )
+
   newline()
-  success(`Push complete: ${created} created, ${updated} updated, ${skipped} skipped`)
+  const summary = `${created} created, ${updated} updated, ${skipped} skipped`
+  if (failed > 0) failure(`Push incomplete: ${summary}, ${failed} failed`)
+  else success(`Push complete: ${summary}`)
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }
 }
 
+/**
+ * Read a .env file for `env:push`, with the same parser `envs vars import`
+ * and project creation use: a quoted value spanning several lines is one
+ * value, single-quoted text is literal (`'{"k": "a\\nb"}'` keeps its JSON
+ * escape), and `export ` and inline comments are handled the same way.
+ */
 export function parseEnvFile(content: string): Record<string, string> {
-  const variables: Record<string, string> = {}
-
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-
-    const match = trimmed.match(/^([^=]+)=(.*)$/)
-    if (!match) continue
-
-    const [, key, rawValue] = match
-    if (!key || rawValue === undefined) continue
-
-    let value = rawValue.trim()
-    if ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1)
-        .replace(/\\n/g, '\n')
-        .replace(/\\"/g, '"')
-        .replace(/\\'/g, "'")
-    }
-
-    variables[key.trim()] = value
-  }
-
-  return variables
+  return parseSharedEnvFile(content)
 }
 
 export function registerEnvSyncCommands(program: Command): void {

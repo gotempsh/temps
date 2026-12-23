@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::git_provider::{
-    AuthMethod, Branch, Commit, FileContent, GitProviderError, GitProviderService, GitProviderTag,
-    GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User, WebhookConfig,
+    AuthMethod, Branch, BranchList, Commit, FileContent, GitProviderError, GitProviderService,
+    GitProviderTag, GitProviderType, PullRequest, RepoDirEntry, Repository, RepositoryPage, User,
+    WebhookConfig,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
@@ -30,6 +30,8 @@ use tracing::{debug, info};
 ///   return `NotImplemented`.
 pub struct BitbucketProvider {
     auth_method: AuthMethod,
+    /// Always [`API_BASE`] in production; only tests point it elsewhere.
+    api_base: String,
 }
 
 /// Bitbucket Cloud API base URL — always HTTPS, never user-supplied.
@@ -38,6 +40,10 @@ const API_BASE: &str = "https://api.bitbucket.org/2.0";
 /// Bitbucket Cloud web base URL.
 const BASE_URL: &str = "https://bitbucket.org";
 
+/// Memory bound on one branch listing. A repository with more branches than
+/// this yields a truncated [`BranchList`], never a list that looks exhaustive.
+const MAX_BITBUCKET_BRANCHES: usize = 1_000;
+
 impl BitbucketProvider {
     /// Create a new Bitbucket Cloud provider.
     ///
@@ -45,30 +51,51 @@ impl BitbucketProvider {
     /// * `auth_method` — either `PersonalAccessToken` (RAT/WAT) or `BasicAuth`
     ///   (App Password). Other auth methods return `AuthenticationFailed`.
     pub fn new(auth_method: AuthMethod) -> Self {
-        Self { auth_method }
+        Self {
+            auth_method,
+            api_base: API_BASE.to_string(),
+        }
+    }
+
+    /// A provider talking to a local mock server instead of Bitbucket Cloud.
+    /// Test-only, so production keeps the fixed HTTPS base above.
+    #[cfg(test)]
+    fn with_api_base(auth_method: AuthMethod, api_base: impl Into<String>) -> Self {
+        Self {
+            auth_method,
+            api_base: api_base.into(),
+        }
     }
 
     /// Standard API client: 30-second timeout, no redirects (SSRF defense).
-    fn get_client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
+    fn get_client(&self) -> Result<reqwest::Client, GitProviderError> {
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
             // SSRF defense-in-depth: never follow redirects automatically.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to build reqwest client with static config")
+            .map_err(|e| GitProviderError::HttpClientBuild {
+                provider: "Bitbucket".to_string(),
+                purpose: "API".to_string(),
+                reason: e.to_string(),
+            })
     }
 
     /// Archive download client: 15-minute total timeout, no redirects.
-    fn get_archive_client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
+    fn get_archive_client(&self) -> Result<reqwest::Client, GitProviderError> {
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(15 * 60))
             .connect_timeout(std::time::Duration::from_secs(30))
             .read_timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to build reqwest archive client with static config")
+            .map_err(|e| GitProviderError::HttpClientBuild {
+                provider: "Bitbucket".to_string(),
+                purpose: "archive download".to_string(),
+                reason: e.to_string(),
+            })
     }
 
     /// Build an authenticated `reqwest::RequestBuilder`.
@@ -152,8 +179,8 @@ impl BitbucketProvider {
 
     /// Validate the access token by calling `GET /2.0/user`.
     async fn validate_token_internal(&self, _access_token: &str) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/user", API_BASE);
+        let client = self.get_client()?;
+        let url = format!("{}/user", self.api_base);
 
         let response = self
             .send_with_retry(|| self.apply_auth(client.get(&url)))
@@ -244,9 +271,6 @@ struct BitbucketCloneLink {
 struct BitbucketOwner {
     #[serde(rename = "nickname", default)]
     nickname: Option<String>,
-    #[allow(dead_code)]
-    #[serde(rename = "account_id", default)]
-    account_id: Option<String>,
 }
 
 impl BitbucketRepo {
@@ -267,7 +291,21 @@ impl BitbucketRepo {
             .as_ref()
             .and_then(|l| l.clone.as_ref())
             .and_then(|links| links.iter().find(|c| c.name == "https"))
-            .map(|c| c.href.clone())
+            .map(|c| {
+                // Bitbucket's HTTPS links include a non-secret account name.
+                // Remove it at the provider boundary; the manager still rejects
+                // passwords and all other provider-returned userinfo.
+                if let Ok(mut url) = reqwest::Url::parse(&c.href) {
+                    if url.scheme() == "https"
+                        && url.host_str() == Some("bitbucket.org")
+                        && url.password().is_none()
+                        && url.set_username("").is_ok()
+                    {
+                        return url.to_string();
+                    }
+                }
+                c.href.clone()
+            })
             .unwrap_or_else(|| {
                 // Fallback: construct from full_name
                 format!("{}/{}.git", BASE_URL, self.full_name)
@@ -365,8 +403,6 @@ struct BitbucketCommit {
 #[derive(Deserialize)]
 struct BitbucketCommitAuthor {
     raw: String,
-    #[allow(dead_code)]
-    user: Option<BitbucketUser>,
 }
 
 /// Bitbucket cursor-based paginated response.
@@ -461,8 +497,8 @@ impl GitProviderService for BitbucketProvider {
     }
 
     async fn get_user(&self, _access_token: &str) -> Result<User, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/user", API_BASE);
+        let client = self.get_client()?;
+        let url = format!("{}/user", self.api_base);
 
         let response = self
             .send_with_retry(|| self.apply_auth(client.get(&url)))
@@ -525,9 +561,9 @@ impl GitProviderService for BitbucketProvider {
         organization: Option<&str>,
         page: u32,
     ) -> Result<RepositoryPage, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         const PAGE_LEN: u32 = 50;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page_u32(page);
 
         // Determine the workspace to query. For PAT/RAT connections the caller
         // may supply an org (workspace) slug. If not provided, use the
@@ -536,7 +572,7 @@ impl GitProviderService for BitbucketProvider {
             Some(org) => org.to_string(),
             None => {
                 // Resolve workspace from /user.account_id or nickname.
-                let url = format!("{}/user", API_BASE);
+                let url = format!("{}/user", self.api_base);
                 let resp = self
                     .send_with_retry(|| self.apply_auth(client.get(&url)))
                     .await?;
@@ -558,7 +594,7 @@ impl GitProviderService for BitbucketProvider {
 
         let url = format!(
             "{}/repositories/{}?pagelen={}&page={}",
-            API_BASE, workspace, PAGE_LEN, page
+            self.api_base, workspace, PAGE_LEN, page
         );
 
         let response = self
@@ -604,8 +640,8 @@ impl GitProviderService for BitbucketProvider {
         owner: &str,
         repo: &str,
     ) -> Result<Repository, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/repositories/{}/{}", API_BASE, owner, repo);
+        let client = self.get_client()?;
+        let url = format!("{}/repositories/{}/{}", self.api_base, owner, repo);
 
         let response = self
             .send_with_retry(|| self.apply_auth(client.get(&url)))
@@ -632,8 +668,8 @@ impl GitProviderService for BitbucketProvider {
         _access_token: &str,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<Branch>, GitProviderError> {
-        let client = self.get_client();
+    ) -> Result<BranchList, GitProviderError> {
+        let client = self.get_client()?;
         let mut all_branches: Vec<Branch> = Vec::new();
         let per_page: u32 = 50;
         let mut page: u32 = 1;
@@ -641,7 +677,7 @@ impl GitProviderService for BitbucketProvider {
         loop {
             let url = format!(
                 "{}/repositories/{}/{}/refs/branches?pagelen={}&page={}",
-                API_BASE, owner, repo, per_page, page
+                self.api_base, owner, repo, per_page, page
             );
 
             let response = self
@@ -663,19 +699,91 @@ impl GitProviderService for BitbucketProvider {
             })?;
 
             let has_next = page_data.next.is_some();
-            all_branches.extend(page_data.values.into_iter().map(|b| Branch {
-                name: b.name,
-                commit_sha: b.target.hash,
-                protected: false,
-            }));
+            let count = page_data.values.len();
+            // Keep the cap a real memory bound whatever the page size
+            // Bitbucket actually answers with.
+            let remaining = MAX_BITBUCKET_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(
+                page_data
+                    .values
+                    .into_iter()
+                    .take(remaining)
+                    .map(|b| Branch {
+                        name: b.name,
+                        commit_sha: b.target.hash,
+                        protected: false,
+                    }),
+            );
 
-            if !has_next || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(BranchList::truncated(all_branches));
+            }
+            // No next link means the list is complete.
+            if !has_next {
                 break;
+            }
+            // Another page waits but the budget is spent: say branches were
+            // left unread rather than letting a caller read the list as
+            // exhaustive.
+            if all_branches.len() >= MAX_BITBUCKET_BRANCHES {
+                return Ok(BranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(BranchList::complete(all_branches))
+    }
+
+    /// One request to `GET /repositories/{owner}/{repo}/refs/branches/{name}`,
+    /// so it is exact however many branches the repository has.
+    async fn get_branch(
+        &self,
+        _access_token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<Branch>, GitProviderError> {
+        let client = self.get_client()?;
+
+        let url = format!(
+            "{}/repositories/{}/{}/refs/branches/{}",
+            self.api_base,
+            urlencoding::encode(owner),
+            urlencoding::encode(repo),
+            urlencoding::encode(branch)
+        );
+
+        let response = self
+            .send_with_retry(|| self.apply_auth(client.get(&url)))
+            .await?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(GitProviderError::ApiError(format!(
+                "Failed to read branch '{}' of {}/{}: {}",
+                branch,
+                owner,
+                repo,
+                response.status()
+            )));
+        }
+
+        let found: BitbucketBranch = response.json().await.map_err(|e| {
+            GitProviderError::ApiError(format!(
+                "Failed to parse branch '{branch}' of {owner}/{repo}: {e}"
+            ))
+        })?;
+
+        Ok(Some(Branch {
+            name: found.name,
+            commit_sha: found.target.hash,
+            protected: false,
+        }))
     }
 
     async fn list_tags(
@@ -684,7 +792,7 @@ impl GitProviderService for BitbucketProvider {
         owner: &str,
         repo: &str,
     ) -> Result<Vec<GitProviderTag>, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let mut all_tags: Vec<GitProviderTag> = Vec::new();
         let per_page: u32 = 50;
         let mut page: u32 = 1;
@@ -692,7 +800,7 @@ impl GitProviderService for BitbucketProvider {
         loop {
             let url = format!(
                 "{}/repositories/{}/{}/refs/tags?pagelen={}&page={}",
-                API_BASE, owner, repo, per_page, page
+                self.api_base, owner, repo, per_page, page
             );
 
             let response = self
@@ -737,14 +845,14 @@ impl GitProviderService for BitbucketProvider {
         path: &str,
         branch: Option<&str>,
     ) -> Result<FileContent, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
 
         // Bitbucket src endpoint: /2.0/repositories/{workspace}/{repo_slug}/src/{commit}/{path}
         // When branch is given we use the branch name as the commit specifier.
         let commit_spec = branch.unwrap_or("HEAD");
         let url = format!(
             "{}/repositories/{}/{}/src/{}/{}",
-            API_BASE,
+            self.api_base,
             owner,
             repo,
             urlencoding::encode(commit_spec),
@@ -771,9 +879,14 @@ impl GitProviderService for BitbucketProvider {
         }
 
         // Bitbucket returns file content directly (not base64 encoded).
-        let content = response.text().await.map_err(|e| {
-            GitProviderError::ApiError(format!("Failed to read file content: {}", e))
-        })?;
+        let content = String::from_utf8_lossy(
+            &super::git_provider::read_body_limited(
+                response,
+                super::git_provider::MAX_FILE_RESPONSE_BYTES,
+            )
+            .await?,
+        )
+        .into_owned();
 
         Ok(FileContent {
             path: path.to_string(),
@@ -791,7 +904,7 @@ impl GitProviderService for BitbucketProvider {
         path: &str,
         reference: Option<&str>,
     ) -> Result<Vec<RepoDirEntry>, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
 
         // The `src` endpoint needs a node (branch/tag/commit). Bitbucket has no
         // "default ref" shortcut that also accepts a path, so resolve the repo's
@@ -817,7 +930,7 @@ impl GitProviderService for BitbucketProvider {
         // GET {api}/repositories/{owner}/{repo}/src/{node}/{path} — paginated.
         let mut next_url = Some(format!(
             "{}/repositories/{}/{}/src/{}/{}?pagelen=100",
-            API_BASE,
+            self.api_base,
             owner,
             repo,
             urlencoding::encode(&node),
@@ -894,10 +1007,10 @@ impl GitProviderService for BitbucketProvider {
         repo: &str,
         branch: &str,
     ) -> Result<Commit, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/commits/{}?pagelen=1",
-            API_BASE,
+            self.api_base,
             owner,
             repo,
             urlencoding::encode(branch)
@@ -907,6 +1020,12 @@ impl GitProviderService for BitbucketProvider {
             .send_with_retry(|| self.apply_auth(client.get(&url)))
             .await?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(GitProviderError::CommitNotFound {
+                repository: format!("{}/{}", owner, repo),
+                commit_sha: branch.to_string(),
+            });
+        }
         if !response.status().is_success() {
             return Err(GitProviderError::ApiError(format!(
                 "Failed to get latest commit for {}/{} on {}: {}",
@@ -942,10 +1061,10 @@ impl GitProviderService for BitbucketProvider {
         repo: &str,
         reference: &str,
     ) -> Result<Commit, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/commit/{}",
-            API_BASE,
+            self.api_base,
             owner,
             repo,
             urlencoding::encode(reference)
@@ -986,10 +1105,10 @@ impl GitProviderService for BitbucketProvider {
         repo: &str,
         commit_sha: &str,
     ) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/commit/{}",
-            API_BASE, owner, repo, commit_sha
+            self.api_base, owner, repo, commit_sha
         );
 
         let response = self
@@ -1017,10 +1136,10 @@ impl GitProviderService for BitbucketProvider {
         branch: &str,
         per_page: u32,
     ) -> Result<Vec<Commit>, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/commits/{}?pagelen={}",
-            API_BASE,
+            self.api_base,
             owner,
             repo,
             urlencoding::encode(branch),
@@ -1069,8 +1188,8 @@ impl GitProviderService for BitbucketProvider {
         repo: &str,
         config: WebhookConfig,
     ) -> Result<String, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/repositories/{}/{}/hooks", API_BASE, owner, repo);
+        let client = self.get_client()?;
+        let url = format!("{}/repositories/{}/{}/hooks", self.api_base, owner, repo);
 
         #[derive(serde::Serialize)]
         struct CreateBitbucketHookRequest<'a> {
@@ -1138,10 +1257,10 @@ impl GitProviderService for BitbucketProvider {
         repo: &str,
         webhook_id: &str,
     ) -> Result<(), GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
         let url = format!(
             "{}/repositories/{}/{}/hooks/{}",
-            API_BASE, owner, repo, webhook_id
+            self.api_base, owner, repo, webhook_id
         );
 
         let response = self
@@ -1187,8 +1306,8 @@ impl GitProviderService for BitbucketProvider {
         owner: &str,
         repo: &str,
     ) -> Result<bool, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/repositories/{}/{}", API_BASE, owner, repo);
+        let client = self.get_client()?;
+        let url = format!("{}/repositories/{}/{}", self.api_base, owner, repo);
         let response = self
             .send_with_retry(|| self.apply_auth(client.get(&url)))
             .await?;
@@ -1279,10 +1398,10 @@ impl GitProviderService for BitbucketProvider {
         let encoded_ref = urlencoding::encode(ref_spec);
         let url = format!(
             "{}/repositories/{}/{}/get/{}.tar.gz",
-            API_BASE, owner, repo, encoded_ref
+            self.api_base, owner, repo, encoded_ref
         );
 
-        let client = self.get_archive_client();
+        let client = self.get_archive_client()?;
 
         let response = self
             .send_with_retry(|| self.apply_auth(client.get(&url)))
@@ -1352,56 +1471,7 @@ impl GitProviderService for BitbucketProvider {
             )));
         }
 
-        const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
-        if let Some(len) = response.content_length() {
-            if len > MAX_ARCHIVE_BYTES {
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive too large: Content-Length {} exceeds limit {} bytes",
-                    len, MAX_ARCHIVE_BYTES
-                )));
-            }
-        }
-
-        let total_bytes = response.content_length();
-
-        let mut file = tokio::fs::File::create(target_path)
-            .await
-            .map_err(|e| GitProviderError::Other(format!("Failed to create file: {}", e)))?;
-
-        const PROGRESS_STEP: u64 = 512 * 1024;
-        let mut next_progress_at: u64 = PROGRESS_STEP;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| GitProviderError::ApiError(format!("Failed to read chunk: {}", e)))?;
-            written = written.saturating_add(chunk.len() as u64);
-
-            if written > MAX_ARCHIVE_BYTES {
-                drop(file);
-                let _ = tokio::fs::remove_file(target_path).await;
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive exceeded maximum size of {} bytes mid-stream",
-                    MAX_ARCHIVE_BYTES
-                )));
-            }
-
-            if let Some(tx) = progress {
-                if written >= next_progress_at {
-                    let _ = tx.send(crate::services::git_provider::ArchiveProgress {
-                        downloaded_bytes: written,
-                        total_bytes,
-                    });
-                    next_progress_at = written.saturating_add(PROGRESS_STEP);
-                }
-            }
-
-            use tokio::io::AsyncWriteExt;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| GitProviderError::Other(format!("Failed to write chunk: {}", e)))?;
-        }
+        crate::services::archive_download::save_archive(response, target_path, progress).await?;
 
         info!(
             "Successfully downloaded Bitbucket archive to {:?}",
@@ -1418,7 +1488,7 @@ impl GitProviderService for BitbucketProvider {
         reference: &str,
     ) -> Result<Box<dyn temps_presets::source::ProjectSource>, GitProviderError> {
         Ok(Box::new(crate::sources::BitbucketSource::new(
-            std::sync::Arc::new(self.get_client()),
+            std::sync::Arc::new(self.get_client()?),
             self.auth_method.clone(),
             owner.to_string(),
             repo.to_string(),
@@ -1446,13 +1516,13 @@ impl GitProviderService for BitbucketProvider {
         description: Option<&str>,
         private: bool,
     ) -> Result<Repository, GitProviderError> {
-        let client = self.get_client();
+        let client = self.get_client()?;
 
         // Bitbucket requires a workspace slug — use the owner arg or resolve it.
         let workspace = match owner {
             Some(o) => o.to_string(),
             None => {
-                let url = format!("{}/user", API_BASE);
+                let url = format!("{}/user", self.api_base);
                 let resp = self
                     .send_with_retry(|| self.apply_auth(client.get(&url)))
                     .await?;
@@ -1463,7 +1533,7 @@ impl GitProviderService for BitbucketProvider {
             }
         };
 
-        let url = format!("{}/repositories/{}/{}", API_BASE, workspace, name);
+        let url = format!("{}/repositories/{}/{}", self.api_base, workspace, name);
 
         #[derive(Serialize)]
         struct CreateBitbucketRepoRequest<'a> {
@@ -1532,8 +1602,11 @@ impl GitProviderService for BitbucketProvider {
         head_branch: &str,
         base_branch: &str,
     ) -> Result<PullRequest, GitProviderError> {
-        let client = self.get_client();
-        let url = format!("{}/repositories/{}/{}/pullrequests", API_BASE, owner, repo);
+        let client = self.get_client()?;
+        let url = format!(
+            "{}/repositories/{}/{}/pullrequests",
+            self.api_base, owner, repo
+        );
 
         #[derive(Serialize)]
         struct CreateBitbucketPrRequest<'a> {
@@ -1726,8 +1799,72 @@ where
 }
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_links_remove_only_the_known_https_account_username() {
+        for (href, expected) in [
+            (
+                "https://account@bitbucket.org/owner/repository.git",
+                "https://bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account:secret@bitbucket.org/owner/repository.git",
+                "https://account:secret@bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account@example.com/owner/repository.git",
+                "https://account@example.com/owner/repository.git",
+            ),
+            (
+                "http://account@bitbucket.org/owner/repository.git",
+                "http://account@bitbucket.org/owner/repository.git",
+            ),
+        ] {
+            let repo: BitbucketRepo = serde_json::from_value(serde_json::json!({
+                "uuid": "synthetic-id", "name": "repository",
+                "full_name": "owner/repository", "is_private": true,
+                "links": {"clone": [{"name": "https", "href": href}]}
+            }))
+            .unwrap();
+            assert_eq!(repo.into_repository().clone_url, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_is_commit_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        let missing = server
+            .mock("GET", "/repositories/example/app/commits/no-such-branch")
+            .match_query(mockito::Matcher::Any)
+            .with_status(404)
+            .with_body(r#"{"type":"error"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = BitbucketProvider::with_api_base(
+            AuthMethod::PersonalAccessToken {
+                token: "test-token".to_string(),
+            },
+            server.url(),
+        );
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        missing.assert_async().await;
+    }
 
     fn make_pat_provider() -> BitbucketProvider {
         BitbucketProvider::new(AuthMethod::PersonalAccessToken {

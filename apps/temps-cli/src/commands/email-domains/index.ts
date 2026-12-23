@@ -17,6 +17,8 @@ import {
   listEmailDomainProjects,
   authorizeEmailDomainProject,
   revokeEmailDomainProject,
+  createProjectEmailDomain,
+  verifyProjectEmailDomain,
 } from '../../api/sdk.gen.js'
 import type { AuthorizedEmailDomainProjectResponse, EmailDomainResponse, DnsRecordResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -24,7 +26,7 @@ import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 
 interface CreateOptions {
@@ -49,6 +51,7 @@ interface RemoveOptions {
   id: string
   force?: boolean
   yes?: boolean
+  deleteFromProvider?: boolean
 }
 
 interface ByNameOptions {
@@ -68,6 +71,13 @@ interface SetupDnsOptions {
 
 interface VerifyOptions {
   id: string
+  projectId?: string
+}
+
+interface RegisterOptions {
+  projectId: string
+  domain: string
+  providerId?: string
 }
 
 interface ProjectAuthorizationOptions {
@@ -126,6 +136,7 @@ export function registerEmailDomainsCommands(program: Command): void {
     .alias('rm')
     .description('Remove an email domain')
     .requiredOption('--id <id>', 'Email domain ID')
+    .option('--delete-from-provider', 'Also delete the domain at the email provider (SES, etc.)')
     .option('-f, --force', 'Skip confirmation')
     .option('-y, --yes', 'Skip confirmation prompts (alias for --force)')
     .action(removeDomainAction)
@@ -155,7 +166,21 @@ export function registerEmailDomainsCommands(program: Command): void {
     .command('verify')
     .description('Verify an email domain DNS configuration')
     .requiredOption('--id <id>', 'Email domain ID')
+    .option(
+      '--project-id <id>',
+      'Verify a domain granted to this project through the project route (works with a project-scoped API key)'
+    )
     .action(verifyDomainAction)
+
+  emailDomains
+    .command('register')
+    .description(
+      'Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified'
+    )
+    .requiredOption('--project-id <id>', 'Project ID')
+    .requiredOption('-d, --domain <domain>', 'Domain name (e.g., mail.example.com)')
+    .option('--provider-id <id>', 'Email provider ID (optional when exactly one active provider exists)')
+    .action(registerProjectDomainAction)
 
   emailDomains
     .command('projects')
@@ -185,7 +210,7 @@ function parseAuthorizationIds(options: { id: string; projectId: string }): { do
   const domainId = parsePositiveSafeInteger(options.id)
   const projectId = parsePositiveSafeInteger(options.projectId)
   if (domainId === undefined || projectId === undefined) {
-    warning('Domain ID and project ID must both be positive integers')
+    failure('Domain ID and project ID must both be positive integers')
     return undefined
   }
   return { domainId, projectId }
@@ -202,7 +227,7 @@ async function listAuthorizedProjectsAction(options: { id: string; json?: boolea
   await setupClient()
   const domainId = parsePositiveSafeInteger(options.id)
   if (domainId === undefined) {
-    warning('Domain ID must be a positive integer')
+    failure('Domain ID must be a positive integer')
     return
   }
 
@@ -260,7 +285,7 @@ async function revokeProjectAction(options: ProjectAuthorizationOptions): Promis
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -327,7 +352,7 @@ async function createDomainAction(options: CreateOptions): Promise<void> {
     domain = options.domain!
     providerId = parseInt(options.providerId!, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
   } else {
@@ -342,7 +367,7 @@ async function createDomainAction(options: CreateOptions): Promise<void> {
     })
     providerId = parseInt(providerIdStr, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
   }
@@ -391,7 +416,7 @@ async function importDomainAction(options: ImportOptions): Promise<void> {
     domain = options.domain!
     providerId = parseInt(options.providerId!, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
     providerIdentityId = options.providerIdentityId
@@ -407,7 +432,7 @@ async function importDomainAction(options: ImportOptions): Promise<void> {
     })
     providerId = parseInt(providerIdStr, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
 
@@ -465,7 +490,7 @@ async function showDomainAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -519,7 +544,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -530,7 +555,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !domainData) {
-    warning(`Email domain ${options.id} not found`)
+    failure(`Email domain ${options.id} not found`)
     return
   }
 
@@ -542,7 +567,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -551,6 +576,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
     const { error } = await deleteEmailDomain({
       client,
       path: { id },
+      query: options.deleteFromProvider ? { delete_from_provider: true } : undefined,
     })
     if (error) {
       throw new Error(getErrorMessage(error))
@@ -614,7 +640,7 @@ async function dnsRecordsAction(options: DnsRecordsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -661,7 +687,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -669,7 +695,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
   if (options.dnsProviderId) {
     dnsProviderId = parseInt(options.dnsProviderId, 10)
     if (isNaN(dnsProviderId)) {
-      warning('Invalid DNS provider ID')
+      failure('Invalid DNS provider ID')
       return
     }
   } else {
@@ -679,7 +705,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
     })
     dnsProviderId = parseInt(providerIdStr, 10)
     if (isNaN(dnsProviderId)) {
-      warning('Invalid DNS provider ID')
+      failure('Invalid DNS provider ID')
       return
     }
   }
@@ -719,28 +745,82 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
   newline()
 }
 
-async function verifyDomainAction(options: VerifyOptions): Promise<void> {
+async function registerProjectDomainAction(options: RegisterOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const id = parseInt(options.id, 10)
-  if (isNaN(id)) {
-    warning('Invalid domain ID')
+  const projectId = parsePositiveSafeInteger(options.projectId)
+  if (projectId === undefined) {
+    failure('Project ID must be a positive integer')
+    process.exitCode = 1
     return
   }
+  let providerId: number | undefined
+  if (options.providerId !== undefined) {
+    providerId = parsePositiveSafeInteger(options.providerId)
+    if (providerId === undefined) {
+      failure('Provider ID must be a positive integer')
+      process.exitCode = 1
+      return
+    }
+  }
 
-  const result = await withSpinner('Verifying email domain...', async () => {
-    const { data, error } = await verifyEmailDomain({
+  const result = await withSpinner('Registering sender domain...', async () => {
+    const { data, error } = await createProjectEmailDomain({
       client,
-      path: { id },
+      path: { project_id: projectId },
+      body: { domain: options.domain, provider_id: providerId },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
   })
 
   newline()
+  success(`Sender domain ${options.domain} registered for project ${projectId}; it sends nothing until verified`)
+  if (result?.dns_records && result.dns_records.length > 0) {
+    newline()
+    info('DNS records to configure:')
+    for (const record of result.dns_records) {
+      keyValue(`${record.record_type}`, `${record.name} -> ${record.value}`)
+    }
+    newline()
+    info(
+      `Run "temps email-domains verify --id ${result.domain.id} --project-id ${projectId}" after DNS is configured`
+    )
+  }
+}
+
+async function verifyDomainAction(options: VerifyOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const id = parseInt(options.id, 10)
+  if (isNaN(id)) {
+    failure('Invalid domain ID')
+    return
+  }
+  let projectId: number | undefined
+  if (options.projectId !== undefined) {
+    projectId = parsePositiveSafeInteger(options.projectId)
+    if (projectId === undefined) {
+      failure('Project ID must be a positive integer')
+      process.exitCode = 1
+      return
+    }
+  }
+
+  const result = await withSpinner('Verifying email domain...', async () => {
+    const { data, error } =
+      projectId === undefined
+        ? await verifyEmailDomain({ client, path: { id } })
+        : await verifyProjectEmailDomain({ client, path: { project_id: projectId, domain_id: id } })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+
+  newline()
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 

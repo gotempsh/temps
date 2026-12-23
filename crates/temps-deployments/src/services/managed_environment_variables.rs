@@ -204,6 +204,13 @@ pub fn managed_environment_variables(preset: Preset) -> Vec<ManagedEnvironmentVa
             "Token used to authenticate scheduled HTTP requests.",
         ),
         variable(
+            temps_core::PLUGIN_SECRET_ENV,
+            Temps,
+            true,
+            false,
+            "Secret Temps presents to this deployment when its service is added as a plugin.",
+        ),
+        variable(
             "HOST",
             Temps,
             false,
@@ -357,6 +364,7 @@ mod tests {
                 "SENTRY_AUTH_TOKEN",
                 "TEMPS_API_TOKEN",
                 "CRON_SECRET",
+                "TEMPS_PLUGIN_SECRET",
                 "OTEL_EXPORTER_OTLP_HEADERS"
             ]
         );

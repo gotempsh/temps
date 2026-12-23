@@ -10,6 +10,7 @@ import {
   AzureIcon,
   DigitalOceanIcon,
   NamecheapIcon,
+  PowerDnsIcon,
 } from './DnsProviderIcons-components'
 
 export type IconProps = { className?: string }
@@ -35,6 +36,8 @@ export function getDnsProviderIcon(
       return <NamecheapIcon className={className} />
     case 'desec':
       return <Umbrella className={className} />
+    case 'powerdns':
+      return <PowerDnsIcon className={className} />
     default:
       return <Globe className={className} />
   }

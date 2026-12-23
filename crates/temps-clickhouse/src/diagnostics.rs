@@ -299,7 +299,7 @@ async fn observe_compression_method(config: &ClickHouseConfig) -> Option<Compres
         }
     }
 
-    let http = match reqwest::Client::builder()
+    let http = match temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(5))
         .build()
     {

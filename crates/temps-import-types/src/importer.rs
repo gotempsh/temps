@@ -206,6 +206,10 @@ pub struct ImportContext {
     pub user_id: i32,
     /// Dry run mode (don't create resources)
     pub dry_run: bool,
+    /// Whether the imported application will be started. When false the
+    /// importer creates the project without queueing a deployment, with
+    /// automatic deploys off, and records no deployment.
+    pub start_application: bool,
     /// Project name for the import
     pub project_name: String,
     /// Preset to use for the project
@@ -253,6 +257,33 @@ pub struct ImportOutcome {
     pub step_results: Vec<StepResult>,
     /// Execution duration (seconds)
     pub duration_seconds: f64,
+}
+
+impl ImportOutcome {
+    /// The outcome of an import that created everything but started nothing:
+    /// there is no deployment to report.
+    pub fn not_started(
+        context: &ImportContext,
+        project_id: i32,
+        environment_id: i32,
+        warnings: Vec<String>,
+        created_resources: Vec<CreatedResource>,
+        step_results: Vec<StepResult>,
+        duration_seconds: f64,
+    ) -> Self {
+        Self {
+            session_id: context.session_id.clone(),
+            success: true,
+            project_id: Some(project_id),
+            environment_id: Some(environment_id),
+            deployment_id: None,
+            warnings,
+            errors: vec![],
+            created_resources,
+            step_results,
+            duration_seconds,
+        }
+    }
 }
 
 /// Result of executing a single migration step
@@ -415,6 +446,7 @@ pub trait WorkloadImporter: Send + Sync {
             additional_workloads: vec![],
             services: vec![],
             domains: vec![],
+            excluded_domains: vec![],
             git_info: None,
             detected_framework: None,
             source_metadata: serde_json::Value::Null,
@@ -470,6 +502,15 @@ pub trait WorkloadImporter: Send + Sync {
         plan: ImportPlan,
         services: &dyn ImportServiceProvider,
     ) -> ImportResult<ImportOutcome>;
+
+    /// Whether `execute` copies the values of variables flagged as secret.
+    ///
+    /// Importers that only know a secret's name (Kamal, Kubernetes) or
+    /// deliberately leave its value behind (Docker) return false, so the plan
+    /// can say the application starts without them.
+    fn copies_secret_values(&self) -> bool {
+        true
+    }
 
     /// Get capabilities/features supported by this importer
     fn capabilities(&self) -> ImporterCapabilities {

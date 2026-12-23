@@ -33,7 +33,8 @@ pub struct DSNResponse {
     pub dsn: String,
     pub public_key: String,
     pub project_id: i32,
-    pub created_at: String,
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: UtcDateTime,
     pub is_active: bool,
     pub environment_id: Option<i32>,
     pub deployment_id: Option<i32>,

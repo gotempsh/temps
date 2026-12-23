@@ -4,13 +4,20 @@
 import { describe, expect, test } from 'bun:test'
 import {
   StartError,
+  clickhouseEnv,
+  clickhousePortCandidates,
   consoleApiUrl,
+  cosignVerifyArgs,
+  attestationBuiltFromTag,
+  ghAttestationArgs,
+  manualVerifyCommands,
   databaseUrl,
   generateAdminPassword,
   isLocalServerCommand,
   isLocalState,
   localPaths,
   localUrls,
+  parseAdminEmail,
   parseChannel,
   parseChecksum,
   parseJsonOutput,
@@ -19,8 +26,10 @@ import {
   pickRelease,
   proxyPortCandidates,
   releaseAssetUrl,
+  releaseIdentity,
   releaseTarget,
   resolveSkillsScope,
+  hasClickHouse,
   volumeOwnership,
   type WorkloadContainer,
   skillTargets,
@@ -61,6 +70,59 @@ describe('pickRelease', () => {
 
   test('stable skips prereleases and drafts', () => {
     expect(pickRelease(releases, 'stable', 'temps-darwin-arm64')).toBe('v0.0.8')
+  })
+})
+
+describe('release signature commands', () => {
+  test('pin the release workflow at the exact tag', () => {
+    expect(releaseIdentity('v0.1.0-beta.62')).toBe(
+      'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v0.1.0-beta.62',
+    )
+    expect(cosignVerifyArgs('/s/a.tar.gz', '/s/a.tar.gz.sigstore.json', 'v1.2.3')).toEqual([
+      'verify-blob',
+      '--bundle', '/s/a.tar.gz.sigstore.json',
+      '--certificate-identity', 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+      '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com',
+      '/s/a.tar.gz',
+    ])
+    expect(ghAttestationArgs('/s/a.tar.gz', 'v1.2.3')).toEqual([
+      'attestation', 'verify', '/s/a.tar.gz',
+      '--repo', 'gotempsh/temps',
+      '--cert-identity', 'https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+      '--cert-oidc-issuer', 'https://token.actions.githubusercontent.com',
+      '--format', 'json',
+    ])
+  })
+
+  test('gh args avoid --source-ref, which gh before 2.68.0 rejects with its usage text', () => {
+    expect(ghAttestationArgs('/s/a.tar.gz', 'v1.2.3')).not.toContain('--source-ref')
+  })
+})
+
+describe('attestationBuiltFromTag', () => {
+  const attested = (ref: unknown) =>
+    JSON.stringify([{ verificationResult: { signature: { certificate: { sourceRepositoryRef: ref } } } }])
+
+  test('accepts an attestation built from the release tag', () => {
+    expect(attestationBuiltFromTag(attested('refs/tags/v1.2.3'), 'v1.2.3')).toBe(true)
+    const mixed = JSON.stringify([
+      ...JSON.parse(attested('refs/heads/main')),
+      ...JSON.parse(attested('refs/tags/v1.2.3')),
+    ])
+    expect(attestationBuiltFromTag(mixed, 'v1.2.3')).toBe(true)
+  })
+
+  test('rejects another ref, a ref differing only in case, or a prefix', () => {
+    expect(attestationBuiltFromTag(attested('refs/heads/main'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested('refs/tags/V1.2.3'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested('refs/tags/v1.2.3-evil'), 'v1.2.3')).toBe(false)
+    expect(attestationBuiltFromTag(attested(['refs/tags/v1.2.3']), 'v1.2.3')).toBe(false)
+  })
+
+  test('treats anything but the expected JSON as no attestation', () => {
+    for (const output of ['', 'Usage: gh attestation verify', '{}', 'null', '[]', '[null]', '[{"verificationResult":{}}]']) {
+      expect(attestationBuiltFromTag(output, 'v1.2.3')).toBe(false)
+    }
   })
 })
 
@@ -214,6 +276,28 @@ describe('parseLocalServerPids', () => {
   })
 })
 
+describe('parseAdminEmail', () => {
+  test('accepts the email the user gives, trimmed, including a local address', () => {
+    expect(parseAdminEmail('  me@example.com ')).toBe('me@example.com')
+    expect(parseAdminEmail('admin@localhost')).toBe('admin@localhost')
+  })
+
+  test('refuses something that is not an email, quoting it', () => {
+    for (const value of ['', 'me', 'me@', '@example.com', 'me @example.com', 'a@b@c']) {
+      const error = (() => {
+        try {
+          parseAdminEmail(value)
+        } catch (e) {
+          return e as { reason?: string; message: string }
+        }
+        return null
+      })()
+      expect(error?.reason).toBe('bad_email')
+      expect(error?.message).toContain(`"${value}"`)
+    }
+  })
+})
+
 describe('parsePort', () => {
   test('accepts whole port numbers', () => {
     expect(parsePort('1')).toBe(1)
@@ -249,6 +333,69 @@ describe('isLocalState', () => {
     for (const value of [null, [], 'x', {}, { ...valid, dbPort: '55432' }, { ...valid, pid: 'abc' }, { ...valid, pid: -1 }, { ...valid, dbPassword: '' }, { ...valid, proxyPort: 70000 }]) {
       expect(isLocalState(value)).toBe(false)
     }
+  })
+
+  test('accepts a state with ClickHouse, and one written before it had any', () => {
+    expect(isLocalState({ ...valid, clickhousePort: 58123, clickhousePassword: 'c' })).toBe(true)
+    expect(isLocalState(valid)).toBe(true)
+  })
+
+  test('rejects ClickHouse settings of the wrong shape', () => {
+    for (const value of [
+      { ...valid, clickhousePort: '58123' },
+      { ...valid, clickhousePort: 0 },
+      { ...valid, clickhousePassword: '' },
+      { ...valid, clickhousePassword: 7 },
+    ]) {
+      expect(isLocalState(value)).toBe(false)
+    }
+  })
+})
+
+describe('ClickHouse settings', () => {
+  const base = {
+    version: 'v1.2.3',
+    dbPort: 55432,
+    dbPassword: 'p',
+    proxyPort: 8080,
+    consolePort: 8700,
+    adminEmail: 'admin@localhost',
+    adminPassword: 'p',
+    setupComplete: true,
+  }
+
+  test('the server gets the four variables that switch it to ClickHouse', () => {
+    expect(clickhouseEnv({ ...base, clickhousePort: 58124, clickhousePassword: 'ch-secret' })).toEqual({
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_DATABASE: 'temps',
+      TEMPS_CLICKHOUSE_USER: 'temps',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret',
+    })
+  })
+
+  test('a state without ClickHouse sets none of them', () => {
+    expect(clickhouseEnv(base)).toEqual({})
+    expect(clickhouseEnv({ ...base, clickhousePort: 58124 })).toEqual({})
+  })
+
+  test('a fresh install has its ClickHouse', () => {
+    expect(hasClickHouse({ ...base, clickhousePort: 58123, clickhousePassword: 'c' })).toBe(true)
+  })
+
+  test('an install made before ClickHouse keeps TimescaleDB, where its history is', () => {
+    expect(hasClickHouse(base)).toBe(false)
+    expect(clickhouseEnv(base)).toEqual({})
+  })
+
+  test("without a state, no ClickHouse container is this install's", () => {
+    expect(hasClickHouse(null)).toBe(false)
+  })
+
+  test('ports are tried from 58123, away from the database and console ranges', () => {
+    const ports = clickhousePortCandidates()
+    expect(ports[0]).toBe(58123)
+    expect(ports).toHaveLength(20)
+    expect(ports.every((port) => port >= 58123 && port < 58143)).toBe(true)
   })
 })
 
@@ -297,5 +444,23 @@ describe('volumeOwnership', () => {
     expect(volumeOwnership(volume({}, Number.NaN), [service], INSTALLED).owned).toBe(false)
     expect(volumeOwnership(volume(), [service], null).owned).toBe(false)
     expect(volumeOwnership(volume(), [], INSTALLED).owned).toBe(false)
+  })
+})
+
+describe('manualVerifyCommands', () => {
+  test('download the release assets and verify them with the identity pinned to the tag', () => {
+    const [download, verify, digest] = manualVerifyCommands('v1.2.3', 'temps-linux-amd64')
+    expect(download).toBe(
+      'gh release download v1.2.3 --repo gotempsh/temps --pattern temps-linux-amd64.tar.gz --pattern temps-linux-amd64.tar.gz.sigstore.json',
+    )
+    expect(verify).toContain(
+      '--certificate-identity https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/v1.2.3',
+    )
+    expect(verify).toContain('--certificate-oidc-issuer https://token.actions.githubusercontent.com temps-linux-amd64.tar.gz')
+    expect(digest).toBe('sha256sum temps-linux-amd64.tar.gz')
+  })
+
+  test('use the digest tool macOS ships with on darwin', () => {
+    expect(manualVerifyCommands('v1.2.3', 'temps-darwin-arm64')[2]).toBe('shasum -a 256 temps-darwin-arm64.tar.gz')
   })
 })

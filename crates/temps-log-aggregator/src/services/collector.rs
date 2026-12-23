@@ -25,13 +25,13 @@ use bollard::query_parameters::LogsOptionsBuilder;
 use bollard::Docker;
 
 use futures_util::StreamExt;
-use tokio::sync::broadcast;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::error::{LogAggregatorError, RetryClass};
 use crate::parser::{parse_docker_timestamp, parse_log_line};
+use crate::services::tail::TailSender;
 use crate::services::{
     Admission, ChunkWriterService, IngestBudget, IngestSource, LogMetadataService, STATS_WINDOW,
 };
@@ -82,7 +82,7 @@ pub struct CollectorService {
     /// `None` in tests that don't exercise either.
     db: Option<Arc<sea_orm::DatabaseConnection>>,
     /// Broadcast channel for live tail subscribers
-    tail_tx: broadcast::Sender<LogLine>,
+    tail_tx: TailSender,
     /// Active streaming tasks per container_id
     active_streams: Mutex<HashMap<String, StreamTask>>,
     /// Containers with a start in progress in the background, each with the
@@ -113,7 +113,7 @@ impl CollectorService {
         ingest_budget: Arc<IngestBudget>,
         tail_capacity: usize,
     ) -> Self {
-        let (tail_tx, _) = broadcast::channel(tail_capacity);
+        let tail_tx = TailSender::new(tail_capacity);
         Self {
             docker,
             chunk_writer,
@@ -135,13 +135,8 @@ impl CollectorService {
         self
     }
 
-    /// Get a broadcast receiver for live tail subscriptions.
-    pub fn subscribe_tail(&self) -> broadcast::Receiver<LogLine> {
-        self.tail_tx.subscribe()
-    }
-
-    /// Get the broadcast sender for creating a TailService.
-    pub fn tail_sender(&self) -> broadcast::Sender<LogLine> {
+    /// The sender live tails of every collector share.
+    pub fn tail_sender(&self) -> TailSender {
         self.tail_tx.clone()
     }
 
@@ -748,7 +743,7 @@ impl CollectorService {
         docker: Arc<Docker>,
         chunk_writer: Arc<ChunkWriterService>,
         ingest_budget: Arc<IngestBudget>,
-        tail_tx: broadcast::Sender<LogLine>,
+        tail_tx: TailSender,
         container_id: String,
         ctx: ContainerContext,
         resume_after: i64,
@@ -815,13 +810,13 @@ impl CollectorService {
                     }
                     // An over-budget line still reaches anyone tailing live,
                     // but is not parsed at all when nobody is.
-                    if admission != Admission::Admit && tail_tx.receiver_count() == 0 {
+                    if admission != Admission::Admit && !tail_tx.has_subscribers() {
                         continue;
                     }
                     let line = parse_log_line(msg, ts, stream_type, &ctx);
 
                     // Send to live tail subscribers (ignore errors if no subscribers)
-                    let _ = tail_tx.send(line.clone());
+                    tail_tx.publish(&line);
                     if admission != Admission::Admit {
                         continue;
                     }
@@ -900,10 +895,10 @@ impl CollectorService {
 /// go: to anyone tailing live, and to storage.
 pub(crate) async fn write_drop_notice(
     chunk_writer: &Arc<ChunkWriterService>,
-    tail_tx: &broadcast::Sender<LogLine>,
+    tail_tx: &TailSender,
     notice: LogLine,
 ) {
-    let _ = tail_tx.send(notice.clone());
+    tail_tx.publish(&notice);
     let container_id = notice.container_id.clone();
     if let Err(e) = chunk_writer.write_line(notice).await {
         error!(
@@ -969,6 +964,7 @@ mod tests {
             config: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

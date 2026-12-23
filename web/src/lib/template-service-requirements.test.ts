@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   getTemplateServiceRequirements,
   normalizeTemplateServiceType,
+  selectCreatedDatabase,
   toggleDatabaseSelection,
 } from './template-service-requirements'
 
@@ -99,5 +100,34 @@ describe('template service requirements', () => {
 
     expect(requirement.isSatisfied).toBeTrue()
     expect(collision.conflictingService?.id).toBe(rustfs.id)
+  })
+
+  test('a created database replaces the selected one of the same type', () => {
+    const created = { id: 9, name: 'new-postgres', service_type: 'postgresql' }
+    const result = selectCreatedDatabase([1, 2], created, [
+      ...services,
+      created,
+    ])
+
+    expect(result.selectedServiceIds).toEqual([2, 9])
+    expect(result.replaced.map((service) => service.name)).toEqual([
+      'existing-postgres',
+    ])
+  })
+
+  test('a created database of a new type is added beside the others', () => {
+    const created = { id: 9, name: 'search', service_type: 'mongodb' }
+    const result = selectCreatedDatabase([1, 2], created, services)
+
+    expect(result.selectedServiceIds).toEqual([1, 2, 9])
+    expect(result.replaced).toEqual([])
+  })
+
+  test('selecting a created database twice keeps it once', () => {
+    const created = { id: 9, name: 'new-postgres', service_type: 'postgres' }
+    const result = selectCreatedDatabase([9], created, [...services, created])
+
+    expect(result.selectedServiceIds).toEqual([9])
+    expect(result.replaced).toEqual([])
   })
 })

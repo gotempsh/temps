@@ -41,6 +41,17 @@ import { ArrowLeft } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useLocation, useNavigate, useParams } from 'react-router'
+import {
+  ANY_LEVEL,
+  EVENT_LEVELS,
+  levelThresholdLabel,
+  MAX_MIN_EVENT_COUNT,
+  NO_RULE_ACTIONS,
+  parseMinEventCount,
+  ruleActionsFromRule,
+  ruleActionsSchema,
+} from '@/components/error-tracking/alert-rule-actions'
+import { OpenIssueField } from '@/components/error-tracking/OpenIssueField'
 import { useGoBack } from '@/hooks/useGoBack'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -53,11 +64,18 @@ import {
 } from '@/lib/form-draft'
 import { errorRulePrioritySeverity } from '@/lib/notification-severity'
 import { isReturnFromSetup } from '@/lib/safe-return-to'
+import {
+  needsTriggerConfig,
+  refineTriggerConfig,
+  triggerConfigForRequest,
+  triggerConfigFromRule,
+  triggerConfigSchema,
+} from './alert-rule-trigger-config'
 
 const TRIGGER_TYPES = [
   {
     value: 'new_issue',
-    label: 'New Issue',
+    label: 'New issue',
     description:
       'Fires once when a new error group is first created. Does not fire again for subsequent events in the same group.',
   },
@@ -75,19 +93,19 @@ const TRIGGER_TYPES = [
   },
   {
     value: 'new_user',
-    label: 'New User Affected',
+    label: 'New user affected',
     description:
       'Fires when the first event with user context (user ID, email, or visitor ID) is added to an error group.',
   },
   {
     value: 'user_count',
-    label: 'User Count',
+    label: 'User count',
     description:
       'Fires when the number of unique users affected by an error group reaches the configured threshold.',
   },
   {
     value: 'status_change',
-    label: 'Status Change',
+    label: 'Status change',
     description:
       'Fires when an error group status is manually changed (e.g. resolved, assigned, ignored).',
   },
@@ -100,30 +118,23 @@ const PRIORITIES = [
   { value: 'Critical', label: 'Critical' },
 ] as const
 
-const alertRuleSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
-  trigger_type: z.string().min(1, 'Trigger type is required'),
-  trigger_config: z
-    .object({
-      count: z.number().min(1).optional(),
-      window_minutes: z.number().min(1).optional(),
-      threshold: z.number().min(1).optional(),
-    })
-    .optional(),
-  cooldown_minutes: z
-    .number({ message: 'Cooldown must be a number' })
-    .min(0, 'Cooldown cannot be negative'),
-  notification_priority: z.string(),
-  environment_filter: z.number().nullable().optional(),
-  error_level_filter: z.string().nullable().optional(),
-  enabled: z.boolean(),
-})
+const alertRuleSchema = z
+  .object({
+    name: z.string().min(1, 'Name is required'),
+    trigger_type: z.string().min(1, 'Trigger type is required'),
+    trigger_config: triggerConfigSchema,
+    cooldown_minutes: z
+      .number({ message: 'Cooldown must be a number' })
+      .min(0, 'Cooldown cannot be negative'),
+    notification_priority: z.string(),
+    environment_filter: z.number().nullable().optional(),
+    error_level_filter: z.string().nullable().optional(),
+    enabled: z.boolean(),
+    ...ruleActionsSchema.shape,
+  })
+  .superRefine(refineTriggerConfig)
 
 type AlertRuleFormData = z.infer<typeof alertRuleSchema>
-
-function needsConfig(triggerType: string): boolean {
-  return ['frequency', 'user_count'].includes(triggerType)
-}
 
 interface AlertRuleFormProps {
   projectId: number
@@ -140,6 +151,7 @@ const NEW_RULE_DEFAULTS: AlertRuleFormData = {
   environment_filter: null,
   error_level_filter: null,
   enabled: true,
+  ...NO_RULE_ACTIONS,
 }
 
 export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
@@ -173,24 +185,20 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
 
   const defaultValues = useMemo<AlertRuleFormData>(() => {
     if (existingRule) {
-      const config = (existingRule.trigger_config ?? {}) as Record<
-        string,
-        unknown
-      >
       return mergeFormDraft<AlertRuleFormData>(
         {
           name: existingRule.name,
           trigger_type: existingRule.trigger_type,
-          trigger_config: {
-            count: (config.count as number) ?? undefined,
-            window_minutes: (config.window_minutes as number) ?? undefined,
-            threshold: (config.threshold as number) ?? undefined,
-          },
+          trigger_config: triggerConfigFromRule(
+            existingRule.trigger_type,
+            existingRule.trigger_config as Record<string, unknown> | null
+          ),
           cooldown_minutes: existingRule.cooldown_minutes,
           notification_priority: existingRule.notification_priority,
           environment_filter: existingRule.environment_filter ?? null,
           error_level_filter: existingRule.error_level_filter ?? null,
           enabled: existingRule.enabled,
+          ...ruleActionsFromRule(existingRule),
         },
         draft
       )
@@ -247,9 +255,10 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
   const isMutating = createMutation.isPending || updateMutation.isPending
 
   const onSubmit = (data: AlertRuleFormData) => {
-    const triggerConfig = needsConfig(data.trigger_type)
-      ? data.trigger_config
-      : undefined
+    const triggerConfig = triggerConfigForRequest(
+      data.trigger_type,
+      data.trigger_config
+    )
 
     if (isEditing) {
       updateMutation.mutate({
@@ -263,6 +272,9 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
           environment_filter: data.environment_filter,
           error_level_filter: data.error_level_filter,
           enabled: data.enabled,
+          open_issue: data.open_issue,
+          min_event_count: data.min_event_count,
+          min_level: data.min_level,
         },
       })
     } else {
@@ -277,6 +289,9 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
           environment_filter: data.environment_filter,
           error_level_filter: data.error_level_filter,
           enabled: data.enabled,
+          open_issue: data.open_issue,
+          min_event_count: data.min_event_count,
+          min_level: data.min_level,
         } as CreateAlertRuleRequest,
       })
     }
@@ -330,7 +345,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
 
       <Card>
         <CardHeader>
-          <CardTitle>Rule Configuration</CardTitle>
+          <CardTitle>Rule configuration</CardTitle>
           <CardDescription>
             Define when and how this alert should fire.
           </CardDescription>
@@ -341,7 +356,11 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
             onLeave={() => saveFormDraft(draftKey, form.getValues())}
           />
           <Form {...form}>
-            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+            <form
+              noValidate
+              onSubmit={form.handleSubmit(onSubmit)}
+              className="space-y-6"
+            >
               <FormField
                 control={form.control}
                 name="name"
@@ -364,7 +383,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                 name="trigger_type"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Trigger Type</FormLabel>
+                    <FormLabel>Trigger type</FormLabel>
                     <Select onValueChange={field.onChange} value={field.value}>
                       <FormControl>
                         <SelectTrigger>
@@ -390,7 +409,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                 )}
               />
 
-              {needsConfig(watchedTriggerType) && (
+              {needsTriggerConfig(watchedTriggerType) && (
                 <div className="space-y-4 rounded-md border p-4">
                   <p className="text-sm font-medium">Trigger Configuration</p>
                   {watchedTriggerType === 'frequency' && (
@@ -400,7 +419,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                         name="trigger_config.count"
                         render={({ field }) => (
                           <FormItem>
-                            <FormLabel>Event Count</FormLabel>
+                            <FormLabel>Event count</FormLabel>
                             <FormControl>
                               <Input
                                 type="number"
@@ -454,7 +473,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                       name="trigger_config.threshold"
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel>User Threshold</FormLabel>
+                          <FormLabel>User threshold</FormLabel>
                           <FormControl>
                             <Input
                               type="number"
@@ -545,29 +564,104 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                 name="error_level_filter"
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>Error Level Filter</FormLabel>
+                    <FormLabel>Error type</FormLabel>
+                    <FormControl>
+                      <Input
+                        placeholder="All types, or e.g. TypeError"
+                        value={field.value ?? ''}
+                        onChange={(e) =>
+                          field.onChange(
+                            e.target.value.trim() === '' ? null : e.target.value
+                          )
+                        }
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      Only trigger for errors of this exception type
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="min_level"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Minimum level</FormLabel>
                     <Select
+                      value={field.value ?? ANY_LEVEL}
                       onValueChange={(v) =>
-                        field.onChange(v === 'all' ? null : v)
+                        field.onChange(v === ANY_LEVEL ? null : v)
                       }
-                      value={field.value ?? 'all'}
                     >
                       <FormControl>
-                        <SelectTrigger>
-                          <SelectValue placeholder="All levels" />
+                        <SelectTrigger className="w-full sm:w-[200px]">
+                          <SelectValue />
                         </SelectTrigger>
                       </FormControl>
                       <SelectContent>
-                        <SelectItem value="all">All Levels</SelectItem>
-                        <SelectItem value="error">Error</SelectItem>
-                        <SelectItem value="warning">Warning</SelectItem>
-                        <SelectItem value="fatal">Fatal</SelectItem>
+                        <SelectItem value={ANY_LEVEL}>Every level</SelectItem>
+                        {EVENT_LEVELS.map((level) => (
+                          <SelectItem
+                            key={level}
+                            value={level}
+                            className="capitalize"
+                          >
+                            {levelThresholdLabel(level)}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                     <FormDescription>
-                      Only trigger for errors at this level
+                      An event that names no level counts as error
                     </FormDescription>
                     <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="min_event_count"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Minimum events</FormLabel>
+                    <FormControl>
+                      <Input
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={MAX_MIN_EVENT_COUNT}
+                        placeholder="Any count"
+                        className="w-full sm:w-[200px]"
+                        value={field.value ?? ''}
+                        onChange={(e) =>
+                          field.onChange(parseMinEventCount(e.target.value))
+                        }
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      Only fire once the group has at least this many events
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="open_issue"
+                render={({ field }) => (
+                  <FormItem>
+                    <OpenIssueField
+                      projectId={projectId}
+                      projectSlug={slug}
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      onLeave={() => saveFormDraft(draftKey, form.getValues())}
+                    />
                   </FormItem>
                 )}
               />

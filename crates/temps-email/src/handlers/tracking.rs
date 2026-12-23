@@ -13,9 +13,9 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use temps_auth::{deny_deployment_token, permission_guard, RequireAuth};
+use temps_authz::{deny_deployment_token, permission_guard, RequireAuth};
 use temps_core::{
-    error_builder::{bad_request, forbidden, internal_server_error, not_found},
+    error_builder::{bad_request, forbidden, internal_server_error},
     problemdetails::Problem,
     RequestMetadata,
 };
@@ -23,6 +23,7 @@ use tracing::{error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::emails::visible_email;
 use super::types::AppState;
 
 /// Extract IP and user agent from RequestMetadata extension (if available) or headers
@@ -213,7 +214,7 @@ pub struct GlobalEventsQuery {
 /// `EmailsRead` is held by the ordinary user role, so on its own it would hand
 /// every low-privilege user that instance-wide PII.
 fn require_instance_admin_for_global_tracking(
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     operation: &str,
 ) -> Result<(), Problem> {
     if auth.is_instance_admin() {
@@ -312,7 +313,7 @@ pub async fn get_global_events(
     require_instance_admin_for_global_tracking(&auth, "event feed")?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (events, total) = state
         .tracking_service
@@ -413,10 +414,7 @@ pub async fn get_email_tracking(
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
 
-    let email = state.email_service.get(email_id).await.map_err(|e| {
-        error!("Failed to get email: {}", e);
-        not_found().detail("Email not found").build()
-    })?;
+    let email = visible_email(&state, &auth, email_id).await?;
 
     let links = state
         .tracking_service
@@ -505,6 +503,7 @@ pub async fn get_email_events(
 
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
+    visible_email(&state, &auth, email_id).await?;
 
     let events = state
         .tracking_service
@@ -559,6 +558,7 @@ pub async fn get_email_links(
 
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
+    visible_email(&state, &auth, email_id).await?;
 
     let links = state
         .tracking_service
@@ -591,7 +591,7 @@ pub struct EventsQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temps_auth::{AuthContext, Permission, Role};
+    use temps_authz::{AuthContext, Permission, Role};
     use temps_entities::users;
 
     fn test_user(id: i32) -> users::Model {

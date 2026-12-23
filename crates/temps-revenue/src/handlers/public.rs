@@ -17,6 +17,14 @@
 //!   * We always return 2xx (or 4xx for a broken secret) so Stripe does
 //!     not retry forever. Duplicates and unknown event types count as
 //!     success.
+//!   * An integration whose signing secret is not saved yet answers 409 and
+//!     stores nothing. Providers treat any non-2xx as a failed delivery and
+//!     retry it (Stripe: up to three days in live mode), so events sent
+//!     before the secret is saved still arrive. It is not a 5xx because
+//!     nothing failed here, and an unauthenticated caller must not be able
+//!     to raise server errors at will. It tells whoever holds the 256-bit
+//!     URL only that setup is unfinished, which is what the person reading
+//!     the provider's delivery log needs to know.
 
 use std::sync::Arc;
 
@@ -30,7 +38,9 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::Serialize;
-use tracing::{error, warn};
+use temps_core::error_builder::ErrorBuilder;
+use temps_core::problemdetails::Problem;
+use tracing::{debug, error, warn};
 
 use crate::error::RevenueError;
 use crate::providers::ProviderError;
@@ -125,18 +135,43 @@ fn webhook_error_response(err: RevenueError) -> axum::response::Response {
         // 410 Gone — disabled integration. Stripe interprets this as
         // "stop retrying".
         RevenueError::IntegrationDisabled { .. } => StatusCode::GONE.into_response(),
+        // 409: nothing can be verified until the signing secret is saved.
+        RevenueError::SigningSecretMissing { integration_id } => {
+            debug!(integration_id, "refused a webhook: no signing secret yet");
+            signing_secret_missing_problem().into_response()
+        }
         // 400: mismatched provider in URL vs stored integration.
         RevenueError::ProviderMismatch { .. } => StatusCode::BAD_REQUEST.into_response(),
         // 400: unknown provider (e.g. old URL after we removed an adapter).
         RevenueError::UnknownProvider { .. } => StatusCode::BAD_REQUEST.into_response(),
         // Provider-layer errors map to the most appropriate HTTP code.
         RevenueError::Provider { source, .. } => provider_status(source).into_response(),
-        // Internal — log and 500.
-        other => {
-            error!("webhook internal error: {}", other);
+        // Internal — log and 500. The management-only variants cannot come
+        // out of ingestion; they are listed so a new variant forces a choice.
+        RevenueError::DuplicateIntegration { .. }
+        | RevenueError::IntegrationAwaitingSecret { .. }
+        | RevenueError::Validation { .. }
+        | RevenueError::EncryptionFailed { .. }
+        | RevenueError::DecryptionFailed { .. }
+        | RevenueError::RandomnessFailed { .. }
+        | RevenueError::Database(_) => {
+            error!("webhook internal error: {}", err);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Carries no integration or project identifier: the caller is not
+/// authenticated.
+fn signing_secret_missing_problem() -> Problem {
+    ErrorBuilder::new(StatusCode::CONFLICT)
+        .type_("https://temps.sh/probs/revenue-signing-secret-missing")
+        .title("Signing Secret Not Set")
+        .detail(
+            "This webhook URL has no signing secret yet, so the delivery cannot be verified and \
+             was not recorded. Save the provider's signing secret in Temps, then send it again.",
+        )
+        .build()
 }
 
 fn provider_status(err: &ProviderError) -> StatusCode {
@@ -146,6 +181,7 @@ fn provider_status(err: &ProviderError) -> StatusCode {
         | ProviderError::MalformedPayload { .. }
         | ProviderError::ReplayExpired => StatusCode::BAD_REQUEST,
         ProviderError::InvalidSignature => StatusCode::UNAUTHORIZED,
+        ProviderError::EmptySigningSecret => StatusCode::CONFLICT,
     }
 }
 
@@ -154,4 +190,61 @@ pub fn configure_public_routes() -> Router<Arc<PublicState>> {
         "/webhooks/revenue/{provider}/{path_token}",
         post(receive_webhook),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn answer(err: RevenueError) -> (StatusCode, String, String) {
+        let response = webhook_error_response(err);
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_answers_a_typed_409_without_identifiers() {
+        let (status, content_type, body) = answer(RevenueError::SigningSecretMissing {
+            integration_id: 98765,
+        })
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(content_type.contains("problem+json"), "{content_type}");
+        assert!(body.contains("revenue-signing-secret-missing"), "{body}");
+        assert!(!body.contains("98765"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_provider_handed_an_empty_secret_is_refused_too() {
+        let (status, _, _) = answer(RevenueError::Provider {
+            integration_id: 1,
+            source: ProviderError::EmptySigningSecret,
+        })
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_signature_still_answers_401() {
+        let (status, _, body) = answer(RevenueError::Provider {
+            integration_id: 1,
+            source: ProviderError::InvalidSignature,
+        })
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.is_empty());
+    }
 }

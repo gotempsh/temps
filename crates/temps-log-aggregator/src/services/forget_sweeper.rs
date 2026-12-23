@@ -85,6 +85,18 @@ impl ForgetSweeper {
             warn!(error = %e, "forget sweep: writing index rollups failed; retried next interval");
         }
 
+        match self.manifests.settle_abandoned_index_intents().await {
+            Ok(0) => {}
+            Ok(settled) => {
+                debug!(
+                    settled,
+                    "forget sweep: settled reindex write intents past their deadline"
+                )
+            }
+            Err(e) => {
+                warn!(error = %e, "forget sweep: could not settle abandoned reindex write intents")
+            }
+        }
         let seqs = match self.manifests.pending_forgets(batch).await {
             Ok(s) => s,
             Err(e) => {
@@ -97,10 +109,15 @@ impl ForgetSweeper {
         }
         report.more = seqs.len() as u32 >= batch;
 
+        let attempted_from = self.manifests.forget_clock().await;
         match self.line_index.forget_chunks(&seqs).await {
             Ok(()) => {
                 report.resolved = seqs.len() as u64;
-                if let Err(e) = self.manifests.resolve_forgets(&seqs).await {
+                let resolved = match attempted_from {
+                    Ok(at) => self.manifests.resolve_forgets(&seqs, at).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = resolved {
                     // The index confirmed the forget but the backlog row
                     // could not be cleared — the next sweep will just ask
                     // the index to forget an already-forgotten chunk again,
@@ -267,7 +284,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_forget_stays_queued_and_a_later_pass_resolves_it() {
-        let db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(_) => {
                 println!("Docker/DB not available, skipping test");

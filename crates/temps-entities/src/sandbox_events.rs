@@ -21,7 +21,8 @@ pub struct Model {
 
     /// Machine-readable operation, e.g. `created`, `stopped`, `resumed`,
     /// `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
-    /// `preview_password_cleared`, `source_seeded`, `destroyed`.
+    /// `preview_password_cleared`, `source_seeded`, `destroyed`,
+    /// `destroyed_by_retention`.
     pub event_type: String,
 
     /// Optional structured context for the event (new expiry, from/to disk

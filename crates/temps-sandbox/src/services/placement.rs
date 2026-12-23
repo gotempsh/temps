@@ -122,13 +122,74 @@ pub struct PlacementNode {
     pub eligible: bool,
     /// Why the node is not eligible, when it isn't.
     pub reason: Option<String>,
-    /// Sandboxes currently hosted on the node (not destroyed).
+    /// Sandboxes on the node whose compute is running.
+    pub running_sandboxes: u64,
+    /// Sandboxes on the node still being created: the image is being pulled
+    /// or the container started. Their rows already say `running`, so they
+    /// are counted here instead of in `running_sandboxes`.
+    #[serde(default)]
+    pub starting_sandboxes: u64,
+    /// Sandboxes on the node that are stopped: they keep their files and
+    /// placement and can be resumed, but use no CPU or memory.
+    pub stopped_sandboxes: u64,
+    /// Every sandbox the node holds that is not destroyed: running, stopped
+    /// and starting.
+    pub hosted_sandboxes: u64,
+    /// Deprecated: the same number as `hosted_sandboxes`. It counts stopped
+    /// sandboxes too, which the name did not say; read `running_sandboxes`
+    /// and `stopped_sandboxes` instead.
+    #[schema(deprecated)]
     pub live_sandboxes: u64,
     /// Labelled `temps.sh/role=dedicated`: automatic placement never picks
     /// it, but a sandbox that requests it by id or name may still run there
     /// when it is `eligible`. Always `false` for the control plane.
     #[serde(default)]
     pub dedicated: bool,
+    /// Whether the node would take a sandbox created without a node, were it
+    /// allowed: `false` for a dedicated worker, a control plane that runs no
+    /// workloads, and a node that cannot take sandboxes right now (offline,
+    /// build-only, being evicted). Lets a client tell, before saving an
+    /// allow-list, whether sandboxes created without a node would fail.
+    #[serde(default)]
+    pub takes_unrequested_sandboxes: bool,
+    /// Every backend a sandbox can ask for, and whether this node can run
+    /// it. A node that cannot says why, so a client can show the choice and
+    /// its fix rather than hide it.
+    #[serde(default)]
+    pub backends: Vec<NodeBackend>,
+}
+
+/// Whether one node can run sandboxes on one backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodeBackend {
+    pub backend: temps_sandbox_providers::SandboxBackend,
+    pub available: bool,
+    /// Why the node cannot run it, and how to fix that when it can be fixed.
+    pub reason: Option<String>,
+}
+
+/// Why a worker node cannot run `backend`: its agent creates Docker
+/// containers only (ADR-048).
+pub fn worker_backend_unavailable(backend: temps_sandbox_providers::SandboxBackend) -> String {
+    format!(
+        "the {backend} backend is not available on worker nodes, which run docker \
+         sandboxes only; use the docker backend or the control plane"
+    )
+}
+
+/// What a worker node can run, for [`PlacementNode::backends`].
+pub fn worker_backends() -> Vec<NodeBackend> {
+    temps_sandbox_providers::SELECTABLE_SANDBOX_BACKENDS
+        .into_iter()
+        .map(|backend| {
+            let available = temps_sandbox_providers::WORKER_SANDBOX_BACKENDS.contains(&backend);
+            NodeBackend {
+                backend,
+                available,
+                reason: (!available).then(|| worker_backend_unavailable(backend)),
+            }
+        })
+        .collect()
 }
 
 /// Why an otherwise active worker cannot take new sandboxes.
@@ -136,6 +197,9 @@ pub struct PlacementNode {
 pub enum Blocked {
     /// A build-only node (`temps.sh/role=builder`).
     BuildOnly,
+    /// A dedicated edge (`temps.sh/role=edge`, ADR-119 D1): it takes public
+    /// traffic and runs nothing else.
+    Edge,
     /// No heartbeat within [`HEARTBEAT_THRESHOLD_SECS`].
     NoHeartbeat,
     /// The node's agent address is plain `http://`. A sandbox call carries
@@ -151,6 +215,7 @@ impl Blocked {
     pub fn status_phrase(&self) -> &'static str {
         match self {
             Blocked::BuildOnly => "a build-only node",
+            Blocked::Edge => "an edge node, which takes public traffic and runs no sandboxes",
             Blocked::NoHeartbeat => "not sending heartbeats",
             Blocked::PlainHttp => {
                 "reachable only over a plain http:// address (sandboxes need an https (mTLS) \
@@ -167,7 +232,7 @@ impl Blocked {
                 "node address uses http://; sandboxes need an https (mTLS) node address".to_string()
             }
             Blocked::Evicting => "sandboxes on this node are being evicted".to_string(),
-            Blocked::BuildOnly | Blocked::NoHeartbeat => {
+            Blocked::BuildOnly | Blocked::Edge | Blocked::NoHeartbeat => {
                 format!("node is {}", self.status_phrase())
             }
         }
@@ -482,13 +547,13 @@ impl NodeProbe for EveryNodeReady {
 /// using the same resolver (and so the same mTLS client) as every other
 /// sandbox call to that node.
 pub struct ResolverNodeProbe {
-    resolver: std::sync::Arc<dyn temps_agents::sandbox::node_routing::RemoteNodeResolver>,
+    resolver: std::sync::Arc<dyn temps_sandbox_providers::node_routing::RemoteNodeResolver>,
     timeout: std::time::Duration,
 }
 
 impl ResolverNodeProbe {
     pub fn new(
-        resolver: std::sync::Arc<dyn temps_agents::sandbox::node_routing::RemoteNodeResolver>,
+        resolver: std::sync::Arc<dyn temps_sandbox_providers::node_routing::RemoteNodeResolver>,
     ) -> Self {
         Self {
             resolver,
@@ -535,8 +600,10 @@ impl NodeProbe for ResolverNodeProbe {
 pub fn describe(
     policy: &PlacementPolicy,
     workers: &[WorkerNode],
-    live: &HashMap<i32, u64>,
+    counts: &HashMap<i32, NodeSandboxCounts>,
 ) -> Vec<PlacementNode> {
+    let counts_of = |id: i32| counts.get(&id).copied().unwrap_or_default();
+    let control_plane_counts = counts_of(CONTROL_PLANE_NODE_ID);
     let cp_allowed = policy.allows(CONTROL_PLANE_NODE_ID);
     let cp_reason = if policy.control_plane_runs_no_workloads {
         Some(CONTROL_PLANE_RUNS_NO_WORKLOADS_REASON.to_string())
@@ -551,8 +618,16 @@ pub fn describe(
         allowed: cp_allowed,
         eligible: cp_allowed,
         reason: cp_reason,
-        live_sandboxes: live.get(&CONTROL_PLANE_NODE_ID).copied().unwrap_or(0),
+        running_sandboxes: control_plane_counts.running,
+        starting_sandboxes: control_plane_counts.starting,
+        stopped_sandboxes: control_plane_counts.stopped,
+        hosted_sandboxes: control_plane_counts.hosted(),
+        live_sandboxes: control_plane_counts.hosted(),
         dedicated: false,
+        takes_unrequested_sandboxes: !policy.control_plane_runs_no_workloads,
+        // Known only to the control plane's own provider; the service fills
+        // it in.
+        backends: Vec::new(),
     }];
     for w in workers {
         let allowed = policy.allows(w.id);
@@ -571,8 +646,14 @@ pub fn describe(
             allowed,
             eligible: allowed && active,
             reason,
-            live_sandboxes: live.get(&w.id).copied().unwrap_or(0),
+            running_sandboxes: counts_of(w.id).running,
+            starting_sandboxes: counts_of(w.id).starting,
+            stopped_sandboxes: counts_of(w.id).stopped,
+            hosted_sandboxes: counts_of(w.id).hosted(),
+            live_sandboxes: counts_of(w.id).hosted(),
             dedicated: w.dedicated,
+            takes_unrequested_sandboxes: active && !w.dedicated,
+            backends: worker_backends(),
         });
     }
     out
@@ -610,7 +691,9 @@ pub fn classify(n: nodes::Model, now: chrono::DateTime<chrono::Utc>) -> Option<W
     let stale = n
         .last_heartbeat
         .is_none_or(|at| (now - at).num_seconds() > HEARTBEAT_THRESHOLD_SECS);
-    let blocked = if build_only {
+    let blocked = if temps_core::node_labels::is_edge_node(&n.role, &n.labels) {
+        Some(Blocked::Edge)
+    } else if build_only {
         Some(Blocked::BuildOnly)
     } else if !is_https_address(&n.address) {
         Some(Blocked::PlainHttp)
@@ -628,35 +711,159 @@ pub fn classify(n: nodes::Model, now: chrono::DateTime<chrono::Utc>) -> Option<W
     })
 }
 
-#[derive(FromQueryResult)]
-struct NodeCount {
-    node_id: Option<i32>,
-    count: i64,
+/// The sandboxes one node holds, by state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeSandboxCounts {
+    /// Compute running.
+    pub running: u64,
+    /// Stopped: files and placement kept, no compute.
+    pub stopped: u64,
+    /// Still being created: the row says `running` (or a state this release
+    /// does not know) but no container is up yet.
+    pub starting: u64,
 }
 
-/// Live (non-destroyed) sandbox count per node; the control plane is id 0.
-pub async fn live_counts(db: &DatabaseConnection) -> Result<HashMap<i32, u64>, SandboxError> {
+impl NodeSandboxCounts {
+    /// Every sandbox the node holds that is not destroyed.
+    pub fn hosted(&self) -> u64 {
+        self.running + self.stopped + self.starting
+    }
+
+    fn add(&mut self, status: &str, count: u64) {
+        match status {
+            "running" => self.running += count,
+            "stopped" => self.stopped += count,
+            // Any state a later release adds: held by the node, neither
+            // running nor stopped yet.
+            _ => self.starting += count,
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct NodeStatusCount {
+    node_id: Option<i32>,
+    status: String,
+    count: i64,
+    /// How many of `count` are creates this process has in progress.
+    creating: i64,
+}
+
+/// Fold `(node, status, count, creating)` rows into per-node counts; the
+/// control plane (`node_id` NULL) is id 0. `creating` of a row's `count` are
+/// sandboxes this process is still creating: the create inserts the row as
+/// `running` before the image pull, so the stored status alone cannot tell
+/// them from running ones, and they count as starting.
+fn fold_counts(
+    rows: impl IntoIterator<Item = (Option<i32>, String, i64, i64)>,
+) -> HashMap<i32, NodeSandboxCounts> {
+    let mut counts: HashMap<i32, NodeSandboxCounts> = HashMap::new();
+    for (node_id, status, count, creating) in rows {
+        let count = u64::try_from(count).unwrap_or(0);
+        let node = counts
+            .entry(node_id.unwrap_or(CONTROL_PLANE_NODE_ID))
+            .or_default();
+        if status == "running" {
+            let creating = u64::try_from(creating).unwrap_or(0).min(count);
+            node.add("starting", creating);
+            node.add("running", count - creating);
+        } else {
+            node.add(&status, count);
+        }
+    }
+    counts
+}
+
+/// Sandboxes per node and state (not destroyed); the control plane is id 0.
+/// `creating` are the public ids of the sandboxes this process is still
+/// creating, counted as starting rather than running. One statement, so a
+/// create that fails while this reads is either counted (before its row is
+/// destroyed) or not, never split between two snapshots.
+pub async fn sandbox_counts(
+    db: &DatabaseConnection,
+    creating: &[String],
+) -> Result<HashMap<i32, NodeSandboxCounts>, SandboxError> {
+    use sea_orm::sea_query::{Expr, Func, SimpleExpr};
+    // SUM(CASE WHEN public_id IN (...) THEN 1 ELSE 0 END): inside the
+    // aggregate, so the bound list need not match a GROUP BY expression.
+    // An empty list renders as a false condition.
+    let in_progress =
+        Expr::col(sandboxes::Column::PublicId).is_in(creating.iter().map(String::as_str));
+    let creating_count =
+        Func::sum(Expr::case(in_progress, Expr::val(1i32)).finally(Expr::val(0i32)));
     let rows = sandboxes::Entity::find()
         .select_only()
         .column(sandboxes::Column::NodeId)
-        .column_as(
-            sea_orm::sea_query::Expr::col(sandboxes::Column::Id).count(),
-            "count",
-        )
+        .column(sandboxes::Column::Status)
+        .column_as(Expr::col(sandboxes::Column::Id).count(), "count")
+        .column_as(SimpleExpr::from(creating_count), "creating")
         .filter(sandboxes::Column::Status.ne("destroyed"))
         .group_by(sandboxes::Column::NodeId)
-        .into_model::<NodeCount>()
+        .group_by(sandboxes::Column::Status)
+        .into_model::<NodeStatusCount>()
         .all(db)
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            (
-                r.node_id.unwrap_or(CONTROL_PLANE_NODE_ID),
-                r.count.max(0) as u64,
-            )
-        })
-        .collect())
+    Ok(fold_counts(
+        rows.into_iter()
+            .map(|r| (r.node_id, r.status, r.count, r.creating)),
+    ))
+}
+
+/// Sandboxes held per node (not destroyed, whatever their state): what
+/// automatic placement balances, since a stopped sandbox keeps its files on
+/// the node and can be resumed there. The control plane is id 0.
+pub fn hosted_counts(counts: &HashMap<i32, NodeSandboxCounts>) -> HashMap<i32, u64> {
+    counts
+        .iter()
+        .map(|(node, counts)| (*node, counts.hosted()))
+        .collect()
+}
+
+/// [`hosted_counts`] read from the database. Whether a sandbox is still
+/// starting does not change what a node holds.
+pub async fn live_counts(db: &DatabaseConnection) -> Result<HashMap<i32, u64>, SandboxError> {
+    Ok(hosted_counts(&sandbox_counts(db, &[]).await?))
+}
+
+/// Whether a sandbox created without a node could be placed right now, and
+/// why not. Shown on the placement settings so an allow-list that leaves
+/// automatic placement nowhere to go (only dedicated workers, say) is caught
+/// when it is saved rather than on the next create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AutomaticPlacement {
+    /// A create that names no node would find a node.
+    pub available: bool,
+    /// Why it would not, phrased as the create would fail; `null` when
+    /// `available`.
+    pub reason: Option<String>,
+}
+
+/// Every node's placement state and where automatic placement would go.
+#[derive(Debug, Clone)]
+pub struct PlacementOverview {
+    pub nodes: Vec<PlacementNode>,
+    pub automatic_placement: AutomaticPlacement,
+}
+
+/// [`AutomaticPlacement`] for `policy`: what [`candidates`] answers for a
+/// create without a node. Nodes are not probed.
+pub fn automatic_placement(
+    policy: &PlacementPolicy,
+    workers: &[WorkerNode],
+    live: &HashMap<i32, u64>,
+) -> AutomaticPlacement {
+    match candidates(policy, workers, live, None) {
+        Ok(_) => AutomaticPlacement {
+            available: true,
+            reason: None,
+        },
+        Err(error) => AutomaticPlacement {
+            available: false,
+            reason: Some(format!(
+                "new sandboxes created without a node will fail: {error}"
+            )),
+        },
+    }
 }
 
 /// Display names for a set of node ids (missing ids are simply absent).
@@ -731,12 +938,14 @@ pub(crate) mod tests {
             compute_cidr: None,
             underlay_address: None,
             failover_at: None,
+            drain_requested_at: None,
             dns_resolver_running: None,
             dns_resolver_tasks_alive: None,
             dns_resolver_last_sync_at: None,
             dns_resolver_consecutive_failures: 0,
             dns_resolver_last_error: None,
             dns_resolver_record_count: None,
+            deployments_without_resolver: None,
             build_limits: None,
             public_ingress_enabled: false,
             public_ingress_running: None,
@@ -745,12 +954,15 @@ pub(crate) mod tests {
             public_ingress_route_count: None,
             public_ingress_unsupported_route_count: None,
             public_ingress_unsupported_reasons: serde_json::json!([]),
+            public_ingress_lease_secs: None,
             occupied_ranges: None,
             overlay_status: None,
             overlay_last_error: None,
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
+            overlay_vxlan_vni: None,
             created_at: now,
             updated_at: now,
         }
@@ -776,6 +988,22 @@ pub(crate) mod tests {
         row.labels = serde_json::json!({ "temps.sh/role": "builder" });
         let w = classify(row, now).unwrap();
         assert_eq!(w.blocked, Some(Blocked::BuildOnly));
+    }
+
+    /// ADR-119 D1: an edge takes no sandbox, by its label or by the role
+    /// column the old `temps edge` command set.
+    #[test]
+    fn classify_blocks_edge_nodes_whatever_their_health() {
+        let now = chrono::Utc::now();
+        let mut labelled = node_row("worker", "active", Some(10));
+        labelled.labels = serde_json::json!({ "temps.sh/role": "edge" });
+        let w = classify(labelled, now).unwrap();
+        assert_eq!(w.blocked, Some(Blocked::Edge));
+        assert!(w.placeable().is_err());
+
+        let w = classify(node_row("edge", "active", Some(10)), now).unwrap();
+        assert_eq!(w.blocked, Some(Blocked::Edge));
+        assert!(Blocked::Edge.reason().contains("edge node"));
     }
 
     /// Sandbox calls carry the node token, env vars and file contents, so a
@@ -1102,7 +1330,7 @@ pub(crate) mod tests {
             matches!(&err, SandboxError::NodeNotReady { status, .. } if status == "a build-only node"),
             "{err:?}"
         );
-        let rows = describe(&all(), &ws, &live);
+        let rows = describe(&all(), &ws, &HashMap::new());
         let w1 = rows.iter().find(|n| n.id == 3).unwrap();
         assert!(!w1.eligible);
         assert_eq!(w1.reason.as_deref(), Some("node is a build-only node"));
@@ -1135,10 +1363,30 @@ pub(crate) mod tests {
 
     #[test]
     fn describe_marks_eligibility_and_reasons() {
-        let rows = describe(&only(&[0, 3, 5]), &workers(), &HashMap::from([(3, 2)]));
+        let counts = HashMap::from([(
+            3,
+            NodeSandboxCounts {
+                running: 2,
+                stopped: 13,
+                starting: 1,
+            },
+        )]);
+        let rows = describe(&only(&[0, 3, 5]), &workers(), &counts);
         assert_eq!(rows.len(), 4);
         assert!(rows[0].is_control_plane && rows[0].eligible);
-        assert!(rows[1].eligible && rows[1].live_sandboxes == 2);
+        assert!(rows[1].eligible);
+        assert_eq!(rows[1].running_sandboxes, 2);
+        assert_eq!(rows[1].stopped_sandboxes, 13);
+        assert_eq!(rows[1].starting_sandboxes, 1);
+        assert_eq!(rows[1].hosted_sandboxes, 16);
+        assert_eq!(rows[1].live_sandboxes, 16, "kept for older clients");
+        assert_eq!(rows[0].hosted_sandboxes, 0);
+        assert!(rows[0].takes_unrequested_sandboxes);
+        assert!(
+            rows[2].takes_unrequested_sandboxes,
+            "an excluded but active worker would take them were it allowed"
+        );
+        assert!(!rows[3].takes_unrequested_sandboxes, "offline");
         assert!(!rows[2].allowed && !rows[2].eligible);
         assert!(rows[3].allowed && !rows[3].eligible);
         assert_eq!(rows[3].reason.as_deref(), Some("node is offline"));
@@ -1171,7 +1419,7 @@ pub(crate) mod tests {
             err.to_string().contains("having its sandboxes evicted"),
             "{err}"
         );
-        let rows = describe(&all(), &ws, &live);
+        let rows = describe(&all(), &ws, &HashMap::new());
         let w1 = rows.iter().find(|n| n.id == 3).unwrap();
         assert!(!w1.eligible);
         assert_eq!(
@@ -1424,15 +1672,17 @@ pub(crate) mod tests {
     }
 
     /// A resolver whose node never answers, or answers as configured.
-    struct StaticResolver(Arc<dyn temps_agents::sandbox::SandboxProvider>);
+    struct StaticResolver(Arc<dyn temps_sandbox_providers::SandboxProvider>);
 
     #[async_trait::async_trait]
-    impl temps_agents::sandbox::node_routing::RemoteNodeResolver for StaticResolver {
+    impl temps_sandbox_providers::node_routing::RemoteNodeResolver for StaticResolver {
         async fn provider_for(
             &self,
             _node_id: i32,
-        ) -> Result<Arc<dyn temps_agents::sandbox::SandboxProvider>, temps_agents::error::AgentError>
-        {
+        ) -> Result<
+            Arc<dyn temps_sandbox_providers::SandboxProvider>,
+            temps_agent_core::error::AgentError,
+        > {
             Ok(self.0.clone())
         }
     }
@@ -1440,17 +1690,21 @@ pub(crate) mod tests {
     struct UnresolvableNode;
 
     #[async_trait::async_trait]
-    impl temps_agents::sandbox::node_routing::RemoteNodeResolver for UnresolvableNode {
+    impl temps_sandbox_providers::node_routing::RemoteNodeResolver for UnresolvableNode {
         async fn provider_for(
             &self,
             node_id: i32,
-        ) -> Result<Arc<dyn temps_agents::sandbox::SandboxProvider>, temps_agents::error::AgentError>
-        {
-            Err(temps_agents::error::AgentError::SandboxNodeUnavailable {
-                node_id,
-                node_name: "worker-2".into(),
-                reason: "the node is offline".into(),
-            })
+        ) -> Result<
+            Arc<dyn temps_sandbox_providers::SandboxProvider>,
+            temps_agent_core::error::AgentError,
+        > {
+            Err(
+                temps_agent_core::error::AgentError::SandboxNodeUnavailable {
+                    node_id,
+                    node_name: "worker-2".into(),
+                    reason: "the node is offline".into(),
+                },
+            )
         }
     }
 
@@ -1464,7 +1718,7 @@ pub(crate) mod tests {
 
         // A provider that reports itself available passes.
         let probe = ResolverNodeProbe::new(Arc::new(StaticResolver(Arc::new(
-            temps_agents::sandbox::local::LocalSandboxProvider::new(),
+            temps_sandbox_providers::local::LocalSandboxProvider::new(),
         ))));
         assert_eq!(probe.check(4).await, Ok(()));
     }
@@ -1473,13 +1727,13 @@ pub(crate) mod tests {
     async fn resolver_probe_gives_up_on_a_node_that_does_not_answer() {
         struct Hangs;
         #[async_trait::async_trait]
-        impl temps_agents::sandbox::node_routing::RemoteNodeResolver for Hangs {
+        impl temps_sandbox_providers::node_routing::RemoteNodeResolver for Hangs {
             async fn provider_for(
                 &self,
                 _node_id: i32,
             ) -> Result<
-                Arc<dyn temps_agents::sandbox::SandboxProvider>,
-                temps_agents::error::AgentError,
+                Arc<dyn temps_sandbox_providers::SandboxProvider>,
+                temps_agent_core::error::AgentError,
             > {
                 std::future::pending().await
             }
@@ -1490,5 +1744,145 @@ pub(crate) mod tests {
         };
         let reason = probe.check(4).await.unwrap_err();
         assert!(reason.contains("did not answer"), "{reason}");
+    }
+
+    /// A worker runs Docker sandboxes only (ADR-048): the placement listing
+    /// says so per backend, with the alternative, rather than leaving the
+    /// console to discover it from a failed create.
+    #[test]
+    fn a_worker_offers_docker_and_explains_the_other_backends() {
+        use temps_sandbox_providers::SandboxBackend;
+        let rows = describe(&all(), &workers(), &HashMap::new());
+
+        // The control plane's backends come from its provider, not from here.
+        assert!(rows[0].is_control_plane && rows[0].backends.is_empty());
+        let worker = &rows[1];
+        let available: Vec<_> = worker
+            .backends
+            .iter()
+            .filter(|b| b.available)
+            .map(|b| b.backend)
+            .collect();
+        assert_eq!(available, vec![SandboxBackend::Docker]);
+        for backend in worker.backends.iter().filter(|b| !b.available) {
+            let reason = backend.reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.contains(&backend.backend.to_string()) && reason.contains("control plane"),
+                "{backend:?}"
+            );
+        }
+    }
+
+    /// The reported setup: control plane unticked, the only allowed node a
+    /// dedicated worker. Nothing can take a sandbox created without a node,
+    /// and the status says so in the words the create would fail with.
+    #[test]
+    fn only_dedicated_workers_allowed_leaves_automatic_placement_nowhere() {
+        let status = automatic_placement(&only(&[3]), &workers_with_dedicated(), &HashMap::new());
+        assert!(!status.available);
+        let reason = status.reason.expect("a reason");
+        assert!(
+            reason.starts_with("new sandboxes created without a node will fail"),
+            "{reason}"
+        );
+        assert!(reason.contains("dedicated"), "{reason}");
+
+        // An ordinary worker beside it takes them.
+        let status =
+            automatic_placement(&only(&[3, 4]), &workers_with_dedicated(), &HashMap::new());
+        assert_eq!(
+            status,
+            AutomaticPlacement {
+                available: true,
+                reason: None
+            }
+        );
+        // So does the control plane.
+        assert!(
+            automatic_placement(&only(&[0, 3]), &workers_with_dedicated(), &HashMap::new())
+                .available
+        );
+        let rows = describe(&only(&[3]), &workers_with_dedicated(), &HashMap::new());
+        assert!(
+            !rows
+                .iter()
+                .find(|n| n.id == 3)
+                .unwrap()
+                .takes_unrequested_sandboxes
+        );
+        assert!(
+            rows.iter()
+                .find(|n| n.id == 4)
+                .unwrap()
+                .takes_unrequested_sandboxes
+        );
+        let rows = describe(&no_workloads(None), &workers(), &HashMap::new());
+        assert!(
+            !rows[0].takes_unrequested_sandboxes,
+            "a control plane without workloads"
+        );
+        // An empty list disables sandbox creation, and says so.
+        assert!(!automatic_placement(&only(&[]), &workers(), &HashMap::new()).available);
+    }
+
+    #[test]
+    fn counts_are_split_by_state_per_node() {
+        let counts = fold_counts([
+            (None, "running".to_string(), 1, 0),
+            (Some(3), "running".to_string(), 2, 0),
+            (Some(3), "stopped".to_string(), 13, 0),
+            (Some(3), "pending".to_string(), 1, 0),
+            (Some(4), "stopped".to_string(), 5, 0),
+        ]);
+        assert_eq!(
+            counts[&3],
+            NodeSandboxCounts {
+                running: 2,
+                stopped: 13,
+                starting: 1
+            }
+        );
+        assert_eq!(counts[&3].hosted(), 16);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].running, 1);
+        assert_eq!(counts[&4].running, 0);
+        // Placement still balances on every sandbox a node holds: a stopped
+        // one keeps its files there and is resumed there.
+        assert_eq!(hosted_counts(&counts)[&4], 5);
+    }
+
+    /// A create inserts its row as `running` before the image pull; while
+    /// it is in progress the node reports it as starting, and what the node
+    /// holds is unchanged.
+    #[test]
+    fn creates_in_progress_count_as_starting_not_running() {
+        let counts = fold_counts([
+            (None, "running".to_string(), 3, 2),
+            (Some(4), "running".to_string(), 1, 1),
+            (Some(4), "stopped".to_string(), 2, 0),
+            // A stopped row is never a create in progress, whatever the
+            // id list says.
+            (Some(5), "stopped".to_string(), 1, 1),
+            // Never more starting than the row count.
+            (Some(6), "running".to_string(), 1, 5),
+        ]);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].running, 1);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].starting, 2);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].hosted(), 3);
+        assert_eq!(
+            counts[&4],
+            NodeSandboxCounts {
+                running: 0,
+                stopped: 2,
+                starting: 1
+            }
+        );
+        assert_eq!(counts[&5].stopped, 1);
+        assert_eq!(counts[&5].starting, 0);
+        assert_eq!(counts[&6].starting, 1);
+        assert_eq!(counts[&6].running, 0);
+        assert!(
+            !counts.contains_key(&9),
+            "a node with no sandbox rows is not invented"
+        );
     }
 }

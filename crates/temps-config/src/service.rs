@@ -5,8 +5,9 @@ use crate::resolve_installation_secrets;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -15,6 +16,12 @@ use temps_database::DbConnection;
 use temps_entities::{external_services, network_config, node_enrollment_tokens, nodes, settings};
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+mod cloud_external_url;
+mod hostname_claim;
+
+pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
+
 // Well-known paths relative to data_dir
 pub const STATIC_DIR_NAME: &str = "static";
 pub const PIPELINE_LOGS_DIR_NAME: &str = "logs";
@@ -44,12 +51,16 @@ pub async fn anonymous_telemetry_preference(
 /// from `AppSettings`' serde field name.
 const GEO_SETTINGS_KEY: &str = "geo";
 
+use crate::AgentSandboxSettings;
+use crate::AnalyticsRetentionSettings;
+use crate::AppSettings;
+use crate::BlobSettings;
+use crate::BuildLimitsSettings;
+use crate::GeoLicenseKeyIntent;
+use crate::KvSettings;
+use crate::PreviewGatewaySettings;
 use serde_derive::{Deserialize, Serialize};
-use temps_core::{
-    AgentSandboxSettings, AnalyticsRetentionSettings, AppSettings, BlobSettings,
-    BuildLimitsSettings, ClickHouseCompression, GeoLicenseKeyIntent, KvSettings,
-    ObservabilityRetentionSettings, PreviewGatewaySettings, PublicHostnameStrategy,
-};
+use temps_core::{ClickHouseCompression, ObservabilityRetentionSettings, PublicHostnameStrategy};
 
 /// Whether a settings write explicitly changes outbound private-network trust.
 pub enum TrustedPrivateNetworksIntent {
@@ -57,19 +68,101 @@ pub enum TrustedPrivateNetworksIntent {
     Replace(Vec<String>),
 }
 
+/// Whether a settings write explicitly changes inbound proxy trust.
+pub enum TrustedProxyRangesIntent {
+    Unchanged,
+    Replace(Vec<String>),
+}
+
 /// Values from the locked row and the committed update, for accurate auditing.
 pub struct SettingsUpdateResult {
+    pub previous_trusted_proxy_cidrs: Vec<String>,
+    pub trusted_proxy_cidrs: Vec<String>,
     pub previous_trusted_private_networks: Vec<String>,
     pub trusted_private_networks: Vec<String>,
+    pub previous_unrouted_hosts: crate::UnroutedHostSettings,
+    pub unrouted_hosts: crate::UnroutedHostSettings,
+    /// Revision of the saved settings, when the write carried a
+    /// [`SettingsRevisionCheck`].
+    pub revision: Option<String>,
+}
+
+/// Optimistic-concurrency preconditions on a settings write: the revision a
+/// client read (`expected`) and the document the caller merged the request
+/// onto (`merge_base`).
+///
+/// The revision is computed by the caller's `revision_of` (the handler's,
+/// over the masked view a reader sees), so this crate never decides what a
+/// revision covers. It is compared with the row the write locks, so no save
+/// can land between the check and the write.
+#[derive(Debug, Clone)]
+pub struct SettingsRevisionCheck {
+    /// The revision the client read. `None` writes unconditionally; the
+    /// saved revision is still returned.
+    pub expected: Option<String>,
+    pub revision_of: fn(&AppSettings) -> String,
+    /// The stored document the caller merged the request onto (omitted
+    /// fields, masked secrets). The write is refused when the locked row no
+    /// longer matches it, whether or not a revision was expected: every
+    /// field the client did not send would otherwise be written back from
+    /// this older base, reverting what another save stored since. With an
+    /// `expected` revision that is [`ConfigServiceError::StaleRevision`]
+    /// (the revision covers only what a reader sees, so a rotated credential
+    /// can change underneath a matching one); without one it is
+    /// [`ConfigServiceError::MergeBaseMoved`], and the caller merges again
+    /// onto the current row. Sections the write keeps from the locked row
+    /// anyway are not compared.
+    pub merge_base: Option<AppSettings>,
+}
+
+/// Sections a generic settings write takes from the locked row whatever the
+/// caller sent (their dedicated writers own them), so a change to them since
+/// the caller's merge base cannot be reverted and does not make it stale.
+const KEPT_FROM_LOCKED_ROW: [&str; 10] = [
+    "plugin_installation_reporting_enabled",
+    "anonymous_telemetry_enabled",
+    "preview_gateway",
+    "kv",
+    "blob",
+    "vault_agent_proxy",
+    "managed_service_healthchecks",
+    "shield",
+    "trusted_private_networks",
+    "trusted_proxy_cidrs",
+];
+
+/// Whether a write merged onto `base` would revert something stored in
+/// `locked` since: they differ outside [`KEPT_FROM_LOCKED_ROW`]. Compared in
+/// memory only, credentials included; nothing of it is returned.
+fn merge_base_is_stale(base: &AppSettings, locked: &AppSettings) -> bool {
+    let comparable = |settings: &AppSettings| {
+        let mut value = serde_json::to_value(settings).unwrap_or_default();
+        if let Some(map) = value.as_object_mut() {
+            for key in KEPT_FROM_LOCKED_ROW {
+                map.remove(key);
+            }
+            if let Some(multi_node) = map.get_mut("multi_node").and_then(|v| v.as_object_mut()) {
+                for key in [
+                    "cluster_ca_cert_pem",
+                    "cluster_ca_key_encrypted",
+                    "join_token_hash",
+                ] {
+                    multi_node.remove(key);
+                }
+            }
+            if let Some(sandbox) = map.get_mut("agent_sandbox").and_then(|v| v.as_object_mut()) {
+                sandbox.remove("allowed_node_ids");
+            }
+        }
+        value
+    };
+    comparable(base) != comparable(locked)
 }
 
 /// Rebase credential-owned fields onto the row locked by the settings writer.
 /// A bulk settings payload (including one built from an older GET) is never
 /// allowed to create, restore, or verify a provider credential.
-pub(crate) fn preserve_provider_credential_proof(
-    incoming: &mut AppSettings,
-    current: &AppSettings,
-) {
+pub fn preserve_provider_credential_proof(incoming: &mut AppSettings, current: &AppSettings) {
     for (id, current_cfg) in &current.agent_sandbox.providers {
         match incoming.agent_sandbox.providers.get_mut(id) {
             Some(candidate) => {
@@ -137,6 +230,15 @@ pub(crate) fn preserve_geo_recorded_state(
 pub enum ConfigServiceError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
+
+    #[error(transparent)]
+    StaleRevision(temps_core::revision::StaleRevision),
+
+    #[error(
+        "Platform settings (row 1) were saved again while this save was being prepared, so \
+         nothing was written: merge the change onto the settings as they are now and save again"
+    )]
+    MergeBaseMoved,
 
     #[error("Failed to read external TLS policy from settings row 1: {source}")]
     ExternalTlsSettingDatabase {
@@ -206,6 +308,15 @@ pub enum ConfigServiceError {
     #[error("Setting not found: {key}")]
     SettingNotFound { key: String },
 
+    /// This read waited for another caller's settings reload, which failed;
+    /// it did not query the database again. The failing reload's caller got
+    /// (and logged) the underlying database error.
+    #[error(
+        "Settings row 1 could not be reloaded: {failed_reloads} reload(s) failed while this read \
+         waited, so it did not query the database again"
+    )]
+    SettingsReloadFailed { failed_reloads: u64 },
+
     #[error("Invalid configuration: {details}")]
     InvalidConfiguration { details: String },
 
@@ -216,6 +327,16 @@ pub enum ConfigServiceError {
     /// while the settings save was in flight (#1412).
     #[error("Public ingress hostname '{hostname}' is attached to a status page")]
     PublicIngressHostnameInUse { hostname: String },
+
+    #[error(
+        "Could not check whether an application on this instance serves '{hostname}', so it was \
+         not taken for the console: {source}"
+    )]
+    HostnameUnverifiable {
+        hostname: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 
     #[error("Cluster CA is not initialized")]
     ClusterCaNotInitialized,
@@ -487,6 +608,10 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// Create a new configuration with minimal parameters
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "bootstrap: ServerConfig assembly (data dir, listener addresses, admin allow-lists, Postgres/ClickHouse connection settings) runs before the database exists"
+    )]
     pub fn new(
         address: String,
         database_url: String,
@@ -496,11 +621,16 @@ impl ServerConfig {
         // Determine data directory from env or use default
         let data_dir = std::env::var("TEMPS_DATA_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| {
+            .or_else(|_| {
                 dirs::home_dir()
-                    .expect("Could not find home directory")
-                    .join(".temps")
-            });
+                    .map(|home| home.join(".temps"))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Cannot determine the data directory: TEMPS_DATA_DIR is unset and \
+                             the home directory is unknown; set TEMPS_DATA_DIR"
+                        )
+                    })
+            })?;
 
         // Create data directory if it doesn't exist
         fs::create_dir_all(&data_dir)?;
@@ -509,8 +639,11 @@ impl ServerConfig {
         let auth_secret = installation_secrets.auth_secret;
         let encryption_key = installation_secrets.encryption_key;
 
-        // Get console address - use a random available port
-        let console_address = console_address.unwrap_or_else(Self::get_random_console_address);
+        // Get console address - hold a random available port until it is served
+        let console_address = match console_address {
+            Some(address) => address,
+            None => crate::loopback_reservation::reserve_loopback_address()?,
+        };
 
         // Admin listener (opt-in). When unset, the existing single-listener
         // mode is used and every route binds to `console_address`.
@@ -646,11 +779,12 @@ impl ServerConfig {
     /// address directly. A split console must not call this: a sibling
     /// `temps proxy` cannot discover a random port, so there the listener is
     /// only bound when `--console-ingress-address` names one.
-    pub fn with_default_ingress_listener(mut self) -> Self {
+    pub fn with_default_ingress_listener(mut self) -> std::io::Result<Self> {
         if self.public_surface_address().is_none() {
-            self.console_ingress_address = Some(Self::get_random_console_address());
+            self.console_ingress_address =
+                Some(crate::loopback_reservation::reserve_loopback_address()?);
         }
-        self
+        Ok(self)
     }
 
     /// The address of the listener that serves only the console's public
@@ -667,14 +801,6 @@ impl ServerConfig {
         self.console_ingress_address
             .as_deref()
             .filter(|address| !address.is_empty())
-    }
-
-    /// Get a random available port for console address
-    fn get_random_console_address() -> String {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("Failed to bind to random port");
-        let port = listener.local_addr().unwrap().port();
-        format!("127.0.0.1:{}", port)
     }
 
     // Helper methods
@@ -708,6 +834,10 @@ impl ServerConfig {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bootstrap: part of ServerConfig assembly (TEMPS_DOCKER_EXTRA_NETWORKS), read before the database exists"
+)]
 fn parse_csv_env(key: &str) -> Vec<String> {
     std::env::var(key)
         .ok()
@@ -894,12 +1024,18 @@ pub async fn stateless_telemetry_anonymous_id(
 
 #[derive(Default)]
 struct SettingsCacheState {
-    snapshot: Option<(AppSettings, std::time::Instant)>,
     /// Monotonic generation protecting publication from stale in-flight
-    /// database reads. Kept under the same lock as the snapshot and global TLS
-    /// publication so invalidation cannot split the generation check from its
+    /// database reads. The snapshot ([`ConfigService::settings_snapshot`]) and
+    /// the global TLS publication are only changed while this lock is held for
+    /// writing, so invalidation cannot split the generation check from its
     /// side effects.
     generation: u64,
+}
+
+/// A cached settings row and when it was read.
+struct CachedSettings {
+    settings: Arc<AppSettings>,
+    fetched_at: std::time::Instant,
 }
 
 /// What the analytics retention sweep needs from the settings row; see
@@ -922,6 +1058,21 @@ pub struct ConfigService {
     /// write-through by `update_settings`; otherwise refreshed after
     /// `SETTINGS_CACHE_TTL`.
     settings_cache: tokio::sync::RwLock<SettingsCacheState>,
+    /// The cached settings, read without a lock: the proxy reads settings
+    /// several times per request on every data-plane thread, and a lock (even
+    /// a read lock) plus a deep copy per read showed up in its profile. Only
+    /// replaced or cleared while `settings_cache` is held for writing.
+    settings_snapshot: arc_swap::ArcSwapOption<CachedSettings>,
+    /// Held by the one caller reloading the snapshot. While it is held,
+    /// callers serve the expired snapshot, or, when there is none, wait for
+    /// the reload instead of each querying the database.
+    settings_refresh: tokio::sync::Mutex<()>,
+    /// Reloads through `settings()` that failed. A caller that waited behind
+    /// a failed reload returns at once rather than querying again, so during
+    /// a database outage waiting requests fail together, not one timeout
+    /// after another.
+    settings_reload_failures: std::sync::atomic::AtomicU64,
+    expose_platform_identity: std::sync::atomic::AtomicBool,
     /// Background task that LISTENs on the Postgres `settings_change` channel and
     /// invalidates `settings_cache` the instant another process writes settings.
     /// The 5s `SETTINGS_CACHE_TTL` remains as a safety net for any missed NOTIFY.
@@ -936,6 +1087,15 @@ pub struct ConfigService {
     /// reach subscribers. Subscribers are woken only when the value actually
     /// changes. See [`ConfigService::subscribe_build_limits`].
     build_limits: tokio::sync::watch::Sender<Option<BuildLimitsSettings>>,
+    /// The managed service healthcheck defaults of the newest settings
+    /// snapshot that reached the cache, fed like `build_limits`. See
+    /// [`ConfigService::subscribe_managed_service_healthchecks`].
+    managed_service_healthchecks:
+        tokio::sync::watch::Sender<Option<crate::ManagedServiceHealthcheckSettings>>,
+    /// The screenshot settings of the newest settings snapshot that reached
+    /// the cache, fed like `build_limits`. See
+    /// [`ConfigService::subscribe_screenshots`].
+    screenshots: tokio::sync::watch::Sender<Option<crate::ScreenshotSettings>>,
     /// The ClickHouse wire-compression mode this process builds its clients
     /// with. Resolved once at startup from the stored
     /// `clickhouse.compression` setting (see
@@ -953,6 +1113,16 @@ pub struct ConfigService {
 /// (TLS verification and the outbound SSRF trust list), so they never await
 /// a DB lookup. Always called under the settings-cache generation guard.
 fn publish_process_wide_settings(settings: &AppSettings) {
+    let proxy_ranges = match temps_core::trusted_proxies::TrustedProxyRanges::parse(
+        &settings.trusted_proxy_cidrs,
+    ) {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            warn!(%error, "Invalid stored trusted proxy ranges; forwarded headers from those peers are ignored");
+            temps_core::trusted_proxies::TrustedProxyRanges::default()
+        }
+    };
+    temps_core::trusted_proxies::set_trusted_proxy_ranges(proxy_ranges);
     temps_core::tls::set_insecure_tls(settings.insecure_tls);
     // Auth cookies take `Secure` from this trusted value rather than from
     // client-supplied headers (see `temps_core::secure_cookie_for_request`).
@@ -987,8 +1157,14 @@ impl ConfigService {
             config,
             db,
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
+            settings_snapshot: arc_swap::ArcSwapOption::empty(),
+            settings_refresh: tokio::sync::Mutex::new(()),
+            settings_reload_failures: std::sync::atomic::AtomicU64::new(0),
+            expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
+            managed_service_healthchecks: tokio::sync::watch::channel(None).0,
+            screenshots: tokio::sync::watch::channel(None).0,
             clickhouse_compression: ClickHouseCompression::default(),
         }
     }
@@ -1005,9 +1181,58 @@ impl ConfigService {
         self.build_limits.subscribe()
     }
 
-    /// Hand the build limits of a snapshot that is becoming the cached one to
-    /// subscribers. Called under the settings-cache generation guard, like
-    /// [`publish_process_wide_settings`], so a stale read cannot publish.
+    /// Follow the managed service healthcheck defaults
+    /// (`AppSettings.managed_service_healthchecks`).
+    ///
+    /// Like [`Self::subscribe_build_limits`]: the receiver holds the latest
+    /// value (`None` until settings have been read once) and is notified
+    /// only when the defaults change, whichever process saved them. The
+    /// providers plugin uses this to give containers this process creates
+    /// a default another process saved.
+    pub fn subscribe_managed_service_healthchecks(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::ManagedServiceHealthcheckSettings>> {
+        self.managed_service_healthchecks.subscribe()
+    }
+
+    /// Follow the screenshot settings (`AppSettings.screenshots`).
+    ///
+    /// Like [`Self::subscribe_build_limits`]: the receiver holds the latest
+    /// value (`None` until settings have been read once) and is notified
+    /// only when the settings change, whichever process saved them. The
+    /// screenshot service uses this to prepare its provider (download
+    /// Chromium) as soon as screenshots are switched on, not on the first
+    /// capture.
+    pub fn subscribe_screenshots(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::ScreenshotSettings>> {
+        self.screenshots.subscribe()
+    }
+
+    /// Hand the settings that have subscribers, from a snapshot that is
+    /// becoming the cached one, to them. Called under the settings-cache
+    /// generation guard, like [`publish_process_wide_settings`], so a stale
+    /// read cannot publish.
+    fn publish_subscribed_settings(&self, settings: &AppSettings) {
+        self.publish_build_limits(settings);
+        self.screenshots.send_if_modified(|current| {
+            if current.as_ref() == Some(&settings.screenshots) {
+                return false;
+            }
+            *current = Some(settings.screenshots.clone());
+            true
+        });
+        let healthchecks = settings.managed_service_healthchecks;
+        self.managed_service_healthchecks
+            .send_if_modified(|current| {
+                if *current == Some(healthchecks) {
+                    return false;
+                }
+                *current = Some(healthchecks);
+                true
+            });
+    }
+
     fn publish_build_limits(&self, settings: &AppSettings) {
         let published = self.build_limits.send_if_modified(|current| {
             if current.as_ref() == Some(&settings.build_limits) {
@@ -1320,6 +1545,76 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             .unwrap_or_else(|| "http://localho.st".to_string()))
     }
 
+    /// The address deployed containers are given to call Temps
+    /// (`TEMPS_API_URL`), with whether it can work from inside a container
+    /// at all.
+    pub async fn workload_api_address(
+        &self,
+    ) -> Result<temps_core::workload_api_address::WorkloadApiAddress, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        let (base, configured) =
+            self.container_reachable_base(&settings, settings.external_url.as_deref());
+        Ok(temps_core::workload_api_address::WorkloadApiAddress::from_base_url(&base, configured))
+    }
+
+    /// Base URL a deployed container calls Temps on: `TEMPS_API_URL` (with
+    /// `/api`). No trailing slash.
+    ///
+    /// The external URL when containers can reach it. When it is unset, or
+    /// names the machine itself (`localhost`, a `localho.st` name), it would
+    /// point a container at itself, so the internal URL is used instead
+    /// ([`Self::resolve_internal_url`]: the `internal_url` setting, else
+    /// `host.docker.internal` on the proxy port).
+    pub async fn workload_api_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        Ok(self
+            .container_reachable_base(&settings, settings.external_url.as_deref())
+            .0)
+    }
+
+    /// Base URL a deployed container's own server code reports to: its
+    /// telemetry endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) and its
+    /// error-reporting DSN (`SENTRY_DSN`). The public ingress URL when it is
+    /// set, else the external URL, else the internal URL when that is unset or
+    /// names the machine itself. The external URL may be a private address for
+    /// operators, which containers cannot connect to; a public ingress is
+    /// there to be reported to. Browser bundles keep the public ingress URL
+    /// ([`Self::get_public_ingress_url`]): a browser runs outside the
+    /// container.
+    pub async fn workload_reporting_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        let configured = settings.configured_public_ingress_url();
+        Ok(self
+            .container_reachable_base(&settings, configured.as_deref())
+            .0)
+    }
+
+    /// `configured_url` when a container can reach it, else the internal URL.
+    /// Also says whether the returned URL was set by an operator (the
+    /// internal URL always counts as set: it has a working default).
+    fn container_reachable_base(
+        &self,
+        settings: &AppSettings,
+        configured_url: Option<&str>,
+    ) -> (String, bool) {
+        use temps_core::workload_api_address::{WorkloadApiAddress, WorkloadApiAddressProblem};
+
+        let configured_url = configured_url
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty());
+        let base = configured_url.unwrap_or("http://localho.st");
+        let address = WorkloadApiAddress::from_base_url(base, configured_url.is_some());
+        match address.problem {
+            Some(WorkloadApiAddressProblem::NotConfigured)
+            | Some(WorkloadApiAddressProblem::PointsAtItself) => {
+                (settings.resolve_internal_url(self.proxy_port()), true)
+            }
+            Some(WorkloadApiAddressProblem::Invalid) | None => {
+                (base.to_string(), configured_url.is_some())
+            }
+        }
+    }
+
     /// Base URL handed to third parties that call back into Temps (ADR-051):
     /// `public_ingress_url` when set, `external_url` otherwise, the local
     /// default when neither is. No trailing slash.
@@ -1413,10 +1708,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// installs emit `http://` links instead of dead `https://` ones.
     pub async fn get_url_scheme(&self) -> Result<String, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        Ok(match settings.external_url.as_deref() {
-            Some(url) if url.starts_with("http://") => "http".to_string(),
-            _ => "https".to_string(),
-        })
+        Ok(Self::url_scheme_of(settings.external_url.as_deref()).to_string())
+    }
+
+    /// The rule of [`Self::get_url_scheme`] over a console URL already read:
+    /// "http" only when one is set and starts with `http://`, "https"
+    /// otherwise, a missing one included. The proxy's redirect default and
+    /// the reachability check of a certificate both follow it, so they
+    /// cannot disagree about which installs send their apps on to HTTPS.
+    pub fn url_scheme_of(external_url: Option<&str>) -> &'static str {
+        match external_url {
+            Some(url) if url.starts_with("http://") => "http",
+            _ => "https",
+        }
     }
 
     /// Why CDN `provider` (`"cloudflare"` or `"bunny"`) cannot be turned on as
@@ -1480,19 +1784,92 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         }
     }
 
-    /// Get the application settings
+    /// Lock-free view for console ingress error pages, updated with the settings cache.
+    pub fn expose_platform_identity(&self) -> bool {
+        self.expose_platform_identity
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The application settings read from the database now, bypassing (and
+    /// refreshing) the cache: for a writer that merges a request onto the
+    /// stored document, which a cached snapshot up to
+    /// [`SETTINGS_CACHE_TTL`] old would revert.
+    pub async fn get_settings_uncached(&self) -> Result<AppSettings, ConfigServiceError> {
+        Ok(Arc::unwrap_or_clone(self.load_settings().await?))
+    }
+
+    /// Get the application settings.
     pub async fn get_settings(&self) -> Result<AppSettings, ConfigServiceError> {
-        // Serve from the in-memory cache while it is fresh — this is what keeps
-        // the proxy's per-request callers off the database (see field docs).
-        {
-            let cached = self.settings_cache.read().await;
-            if let Some((settings, fetched_at)) = cached.snapshot.as_ref() {
-                if fetched_at.elapsed() < SETTINGS_CACHE_TTL {
-                    return Ok(settings.clone());
-                }
+        Ok(AppSettings::clone(&*self.settings().await?))
+    }
+
+    /// The application settings, shared rather than copied: what per-request
+    /// callers (the proxy) should use. A fresh snapshot costs a reference
+    /// count, with no lock and no copy.
+    ///
+    /// Only one caller at a time reloads from the database. While it does,
+    /// the others serve the expired snapshot, so a slow database never stalls
+    /// requests that already have settings. With no snapshot at all (startup,
+    /// or an invalidation, which fails closed) they wait for that reload, and
+    /// if it fails they fail with it instead of each retrying in turn.
+    pub async fn settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        let snapshot = self.settings_snapshot.load_full();
+        if let Some(cached) = &snapshot {
+            if cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL {
+                return Ok(Arc::clone(&cached.settings));
             }
         }
 
+        if let Some(expired) = snapshot {
+            let Ok(_refresh) = self.settings_refresh.try_lock() else {
+                return Ok(Arc::clone(&expired.settings));
+            };
+            if let Some(settings) = self.fresh_settings() {
+                return Ok(settings);
+            }
+            return self.reload_settings().await;
+        }
+
+        let failures_before = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _refresh = self.settings_refresh.lock().await;
+        if let Some(settings) = self.fresh_settings() {
+            return Ok(settings);
+        }
+        let failures = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
+        if failures != failures_before {
+            return Err(ConfigServiceError::SettingsReloadFailed {
+                failed_reloads: failures.wrapping_sub(failures_before),
+            });
+        }
+        self.reload_settings().await
+    }
+
+    /// [`Self::load_settings`] for `settings()`, counting failures so callers
+    /// waiting behind this reload can tell it failed.
+    async fn reload_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        let loaded = self.load_settings().await;
+        if loaded.is_err() {
+            self.settings_reload_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        loaded
+    }
+
+    /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
+    fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
+        self.settings_snapshot
+            .load()
+            .as_ref()
+            .filter(|cached| cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL)
+            .map(|cached| Arc::clone(&cached.settings))
+    }
+
+    /// Load the settings row and cache it.
+    async fn load_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
         let generation = self.settings_cache.read().await.generation;
 
         // Cache miss or stale: load from the DB and repopulate.
@@ -1514,7 +1891,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             },
             None => (AppSettings::default(), true),
         };
-        self.cache_settings(generation, settings.clone(), decoded)
+        let settings = Arc::new(settings);
+        self.cache_settings(generation, Arc::clone(&settings), decoded)
             .await;
         Ok(settings)
     }
@@ -1534,6 +1912,28 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         };
         serde_json::from_value(value).map_err(|_| ConfigServiceError::MalformedSettingsSection {
             section: "agent_sandbox",
+        })
+    }
+
+    /// Load only the registry login from the authoritative settings row, for
+    /// the same reasons as [`Self::get_agent_sandbox_settings`]: a document
+    /// that does not decode must not read as a login that was removed.
+    ///
+    /// Takes the connection to read on: a caller inside a transaction must
+    /// not wait for a second one from a pool that may have no other.
+    pub async fn get_docker_registry_settings_in<C: sea_orm::ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError> {
+        let record = settings::Entity::find_by_id(1).one(db).await?;
+        let section = record
+            .and_then(|row| row.data.get("docker_registry").cloned())
+            .filter(|section| !section.is_null());
+        let Some(section) = section else {
+            return Ok(crate::DockerRegistrySettings::default());
+        };
+        serde_json::from_value(section).map_err(|_| ConfigServiceError::MalformedSettingsSection {
+            section: "docker_registry",
         })
     }
 
@@ -1613,7 +2013,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     #[cfg(test)]
     async fn cache_settings_if_current(&self, generation: u64, settings: AppSettings) -> bool {
-        self.cache_settings(generation, settings, true).await
+        self.cache_settings(generation, Arc::new(settings), true)
+            .await
     }
 
     /// `publish_limits` is false for a snapshot that is a fallback to the
@@ -1621,10 +2022,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn cache_settings(
         &self,
         generation: u64,
-        settings: AppSettings,
+        settings: Arc<AppSettings>,
         publish_limits: bool,
     ) -> bool {
-        let mut cache = self.settings_cache.write().await;
+        let cache = self.settings_cache.write().await;
         if cache.generation != generation {
             return false;
         }
@@ -1632,11 +2033,15 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // guard as the settings snapshot. A DB read started before an
         // invalidation must not be able to restore stale TLS behavior after
         // the newer settings have become authoritative.
+        self.expose_platform_identity.store(
+            settings.expose_platform_identity(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         publish_process_wide_settings(&settings);
         if publish_limits {
-            self.publish_build_limits(&settings);
+            self.publish_subscribed_settings(&settings);
         }
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.store_settings_snapshot(&cache, settings);
         true
     }
 
@@ -1650,10 +2055,28 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             return false;
         }
         cache.generation = cache.generation.wrapping_add(1);
+        self.expose_platform_identity.store(
+            settings.expose_platform_identity(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         publish_process_wide_settings(&settings);
-        self.publish_build_limits(&settings);
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.publish_subscribed_settings(&settings);
+        self.store_settings_snapshot(&cache, Arc::new(settings));
         true
+    }
+
+    /// Replace the cached snapshot. Takes the write guard of `settings_cache`
+    /// as proof that the caller holds it, so the snapshot only ever changes
+    /// together with the generation check that decided it may.
+    fn store_settings_snapshot(
+        &self,
+        _cache: &tokio::sync::RwLockWriteGuard<'_, SettingsCacheState>,
+        settings: Arc<AppSettings>,
+    ) {
+        self.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings,
+            fetched_at: std::time::Instant::now(),
+        })));
     }
 
     /// Update the application settings.
@@ -1697,10 +2120,61 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// must never restore trust that an administrator has since revoked.
     pub async fn update_settings_with_intents(
         &self,
-        mut settings: AppSettings,
+        settings: AppSettings,
         geo_license_key_intent: GeoLicenseKeyIntent,
         trusted_private_networks_intent: TrustedPrivateNetworksIntent,
     ) -> Result<SettingsUpdateResult, ConfigServiceError> {
+        self.update_settings_with_proxy_intent(
+            settings,
+            geo_license_key_intent,
+            trusted_private_networks_intent,
+            TrustedProxyRangesIntent::Unchanged,
+        )
+        .await
+    }
+
+    /// Rebase omitted proxy trust on the locked settings row, so an unrelated
+    /// write cannot restore a range revoked by a concurrent administrator.
+    pub async fn update_settings_with_proxy_intent(
+        &self,
+        settings: AppSettings,
+        geo_license_key_intent: GeoLicenseKeyIntent,
+        trusted_private_networks_intent: TrustedPrivateNetworksIntent,
+        proxy_intent: TrustedProxyRangesIntent,
+    ) -> Result<SettingsUpdateResult, ConfigServiceError> {
+        self.update_settings_checked(
+            settings,
+            geo_license_key_intent,
+            trusted_private_networks_intent,
+            proxy_intent,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::update_settings_with_proxy_intent`] with an optional
+    /// [`SettingsRevisionCheck`]: a stale `expected` revision is refused with
+    /// [`ConfigServiceError::StaleRevision`], a `merge_base` the row has
+    /// moved past without one with [`ConfigServiceError::MergeBaseMoved`],
+    /// and nothing is written.
+    pub async fn update_settings_checked(
+        &self,
+        mut settings: AppSettings,
+        geo_license_key_intent: GeoLicenseKeyIntent,
+        trusted_private_networks_intent: TrustedPrivateNetworksIntent,
+        proxy_intent: TrustedProxyRangesIntent,
+        revision_check: Option<SettingsRevisionCheck>,
+    ) -> Result<SettingsUpdateResult, ConfigServiceError> {
+        let proxy_ranges = match proxy_intent {
+            TrustedProxyRangesIntent::Unchanged => None,
+            TrustedProxyRangesIntent::Replace(entries) => Some(
+                temps_core::trusted_proxies::TrustedProxyRanges::parse(&entries)
+                    .map_err(|error| ConfigServiceError::InvalidConfiguration {
+                        details: error.to_string(),
+                    })?
+                    .canonical_ranges(),
+            ),
+        };
         let now = Utc::now();
         let cache_generation = self.settings_cache.read().await.generation;
 
@@ -1755,15 +2229,53 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             })?,
             None => AppSettings::default(),
         };
+        if let Some(check) = &revision_check {
+            let current = (check.revision_of)(&locked_settings);
+            let refused = temps_core::revision::check_expected_revision(
+                || "Platform settings".to_string(),
+                check.expected.as_deref(),
+                &current,
+            )
+            .err()
+            .map(ConfigServiceError::StaleRevision)
+            .or_else(|| {
+                let base = check.merge_base.as_ref()?;
+                merge_base_is_stale(base, &locked_settings).then(|| match &check.expected {
+                    Some(expected) => {
+                        ConfigServiceError::StaleRevision(temps_core::revision::StaleRevision {
+                            resource: "Platform settings (saved again while this save was being \
+                                       prepared)"
+                                .to_string(),
+                            expected: expected.clone(),
+                            current: current.clone(),
+                        })
+                    }
+                    None => ConfigServiceError::MergeBaseMoved,
+                })
+            });
+            if let Some(refused) = refused {
+                if let Err(rollback) = txn.rollback().await {
+                    warn!(%rollback, "Failed to roll back a refused stale settings update");
+                }
+                return Err(refused);
+            }
+        }
         settings.trusted_private_networks = match trusted_private_networks_intent {
             TrustedPrivateNetworksIntent::Unchanged => {
                 locked_settings.trusted_private_networks.clone()
             }
             TrustedPrivateNetworksIntent::Replace(networks) => networks,
         };
-        let result = SettingsUpdateResult {
+        settings.trusted_proxy_cidrs =
+            proxy_ranges.unwrap_or_else(|| locked_settings.trusted_proxy_cidrs.clone());
+        let mut result = SettingsUpdateResult {
+            previous_trusted_proxy_cidrs: locked_settings.trusted_proxy_cidrs.clone(),
+            trusted_proxy_cidrs: settings.trusted_proxy_cidrs.clone(),
             previous_trusted_private_networks: locked_settings.trusted_private_networks.clone(),
             trusted_private_networks: settings.trusted_private_networks.clone(),
+            previous_unrouted_hosts: locked_settings.unrouted_hosts.clone(),
+            unrouted_hosts: settings.unrouted_hosts.clone(),
+            revision: None,
         };
         // Consent belongs to the SystemAdmin-only plugin endpoint. A generic
         // settings save must not undo a consent update committed before this lock.
@@ -1797,6 +2309,17 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // from an older snapshot must not rename a running service's container.
         settings.kv = locked_settings.kv.clone();
         settings.blob = locked_settings.blob.clone();
+        // The agent proxy listener is a public port: only its own audited
+        // write path opens, moves or closes it.
+        settings.vault_agent_proxy = locked_settings.vault_agent_proxy.clone();
+        // The managed-service healthcheck defaults are owned by
+        // `update_managed_service_healthcheck_settings`, whose handler
+        // validates and audits them.
+        settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
+        rebase_on_cloud_external_url(&mut settings, &locked_settings);
+        // Shield's platform settings are owned by `update_shield_settings`
+        // (`PUT /settings/shield`), which audits each change.
+        settings.shield = locked_settings.shield.clone();
         preserve_provider_credential_proof(&mut settings, &locked_settings);
 
         // The handler checked that a new public ingress hostname was free, but
@@ -1832,6 +2355,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                         return Err(error.into());
                     }
                 }
+            }
+        }
+        // Claims of a hostname check, under this lock, that it is not the
+        // console's. Taking it here means one cannot pass that check while the
+        // console moves to its name.
+        if self.is_postgres() {
+            if let Err(error) =
+                hostname_claim::lock_new_console_hostname(&txn, &locked_settings, &settings).await
+            {
+                if let Err(rollback) = txn.rollback().await {
+                    warn!(%rollback, "Failed to roll back settings update");
+                }
+                return Err(error.into());
             }
         }
         // The geo section's freshness metadata belongs to the refresh job, and
@@ -1987,6 +2523,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             };
             new_settings.insert(&txn).await?;
         }
+        // Of exactly what is written, which is also what the next read sees.
+        result.revision = revision_check
+            .as_ref()
+            .map(|check| (check.revision_of)(&settings));
 
         txn.commit().await?;
 
@@ -2012,10 +2552,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         {
             let mut cache = self.settings_cache.write().await;
             cache.generation = cache.generation.wrapping_add(1);
-            cache.snapshot = None;
+            self.settings_snapshot.store(None);
             // Fail closed until the authoritative row has been reloaded. This
             // is important when the invalidated value had insecure TLS enabled
             // or trusted private networks the operator has since removed.
+            temps_core::trusted_proxies::set_trusted_proxy_ranges(Default::default());
             temps_core::tls::set_insecure_tls(false);
             temps_core::url_validation::set_trusted_private_networks(Vec::new());
         }
@@ -2029,6 +2570,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         debug!("Invalidated AppSettings cache (settings_change NOTIFY)");
     }
 
+    async fn refresh_settings_snapshot(&self) {
+        match tokio::time::timeout(SETTINGS_CACHE_TTL, self.get_settings()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                warn!(%error, "Settings snapshot refresh failed; retaining the last known value")
+            }
+            Err(_) => warn!("Settings snapshot refresh timed out; retaining the last known value"),
+        }
+    }
+
     /// Spawn the background task that LISTENs on the Postgres `settings_change`
     /// channel and invalidates the in-memory settings cache the instant any
     /// process writes the settings row. This makes cross-process settings
@@ -2040,86 +2591,112 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// Startup failure to connect is non-fatal — the TTL still refreshes the
     /// cache, just with up to 5s of latency. Mirrors the listener structure in
     /// `temps-routes::project_change_listener`.
+    ///
+    /// The task holds the service weakly. [`Drop`] is what stops it, and a strong
+    /// reference would keep that from ever running, leaving the task and its
+    /// database connection alive after everything else let go of the service.
     pub fn start_settings_listener(self: &std::sync::Arc<Self>) {
-        let service = self.clone();
+        let service = std::sync::Arc::downgrade(self);
         let database_url = self.get_database_url();
 
         let handle = tokio::spawn(async move {
-            use sqlx::postgres::{PgListener, PgPool};
-
-            // Establish the initial connection + subscription. A failure here is
-            // non-fatal: the cache TTL still expires settings within 5s.
-            let pool = match PgPool::connect(&database_url).await {
-                Ok(pool) => pool,
-                Err(e) => {
-                    warn!(
-                        "settings_change listener: failed to connect to Postgres ({}); \
-                         falling back to {}s cache TTL only",
-                        e,
-                        SETTINGS_CACHE_TTL.as_secs()
-                    );
-                    return;
+            let refresh_service = service.clone();
+            let refresh = async move {
+                loop {
+                    let Some(service) = refresh_service.upgrade() else {
+                        return;
+                    };
+                    service.refresh_settings_snapshot().await;
+                    drop(service);
+                    tokio::time::sleep(SETTINGS_CACHE_TTL).await;
                 }
             };
+            let listen = async move {
+                use sqlx::postgres::{PgListener, PgPool};
 
-            let mut pg_listener = match PgListener::connect_with(&pool).await {
-                Ok(listener) => listener,
-                Err(e) => {
-                    warn!(
-                        "settings_change listener: failed to create PgListener ({}); \
-                         falling back to {}s cache TTL only",
-                        e,
-                        SETTINGS_CACHE_TTL.as_secs()
-                    );
-                    return;
-                }
-            };
-
-            if let Err(e) = pg_listener.listen("settings_change").await {
-                warn!(
-                    "settings_change listener: failed to subscribe ({}); \
-                     falling back to {}s cache TTL only",
-                    e,
-                    SETTINGS_CACHE_TTL.as_secs()
-                );
-                return;
-            }
-            info!("Started listening for settings_change events");
-
-            // Pure event-driven loop: invalidate on each NOTIFY. After a
-            // listener error we reconnect, re-subscribe, and invalidate once to
-            // catch any change missed during the gap.
-            loop {
-                match pg_listener.recv().await {
-                    Ok(_notification) => {
-                        service.invalidate_settings_cache().await;
-                    }
+                // Establish the initial connection + subscription. A failure here is
+                // non-fatal: the cache TTL still expires settings within 5s.
+                let pool = match PgPool::connect(&database_url).await {
+                    Ok(pool) => pool,
                     Err(e) => {
-                        warn!("Error receiving settings_change notification: {}", e);
+                        warn!(
+                            "settings_change listener: failed to connect to Postgres ({}); \
+                         falling back to {}s cache TTL only",
+                            e,
+                            SETTINGS_CACHE_TTL.as_secs()
+                        );
+                        return;
+                    }
+                };
 
-                        // Back off, then attempt to reconnect.
-                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                let mut pg_listener = match PgListener::connect_with(&pool).await {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        warn!(
+                            "settings_change listener: failed to create PgListener ({}); \
+                         falling back to {}s cache TTL only",
+                            e,
+                            SETTINGS_CACHE_TTL.as_secs()
+                        );
+                        return;
+                    }
+                };
 
-                        match PgListener::connect_with(&pool).await {
-                            Ok(mut new_listener) => {
-                                if let Err(e) = new_listener.listen("settings_change").await {
-                                    warn!("Failed to re-subscribe to settings_change: {}", e);
-                                } else {
-                                    pg_listener = new_listener;
-                                    info!("Reconnected to settings_change listener");
+                if let Err(e) = pg_listener.listen("settings_change").await {
+                    warn!(
+                        "settings_change listener: failed to subscribe ({}); \
+                     falling back to {}s cache TTL only",
+                        e,
+                        SETTINGS_CACHE_TTL.as_secs()
+                    );
+                    return;
+                }
+                info!("Started listening for settings_change events");
+
+                // Pure event-driven loop: invalidate on each NOTIFY. After a
+                // listener error we reconnect, re-subscribe, and invalidate once to
+                // catch any change missed during the gap.
+                loop {
+                    match pg_listener.recv().await {
+                        Ok(_notification) => {
+                            let Some(service) = service.upgrade() else {
+                                return;
+                            };
+                            service.invalidate_settings_cache().await;
+                        }
+                        Err(e) => {
+                            warn!("Error receiving settings_change notification: {}", e);
+
+                            // Back off, then attempt to reconnect.
+                            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+
+                            match PgListener::connect_with(&pool).await {
+                                Ok(mut new_listener) => {
+                                    if let Err(e) = new_listener.listen("settings_change").await {
+                                        warn!("Failed to re-subscribe to settings_change: {}", e);
+                                    } else {
+                                        pg_listener = new_listener;
+                                        info!("Reconnected to settings_change listener");
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("Failed to reconnect settings_change listener: {}", e);
                                 }
                             }
-                            Err(e) => {
-                                warn!("Failed to reconnect settings_change listener: {}", e);
-                            }
-                        }
 
-                        // Recovery: invalidate so a NOTIFY missed during the gap
-                        // can't leave the cache holding stale settings.
-                        service.invalidate_settings_cache().await;
+                            // Recovery: invalidate so a NOTIFY missed during the gap
+                            // can't leave the cache holding stale settings.
+                            let Some(service) = service.upgrade() else {
+                                return;
+                            };
+                            service.invalidate_settings_cache().await;
+                        }
                     }
                 }
-            }
+            };
+            // Keep the atomic ingress snapshot fresh even when no requests read
+            // settings, LISTEN startup fails, or a notification reload fails.
+            tokio::join!(listen, refresh);
         });
 
         if let Ok(mut guard) = self.listener_handle.lock() {
@@ -2168,6 +2745,21 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         self.update_settings_section("kv", update_fn).await
     }
 
+    /// Change the agent proxy listener settings (ADR-132) under the
+    /// settings-row lock and return them as saved. Generic settings saves
+    /// restore this section from the locked row, so this is its only write
+    /// path.
+    pub async fn update_vault_agent_proxy_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::VaultAgentProxySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::VaultAgentProxySettings),
+    {
+        self.update_settings_section("vault_agent_proxy", update_fn)
+            .await
+    }
+
     /// Change the managed Blob service settings under the settings-row lock
     /// and return them as saved. Same write-path contract as
     /// [`Self::update_kv_settings`].
@@ -2179,6 +2771,202 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         F: FnOnce(&mut BlobSettings),
     {
         self.update_settings_section("blob", update_fn).await
+    }
+
+    /// Change the managed-service healthcheck defaults under the settings-row
+    /// lock and return them as saved. Generic settings saves restore this
+    /// section from the locked row, so this is its only write path.
+    pub async fn update_managed_service_healthcheck_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::ManagedServiceHealthcheckSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::ManagedServiceHealthcheckSettings),
+    {
+        self.update_settings_section("managed_service_healthchecks", update_fn)
+            .await
+    }
+
+    /// Change the OTLP ingest settings under the settings-row lock and return
+    /// them as saved, leaving every other section byte-for-byte untouched.
+    /// Used by the OTel plugin's one-release `TEMPS_OTEL_*` migration; admins
+    /// change the section through the generic settings save.
+    pub async fn update_otel_ingest_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::OtelIngestSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::OtelIngestSettings),
+    {
+        self.update_settings_section("otel_ingest", update_fn).await
+    }
+
+    /// Change the backup executor settings under the settings-row lock. Same
+    /// contract as [`Self::update_otel_ingest_settings`].
+    pub async fn update_backup_executor_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::BackupExecutorSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::BackupExecutorSettings),
+    {
+        self.update_settings_section("backup_executor", update_fn)
+            .await
+    }
+
+    /// Change the Let's Encrypt settings under the settings-row lock. Same
+    /// contract as [`Self::update_otel_ingest_settings`].
+    pub async fn update_letsencrypt_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::LetsEncryptSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::LetsEncryptSettings),
+    {
+        self.update_settings_section("letsencrypt", update_fn).await
+    }
+
+    /// The deprecated environment variables the one-release shim already
+    /// acted on, read from the settings row. Stored beside `AppSettings`
+    /// rather than in it, like `external_tls`, so the settings API neither
+    /// shows nor resets it.
+    pub async fn env_migration_ledger(
+        &self,
+    ) -> Result<crate::EnvMigrationLedger, ConfigServiceError> {
+        let malformed = || ConfigServiceError::MalformedSettingsSection {
+            section: crate::ENV_MIGRATION_LEDGER_KEY,
+        };
+        let row = settings::Entity::find_by_id(1)
+            .one(self.db.as_ref())
+            .await?;
+        match row
+            .as_ref()
+            .and_then(|row| row.data.get(crate::ENV_MIGRATION_LEDGER_KEY))
+        {
+            None | Some(serde_json::Value::Null) => Ok(crate::EnvMigrationLedger::default()),
+            Some(ledger) => serde_json::from_value(ledger.clone()).map_err(|_| malformed()),
+        }
+    }
+
+    /// Record deprecated environment variables as handled, so later starts
+    /// ignore them (see [`crate::EnvMigrationLedger`]). Runs under the
+    /// settings-row lock; a no-op for an empty list.
+    pub async fn record_env_migrations_handled(
+        &self,
+        env_vars: &[&str],
+    ) -> Result<(), ConfigServiceError> {
+        if env_vars.is_empty() {
+            return Ok(());
+        }
+        self.update_settings_section(
+            crate::ENV_MIGRATION_LEDGER_KEY,
+            |ledger: &mut crate::EnvMigrationLedger| {
+                ledger
+                    .handled
+                    .extend(env_vars.iter().map(|env_var| (*env_var).to_string()));
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// [`Self::env_migration_ledger`] for the boot-time shim, which must never
+    /// block startup: a failed read is logged and treated as an empty ledger,
+    /// the behaviour before the ledger existed.
+    pub async fn env_migration_ledger_or_empty(&self) -> crate::EnvMigrationLedger {
+        self.env_migration_ledger().await.unwrap_or_else(|error| {
+            warn!(
+                %error,
+                "Failed to read the environment-migration ledger; deprecated variables are \
+                 treated as not yet migrated this start"
+            );
+            crate::EnvMigrationLedger::default()
+        })
+    }
+
+    /// [`Self::record_env_migrations_handled`] for the boot-time shim: a
+    /// failed write is logged, and the variables are considered again on the
+    /// next start.
+    pub async fn mark_env_migrations_handled(&self, env_vars: &[&str]) {
+        if let Err(error) = self.record_env_migrations_handled(env_vars).await {
+            warn!(
+                %error,
+                ?env_vars,
+                "Failed to record deprecated environment variables as migrated; they will be \
+                 considered again on the next start"
+            );
+        }
+    }
+
+    /// Change the screenshot settings under the settings-row lock. Same
+    /// contract as [`Self::update_otel_ingest_settings`].
+    pub async fn update_screenshot_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::ScreenshotSettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::ScreenshotSettings),
+    {
+        self.update_settings_section("screenshots", update_fn).await
+    }
+
+    /// Turn cluster DNS on because a worker joined, unless an operator has
+    /// already decided either way (see
+    /// [`ClusterDnsSettings::should_enable_for_worker`]). Cross-node links
+    /// need `*.temps.local`, so a cluster that gains a worker would otherwise
+    /// refuse them until someone found the setting. Runs under the
+    /// settings-row lock; returns whether it changed anything.
+    pub async fn enable_cluster_dns_for_worker(&self) -> Result<bool, ConfigServiceError> {
+        let mut changed = false;
+        self.update_settings_section("cluster_dns", |dns: &mut crate::ClusterDnsSettings| {
+            if dns.should_enable_for_worker() {
+                dns.enabled = true;
+                changed = true;
+            }
+        })
+        .await?;
+        Ok(changed)
+    }
+
+    /// Replace the platform Shield settings (ADR 066, I10) under the
+    /// settings-row lock and return them as saved. Generic settings saves
+    /// restore this section from the locked row, so this is its only write
+    /// path and its audit entry is the record of every change.
+    pub async fn update_shield_settings(
+        &self,
+        shield: crate::ShieldSettings,
+    ) -> Result<crate::ShieldSettings, ConfigServiceError> {
+        self.update_settings_section("shield", move |current: &mut crate::ShieldSettings| {
+            *current = shield
+        })
+        .await
+    }
+
+    /// Change only the `docker_registry` section, under the settings-row lock.
+    pub async fn update_docker_registry_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.update_settings_section("docker_registry", update_fn)
+            .await
+    }
+
+    /// [`Self::update_docker_registry_settings`] as part of the caller's own
+    /// transaction. The caller commits, and then calls
+    /// [`Self::invalidate_settings_cache`].
+    pub async fn update_docker_registry_settings_in<F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.write_settings_section(transaction, "docker_registry", update_fn)
+            .await
     }
 
     /// Read-modify-write one top-level section of the settings document under
@@ -2194,17 +2982,35 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         T: Default + serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce(&mut T),
     {
+        let transaction = self.db.begin().await?;
+        let value = self
+            .write_settings_section(&transaction, section_name, update_fn)
+            .await?;
+        transaction.commit().await?;
+        self.invalidate_settings_cache().await;
+        Ok(value)
+    }
+
+    async fn write_settings_section<T, F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        section_name: &'static str,
+        update_fn: F,
+    ) -> Result<T, ConfigServiceError>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T),
+    {
         let malformed = || ConfigServiceError::MalformedSettingsSection {
             section: section_name,
         };
-        let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
             query.lock_exclusive()
         } else {
             query
         };
-        let existing = query.one(&transaction).await?;
+        let existing = query.one(transaction).await?;
         let now = Utc::now();
 
         let mut document = existing
@@ -2228,7 +3034,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             let mut active: settings::ActiveModel = model.into();
             active.data = Set(document);
             active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            active.update(transaction).await?;
         } else {
             settings::ActiveModel {
                 id: Set(1),
@@ -2236,12 +3042,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 created_at: Set(now),
                 updated_at: Set(now),
             }
-            .insert(&transaction)
+            .insert(transaction)
             .await?;
         }
 
-        transaction.commit().await?;
-        self.invalidate_settings_cache().await;
         Ok(value)
     }
 
@@ -2695,9 +3499,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     pub async fn update_geo_settings<F>(
         &self,
         mutate: F,
-    ) -> Result<temps_core::GeoSettings, ConfigServiceError>
+    ) -> Result<crate::GeoSettings, ConfigServiceError>
     where
-        F: FnOnce(&mut temps_core::GeoSettings),
+        F: FnOnce(&mut crate::GeoSettings),
     {
         let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
@@ -2712,7 +3516,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         if let Some(model) = existing {
             let mut document = model.data.clone();
             let mut geo = match document.get(GEO_SETTINGS_KEY) {
-                None | Some(serde_json::Value::Null) => temps_core::GeoSettings::default(),
+                None | Some(serde_json::Value::Null) => crate::GeoSettings::default(),
                 Some(stored) => serde_json::from_value(stored.clone()).map_err(|error| {
                     warn!(
                         %error,
@@ -2758,7 +3562,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
         // No row yet (a fresh install whose first geo check runs before any
         // settings save): insert the defaults with this section applied.
-        let mut geo = temps_core::GeoSettings::default();
+        let mut geo = crate::GeoSettings::default();
         mutate(&mut geo);
         let updated = geo.clone();
         let settings = AppSettings {
@@ -3422,12 +4226,10 @@ mod tests {
 
     #[tokio::test]
     async fn persisted_installation_mode_is_authoritative() {
-        let database = match temps_database::test_utils::TestDatabase::new().await {
+        let database = match temps_test_utils::TestDatabase::new().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping installation mode test: Docker unavailable: {error}");
                 return;
@@ -3510,7 +4312,49 @@ mod tests {
         ));
     }
 
-    fn test_config() -> Arc<ServerConfig> {
+    /// A server that accepts a connection and never answers holds the listener
+    /// where a real one would sit between events: running, with a socket open.
+    #[tokio::test]
+    async fn dropping_the_service_stops_its_settings_listener() {
+        use tokio::io::AsyncReadExt;
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            format!(
+                "postgresql://user:pass@{}/temps",
+                server.local_addr().unwrap()
+            ),
+            None,
+            Some("127.0.0.1:8000".to_string()),
+        )
+        .expect("ServerConfig::new");
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let service = Arc::new(ConfigService::new(Arc::new(config), Arc::new(db)));
+
+        service.start_settings_listener();
+        let (mut connection, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), server.accept())
+                .await
+                .expect("the listener should connect")
+                .unwrap();
+
+        let weak = Arc::downgrade(&service);
+        drop(service);
+        assert!(
+            weak.upgrade().is_none(),
+            "the listener must not keep the service alive"
+        );
+
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut buffer = [0u8; 1024];
+            while matches!(connection.read(&mut buffer).await, Ok(read) if read > 0) {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the listener's connection was never closed");
+    }
+
+    pub(super) fn test_config() -> Arc<ServerConfig> {
         Arc::new(
             ServerConfig::new(
                 "127.0.0.1:3000".to_string(),
@@ -3522,7 +4366,7 @@ mod tests {
         )
     }
 
-    fn settings_row(preview_domain: &str) -> settings::Model {
+    pub(super) fn settings_row(preview_domain: &str) -> settings::Model {
         let s = AppSettings {
             preview_domain: preview_domain.to_string(),
             ..AppSettings::default()
@@ -3711,7 +4555,7 @@ mod tests {
         let mut sandbox = AgentSandboxSettings::default();
         sandbox.providers.insert(
             "codex_cli".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "subscription".into(),
                 credentials_encrypted: Some("encrypted-test-token".into()),
                 ..Default::default()
@@ -3879,7 +4723,7 @@ mod tests {
         let mut locked = AppSettings::default();
         locked.agent_sandbox.providers.insert(
             "replaced".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "subscription".into(),
                 credentials_encrypted: Some("new-ciphertext".into()),
                 extra: serde_json::json!({"credential_verified": true}),
@@ -3888,7 +4732,7 @@ mod tests {
         );
         locked.agent_sandbox.providers.insert(
             "omitted".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "api_key".into(),
                 credentials_encrypted: Some("omitted-ciphertext".into()),
                 extra: serde_json::json!({"credential_verified": true}),
@@ -3898,7 +4742,7 @@ mod tests {
         let mut incoming = AppSettings::default();
         incoming.agent_sandbox.providers.insert(
             "replaced".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "api_key".into(),
                 credentials_encrypted: Some("old-ciphertext".into()),
                 extra: serde_json::json!({"credential_verified": false, "custom": 1}),
@@ -3907,7 +4751,7 @@ mod tests {
         );
         incoming.agent_sandbox.providers.insert(
             "new".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 credentials_encrypted: Some("forged-ciphertext".into()),
                 extra: serde_json::json!({"credential_verified": true}),
                 ..Default::default()
@@ -3937,7 +4781,7 @@ mod tests {
         let mut deleted = locked.clone();
         deleted.agent_sandbox.providers.insert(
             "replaced".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "api_key".into(),
                 credentials_encrypted: None,
                 extra: serde_json::json!({}),
@@ -3965,7 +4809,7 @@ mod tests {
         locked_settings.anonymous_telemetry_enabled = Some(false);
         locked_settings.agent_sandbox.providers.insert(
             "codex_cli".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "subscription".into(),
                 credentials_encrypted: Some("replacement".into()),
                 extra: serde_json::json!({"credential_verified": true}),
@@ -3993,7 +4837,7 @@ mod tests {
         };
         incoming.agent_sandbox.providers.insert(
             "codex_cli".into(),
-            temps_core::ProviderConfig {
+            crate::ProviderConfig {
                 auth_type: "api_key".into(),
                 credentials_encrypted: Some("stale".into()),
                 extra: serde_json::json!({"credential_verified": false}),
@@ -4042,18 +4886,18 @@ mod tests {
     async fn settings_save_cannot_clobber_the_refresh_jobs_recorded_geo_state() {
         // What both writers started from: no metadata, no key.
         let stale_snapshot = AppSettings::from_json(settings_row("example.test").data);
-        assert_eq!(stale_snapshot.geo, temps_core::GeoSettings::default());
+        assert_eq!(stale_snapshot.geo, crate::GeoSettings::default());
 
         // The job (and a concurrent key save) committed first, so this is what
         // the row holds by the time the PUT takes the lock.
         let checked_at = Utc::now();
         let mut locked = settings_row("example.test");
         let mut locked_settings = AppSettings::from_json(locked.data.clone());
-        locked_settings.geo.source = Some(temps_core::GEO_SOURCE_MAXMIND_OFFICIAL.to_string());
+        locked_settings.geo.source = Some(crate::GEO_SOURCE_MAXMIND_OFFICIAL.to_string());
         locked_settings.geo.build_epoch = Some(1_767_225_600);
         locked_settings.geo.last_refreshed_at = Some(checked_at);
         locked_settings.geo.last_check_at = Some(checked_at);
-        locked_settings.geo.last_check_status = Some(temps_core::GEO_CHECK_STATUS_OK.to_string());
+        locked_settings.geo.last_check_status = Some(crate::GEO_CHECK_STATUS_OK.to_string());
         locked_settings.geo.maxmind_license_key_encrypted =
             Some("just-saved-ciphertext".to_string());
         locked.data = locked_settings.to_json();
@@ -4078,7 +4922,7 @@ mod tests {
         // forward verbatim out of the stale snapshot.
         let mut incoming = stale_snapshot.clone();
         incoming.preview_domain = "new.example.test".into();
-        incoming.geo.last_check_status = Some(temps_core::GEO_CHECK_STATUS_ERROR.to_string());
+        incoming.geo.last_check_status = Some(crate::GEO_CHECK_STATUS_ERROR.to_string());
         incoming.geo.last_error = Some("a failure the client invented".to_string());
 
         svc.update_settings(incoming).await.expect("settings save");
@@ -4087,12 +4931,12 @@ mod tests {
         assert_eq!(cached.preview_domain, "new.example.test");
         assert_eq!(
             cached.geo.source.as_deref(),
-            Some(temps_core::GEO_SOURCE_MAXMIND_OFFICIAL)
+            Some(crate::GEO_SOURCE_MAXMIND_OFFICIAL)
         );
         assert_eq!(cached.geo.build_epoch, Some(1_767_225_600));
         assert_eq!(
             cached.geo.last_check_status.as_deref(),
-            Some(temps_core::GEO_CHECK_STATUS_OK)
+            Some(crate::GEO_CHECK_STATUS_OK)
         );
         assert_eq!(cached.geo.last_error, None);
         assert!(cached.geo.last_check_at.is_some());
@@ -4219,14 +5063,14 @@ mod tests {
 
         let updated = svc
             .update_geo_settings(|geo| {
-                geo.last_check_status = Some(temps_core::GEO_CHECK_STATUS_OK.to_string());
+                geo.last_check_status = Some(crate::GEO_CHECK_STATUS_OK.to_string());
                 geo.build_epoch = Some(1_767_225_600);
             })
             .await
             .expect("record the geo check");
         assert_eq!(
             updated.last_check_status.as_deref(),
-            Some(temps_core::GEO_CHECK_STATUS_OK)
+            Some(crate::GEO_CHECK_STATUS_OK)
         );
 
         drop(svc);
@@ -4415,13 +5259,278 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn join_token_writes_survive_stale_bulk_settings_saves() {
-        let database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn env_migration_ledger_survives_settings_saves_and_stays_out_of_the_api() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping env migration ledger test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("env migration ledger test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+
+        assert!(service
+            .env_migration_ledger()
+            .await
+            .expect("fresh ledger")
+            .handled
+            .is_empty());
+        service
+            .record_env_migrations_handled(&["LETSENCRYPT_MODE"])
+            .await
+            .expect("record first variable");
+        service
+            .record_env_migrations_handled(&["TEMPS_OTEL_RATE_LIMIT", "LETSENCRYPT_MODE"])
+            .await
+            .expect("record more variables");
+        service
+            .record_env_migrations_handled(&[])
+            .await
+            .expect("an empty list is a no-op");
+
+        // An admin save of the whole settings document, built from what the
+        // API returns, must not drop the ledger.
+        let mut settings = service.get_settings().await.expect("settings");
+        settings.letsencrypt.environment = "production".to_string();
+        service
+            .update_settings(settings.clone())
+            .await
+            .expect("admin settings save");
+        assert!(
+            settings
+                .to_json()
+                .get(crate::ENV_MIGRATION_LEDGER_KEY)
+                .is_none(),
+            "the ledger must not be part of the settings API document"
+        );
+
+        let ledger = service.env_migration_ledger().await.expect("ledger");
+        assert_eq!(
+            ledger.handled.into_iter().collect::<Vec<_>>(),
+            vec![
+                "LETSENCRYPT_MODE".to_string(),
+                "TEMPS_OTEL_RATE_LIMIT".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_env_migration_ledger_is_reported_and_treated_as_empty_at_boot() {
+        let mut row = settings_row("preserved.example.test");
+        row.data[crate::ENV_MIGRATION_LEDGER_KEY] = serde_json::json!({ "handled": 7 });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results([[row.clone()], [row]])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+
+        let error = service
+            .env_migration_ledger()
+            .await
+            .expect_err("a malformed ledger must be an error");
+        assert!(
+            matches!(
+                error,
+                ConfigServiceError::MalformedSettingsSection {
+                    section: crate::ENV_MIGRATION_LEDGER_KEY
+                }
+            ),
+            "unexpected ledger error: {error:?}"
+        );
+        assert!(service
+            .env_migration_ledger_or_empty()
+            .await
+            .handled
+            .is_empty());
+    }
+
+    /// A revision covers what a reader sees, so a rotated credential leaves it
+    /// unchanged. A save merged onto a document read before the rotation
+    /// (masked secrets restored from it) must not write the old credential
+    /// back because the client's revision still matches (#2081).
+    #[tokio::test]
+    async fn a_save_merged_onto_a_document_older_than_the_row_is_refused() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping stale merge base test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("stale merge base test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        // Like the handler's: what a reader sees, here without the password.
+        fn visible(settings: &AppSettings) -> String {
+            temps_core::revision::document_revision(&serde_json::json!({
+                "preview_domain": settings.preview_domain,
+                "registry": settings.docker_registry.registry_url,
+            }))
+        }
+        let mut initial = service.get_settings_uncached().await.expect("read");
+        initial.docker_registry.password = Some("before-rotation".to_string());
+        service
+            .update_settings(initial)
+            .await
+            .expect("store a password");
+        let base = service.get_settings_uncached().await.expect("merge base");
+
+        let mut rotated = base.clone();
+        rotated.docker_registry.password = Some("after-rotation".to_string());
+        service.update_settings(rotated).await.expect("rotate");
+        let revision = visible(&service.get_settings_uncached().await.expect("read"));
+        assert_eq!(
+            revision,
+            visible(&base),
+            "a rotation leaves the revision as it was"
+        );
+
+        let base_for_unconditional = base.clone();
+        let mut stale = base.clone();
+        stale.preview_domain = "mine.example.test".to_string();
+        let check = |merge_base: AppSettings| SettingsRevisionCheck {
+            expected: Some(revision.clone()),
+            revision_of: visible,
+            merge_base: Some(merge_base),
+        };
+        match service
+            .update_settings_checked(
+                stale,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(check(base)),
+            )
+            .await
+        {
+            Err(ConfigServiceError::StaleRevision(stale)) => {
+                assert!(stale.resource.contains("saved again"), "{stale}")
+            }
+            Err(other) => panic!("expected a stale merge base to be refused, got {other}"),
+            Ok(_) => panic!("a save merged onto a stale document was written"),
+        }
+        let stored = service.get_settings_uncached().await.expect("read");
+        assert_eq!(
+            stored.docker_registry.password.as_deref(),
+            Some("after-rotation"),
+            "the rotation is kept"
+        );
+
+        // The same save without an expected revision is refused too: the
+        // fields its client did not send still come from the older document.
+        let mut unconditional = base_for_unconditional.clone();
+        unconditional.preview_domain = "mine.example.test".to_string();
+        let refused = service
+            .update_settings_checked(
+                unconditional,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(SettingsRevisionCheck {
+                    expected: None,
+                    ..check(base_for_unconditional)
+                }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ConfigServiceError::MergeBaseMoved)),
+            "an unconditional save merged onto a stale document was not refused"
+        );
+        assert_eq!(
+            service
+                .get_settings_uncached()
+                .await
+                .expect("read")
+                .docker_registry
+                .password
+                .as_deref(),
+            Some("after-rotation"),
+            "the rotation is still kept"
+        );
+
+        // Merged onto the current row, the same change is saved.
+        let mut fresh = stored.clone();
+        fresh.preview_domain = "mine.example.test".to_string();
+        service
+            .update_settings_checked(
+                fresh,
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(check(stored)),
+            )
+            .await
+            .expect("a save on the current row");
+    }
+
+    #[tokio::test]
+    async fn a_worker_turns_cluster_dns_on_once_unless_an_operator_decided() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping cluster DNS integration test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("cluster DNS test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+
+        assert!(service
+            .enable_cluster_dns_for_worker()
+            .await
+            .expect("first worker"));
+        assert!(
+            service
+                .get_settings()
+                .await
+                .expect("settings after first worker")
+                .cluster_dns
+                .enabled
+        );
+        assert!(!service
+            .enable_cluster_dns_for_worker()
+            .await
+            .expect("second worker"));
+
+        // An operator turns it off; the next worker leaves it off.
+        service
+            .update_settings_section("cluster_dns", |dns: &mut crate::ClusterDnsSettings| {
+                *dns = crate::ClusterDnsSettings::after_operator_save(
+                    &dns.clone(),
+                    &crate::ClusterDnsSettings {
+                        enabled: false,
+                        operator_chosen: false,
+                    },
+                );
+            })
+            .await
+            .expect("operator turns cluster DNS off");
+        assert!(!service
+            .enable_cluster_dns_for_worker()
+            .await
+            .expect("worker after the operator's choice"));
+        let stored = service
+            .get_settings()
+            .await
+            .expect("settings after the operator's choice")
+            .cluster_dns;
+        assert!(!stored.enabled);
+        assert!(stored.operator_chosen);
+    }
+
+    #[tokio::test]
+    async fn join_token_writes_survive_stale_bulk_settings_saves() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping join-token integration test: Docker unavailable: {error}");
                 return;
@@ -4486,12 +5595,10 @@ mod tests {
 
     #[tokio::test]
     async fn preview_gateway_settings_change_only_through_their_own_write_path() {
-        let database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping preview gateway settings test: Docker unavailable: {error}");
                 return;
@@ -4577,13 +5684,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kv_and_blob_container_names_change_only_through_their_own_write_path() {
-        let database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn healthcheck_defaults_change_only_through_their_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping healthcheck settings test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("healthcheck settings test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        let stale_bulk_document = service.get_settings().await.expect("initial settings");
+        assert_eq!(
+            stale_bulk_document.managed_service_healthchecks,
+            crate::ManagedServiceHealthcheckSettings::default(),
+            "nothing is overridden by default"
+        );
+
+        let saved = service
+            .update_managed_service_healthcheck_settings(|h| {
+                h.interval_secs = Some(60);
+                h.retries = Some(4);
+            })
+            .await
+            .expect("save the healthcheck defaults");
+        assert_eq!(saved.interval_secs, Some(60));
+
+        // A settings-page save from before the change neither reverts the
+        // section nor, when it sets the section itself, changes it.
+        let mut rewrite = stale_bulk_document;
+        rewrite.managed_service_healthchecks.interval_secs = Some(5);
+        service
+            .update_settings(rewrite)
+            .await
+            .expect("bulk save that sets the healthcheck section");
+        let stored = service
+            .get_settings()
+            .await
+            .expect("settings after the saves");
+        assert_eq!(stored.managed_service_healthchecks, saved);
+    }
+
+    #[tokio::test]
+    async fn the_agent_proxy_listener_changes_only_through_its_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping agent proxy settings test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("agent proxy settings test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        let stale = service.get_settings().await.expect("initial settings");
+        assert_eq!(
+            stale.vault_agent_proxy,
+            crate::VaultAgentProxySettings::default()
+        );
+        assert!(!stale.vault_agent_proxy.enabled);
+
+        let saved = service
+            .update_vault_agent_proxy_settings(|proxy| {
+                proxy.enabled = true;
+                proxy.port = 7555;
+            })
+            .await
+            .expect("save the agent proxy settings");
+        assert!(saved.enabled);
+
+        // A settings-page save built before the change neither closes the
+        // listener nor, when it sets the section itself, opens or moves it.
+        service
+            .update_settings(stale.clone())
+            .await
+            .expect("stale bulk save");
+        let mut rewrite = stale;
+        rewrite.vault_agent_proxy.port = 1;
+        service.update_settings(rewrite).await.expect("bulk save");
+        let stored = settings::Entity::find_by_id(1)
+            .one(database.db.as_ref())
+            .await
+            .expect("read settings")
+            .expect("settings row");
+        let stored = AppSettings::from_json(stored.data);
+        assert_eq!(stored.vault_agent_proxy, saved);
+
+        // An unrelated malformed section does not reset it to the default.
+        let mut document = AppSettings::default().to_json();
+        document["vault_agent_proxy"] = serde_json::to_value(&saved).unwrap();
+        document["kv"] = serde_json::json!("not an object");
+        assert_eq!(AppSettings::from_json(document).vault_agent_proxy, saved);
+    }
+
+    #[tokio::test]
+    async fn kv_and_blob_container_names_change_only_through_their_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping KV/Blob settings test: Docker unavailable: {error}");
                 return;
@@ -4635,6 +5837,50 @@ mod tests {
             .await
             .expect("reset the KV container name");
         assert!(reset.container_name.is_empty());
+    }
+
+    /// ADR 066 I10: `PUT /settings/shield` is the only way the platform
+    /// Shield settings change, so its audit entry records every change.
+    #[tokio::test]
+    async fn shield_settings_change_only_through_their_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping Shield settings test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("Shield settings test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        let stale_bulk_document = service.get_settings().await.expect("initial settings");
+        assert!(stale_bulk_document.shield.share_observations);
+
+        let saved = service
+            .update_shield_settings(crate::ShieldSettings {
+                share_observations: false,
+            })
+            .await
+            .expect("save the Shield settings");
+        assert!(!saved.share_observations);
+
+        let mut rewrite = stale_bulk_document;
+        rewrite.shield.share_observations = true;
+        service
+            .update_settings(rewrite)
+            .await
+            .expect("bulk save that sets the Shield section");
+        let stored = settings::Entity::find_by_id(1)
+            .one(database.db.as_ref())
+            .await
+            .expect("read settings")
+            .expect("settings row");
+        assert!(
+            !AppSettings::from_json(stored.data)
+                .shield
+                .share_observations
+        );
     }
 
     #[tokio::test]
@@ -5753,6 +6999,161 @@ mod tests {
         );
     }
 
+    // The proxy reads settings on every request: a fresh snapshot must be
+    // handed out as the same Arc, with no database query and no deep clone.
+    #[tokio::test]
+    async fn fresh_settings_snapshot_is_shared_without_a_db_query() {
+        // One queued result: a second database read would fail the call.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("shared")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+
+        let first = svc.settings().await.expect("first read loads the row");
+        let second = svc
+            .settings()
+            .await
+            .expect("second read must be served from the snapshot");
+
+        assert_eq!(first.preview_domain, "shared");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a fresh snapshot must be shared, not re-read or cloned"
+        );
+    }
+
+    /// Callers parked on the refresh lock while the test holds it, so they
+    /// all miss at once, as concurrent requests would.
+    async fn settings_from_parked_callers(
+        svc: &Arc<ConfigService>,
+        callers: usize,
+    ) -> Vec<Result<Arc<AppSettings>, ConfigServiceError>> {
+        let refresh = svc.settings_refresh.lock().await;
+        let tasks: Vec<_> = (0..callers)
+            .map(|_| {
+                let svc = Arc::clone(svc);
+                tokio::spawn(async move { svc.settings().await })
+            })
+            .collect();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(refresh);
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.expect("caller task must not panic"));
+        }
+        results
+    }
+
+    // With no snapshot (startup, or after an invalidation) every proxy
+    // thread misses at once. Only one may query the database; the rest wait
+    // and reuse its result.
+    #[tokio::test]
+    async fn concurrent_cold_misses_load_settings_once() {
+        // One queued result: a second database read would fail its caller.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("loaded")]])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let loaded: Vec<_> = settings_from_parked_callers(&svc, 8)
+            .await
+            .into_iter()
+            .map(|result| result.expect("only one caller may query; the rest reuse its snapshot"))
+            .collect();
+
+        assert!(loaded.iter().all(|s| s.preview_domain == "loaded"));
+        assert!(
+            loaded.iter().all(|s| Arc::ptr_eq(s, &loaded[0])),
+            "every waiting caller must receive the single loaded snapshot"
+        );
+    }
+
+    // During a database outage, callers queued behind a failing reload must
+    // fail with it, not each run their own query one connection timeout
+    // after another.
+    #[tokio::test]
+    async fn callers_waiting_on_a_failed_reload_fail_without_querying_again() {
+        // One queued error; any further query would fail with a different
+        // ("buffer is empty") database error.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom("database is down".into())])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let results = settings_from_parked_callers(&svc, 8).await;
+
+        let database_errors = results
+            .iter()
+            .filter(|r| matches!(r, Err(ConfigServiceError::Database(e)) if e.to_string().contains("database is down")))
+            .count();
+        let failed_with_reload = results
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Err(ConfigServiceError::SettingsReloadFailed { failed_reloads: 1 })
+                )
+            })
+            .count();
+        assert_eq!(
+            database_errors, 1,
+            "exactly one caller queries the database"
+        );
+        assert_eq!(
+            failed_with_reload, 7,
+            "the others fail with that reload: {results:?}"
+        );
+    }
+
+    // An expired snapshot keeps being served while one caller reloads it, so
+    // a slow settings query never stalls requests that already have settings.
+    #[tokio::test]
+    async fn expired_snapshot_is_served_while_another_caller_reloads() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let initial = svc.settings().await.expect("initial load");
+        let expired_at = std::time::Instant::now()
+            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .expect("the test clock is past the settings TTL");
+        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings: Arc::clone(&initial),
+            fetched_at: expired_at,
+        })));
+
+        // Another caller is reloading: this one must not wait for it.
+        let refresh = svc.settings_refresh.lock().await;
+        let during = tokio::time::timeout(std::time::Duration::from_secs(1), svc.settings())
+            .await
+            .expect("an expired snapshot must be served without waiting for the reload")
+            .expect("the expired snapshot");
+        assert!(Arc::ptr_eq(&during, &initial));
+        drop(refresh);
+
+        // With no reload in flight, the next caller reloads it.
+        assert_eq!(svc.settings().await.unwrap().preview_domain, "v2");
+    }
+
+    #[tokio::test]
+    async fn settings_snapshot_refresh_recovers_without_an_http_request() {
+        let mut row = settings_row("privacy");
+        row.data["expose_platform_identity"] = serde_json::json!(true);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom(
+                "temporary database outage".into(),
+            )])
+            .append_query_results(vec![vec![row]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        svc.refresh_settings_snapshot().await;
+        assert!(!svc.expose_platform_identity());
+        svc.refresh_settings_snapshot().await;
+        assert!(svc.expose_platform_identity());
+    }
+
     #[test]
     fn published_trusted_networks_skip_invalid_entries() {
         let settings = AppSettings {
@@ -5793,13 +7194,16 @@ mod tests {
                     .into_connection(),
             );
             let svc = ConfigService::new(test_config(), db.clone());
-            svc.settings_cache.write().await.snapshot = Some((
-                AppSettings {
-                    trusted_private_networks: vec!["10.0.0.0/8".to_string()],
-                    ..AppSettings::default()
-                },
-                std::time::Instant::now(),
-            ));
+            {
+                let cache = svc.settings_cache.write().await;
+                svc.store_settings_snapshot(
+                    &cache,
+                    Arc::new(AppSettings {
+                        trusted_private_networks: vec!["10.0.0.0/8".to_string()],
+                        ..AppSettings::default()
+                    }),
+                );
+            }
 
             svc.update_setting_field(|settings| {
                 settings.console_version = Some("new-console".to_string());
@@ -5825,6 +7229,109 @@ mod tests {
                 "revoked network restored: {sql}"
             );
             assert!(sql.contains("new-console"), "unrelated update lost: {sql}");
+        }
+    }
+
+    /// A save merged onto an older read reports what it replaced in the
+    /// locked row, not what its caller read, so the audit names the host a
+    /// concurrent save added.
+    #[tokio::test]
+    async fn unrouted_hosts_are_reported_from_the_locked_row() {
+        let mut locked = settings_row("example.test");
+        locked.data["unrouted_hosts"] =
+            serde_json::json!({ "block": true, "allowed_hosts": ["workers.example.test"] });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked]; 4])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+        let saved = service
+            .update_settings_with_proxy_intent(
+                AppSettings::default(),
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.previous_unrouted_hosts.allowed_hosts,
+            ["workers.example.test"]
+        );
+        assert_eq!(saved.unrouted_hosts, crate::UnroutedHostSettings::default());
+    }
+
+    #[tokio::test]
+    async fn proxy_trust_rebases_omissions_and_audits_locked_values() {
+        for submitted in [None, Some(vec![]), Some(vec!["10.30.1.9/16".to_string()])] {
+            let mut locked = settings_row("example.test");
+            locked.data["trusted_proxy_cidrs"] = serde_json::json!(["10.20.0.0/16"]);
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Sqlite)
+                    .append_query_results(vec![vec![locked]; 4])
+                    .append_exec_results([sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let service = ConfigService::new(test_config(), db);
+            let stale = AppSettings {
+                trusted_proxy_cidrs: vec!["192.168.0.0/16".into()],
+                ..AppSettings::default()
+            };
+            let intent = match submitted.clone() {
+                None => TrustedProxyRangesIntent::Unchanged,
+                Some(entries) => TrustedProxyRangesIntent::Replace(entries),
+            };
+            let saved = service
+                .update_settings_with_proxy_intent(
+                    stale,
+                    GeoLicenseKeyIntent::Unchanged,
+                    TrustedPrivateNetworksIntent::Unchanged,
+                    intent,
+                )
+                .await
+                .unwrap();
+            let expected = match submitted {
+                None => vec!["10.20.0.0/16".to_string()],
+                Some(entries) if entries.is_empty() => vec![],
+                Some(_) => vec!["10.30.0.0/16".to_string()],
+            };
+            assert_eq!(saved.previous_trusted_proxy_cidrs, ["10.20.0.0/16"]);
+            assert_eq!(saved.trusted_proxy_cidrs, expected);
+            assert_eq!(
+                service.get_settings().await.unwrap().trusted_proxy_cidrs,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_trust_is_rejected_before_database_access() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Sqlite).into_connection());
+        let service = ConfigService::new(test_config(), db);
+        for cidr in ["invalid", "0.0.0.0/0"] {
+            let error = service
+                .update_settings_with_proxy_intent(
+                    AppSettings::default(),
+                    GeoLicenseKeyIntent::Unchanged,
+                    TrustedPrivateNetworksIntent::Unchanged,
+                    TrustedProxyRangesIntent::Replace(vec![cidr.into()]),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(
+                error,
+                ConfigServiceError::InvalidConfiguration { .. }
+            ));
+            assert!(error.to_string().contains(cidr));
         }
     }
 
@@ -5874,12 +7381,10 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_stale_settings_save_cannot_restore_revoked_private_networks() {
-        let mut database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let mut database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping private-network race test: Docker unavailable: {error}");
                 return;
@@ -5940,6 +7445,101 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_default_subscribers_see_loaded_and_changed_defaults_only() {
+        let row = |interval_secs: Option<u32>, preview_domain: &str| {
+            let mut s = AppSettings::default();
+            s.managed_service_healthchecks.interval_secs = interval_secs;
+            let mut data = s.to_json();
+            data["preview_domain"] = serde_json::json!(preview_domain);
+            settings::Model {
+                id: 1,
+                data,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                vec![row(Some(60), "one.example.com")],
+                vec![row(Some(90), "one.example.com")],
+                vec![row(Some(90), "two.example.com")],
+            ])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let mut defaults = svc.subscribe_managed_service_healthchecks();
+        assert_eq!(*defaults.borrow_and_update(), None, "nothing loaded yet");
+
+        // Another process saved: its NOTIFY invalidates the cache, which
+        // reloads the row.
+        svc.invalidate_settings_cache().await;
+        assert!(defaults.has_changed().expect("sender alive"));
+        assert_eq!(
+            defaults.borrow_and_update().and_then(|d| d.interval_secs),
+            Some(60)
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(defaults.has_changed().expect("sender alive"));
+        assert_eq!(
+            defaults.borrow_and_update().and_then(|d| d.interval_secs),
+            Some(90)
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(
+            !defaults.has_changed().expect("sender alive"),
+            "a save that leaves the healthcheck defaults alone must not wake subscribers"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_subscribers_see_loaded_and_changed_settings_only() {
+        let row = |enabled: bool, preview_domain: &str| {
+            let mut s = AppSettings::default();
+            s.screenshots.enabled = enabled;
+            let mut data = s.to_json();
+            data["preview_domain"] = serde_json::json!(preview_domain);
+            settings::Model {
+                id: 1,
+                data,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                vec![row(false, "one.example.com")],
+                vec![row(true, "one.example.com")],
+                vec![row(true, "two.example.com")],
+            ])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let mut screenshots = svc.subscribe_screenshots();
+        assert_eq!(*screenshots.borrow_and_update(), None, "nothing loaded yet");
+
+        svc.invalidate_settings_cache().await;
+        assert!(screenshots.has_changed().expect("sender alive"));
+        assert_eq!(
+            screenshots.borrow_and_update().as_ref().map(|s| s.enabled),
+            Some(false)
+        );
+
+        // Another process switched screenshots on.
+        svc.invalidate_settings_cache().await;
+        assert!(screenshots.has_changed().expect("sender alive"));
+        assert_eq!(
+            screenshots.borrow_and_update().as_ref().map(|s| s.enabled),
+            Some(true)
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(
+            !screenshots.has_changed().expect("sender alive"),
+            "a save that leaves the screenshot settings alone must not wake subscribers"
+        );
     }
 
     #[tokio::test]
@@ -6159,12 +7759,10 @@ mod tests {
 
     #[tokio::test]
     async fn stateless_telemetry_id_is_random_stored_and_not_derived_from_instance_id() {
-        let database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!(
                     "Skipping stateless telemetry id integration test: Docker unavailable: {error}"
@@ -6214,12 +7812,10 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_default_requires_a_usable_provider_and_profile() {
-        let database = match temps_database::test_utils::TestDatabase::with_migrations().await {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping delivery default test: Docker unavailable: {error}");
                 return;
@@ -6450,7 +8046,9 @@ mod tests {
     #[test]
     fn default_ingress_listener_is_loopback_and_filled_in_both_listener_modes() {
         for admin in [None, Some("127.0.0.1:8001")] {
-            let config = config_with_listeners(admin, None).with_default_ingress_listener();
+            let config = config_with_listeners(admin, None)
+                .with_default_ingress_listener()
+                .unwrap();
             let address = config
                 .public_surface_address()
                 .expect("the single-binary server gets a public-only listener");
@@ -6461,11 +8059,56 @@ mod tests {
         }
 
         // An explicit address is kept; an empty one counts as unset.
-        let explicit =
-            config_with_listeners(None, Some("127.0.0.1:8002")).with_default_ingress_listener();
+        let explicit = config_with_listeners(None, Some("127.0.0.1:8002"))
+            .with_default_ingress_listener()
+            .unwrap();
         assert_eq!(explicit.public_surface_address(), Some("127.0.0.1:8002"));
-        let blank = config_with_listeners(None, Some("")).with_default_ingress_listener();
+        let blank = config_with_listeners(None, Some(""))
+            .with_default_ingress_listener()
+            .unwrap();
         assert!(blank.public_surface_address().is_some());
+    }
+
+    #[test]
+    fn a_random_console_port_stays_held_until_the_console_takes_it() {
+        let config = ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgresql://test".to_string(),
+            None,
+            None,
+        )
+        .expect("ServerConfig::new");
+
+        let error = std::net::TcpListener::bind(&config.console_address)
+            .expect_err("the console's port must stay held");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        crate::loopback_reservation::take_reserved_socket(&config.console_address)
+            .expect("the console takes the socket that holds its port");
+    }
+
+    #[test]
+    fn a_random_ingress_port_stays_held_until_the_console_takes_it() {
+        let config = config_with_listeners(None, None)
+            .with_default_ingress_listener()
+            .unwrap();
+        let address = config.public_surface_address().unwrap();
+
+        let error =
+            std::net::TcpListener::bind(address).expect_err("the ingress port must stay held");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        crate::loopback_reservation::take_reserved_socket(address)
+            .expect("the console takes the socket that holds its port");
+    }
+
+    #[test]
+    fn a_named_console_address_is_not_reserved() {
+        let config = test_config();
+
+        assert!(
+            crate::loopback_reservation::take_reserved_socket(&config.console_address).is_none()
+        );
     }
 
     /// Count occurrences of `needle` in every `.rs` file under `dir`, keyed by
@@ -6507,7 +8150,7 @@ mod tests {
     #[test]
     fn external_url_use_in_receiver_crates_is_classified() {
         const RECEIVER_CRATES: &[&str] = &[
-            "temps-agents",
+            "temps-ai-agents",
             "temps-analytics-events",
             "temps-analytics-performance",
             "temps-analytics-session-replay",
@@ -6565,6 +8208,107 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn workload_api_address_says_whether_containers_can_use_the_external_url() {
+        use temps_core::workload_api_address::WorkloadApiAddressProblem;
+
+        // An unset external URL, or one naming the machine itself, would
+        // point a container at itself: containers get the internal URL.
+        let internal = "http://host.docker.internal:3000".to_string();
+        let cases = [
+            (None, format!("{internal}/api"), None),
+            (
+                Some("http://localhost:3000"),
+                format!("{internal}/api"),
+                None,
+            ),
+            (
+                Some("http://app.localho.st:8080"),
+                format!("{internal}/api"),
+                None,
+            ),
+            (
+                Some("https://console.example.com/"),
+                "https://console.example.com/api".to_string(),
+                None,
+            ),
+            (
+                Some("not a url"),
+                "not a url/api".to_string(),
+                Some(WorkloadApiAddressProblem::Invalid),
+            ),
+        ];
+        for (external, api_url, problem) in cases {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
+                .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
+                .into_connection();
+            let svc = ConfigService::new(test_config(), Arc::new(db));
+
+            let address = svc.workload_api_address().await.expect("address");
+            assert_eq!(address.api_url, api_url, "external URL {external:?}");
+            assert_eq!(address.problem, problem, "external URL {external:?}");
+
+            let base = svc.workload_api_base_url().await.expect("base");
+            assert_eq!(format!("{base}/api"), api_url, "external URL {external:?}");
+        }
+    }
+
+    /// Telemetry and the server-side error-reporting DSN follow the public
+    /// ingress URL, and fall back to the internal URL only when that would point a
+    /// container at itself.
+    #[tokio::test]
+    async fn workload_reporting_base_url_replaces_only_unreachable_addresses() {
+        let internal = "http://host.docker.internal:3000".to_string();
+        let cases = [
+            (None, None, internal.clone()),
+            (Some("http://localho.st"), None, internal.clone()),
+            (
+                Some("http://localho.st"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
+            (
+                Some("https://console.example.com"),
+                None,
+                "https://console.example.com".to_string(),
+            ),
+            // A console only operators reach, with a public ingress.
+            (
+                Some("https://console.internal.example:8443"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
+        ];
+        for (external, ingress, expected) in cases {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row_with_urls(external, ingress)]])
+                .into_connection();
+            let svc = ConfigService::new(test_config(), Arc::new(db));
+
+            assert_eq!(
+                svc.workload_reporting_base_url().await.expect("base"),
+                expected,
+                "external {external:?}, ingress {ingress:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_api_address_reports_unreadable_settings() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection closed".into())])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+
+        let error = svc
+            .workload_api_address()
+            .await
+            .expect_err("settings could not be read");
+
+        assert!(error.to_string().contains("connection closed"), "{error}");
     }
 
     // ADR-051 D1: one getter resolves the URL third parties are given.
@@ -6675,6 +8419,7 @@ mod tests {
                 gate_access_aud: None,
                 private_via: None,
                 private_service: None,
+                http_policy: None,
             }]])
             .into_connection();
         let svc = ConfigService::new(test_config(), Arc::new(db));
@@ -6747,6 +8492,7 @@ mod tests {
                     gate_access_aud: None,
                     private_via: None,
                     private_service: None,
+                    http_policy: None,
                 }]])
                 .into_connection(),
         );

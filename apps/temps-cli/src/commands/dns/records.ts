@@ -29,6 +29,7 @@ import {
   warning,
   error,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 import { resolveProjectRef } from '../delivery/index.js'
 import { parsePositiveInt } from '../delivery-profiles/index.js'
@@ -491,7 +492,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

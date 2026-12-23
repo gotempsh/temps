@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
+use crate::left_out::{ExcludedDomain, NotImportedWorkload};
+
 // ---------------------------------------------------------------------------
 // Top-level plan
 // ---------------------------------------------------------------------------
@@ -42,7 +44,8 @@ pub struct ImportPlan {
     pub project: ProjectConfiguration,
     /// Environment configuration
     pub environment: EnvironmentConfiguration,
-    /// Primary deployment configuration
+    /// Primary deployment configuration. Its variables are copied either way;
+    /// it is deployed unless the plan is executed with `start: false`
     pub deployment: DeploymentConfiguration,
 
     // -- Extended configuration (for platform migrations) --
@@ -54,9 +57,25 @@ pub struct ImportPlan {
     /// Custom domains to migrate
     #[serde(default)]
     pub domains: Vec<DomainPlan>,
-    /// Additional deployments (workers, cron jobs, etc.)
+    /// Configuration of the sibling workloads found next to the imported one.
+    ///
+    /// Informational only: executing the plan deploys `deployment` (unless it
+    /// is executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how
+    /// to move it. Kept for clients that already read it.
     #[serde(default)]
     pub additional_deployments: Vec<DeploymentConfiguration>,
+
+    // -- What executing this plan does NOT do --
+    /// Sibling workloads that are not imported, by name
+    #[serde(default)]
+    pub not_imported: Vec<NotImportedWorkload>,
+    /// Domains found on the source that are not planned for this project
+    #[serde(default)]
+    pub excluded_domains: Vec<ExcludedDomain>,
+    /// What starting the application means, shown before execution. Executing
+    /// without starting it (`start: false`) avoids it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_notice: Option<String>,
 
     // -- Migration execution plan --
     /// Ordered list of migration steps that will be executed.

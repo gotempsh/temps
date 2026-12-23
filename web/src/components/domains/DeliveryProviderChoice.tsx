@@ -10,12 +10,15 @@ export function DeliveryProviderChoice({
   value,
   onChange,
   cloudflareConfigured,
+  cloudflareHint,
   bunnyConfigured,
   disabled = false,
 }: {
   value: DeliveryProviderChoiceValue
   onChange: (value: DeliveryProviderChoiceValue) => void
   cloudflareConfigured: boolean
+  /** Replaces the generic "not set up" hint with what is actually missing. */
+  cloudflareHint?: string
   bunnyConfigured: boolean
   disabled?: boolean
 }) {
@@ -69,7 +72,8 @@ export function DeliveryProviderChoice({
         <span className="mt-1 block text-xs text-muted-foreground">
           {cloudflareConfigured
             ? 'Delivery profile ready. Connect DNS separately to manage records.'
-            : 'Create a delivery profile and connect Cloudflare DNS.'}
+            : (cloudflareHint ??
+              'Create a delivery profile and connect Cloudflare DNS.')}
         </span>
       </button>
       <button

@@ -10,7 +10,7 @@
  */
 
 import chalk from 'chalk'
-import { header, newline, keyValue, colors, icons, success, error as printError } from '../../ui/output.js'
+import { header, newline, keyValue, colors, icons, info, success, error as printError } from '../../ui/output.js'
 import type { ExecuteImportResponse, StepResult } from '../../api/types.gen.js'
 import { getWebUrl } from '../../lib/api-client.js'
 
@@ -19,7 +19,7 @@ export function stepIcon(step: StepResult): string {
   return step.success ? icons.check : icons.cross
 }
 
-export function displayExecuteResult(result: ExecuteImportResponse): void {
+export function displayExecuteResult(result: ExecuteImportResponse, options: { dryRun?: boolean } = {}): void {
   newline()
   header(`${icons.rocket} Import Execution`)
 
@@ -33,8 +33,17 @@ export function displayExecuteResult(result: ExecuteImportResponse): void {
   }
 
   newline()
-  if (result.status === 'completed') {
+  if (result.status === 'completed' && options.dryRun) {
+    success('Dry run only — nothing was created.')
+  } else if (result.status === 'completed') {
     success('Import completed — the app is live and verified as responding.')
+  } else if (result.status === 'imported-not-started') {
+    success('Imported, not started — no application container is running.')
+    const failed = result.step_results.filter((step) => !step.success).length
+    if (failed > 0) {
+      info(`${failed} step(s) above did not succeed. Resolve them before starting the application.`)
+    }
+    info('The last step above says how to start it.')
   } else {
     printError(`Import finished with status: ${result.status}`)
     console.log(

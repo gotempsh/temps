@@ -3,10 +3,13 @@
 
 use anyhow::Result;
 use moka::future::Cache;
+use pingora_openssl::error::ErrorStack;
+use pingora_openssl::pkey::{PKey, Private};
+use pingora_openssl::x509::X509;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use temps_database::DbConnection;
 use temps_entities::{dns_managed_record_states, domains};
@@ -22,7 +25,7 @@ const CERT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// completes. A newly-issued cert becomes visible to clients within at most 30 s
 /// after issuance, consistent with the on-demand "first request fails fast, retry
 /// succeeds" contract in ADR-018 §1.
-const CERT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const CERT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Upper bound on domains held in the positive cert cache. Keeps memory bounded
 /// even on installs with many custom domains.
@@ -76,15 +79,57 @@ pub struct CachedCert {
     key_der: Vec<u8>,
     /// Which [`PrivateKeyDer`] sub-type to reconstruct from `key_der`.
     key_type: CachedKeyType,
+    /// The chain and key parsed into OpenSSL objects on first use. Parsing
+    /// the DER on every handshake cost more than the handshake's own
+    /// signature; the parsed objects are reference counted, so handing them
+    /// to each connection is a refcount increment.
+    openssl: OnceLock<Result<TlsIdentity, ErrorStack>>,
+}
+
+/// A certificate chain and its private key, parsed for OpenSSL.
+#[derive(Clone, Debug)]
+pub struct TlsIdentity {
+    /// The leaf certificate first, then the chain.
+    pub chain: Vec<X509>,
+    pub key: PKey<Private>,
+}
+
+impl TlsIdentity {
+    fn from_der(cert_ders: &[Vec<u8>], key_der: &[u8]) -> Result<Self, ErrorStack> {
+        let chain = cert_ders
+            .iter()
+            .map(|der| X509::from_der(der))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = PKey::private_key_from_der(key_der)?;
+        Ok(Self { chain, key })
+    }
 }
 
 impl CachedCert {
+    fn new(cert_ders: Vec<Vec<u8>>, key_der: Vec<u8>, key_type: CachedKeyType) -> Self {
+        Self {
+            cert_ders,
+            key_der,
+            key_type,
+            openssl: OnceLock::new(),
+        }
+    }
+
+    /// The chain and key as OpenSSL objects, parsed on the first call and
+    /// shared by every later one.
+    pub fn openssl_identity(&self) -> Result<&TlsIdentity, ErrorStack> {
+        self.openssl
+            .get_or_init(|| TlsIdentity::from_der(&self.cert_ders, &self.key_der))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Reconstruct owned rustls TLS types from the cached raw bytes.
     ///
     /// Each call copies the stored byte slices out of the `Arc`, so the returned
     /// values are fully owned and independent. This is the only allocation on a
     /// cache hit.
-    fn to_rustls(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    pub fn to_rustls(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
         let certs: Vec<CertificateDer<'static>> = self
             .cert_ders
             .iter()
@@ -218,6 +263,14 @@ impl CertificateLoader {
             self.cert_cache.invalidate(&wildcard).await;
             self.last_known_good.invalidate(&wildcard).await;
         }
+        // A wildcard certificate can also serve its base name, cached under
+        // that name ([`Self::load_base_name_wildcard`]): a new or renewed
+        // `*.example.com` must reach `example.com` as well.
+        if let Some(base) = domain.strip_prefix("*.") {
+            self.cert_cache.invalidate(base).await;
+            self.negative_cache.invalidate(base).await;
+            self.last_known_good.invalidate(base).await;
+        }
     }
 
     /// Load certificate for a given SNI hostname.
@@ -244,6 +297,18 @@ impl CertificateLoader {
         &self,
         sni: &str,
     ) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>> {
+        self.load_cached(sni)
+            .await?
+            .map(|cached| cached.to_rustls())
+            .transpose()
+    }
+
+    /// The cached certificate entry for `sni`, resolved like
+    /// [`Self::load_certificate`]. The entry is shared by every handshake
+    /// for the same domain, so its OpenSSL objects (see
+    /// [`CachedCert::openssl_identity`]) are parsed once per cache entry, not
+    /// once per handshake.
+    pub async fn load_cached(&self, sni: &str) -> Result<Option<Arc<CachedCert>>> {
         debug!("Loading certificate for SNI: {}", sni);
 
         // Fast path 1: SNI is in the negative cache — no cert exists for this host.
@@ -256,7 +321,7 @@ impl CertificateLoader {
         // Fast path 2: exact domain is in the positive cache.
         if let Some(cached) = self.cert_cache.get(sni).await {
             debug!("Certificate cache hit (exact) for SNI: {}", sni);
-            return cached.to_rustls().map(Some);
+            return Ok(Some(cached));
         }
 
         // Fast path 3: wildcard form is in the positive cache. This benefits all
@@ -267,7 +332,7 @@ impl CertificateLoader {
                     "Certificate cache hit (wildcard {}) for SNI: {}",
                     wildcard, sni
                 );
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
         }
 
@@ -289,25 +354,21 @@ impl CertificateLoader {
                         sni = sni,
                         "Serving stale last-known-good certificate for SNI due to DB error"
                     );
-                    return lkg.to_rustls().map(Some);
+                    return Ok(Some(lkg));
                 }
                 // Nothing to fall back to — propagate the DB error.
                 return Err(e);
             }
         };
         if let Some((key_type, cert_ders, key_der)) = exact_raw {
-            let cached = Arc::new(CachedCert {
-                cert_ders,
-                key_der,
-                key_type,
-            });
+            let cached = Arc::new(CachedCert::new(cert_ders, key_der, key_type));
             self.cert_cache
                 .insert(sni.to_string(), Arc::clone(&cached))
                 .await;
             self.last_known_good
                 .insert(sni.to_string(), Arc::clone(&cached))
                 .await;
-            return cached.to_rustls().map(Some);
+            return Ok(Some(cached));
         }
 
         // Wildcard match (DB query 2). Cache under the wildcard key so future
@@ -332,26 +393,38 @@ impl CertificateLoader {
                             wildcard_key = %wildcard_domain,
                             "Serving stale last-known-good wildcard certificate for SNI due to DB error"
                         );
-                        return lkg.to_rustls().map(Some);
+                        return Ok(Some(lkg));
+                    }
+                    // A certificate served from the wildcard named after the
+                    // SNI is kept under the SNI itself; the exact lookup found
+                    // no row, so that entry is the one to fall back to.
+                    if let Some(lkg) = self.last_known_good.get(sni).await {
+                        warn!(
+                            sni = sni,
+                            "Serving stale last-known-good certificate for SNI due to DB error"
+                        );
+                        return Ok(Some(lkg));
                     }
                     // Nothing to fall back to — propagate the DB error.
                     return Err(e);
                 }
             };
             if let Some((key_type, cert_ders, key_der)) = wildcard_raw {
-                let cached = Arc::new(CachedCert {
-                    cert_ders,
-                    key_der,
-                    key_type,
-                });
+                let cached = Arc::new(CachedCert::new(cert_ders, key_der, key_type));
                 self.cert_cache
                     .insert(wildcard_domain.clone(), Arc::clone(&cached))
                     .await;
                 self.last_known_good
                     .insert(wildcard_domain, Arc::clone(&cached))
                     .await;
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
+        }
+
+        // The wildcard named after the SNI itself (`example.com` →
+        // `*.example.com`), when its certificate lists the SNI (DB query 3).
+        if let Some(cached) = self.load_base_name_wildcard(sni).await? {
+            return Ok(Some(cached));
         }
 
         // Cloudflare-proxied managed names terminate public TLS at Cloudflare.
@@ -373,7 +446,7 @@ impl CertificateLoader {
                     .insert(sni.to_string(), Arc::clone(&cached))
                     .await;
                 debug!(sni, zone, "serving managed-zone origin certificate");
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
             Ok(None) => {}
             Err(error) => {
@@ -383,7 +456,7 @@ impl CertificateLoader {
                         error = %error,
                         "DB error while checking the managed-zone allowlist; serving the cached origin certificate"
                     );
-                    return cached.to_rustls().map(Some);
+                    return Ok(Some(cached));
                 }
                 return Err(error);
             }
@@ -395,6 +468,65 @@ impl CertificateLoader {
         // do not pile up into Postgres round-trips.
         self.negative_cache.insert(sni.to_string(), ()).await;
         Ok(None)
+    }
+
+    /// The certificate of the wildcard row named after `sni`
+    /// ([`domains::base_name_wildcard`]), when that certificate lists `sni`
+    /// itself. Temps orders `*.example.com` with `example.com` as a second
+    /// name, so the apex is served without a certificate of its own; an
+    /// imported wildcard that does not list it is never served for it.
+    ///
+    /// The names are read once, when the row is loaded, and the result is
+    /// cached under `sni` (not the wildcard key, which serves other names
+    /// without this check), so a handshake never parses a certificate.
+    /// A database error falls back to the last-known-good entry for `sni`,
+    /// like the lookups before it.
+    async fn load_base_name_wildcard(&self, sni: &str) -> Result<Option<Arc<CachedCert>>> {
+        let Some(wildcard_domain) = domains::base_name_wildcard(sni) else {
+            return Ok(None);
+        };
+        let raw = match self.find_certificate_raw(&wildcard_domain).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                warn!(
+                    sni = sni,
+                    wildcard_key = %wildcard_domain,
+                    error = %e,
+                    "DB error during base-name wildcard certificate lookup; checking last-known-good cache"
+                );
+                if let Some(lkg) = self.last_known_good.get(sni).await {
+                    return Ok(Some(lkg));
+                }
+                return Err(e);
+            }
+        };
+        let Some((key_type, cert_ders, key_der)) = raw else {
+            return Ok(None);
+        };
+        let lists_sni = cert_ders
+            .first()
+            .is_some_and(|leaf| temps_core::certificate_names::der_lists_dns_name(leaf, sni));
+        if !lists_sni {
+            debug!(
+                sni = sni,
+                wildcard_key = %wildcard_domain,
+                "Wildcard certificate does not list its base name; not serving it for SNI"
+            );
+            return Ok(None);
+        }
+        debug!(
+            sni = sni,
+            wildcard_key = %wildcard_domain,
+            "Serving the base-name wildcard certificate for SNI"
+        );
+        let cached = Arc::new(CachedCert::new(cert_ders, key_der, key_type));
+        self.cert_cache
+            .insert(sni.to_string(), Arc::clone(&cached))
+            .await;
+        self.last_known_good
+            .insert(sni.to_string(), Arc::clone(&cached))
+            .await;
+        Ok(Some(cached))
     }
 
     /// The origin certificate for `hostname`, generated at most once per
@@ -448,15 +580,20 @@ impl CertificateLoader {
     }
 
     fn generate_self_signed_origin_cert(sni: &str) -> Result<CachedCert> {
-        let certified =
-            rcgen::generate_simple_self_signed(vec![sni.to_string()]).map_err(|error| {
+        // `rcgen::generate_simple_self_signed` with the key algorithm named.
+        let (cert, signing_key) = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .and_then(|key| {
+                let params = rcgen::CertificateParams::new(vec![sni.to_string()])?;
+                Ok((params.self_signed(&key)?, key))
+            })
+            .map_err(|error| {
                 anyhow::anyhow!("failed to generate origin certificate for {sni}: {error}")
             })?;
-        Ok(CachedCert {
-            cert_ders: vec![certified.cert.der().to_vec()],
-            key_der: certified.signing_key.serialize_der(),
-            key_type: CachedKeyType::Pkcs8,
-        })
+        Ok(CachedCert::new(
+            vec![cert.der().to_vec()],
+            signing_key.serialize_der(),
+            CachedKeyType::Pkcs8,
+        ))
     }
 
     /// Query the database for a domain row, returning raw DER bytes suitable for
@@ -476,7 +613,7 @@ impl CertificateLoader {
         domain: &str,
     ) -> Result<Option<(CachedKeyType, Vec<Vec<u8>>, Vec<u8>)>> {
         let domain_entity = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
+            .filter(domains::live_named([domain]))
             .one(self.db.as_ref())
             .await?;
 
@@ -579,13 +716,7 @@ fn normalize_sni(sni: &str) -> String {
 /// [`crate::service::cert_host_cache::CertHostCache`] (HTTP→HTTPS redirect check)
 /// so that both are consistent about what constitutes a wildcard match.
 pub(crate) fn wildcard_for(domain: &str) -> Option<String> {
-    let parts: Vec<&str> = domain.split('.').collect();
-    if parts.len() >= 2 {
-        let base_domain = parts[1..].join(".");
-        Some(format!("*.{}", base_domain))
-    } else {
-        None
-    }
+    domains::wildcard_covering(domain)
 }
 
 #[cfg(test)]
@@ -638,6 +769,12 @@ mod tests {
             is_wildcard: false,
             verification_method: "http".to_string(),
             on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            superseded_at: None,
+            superseded_by_id: None,
+            original_domain: None,
             created_at: now,
             updated_at: now,
         }
@@ -662,6 +799,54 @@ mod tests {
         );
         // Single-label hostnames have no parent zone.
         assert_eq!(loader.get_wildcard_domain("localhost"), None);
+    }
+
+    #[test]
+    fn the_openssl_identity_is_parsed_once_and_matches_the_der() {
+        let cached = CertificateLoader::generate_self_signed_origin_cert("tls.example.com")
+            .expect("generate certificate");
+
+        let first = cached.openssl_identity().expect("parse identity");
+        let second = cached.openssl_identity().expect("parse identity again");
+
+        assert!(std::ptr::eq(first, second), "parsed once, then shared");
+        assert_eq!(first.chain.len(), 1);
+        assert_eq!(
+            first.chain[0].to_der().expect("encode leaf"),
+            cached.cert_ders[0]
+        );
+        let leaf_key = first.chain[0].public_key().expect("leaf public key");
+        assert!(
+            leaf_key.public_eq(&first.key),
+            "the key belongs to the leaf"
+        );
+    }
+
+    #[test]
+    fn an_unparsable_certificate_fails_every_time() {
+        let cached = CachedCert::new(
+            vec![b"not der".to_vec()],
+            b"nor this".to_vec(),
+            CachedKeyType::Pkcs8,
+        );
+
+        assert!(cached.openssl_identity().is_err());
+        assert!(cached.openssl_identity().is_err());
+    }
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+    #[test]
+    fn a_self_signed_origin_certificate_has_a_p256_key() {
+        let cached = CertificateLoader::generate_self_signed_origin_cert("preview.example.com")
+            .expect("generate origin certificate");
+        let key = rcgen::KeyPair::try_from(cached.key_der.as_slice()).expect("parse key");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+
+        let identity = cached.openssl_identity().expect("parse identity");
+        assert!(identity.chain[0]
+            .public_key()
+            .expect("leaf public key")
+            .public_eq(&identity.key));
     }
 
     #[test]
@@ -708,9 +893,11 @@ mod tests {
             .append_query_results(vec![
                 Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
             ])
             .append_query_results([vec![managed_state(1, "one.example.com")]])
             .append_query_results(vec![
+                Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
             ])
@@ -747,6 +934,7 @@ mod tests {
                 .append_query_results(vec![
                     Vec::<domains::Model>::new(),
                     Vec::<domains::Model>::new(),
+                    Vec::<domains::Model>::new(),
                 ])
                 .append_query_results([vec![managed_state(1, "one.example.com")]])
                 .into_connection(),
@@ -769,10 +957,10 @@ mod tests {
             .collect();
         assert_eq!(
             statements.len(),
-            3,
-            "exact and wildcard certificate lookups, then the record state: {statements:#?}"
+            4,
+            "exact, wildcard and base-name wildcard certificate lookups, then the record state: {statements:#?}"
         );
-        let allowlist = &statements[2];
+        let allowlist = &statements[3];
         assert!(
             allowlist.contains(r#""dns_managed_record_states"."proxied" = TRUE"#)
                 && allowlist
@@ -829,6 +1017,7 @@ mod tests {
             .append_query_results(vec![
                 Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
             ])
             .append_query_results([vec![managed_state(1, "one.example.com")]])
             // Call 2: the exact lookup fails -> last-known-good.
@@ -836,6 +1025,7 @@ mod tests {
             // Call 3: certificate lookups succeed, the allowlist query fails
             // -> the cached origin certificate.
             .append_query_results(vec![
+                Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
                 Vec::<domains::Model>::new(),
             ])
@@ -907,18 +1097,20 @@ mod tests {
     /// negative cache. The second call returns None immediately without touching
     /// the DB.
     ///
-    /// The MockDatabase queue has exactly TWO empty results (one for exact lookup,
-    /// one for wildcard lookup on the first call). If the second call goes to DB,
-    /// the empty queue causes a panic and the test fails.
+    /// The MockDatabase queue has exactly THREE empty results (exact, wildcard and
+    /// base-name wildcard lookups on the first call). If the second call goes to
+    /// DB, the empty queue causes a panic and the test fails.
     #[tokio::test]
     async fn test_negative_cache_prevents_repeated_db_call() {
         let enc = test_enc();
 
-        // Two empty results: exact "unknown.example.com" and wildcard "*.example.com".
+        // Three empty results: exact "unknown.example.com", wildcard "*.example.com"
+        // and base-name wildcard "*.unknown.example.com".
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![
                 Vec::<domains::Model>::new(), // exact lookup → no row
                 Vec::<domains::Model>::new(), // wildcard lookup → no row
+                Vec::<domains::Model>::new(), // base-name wildcard lookup → no row
             ])
             .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
             .into_connection();
@@ -949,17 +1141,19 @@ mod tests {
     async fn test_negative_cache_expiry_retries_db() {
         let enc = test_enc();
 
-        // First call: 2 empty results (exact + wildcard) → negative cache.
-        // After expiry, second call: 2 more empty results → new negative cache.
+        // First call: 3 empty results (exact, wildcard, base-name wildcard) →
+        // negative cache. After expiry, second call: 3 more → new negative cache.
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![
                 Vec::<domains::Model>::new(), // call 1 exact
                 Vec::<domains::Model>::new(), // call 1 wildcard
+                Vec::<domains::Model>::new(), // call 1 base-name wildcard
             ])
             .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
             .append_query_results(vec![
                 Vec::<domains::Model>::new(), // call 2 exact (after expiry)
                 Vec::<domains::Model>::new(), // call 2 wildcard (after expiry)
+                Vec::<domains::Model>::new(), // call 2 base-name wildcard
             ])
             .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
             .into_connection();
@@ -982,8 +1176,8 @@ mod tests {
         // Wait for the negative cache entry to expire.
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Second call: negative cache expired → DB queried again (uses the 3rd
-        // and 4th queued results above).
+        // Second call: negative cache expired → DB queried again (uses the
+        // second set of queued results above).
         let second = loader
             .load_certificate("gone.example.com")
             .await
@@ -1132,11 +1326,13 @@ mod tests {
     async fn test_genuine_no_cert_row_still_negative_caches_and_returns_none() {
         let enc = test_enc();
 
-        // Two empty results: exact + wildcard → genuine "no cert" response.
+        // Three empty results: exact, wildcard, base-name wildcard → genuine
+        // "no cert" response.
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![
                 Vec::<domains::Model>::new(), // exact lookup → no row
                 Vec::<domains::Model>::new(), // wildcard lookup → no row
+                Vec::<domains::Model>::new(), // base-name wildcard lookup → no row
             ])
             .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
             .into_connection();
@@ -1224,5 +1420,182 @@ mod tests {
         // Call 4: wildcard cache hit for "www.example.com" (no DB).
         let res4 = loader.load_certificate("www.example.com").await.unwrap();
         assert!(res4.is_some());
+    }
+
+    /// A certificate for `names`, with its encrypted key, as the ACME flow
+    /// stores it.
+    fn make_multi_name_cert(
+        names: &[&str],
+        enc: &temps_core::EncryptionService,
+    ) -> (String, String) {
+        let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("rcgen should generate a test certificate");
+        let encrypted_key = enc
+            .encrypt_string(&signing_key.serialize_pem())
+            .expect("encrypt test key");
+        (cert.pem(), encrypted_key)
+    }
+
+    /// #2407: Temps orders `*.example.com` with `example.com` as a second name,
+    /// so the apex is served from that row without a certificate of its own,
+    /// and later handshakes are answered from the cache.
+    #[tokio::test]
+    async fn an_apex_is_served_from_the_wildcard_certificate_that_lists_it() {
+        let enc = test_enc();
+        let (pem, key) = make_multi_name_cert(&["*.example.com", "example.com"], &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),                    // exact "example.com"
+                Vec::<domains::Model>::new(),                    // wildcard "*.com"
+                vec![domain_model("*.example.com", &pem, &key)], // base-name wildcard
+            ])
+            .into_connection();
+        let loader = CertificateLoader::new(Arc::new(db), enc);
+
+        let (chain, _) = loader
+            .load_certificate("example.com")
+            .await
+            .expect("lookup succeeds")
+            .expect("the wildcard certificate serves its base name");
+        assert!(temps_core::certificate_names::der_lists_dns_name(
+            chain[0].as_ref(),
+            "example.com"
+        ));
+        // Cached under the apex: the queue is empty, so a DB call would panic.
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .expect("cache hit")
+            .is_some());
+    }
+
+    /// A base-name certificate is kept in last-known-good under the apex, so
+    /// when the exact lookup finds no row and the `*.com`-style wildcard
+    /// lookup fails, the apex is still served from it.
+    #[tokio::test]
+    async fn an_apex_keeps_its_base_name_certificate_when_the_wildcard_lookup_fails() {
+        let enc = test_enc();
+        let (pem, key) = make_multi_name_cert(&["*.example.com", "example.com"], &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+                vec![domain_model("*.example.com", &pem, &key)],
+            ])
+            // After the cache expires: no exact row, then the wildcard lookup fails.
+            .append_query_results(vec![Vec::<domains::Model>::new()])
+            .append_query_errors(vec![sea_orm::DbErr::Custom(
+                "simulated outage on the wildcard lookup".to_string(),
+            )])
+            .into_connection();
+        let loader = CertificateLoader::new_with_ttls(
+            Arc::new(db),
+            enc,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+        );
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .expect("first load")
+            .is_some());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let served = loader
+            .load_certificate("example.com")
+            .await
+            .expect("the apex's last-known-good certificate answers")
+            .expect("a certificate");
+        assert!(temps_core::certificate_names::der_lists_dns_name(
+            served.0[0].as_ref(),
+            "example.com"
+        ));
+    }
+
+    /// An imported wildcard certificate that does not list its base name is
+    /// never served for it: the handshake would fail the client's name check.
+    #[tokio::test]
+    async fn an_apex_is_not_served_from_a_wildcard_certificate_that_omits_it() {
+        let enc = test_enc();
+        let (pem, key) = make_multi_name_cert(&["*.example.com"], &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+                vec![domain_model("*.example.com", &pem, &key)],
+            ])
+            .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
+            .into_connection();
+        let loader = CertificateLoader::new(Arc::new(db), enc);
+
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .expect("lookup succeeds")
+            .is_none());
+    }
+
+    /// A row named exactly like the host still wins: the base-name wildcard is
+    /// not even read.
+    #[tokio::test]
+    async fn an_exact_row_wins_over_the_base_name_wildcard() {
+        let enc = test_enc();
+        let (pem, key) = make_test_cert("example.com", &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![domain_model("example.com", &pem, &key)]])
+            .into_connection();
+        let loader = CertificateLoader::new(Arc::new(db), enc);
+
+        let (chain, _) = loader
+            .load_certificate("example.com")
+            .await
+            .expect("lookup succeeds")
+            .expect("exact certificate");
+        let expected = rustls_pemfile::certs(&mut BufReader::new(pem.as_bytes()))
+            .next()
+            .expect("one certificate")
+            .expect("parse certificate");
+        assert_eq!(chain[0].as_ref(), expected.as_ref());
+    }
+
+    /// A renewed or newly issued wildcard must reach the apex it serves, and
+    /// an apex that had no certificate must not stay negatively cached.
+    #[tokio::test]
+    async fn invalidating_a_wildcard_also_drops_its_base_name() {
+        let enc = test_enc();
+        let (pem, key) = make_multi_name_cert(&["*.example.com", "example.com"], &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // Call 1: nothing stored yet → negative cache.
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+            ])
+            .append_query_results([Vec::<dns_managed_record_states::Model>::new()])
+            // Call 2, after the wildcard is issued and invalidated.
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+                vec![domain_model("*.example.com", &pem, &key)],
+            ])
+            .into_connection();
+        let loader = CertificateLoader::new(Arc::new(db), enc);
+
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .unwrap()
+            .is_none());
+        loader.invalidate("*.example.com").await;
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .unwrap()
+            .is_some());
     }
 }

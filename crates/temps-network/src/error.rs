@@ -14,7 +14,7 @@ use uuid::Uuid;
 /// Errors returned by the `temps-network` crate.
 ///
 /// Variants are split by *what* failed and *where*. Callers (e.g. a future
-/// `temps-agent` integration) match on these to decide whether to retry, log
+/// `temps-node-agent` integration) match on these to decide whether to retry, log
 /// and continue, or propagate to the control plane.
 #[derive(Debug, Error)]
 pub enum NetworkError {
@@ -46,6 +46,23 @@ pub enum NetworkError {
     #[error("vxlan transport error on '{device}': {reason}")]
     Vxlan { device: String, reason: String },
 
+    /// Another VXLAN device on this host holds the network ID and port this
+    /// overlay needs (ADR 062). `diagnosis` names the holder, what is
+    /// attached to it, the commands that remove it and the alternative.
+    #[error("{diagnosis}")]
+    VxlanIdInUse {
+        device: String,
+        holder: String,
+        vni: u32,
+        port: u16,
+        diagnosis: String,
+    },
+
+    /// An `ip` or `bridge` command that keeps overlay unicast frames on the
+    /// path to the one node hosting their destination failed.
+    #[error("overlay unicast forwarding command `{command}` failed: {reason}")]
+    OverlayCommand { command: String, reason: String },
+
     // ----- routes -----
     /// Adding or removing a route failed.
     #[error("route operation '{op}' for {cidr} via {via} failed: {reason}")]
@@ -54,6 +71,29 @@ pub enum NetworkError {
         cidr: Ipv4Net,
         via: String,
         reason: String,
+    },
+
+    /// No interface in a container's network namespace has an address in
+    /// the overlay gateway's /24, so its peer routes cannot be installed.
+    #[error(
+        "no interface in the network namespace of container pid {pid} has an address beside \
+         overlay gateway {gateway}; its overlay peer routes were not installed"
+    )]
+    ContainerOverlayInterfaceMissing { pid: i32, gateway: String },
+
+    /// Some of a container's overlay peer routes could not be written or
+    /// removed; every prefix was still attempted.
+    #[error(
+        "{op} failed for {failed} of {total} overlay peer routes via {gateway} in the network \
+         namespace of container pid {pid}: {reasons}"
+    )]
+    ContainerRoutesIncomplete {
+        op: &'static str,
+        pid: i32,
+        gateway: String,
+        failed: usize,
+        total: usize,
+        reasons: String,
     },
 
     /// Auto-detecting the underlay device (the interface carrying the
@@ -99,6 +139,18 @@ pub enum NetworkError {
         reason: String,
     },
 
+    /// No address on the network's subnet is free to pin a container to.
+    #[error(
+        "no free fixed address on Docker network '{network}' ({subnet}) for container \
+         '{container}': {reason}"
+    )]
+    NoFreeAddress {
+        network: String,
+        subnet: Ipv4Net,
+        container: String,
+        reason: String,
+    },
+
     /// The CIDR we were asked to use for our Docker network is already in use
     /// by a different Docker network on this host.
     #[error(
@@ -141,6 +193,11 @@ pub enum NetworkError {
         existing_cidr: Ipv4Net,
         device: String,
     },
+
+    /// A macOS worker's operation in the Docker app's VM, run through the
+    /// mesh sidecar (ADR 090), failed or could not run.
+    #[error("'{operation}' in the Docker app's VM (mesh sidecar) failed: {reason}")]
+    VmExec { operation: String, reason: String },
 
     // ----- config / validation -----
     /// The provided config was internally inconsistent (e.g. peer CIDR

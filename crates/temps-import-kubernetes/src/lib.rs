@@ -36,6 +36,7 @@ pub mod cluster;
 pub mod cost;
 pub mod error;
 pub mod importer;
+mod ingress;
 pub mod kubeconfig;
 pub mod model;
 pub mod validation;

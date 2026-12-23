@@ -4,9 +4,10 @@
 import { Command } from 'commander'
 import { registerPluginCommands } from './commands/plugin/index.js'
 import chalk from 'chalk'
-import { colors } from './ui/output.js'
+import { colors, icons } from './ui/output.js'
 import { setQuietMode } from './ui/spinner.js'
 import { handleError } from './utils/errors.js'
+import { EXIT_FAILURE, markFailed } from './utils/exit-status.js'
 import { createRequire } from 'module'
 import { listContexts, contextExists } from './config/contexts.js'
 import { announceCommandMaturity } from './lib/feature-maturity.js'
@@ -17,6 +18,7 @@ import { registerContextCommands } from './commands/context/index.js'
 import { registerConfigureCommand } from './commands/configure.js'
 import { registerSetupCommand } from './commands/setup/index.js'
 import { registerStartCommands } from './commands/start/index.js'
+import { registerEndpointCommands } from './commands/endpoints.js'
 import { registerProjectsCommands } from './commands/projects/index.js'
 import { registerDeployCommands } from './commands/deploy/index.js'
 import { registerDomainsCommands } from './commands/domains/index.js'
@@ -46,23 +48,31 @@ import { registerMetricsCommands } from './commands/metrics/index.js'
 import { registerServerCommands } from './commands/server/index.js'
 import { registerTracesCommands } from './commands/traces/index.js'
 import { registerFacetsCommands } from './commands/facets/index.js'
+import { registerIngressCommands } from './commands/ingress/index.js'
 import { registerOtelForwardCommands } from './commands/otel-forward/index.js'
+import { registerVaultRunCommand } from './commands/vault/run.js'
 import { registerOtelCommands } from './commands/otel/index.js'
 import { registerKvCommands } from './commands/kv/index.js'
 import { registerFlagsCommands } from './commands/flags/index.js'
+import { registerSurveysCommands } from './commands/surveys/index.js'
 import { registerDataCommands } from './commands/data/index.js'
 import { registerBlobCommands } from './commands/blob/index.js'
 import { registerDsnCommands } from './commands/dsn/index.js'
 import { registerScansCommands } from './commands/scans/index.js'
 import { registerCustomDomainsCommands } from './commands/custom-domains/index.js'
 import { registerDnsProvidersCommands } from './commands/dns-providers/index.js'
+import { registerRegistryLoginsCommands } from './commands/registry-logins/index.js'
 import { registerDeliveryProfilesCommands } from './commands/delivery-profiles/index.js'
 import { registerDeliveryCommands } from './commands/delivery/index.js'
 import { registerIpAccessCommands } from './commands/ip-access/index.js'
+import { registerPreviewGatewayCommands } from './commands/preview-gateway/index.js'
+import { registerEdgeRulesCommands } from './commands/edge-rules/index.js'
+import { registerNetworkPolicyCommands } from './commands/network-policy/index.js'
 import { registerAuditCommands } from './commands/audit/index.js'
 import { registerProxyLogsCommands } from './commands/proxy-logs/index.js'
 import { registerGlobalLogsCommands } from './commands/global-logs/index.js'
 import { registerEmailDomainsCommands } from './commands/email-domains/index.js'
+import { registerEmailInboundCommands } from './commands/email-inbound/index.js'
 import { registerEmailProvidersCommands } from './commands/email-providers/index.js'
 import { registerIncidentsCommands } from './commands/incidents/index.js'
 import { registerStatusPagesCommands } from './commands/status-pages/index.js'
@@ -81,6 +91,8 @@ import { registerMcpServersCommands } from './commands/mcp-servers/index.js'
 import { registerMcpCommands } from './commands/mcp/index.js'
 import { registerSecretsCommands } from './commands/secrets/index.js'
 import { registerSandboxCommands } from './commands/sandbox/index.js'
+import { registerRunCommand } from './commands/run/index.js'
+import { registerDurableWorkflowCommands } from './commands/workflows/index.js'
 import { registerWorkflowCommands } from './commands/workflow/index.js'
 import { registerRevenueCommands } from './commands/revenue/index.js'
 import { registerSessionReplayCommands } from './commands/session-replay/index.js'
@@ -209,23 +221,31 @@ export function createProgram(): Command {
   registerServerCommands(program)
   registerTracesCommands(program)
   registerFacetsCommands(program)
+  registerIngressCommands(program)
   registerOtelForwardCommands(program)
+  registerVaultRunCommand(program)
   registerOtelCommands(program)
   registerKvCommands(program)
   registerFlagsCommands(program)
+  registerSurveysCommands(program)
   registerDataCommands(program)
   registerBlobCommands(program)
   registerDsnCommands(program)
   registerScansCommands(program)
   registerCustomDomainsCommands(program)
   registerDnsProvidersCommands(program)
+  registerRegistryLoginsCommands(program)
   registerDeliveryProfilesCommands(program)
   registerDeliveryCommands(program)
   registerIpAccessCommands(program)
+  registerPreviewGatewayCommands(program)
+  registerEdgeRulesCommands(program)
+  registerNetworkPolicyCommands(program)
   registerAuditCommands(program)
   registerProxyLogsCommands(program)
   registerGlobalLogsCommands(program)
   registerEmailDomainsCommands(program)
+  registerEmailInboundCommands(program)
   registerEmailProvidersCommands(program)
   registerIncidentsCommands(program)
   registerStatusPagesCommands(program)
@@ -244,7 +264,9 @@ export function createProgram(): Command {
   registerMcpCommands(program)
   registerSecretsCommands(program)
   registerSandboxCommands(program)
+  registerRunCommand(program)
   registerWorkflowCommands(program)
+  registerDurableWorkflowCommands(program)
   registerRevenueCommands(program)
   registerSessionReplayCommands(program)
   registerTraefikDiscoveryCommands(program)
@@ -267,6 +289,9 @@ export function createProgram(): Command {
   registerDocsCommand(program)
   registerSetupCommand(program)
   registerStartCommands(program)
+
+  // Last: these add commands to the groups registered above.
+  registerEndpointCommands(program)
 
   // Custom help
   program.addHelpText('beforeAll', LOGO)
@@ -300,12 +325,36 @@ ${colors.bold('Support:')}
   return program
 }
 
-export async function run(): Promise<void> {
-  const program = createProgram()
+/** Printed when the process is about to exit while the command is still running. */
+export const UNFINISHED_COMMAND_MESSAGE =
+  'The command stopped before it finished: it was waiting for something that can no longer arrive ' +
+  '(for example an answer to a prompt, with no interactive terminal on stdin). ' +
+  'Pass the flags it asks for (and --yes where supported) to run it unattended.'
+
+/**
+ * Run the CLI. The exit status is decided here for every command (see
+ * `utils/exit-status.ts`): an error thrown by an action is reported and exits
+ * non-zero through `handleError`, a failure the action printed and returned
+ * from has already set `process.exitCode`, and an action whose promise can
+ * never settle — the event loop emptied while it was still waiting, which is
+ * what an unanswerable prompt does under Bun — exits 1 instead of 0.
+ */
+export async function run(argv: string[] = process.argv, program: Command = createProgram()): Promise<void> {
+  let finished = false
+  const onBeforeExit = (): void => {
+    process.removeListener('beforeExit', onBeforeExit)
+    if (finished) return
+    console.error(`\n${icons.error} ${colors.error(UNFINISHED_COMMAND_MESSAGE)}`)
+    markFailed(EXIT_FAILURE)
+  }
+  process.on('beforeExit', onBeforeExit)
 
   try {
-    await program.parseAsync(process.argv)
+    await program.parseAsync(argv)
   } catch (error) {
     handleError(error)
+  } finally {
+    finished = true
+    process.removeListener('beforeExit', onBeforeExit)
   }
 }

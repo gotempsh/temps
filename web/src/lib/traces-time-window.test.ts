@@ -8,6 +8,7 @@ import {
   traceDetailPath,
   traceTimeBoundsFromSearch,
   tracesListTimeBounds,
+  windowMovesOnRefresh,
   type TracesTimeRange,
 } from './traces-time-window'
 
@@ -109,5 +110,20 @@ describe('trace detail time bounds', () => {
       { ...trace, duration_ms: 32 * 24 * 3600_000 },
     ])
       expect(traceTimeBounds(summary)).toEqual({})
+  })
+})
+
+describe('windowMovesOnRefresh', () => {
+  test('a relative range re-anchors on now', () => {
+    const current = computeTracesTimeWindow('24h', FIXED_NOW)
+    const later = new Date(FIXED_NOW.getTime() + 60_000)
+    expect(windowMovesOnRefresh('24h', current, later)).toBe(true)
+  })
+
+  test('a custom range keeps its window, so Refresh must re-request it', () => {
+    const range = 'custom:2026-01-01T00:00:00.000Z/2026-01-02T00:00:00.000Z'
+    const current = computeTracesTimeWindow(range, FIXED_NOW)
+    const later = new Date(FIXED_NOW.getTime() + 60_000)
+    expect(windowMovesOnRefresh(range, current, later)).toBe(false)
   })
 })

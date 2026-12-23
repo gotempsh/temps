@@ -28,7 +28,7 @@ class QualificationTests(unittest.TestCase):
                 'sha256': hashlib.sha256(b'synthetic test evidence').hexdigest(),
             }], started_at='2020-01-01T00:00:00Z', ended_at='2020-01-08T00:00:00Z')
 
-    def check(self, phase='stable'):
+    def check(self, phase='published'):
         return qualification.check(self.ledger, self.root, phase, self.commit)
 
     def test_complete_record_is_accepted(self):
@@ -36,17 +36,31 @@ class QualificationTests(unittest.TestCase):
 
     def test_unexecuted_template_blocks(self):
         self.ledger = qualification.template()
-        self.assertGreaterEqual(len(self.check()), len(qualification.STABLE_GATES))
+        self.assertGreaterEqual(len(self.check()), len(qualification.PUBLISHED_GATES))
 
-    def test_rc_does_not_require_post_publication_gates(self):
-        self.ledger['gates']['tester-feedback']['status'] = 'untested'
-        self.assertEqual(self.check('rc'), [])
+    def test_external_penetration_test_is_not_a_v010_gate(self):
+        self.assertNotIn('external-penetration-test', qualification.PUBLISHED_GATES)
+        self.ledger['gates'].pop('external-penetration-test', None)
+        self.assertEqual(self.check('candidate'), [])
+        self.assertEqual(self.check(), [])
+
+    def test_release_candidate_feedback_is_not_a_v010_gate(self):
+        self.assertNotIn('tester-feedback', qualification.PUBLISHED_GATES)
+        self.assertEqual(qualification.template()['candidate_version'], 'v0.1.0')
+
+    def test_tagging_requires_notes_support_and_approval(self):
+        for key in ('release-notes', 'support-window', 'promotion-approval'):
+            self.ledger['gates'][key]['status'] = 'untested'
+        self.assertEqual(len(self.check('candidate')), 3)
+
+    def test_candidate_does_not_require_post_publication_gates(self):
+        self.ledger['gates']['published-assets']['status'] = 'untested'
+        self.assertEqual(self.check('candidate'), [])
         self.assertTrue(self.check())
 
-    def test_short_soak_and_feedback_block(self):
-        for key in ('workload-soak', 'tester-feedback'):
-            self.ledger['gates'][key]['ended_at'] = '2020-01-01T01:00:00Z'
-        self.assertEqual(len(self.check()), 2)
+    def test_short_soak_blocks(self):
+        self.ledger['gates']['workload-soak']['ended_at'] = '2020-01-01T01:00:00Z'
+        self.assertEqual(len(self.check('candidate')), 1)
 
     def test_changed_missing_and_escaping_evidence_block(self):
         (self.root / 'report.txt').write_text('changed')
@@ -64,8 +78,7 @@ class QualificationTests(unittest.TestCase):
     def test_malformed_records_block(self):
         self.ledger['gates']['security-review']['reviewer'] = 42
         self.ledger['gates']['workload-soak']['evidence'] = [None]
-        self.ledger['gates']['tester-feedback']['ended_at'] = None
-        self.assertEqual(len(self.check()), 3)
+        self.assertEqual(len(self.check()), 2)
 
     def test_naive_future_and_reversed_windows_block(self):
         for end in ('2020-01-08T00:00:00', '2999-01-01T00:00:00Z', '2019-01-01T00:00:00Z'):

@@ -1,44 +1,58 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { ActivityReportPage } from '@/components/analytics/ActivityReport'
-import { PageHeader } from '@/components/layout/PageContainer'
+import { ProjectAnalyticsOverview } from '@/components/analytics/overview/OverviewPage'
+import { AnalyticsFilters } from '@/components/analytics/AnalyticsFilters'
 
-import { AnalyticsTrafficChart } from '@/components/analytics/overview/AnalyticsTrafficChart'
-import { AnalyticsBreakdowns } from '@/components/analytics/overview/AnalyticsBreakdowns'
-
-import { DateTimeRange } from '@/components/ui/date-time-range'
+export { AnalyticsFilters, ProjectAnalyticsOverview }
+export type { AnalyticsFiltersProps } from '@/components/analytics/AnalyticsFilters'
+import { CookielessFactLine } from '@/components/analytics/VisitorIdentityCard'
+import { AnalyticsSettingsPage } from '@/components/analytics/AnalyticsSettingsPage'
+import { AnalyticsConversionsPage } from '@/components/analytics/AnalyticsConversionsPage'
+import {
+  fetchAllIngestKeys,
+  INGEST_KEYS_PAGE_SIZE,
+  ingestKeyState,
+} from '@/components/project/ingest-keys'
 
 import {
   createAnalyticsIngestKeyMutation,
-  getEnvironmentsOptions,
-  getEventsCountOptions,
-  getHourlyVisitsOptions,
-  hasAnalyticsEventsOptions,
+  getAiAgentBreakdownQueryKey,
+  getAiPageBreakdownQueryKey,
+  getAiStatusBreakdownQueryKey,
+  getAiAgentTimelineQueryKey,
+  getEventDetailQueryKey,
+  getEventEntriesQueryKey,
+  getEventVisitorsQueryKey,
+  getEventsCountQueryKey,
+  getPageFlowQueryKey,
+  getPagePathDetailQueryKey,
+  getPagePathVisitorsQueryKey,
+  getPagePathsQueryKey,
+  getPagePathsSparklinesQueryKey,
+  getProjectSessionReplaysQueryKey,
+  getPropertyBreakdownQueryKey,
+  getVisitorsQueryKey,
   listAnalyticsIngestKeysOptions,
   getAnalyticsIngestKeyEndpointOptions,
+  getProjectIngestSetupQueryKey,
   revokeAnalyticsIngestKeyMutation,
   rotateAnalyticsIngestKeyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { useAnalyticsCheck } from './use-analytics-check'
+import { withCookielessTracker } from './analytics-tracker-snippets'
+import { sdkInstallCommand } from '@/lib/cookieless-sdk'
+import { IdentityModeGate } from './IdentityModeGate'
+import { useCookielessTracker } from './use-cookieless-tracker'
+import {
+  sdkFrameworkSetups,
+  type SdkFrameworkId,
+  type SdkFrameworkSetup,
+} from './analytics-framework-setups'
+import { analyticsAiPrompt, analyticsSkillCommand } from './analytics-ai-prompt'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
-import {
-  AiAgentsChart,
-  AnalyticsMetrics,
-  BrowsersChart,
-  ChannelsChart,
-  DevicesChart,
-  LanguagesChart,
-  LocationsChart,
-  OperatingSystemChart,
-  PagesChart,
-  ReferrersChart,
-  UTMCampaignsChart,
-} from '@/components/analytics/overview'
-import {
-  InsightsToggleButton,
-  OverviewInsights,
-  useInsightsOpen,
-} from '@/components/analytics/insights'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
 import { LiveGlobePage } from '@/components/analytics/LiveGlobe'
@@ -49,44 +63,32 @@ import { SessionReplays } from '@/components/analytics/SessionReplays'
 import { ApiTrafficTab } from '@/components/analytics/ApiTraffic'
 import { FunnelDetail } from '@/components/funnel/FunnelDetail'
 import { FunnelManagement } from '@/components/funnel/FunnelManagement'
+import { ProjectSurveys } from '@/components/project/surveys/ProjectSurveys'
 import { LiveVisitors } from '@/pages/LiveVisitors'
 import { AnalyticsOnboardingGate } from '@/components/analytics/AnalyticsOnboardingGate'
 import { RequestLogsRedirect } from '@/components/analytics/RequestLogsRedirect'
-import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { Button } from '@/components/ui/button'
+import { BreakdownActions } from '@/components/analytics/BreakdownActions'
 import {
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
-import { ChartRangeSelectionBar } from '@/components/charts/chart-range-selection-bar'
 import { CodeBlock } from '@/components/ui/code-block'
 import { CopyButton } from '@/components/ui/copy-button'
 
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 import {
   SetupWizardShell,
   WizardStepId,
 } from '@/components/project/setup/SetupWizardShell'
 import { useInvalidateGroups } from '@/components/project-groups/useProjectGroups'
 import VisitorAnalytics from '@/components/visitors/VisitorAnalytics'
+import PeopleAnalytics from '@/components/people/PeopleAnalytics'
+import InsightsAnalytics from '@/components/insights/reports/InsightsAnalytics'
+import ExperimentsAnalytics from '@/components/experiments/ExperimentsAnalytics'
+import { ExperimentSafetySettings } from '@/components/experiments/ExperimentSafetySettings'
 import { Input } from '@/components/ui/input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -107,6 +109,8 @@ import {
   ScrollableTabsList,
   TabsTrigger,
 } from '@/components/ui/tabs'
+import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
+import { queryKeyPrefix } from '@/lib/refresh'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   analyticsIngestBaseUrl,
@@ -114,38 +118,37 @@ import {
   type IngestBaseUrlSource,
 } from '@/lib/analytics-ingest-url'
 import { cn } from '@/lib/utils'
-import type { ChartDateRange } from '@/lib/chart-range-selection'
 import { CreateFunnel } from '@/pages/CreateFunnel'
 import { EditFunnel } from '@/pages/EditFunnel'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { format } from 'date-fns'
 import { toast } from 'sonner'
-import { useUrlState } from '@temps-sdk/ds'
-import { setProjectHosting } from '@/api/client/sdk.gen'
+import {
+  listAnalyticsIngestKeys,
+  setProjectHosting,
+} from '@/api/client/sdk.gen'
 import { getErrorMessage } from '@/utils/errorHandling'
 import {
   dateFilterFromParams,
-  getDateRangeFromFilter,
   QUICK_FILTERS,
   type QuickFilter,
   type AnalyticsDateFilter,
 } from '@/hooks/useAnalyticsDateRange'
+import { useAdvancingDateRange } from '@/hooks/useAdvancingDateRange'
+import { PlainHttpSetup } from '@/components/project/setup/PlainHttpSetup'
 import {
   ArrowLeft,
   ArrowRight,
   Ban,
   Check,
+  Code2,
   FileCode,
   Globe,
-  Info,
   KeyRound,
   Loader2,
-  RefreshCw,
   RotateCcw,
   Terminal,
 } from 'lucide-react'
 import * as React from 'react'
-import { DateRange } from 'react-day-picker'
 import {
   Link,
   Route,
@@ -168,173 +171,6 @@ import {
 
 import { Badge } from '@/components/ui/badge'
 
-interface VisitorChartProps {
-  project: ProjectResponse
-  startDate: Date | undefined
-  endDate: Date | undefined
-  environment: number | undefined
-  onZoom?: (from: Date, to: Date) => void
-  selectedRange?: ChartDateRange | null
-}
-
-export function VisitorChart({
-  project,
-  startDate,
-  endDate,
-  environment,
-  onZoom,
-  selectedRange,
-}: VisitorChartProps) {
-  const [aggregationLevel, setAggregationLevel] = React.useState<
-    'events' | 'sessions' | 'visitors'
-  >('visitors')
-
-  const { data, isLoading, error } = useQuery({
-    ...getHourlyVisitsOptions({
-      path: {
-        project_id: project.id,
-      },
-      query: {
-        start_date: startDate ? startDate.toISOString() : '',
-        end_date: endDate ? endDate.toISOString() : '',
-        environment_id: environment,
-        aggregation_level: aggregationLevel,
-      },
-    }),
-    enabled: !!startDate && !!endDate,
-  })
-
-  return (
-    <AnalyticsTrafficChart
-      data={data}
-      startDate={startDate}
-      endDate={endDate}
-      isLoading={isLoading}
-      error={error}
-      aggregationLevel={aggregationLevel}
-      onAggregationChange={setAggregationLevel}
-      onZoom={onZoom}
-      selectedRange={selectedRange}
-    />
-  )
-}
-
-export interface AnalyticsFiltersProps {
-  project: ProjectResponse
-  activeFilter: QuickFilter
-  dateRange: DateRange | undefined
-  selectedEnvironment: number | undefined
-  onFilterChange: (filter: QuickFilter) => void
-  onDateRangeChange: (range: DateRange | undefined) => void
-  onEnvironmentChange: (environment: number | undefined) => void
-  onRefresh: () => void
-  isRefreshing: boolean
-  /** Extra page-level actions rendered before the refresh button. */
-  actions?: React.ReactNode
-  /** Extra controls rendered next to the environment selector, on the left side. */
-  leftActions?: React.ReactNode
-}
-
-export function AnalyticsFilters({
-  project,
-  activeFilter,
-  dateRange,
-  selectedEnvironment,
-  onFilterChange,
-  onDateRangeChange,
-  onEnvironmentChange,
-  onRefresh,
-  isRefreshing,
-  actions,
-  leftActions,
-}: AnalyticsFiltersProps) {
-  const { data: environments } = useQuery({
-    ...getEnvironmentsOptions({
-      path: {
-        project_id: project.id,
-      },
-    }),
-  })
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {leftActions}
-        <Select
-          value={selectedEnvironment?.toString()}
-          onValueChange={(value) =>
-            onEnvironmentChange(value ? parseInt(value) : undefined)
-          }
-        >
-          <SelectTrigger aria-label="Environment" className="w-[200px]">
-            <SelectValue placeholder="All environments" />
-          </SelectTrigger>
-          <SelectContent>
-            {environments?.map((env) => (
-              <SelectItem key={env.id} value={env.id.toString()}>
-                {env.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {actions}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onRefresh}
-            disabled={isRefreshing}
-          >
-            <RefreshCw
-              className={cn('h-4 w-4', isRefreshing && 'animate-spin')}
-            />
-            Refresh
-          </Button>
-          <DateTimeRange
-            value={(() => {
-              const { startDate, endDate } = getDateRangeFromFilter({
-                quickFilter: activeFilter,
-                dateRange,
-              })
-              const presets = {
-                lasthour: '1h',
-                '6hours': '6h',
-                '24hours': '1d',
-                '7days': '7d',
-              } as const
-              return {
-                from: (startDate ?? new Date()).toISOString(),
-                to: (endDate ?? new Date()).toISOString(),
-                preset:
-                  presets[activeFilter as keyof typeof presets] ?? 'custom',
-              }
-            })()}
-            onChange={(range) => {
-              if (range.preset === 'custom') {
-                onDateRangeChange({
-                  from: new Date(range.from),
-                  to: new Date(range.to),
-                })
-              } else {
-                const filters = {
-                  '1h': 'lasthour',
-                  '6h': '6hours',
-                  '1d': '24hours',
-                  '7d': '7days',
-                } as const
-                onFilterChange(filters[range.preset])
-              }
-            }}
-          />
-        </div>
-      </div>
-    </div>
-  )
-}
-
 // Pages Tab Component
 interface PagesTabProps {
   project: ProjectResponse
@@ -354,36 +190,12 @@ function PagesTab({ project }: PagesTabProps) {
     () => dateFilterFromParams(filterParam, fromParam, toParam),
     [filterParam, fromParam, toParam]
   )
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
-
-  const handleRefresh = React.useCallback(async () => {
-    setIsRefreshing(true)
-    try {
-      await queryClient.invalidateQueries({
-        predicate: (query) => {
-          const key = query.queryKey[0] as {
-            _id?: string
-            query?: { project_id?: number }
-          }
-          return (
-            !!key?._id?.startsWith('getPage') &&
-            key.query?.project_id === project.id
-          )
-        },
-      })
-    } finally {
-      setIsRefreshing(false)
-    }
-  }, [queryClient, project.id])
 
   // Sync date filter to URL search params (preserves path param)
   const updateDateFilter = React.useCallback(
@@ -439,8 +251,14 @@ function PagesTab({ project }: PagesTabProps) {
           })
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[
+          queryKeyPrefix(getPagePathsQueryKey),
+          queryKeyPrefix(getPagePathsSparklinesQueryKey),
+          queryKeyPrefix(getPagePathDetailQueryKey),
+          queryKeyPrefix(getPagePathVisitorsQueryKey),
+          queryKeyPrefix(getAiPageBreakdownQueryKey),
+        ]}
+        onRefresh={advance}
       />
 
       {/* Show PageDetail when a path is selected, otherwise show Pages list */}
@@ -496,15 +314,11 @@ function EventDetailTab({ project }: EventDetailTabProps) {
       return { quickFilter: '24hours', dateRange: undefined }
     }
   )
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
 
   // Sync date filter to URL so deep links and back-navigation keep the range.
@@ -528,21 +342,6 @@ function EventDetailTab({ project }: EventDetailTabProps) {
     },
     [searchParams, setSearchParams]
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(
-          key &&
-          typeof key === 'string' &&
-          (key.includes('getEventDetail') || key.includes('getEventVisitors'))
-        )
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   if (!eventName) {
     return (
@@ -569,8 +368,12 @@ function EventDetailTab({ project }: EventDetailTabProps) {
           })
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[
+          queryKeyPrefix(getEventDetailQueryKey),
+          queryKeyPrefix(getEventEntriesQueryKey),
+          queryKeyPrefix(getEventVisitorsQueryKey),
+        ]}
+        onRefresh={advance}
       />
 
       <EventDetail
@@ -628,32 +431,12 @@ function DimensionTab({ project }: DimensionTabProps) {
       return { quickFilter: '24hours', dateRange: undefined }
     }
   )
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(
-          key &&
-          typeof key === 'string' &&
-          (key.includes('getPropertyBreakdown') ||
-            key.includes('getEventsCount'))
-        )
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   const updateDateFilter = React.useCallback(
     (next: AnalyticsDateFilter) => {
@@ -705,8 +488,19 @@ function DimensionTab({ project }: DimensionTabProps) {
           })
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[
+          queryKeyPrefix(getPropertyBreakdownQueryKey),
+          queryKeyPrefix(getEventsCountQueryKey),
+        ]}
+        onRefresh={advance}
+      />
+
+      <BreakdownActions
+        project={project}
+        dimension={dimension}
+        startDate={startDate}
+        endDate={endDate}
+        environmentId={selectedEnvironment ?? undefined}
       />
 
       <DimensionList
@@ -765,32 +559,12 @@ function AiAgentsTab({ project, view = 'overview' }: AiAgentsTabProps) {
       return { quickFilter: '24hours', dateRange: undefined }
     }
   )
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(
-          key &&
-          typeof key === 'string' &&
-          (key.includes('getAiAgentBreakdown') ||
-            key.includes('getAiPageBreakdown'))
-        )
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   const updateDateFilter = React.useCallback(
     (next: AnalyticsDateFilter) => {
@@ -868,8 +642,13 @@ function AiAgentsTab({ project, view = 'overview' }: AiAgentsTabProps) {
           })
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[
+          queryKeyPrefix(getAiAgentBreakdownQueryKey),
+          queryKeyPrefix(getAiPageBreakdownQueryKey),
+          queryKeyPrefix(getAiStatusBreakdownQueryKey),
+          queryKeyPrefix(getAiAgentTimelineQueryKey),
+        ]}
+        onRefresh={advance}
       />
 
       <AiAgentsDetail
@@ -923,15 +702,11 @@ function SegmentVisitorsTab({ project }: SegmentVisitorsTabProps) {
       return { quickFilter: '24hours', dateRange: undefined }
     }
   )
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
 
   const updateDateFilter = React.useCallback(
@@ -954,17 +729,6 @@ function SegmentVisitorsTab({ project }: SegmentVisitorsTabProps) {
     },
     [searchParams, setSearchParams]
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(key && typeof key === 'string' && key.includes('getVisitors'))
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   if (!isDimensionKey(rawDimension) || !rawValue) {
     return (
@@ -1006,8 +770,8 @@ function SegmentVisitorsTab({ project }: SegmentVisitorsTabProps) {
           })
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[queryKeyPrefix(getVisitorsQueryKey)]}
+        onRefresh={advance}
       />
 
       <SegmentVisitors
@@ -1016,6 +780,7 @@ function SegmentVisitorsTab({ project }: SegmentVisitorsTabProps) {
         value={value}
         startDate={startDate}
         endDate={endDate}
+        rangeScope={`${dateFilter.quickFilter}\u0000${dateFilter.dateRange?.from?.getTime() ?? ''}\u0000${dateFilter.dateRange?.to?.getTime() ?? ''}`}
         environment={selectedEnvironment}
         onBack={() => {
           const params = new URLSearchParams()
@@ -1048,31 +813,12 @@ function SessionReplaysTab({ project }: SessionReplaysTabProps) {
     quickFilter: '24hours',
     dateRange: undefined,
   })
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(
-          key &&
-          typeof key === 'string' &&
-          (key.includes('visitors') || key.includes('sessions'))
-        )
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   return (
     <div className="space-y-6">
@@ -1092,9 +838,11 @@ function SessionReplaysTab({ project }: SessionReplaysTabProps) {
           }))
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[queryKeyPrefix(getProjectSessionReplaysQueryKey)]}
+        onRefresh={advance}
       />
+
+      <CookielessFactLine project={project} view="replays" />
 
       {/* Session Replays Component */}
       <SessionReplays
@@ -1116,27 +864,12 @@ function JourneyTab({ project }: JourneyTabProps) {
     quickFilter: '24hours',
     dateRange: undefined,
   })
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const queryClient = useQueryClient()
-
-  const { startDate, endDate } = React.useMemo(
-    () => getDateRangeFromFilter(dateFilter),
-    [dateFilter]
+  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
+  // Moves only when the user refreshes: these tabs never polled.
+  const { startDate, endDate, advance } = useAdvancingDateRange(
+    dateFilter,
+    null
   )
-
-  const handleRefresh = React.useCallback(() => {
-    setIsRefreshing(true)
-    queryClient.invalidateQueries({
-      predicate: (query) => {
-        const key = query.queryKey[0] as string
-        return !!(key && typeof key === 'string' && key.includes('getPageFlow'))
-      },
-    })
-    setTimeout(() => setIsRefreshing(false), 1000)
-  }, [queryClient])
 
   return (
     <div className="space-y-6">
@@ -1155,9 +888,11 @@ function JourneyTab({ project }: JourneyTabProps) {
           }))
         }
         onEnvironmentChange={setSelectedEnvironment}
-        onRefresh={handleRefresh}
-        isRefreshing={isRefreshing}
+        refreshQueryKeys={[queryKeyPrefix(getPageFlowQueryKey)]}
+        onRefresh={advance}
       />
+
+      <CookielessFactLine project={project} view="journey" />
 
       <PageFlow
         project={project}
@@ -1186,6 +921,7 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
         element={<RequestLogsRedirect projectSlug={project.slug} />}
       />
       <Route path="funnels/*" element={<FunnelAnalytics project={project} />} />
+      <Route path="surveys/*" element={<ProjectSurveys project={project} />} />
       <Route
         path="live-visitors"
         element={
@@ -1197,6 +933,19 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
       <Route
         path="visitors/*"
         element={<VisitorAnalytics project={project} />}
+      />
+      <Route path="people/*" element={<PeopleAnalytics project={project} />} />
+      <Route
+        path="experiments/*"
+        element={<ExperimentsAnalytics project={project} />}
+      />
+      <Route
+        path="settings/experiment-safety"
+        element={<ExperimentSafetySettings project={project} />}
+      />
+      <Route
+        path="insights/*"
+        element={<InsightsAnalytics project={project} />}
       />
       <Route path="pages" element={<PagesTab project={project} />} />
       <Route
@@ -1220,6 +969,14 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
       <Route path="api-traffic" element={<ApiTrafficTab project={project} />} />
       <Route path="setup" element={<AnalyticsSetup project={project} />} />
       <Route
+        path="settings"
+        element={<AnalyticsSettingsPage project={project} />}
+      />
+      <Route
+        path="conversions/*"
+        element={<AnalyticsConversionsPage project={project} />}
+      />
+      <Route
         path="live"
         element={
           <AnalyticsOnboardingGate project={project} feature="live-globe">
@@ -1239,510 +996,6 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
     </Routes>
   )
 }
-interface ProjectAnalyticsOverviewProps {
-  project: ProjectResponse
-}
-function ProjectAnalyticsOverview({ project }: ProjectAnalyticsOverviewProps) {
-  const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const { patch: patchUrl } = useUrlState<'filter' | 'from' | 'to'>()
-
-  // Restore date filter from URL search params (enables browser back/forward)
-  // Keyed on the three date parameters only: unrelated query parameters (the
-  // section page finder's `find`) must not recompute the rolling window.
-  const filterParam = searchParams.get('filter')
-  const fromParam = searchParams.get('from')
-  const toParam = searchParams.get('to')
-  const dateFilter = React.useMemo<AnalyticsDateFilter>(
-    () => dateFilterFromParams(filterParam, fromParam, toParam),
-    [filterParam, fromParam, toParam]
-  )
-  const [pendingChartRange, setPendingChartRange] =
-    React.useState<ChartDateRange | null>(null)
-
-  // Sync date filter to URL search params
-  const updateDateFilter = React.useCallback(
-    (next: AnalyticsDateFilter) => {
-      setPendingChartRange(null)
-      const custom =
-        next.quickFilter === 'custom' &&
-        next.dateRange?.from &&
-        next.dateRange?.to
-      // Only the date keys are written, so unrelated parameters (the section
-      // page finder's `find`) survive a range change.
-      patchUrl(
-        {
-          filter: next.quickFilter,
-          from: custom ? next.dateRange?.from?.toISOString() : undefined,
-          to: custom ? next.dateRange?.to?.toISOString() : undefined,
-        },
-        { replace: false }
-      )
-    },
-    [patchUrl]
-  )
-
-  const [selectedEnvironment, setSelectedEnvironment] = React.useState<
-    number | undefined
-  >(undefined)
-  const [isRefreshing, setIsRefreshing] = React.useState(false)
-  const [dateRangeRefreshKey, setDateRangeRefreshKey] = React.useState(0)
-  // While the guided tour is showing off this page, don't yank the user to
-  // /setup — the empty-state banner below already covers "no data yet".
-  const showSetupOverride = useProjectTourActive()
-  const [insightsOpen, setInsightsOpen] = useInsightsOpen()
-  const queryClient = useQueryClient()
-  const { startDate, endDate } = React.useMemo(() => {
-    void dateRangeRefreshKey
-    return getDateRangeFromFilter(dateFilter)
-  }, [dateFilter, dateRangeRefreshKey])
-
-  // Keep chart selections provisional until the user reviews the timestamps.
-  const handleChartZoom = React.useCallback((from: Date, to: Date) => {
-    setPendingChartRange({ from, to })
-  }, [])
-
-  const applyChartZoom = React.useCallback(() => {
-    if (!pendingChartRange) return
-    updateDateFilter({
-      quickFilter: 'custom',
-      dateRange: pendingChartRange,
-    })
-  }, [pendingChartRange, updateDateFilter])
-
-  // Check if we have any analytics data using the new endpoint
-  const hasAnalyticsEventsQuery = useQuery({
-    ...hasAnalyticsEventsOptions({
-      path: {
-        project_id: project.id,
-      },
-    }),
-    enabled: true,
-  })
-
-  const hasNoData = React.useMemo(() => {
-    if (hasAnalyticsEventsQuery.isLoading || !hasAnalyticsEventsQuery.data)
-      return false
-    return !hasAnalyticsEventsQuery.data.has_events
-  }, [hasAnalyticsEventsQuery.data, hasAnalyticsEventsQuery.isLoading])
-
-  React.useEffect(() => {
-    if (hasNoData && !showSetupOverride) {
-      navigate(`/projects/${project.slug}/analytics/setup`)
-    }
-  }, [hasNoData, showSetupOverride, project.slug, navigate])
-
-  const handleRefresh = React.useCallback(async () => {
-    setDateRangeRefreshKey((current) => current + 1)
-    setIsRefreshing(true)
-    try {
-      // Invalidate all analytics queries for this project
-      await queryClient.invalidateQueries({
-        predicate: (query) => {
-          const queryKey = query.queryKey
-          return (
-            Array.isArray(queryKey) &&
-            queryKey.some(
-              (key) =>
-                typeof key === 'object' &&
-                key &&
-                'query' in key &&
-                typeof key.query === 'object' &&
-                key.query &&
-                'project_id_or_slug' in key.query &&
-                key.query.project_id_or_slug === project.slug
-            )
-          )
-        },
-      })
-      // Also invalidate the hasAnalyticsEvents query specifically
-      await hasAnalyticsEventsQuery.refetch()
-    } finally {
-      setIsRefreshing(false)
-    }
-  }, [queryClient, project.slug, hasAnalyticsEventsQuery])
-
-  return (
-    <>
-      <div className="space-y-6">
-        <PageHeader
-          title="Analytics"
-          description={`Traffic, audience, and engagement for ${project.name}.`}
-          actions={
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                navigate(`/projects/${project.slug}/analytics/globe`)
-              }
-            >
-              <Globe className="mr-2 size-4" /> Visitor globe
-            </Button>
-          }
-        />
-
-        {hasNoData && (
-          <Card className="border-yellow-200 bg-yellow-50 dark:border-yellow-800 dark:bg-yellow-950/50">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Info className="h-4 w-4 text-yellow-600 dark:text-yellow-400" />
-                  <p className="text-sm font-medium text-yellow-900 dark:text-yellow-100">
-                    No analytics data detected yet
-                  </p>
-                </div>
-                <Button
-                  variant="link"
-                  size="sm"
-                  className="text-yellow-700 dark:text-yellow-400"
-                  onClick={() =>
-                    navigate(`/projects/${project.slug}/analytics/setup`)
-                  }
-                >
-                  View Setup Instructions
-                </Button>
-              </div>
-            </CardHeader>
-          </Card>
-        )}
-
-        <div className="flex flex-col gap-6">
-          <AnalyticsFilters
-            project={project}
-            activeFilter={dateFilter.quickFilter}
-            dateRange={dateFilter.dateRange}
-            selectedEnvironment={selectedEnvironment}
-            onFilterChange={(filter) =>
-              updateDateFilter({
-                ...dateFilter,
-                quickFilter: filter,
-                dateRange: undefined,
-              })
-            }
-            onDateRangeChange={(range) =>
-              updateDateFilter({
-                quickFilter: range ? 'custom' : dateFilter.quickFilter,
-                dateRange: range,
-              })
-            }
-            onEnvironmentChange={setSelectedEnvironment}
-            onRefresh={handleRefresh}
-            isRefreshing={isRefreshing}
-            actions={
-              <InsightsToggleButton
-                open={insightsOpen}
-                onToggle={setInsightsOpen}
-              />
-            }
-          />
-
-          {/* Analytics Metrics */}
-          <AnalyticsMetrics
-            project={project}
-            startDate={startDate}
-            endDate={endDate}
-            environment={selectedEnvironment}
-          />
-          {insightsOpen && (
-            <OverviewInsights
-              project={project}
-              startDate={startDate}
-              endDate={endDate}
-              environment={selectedEnvironment}
-            />
-          )}
-          <div className="relative">
-            {dateFilter.quickFilter === 'custom' && dateFilter.dateRange && (
-              <div className="flex justify-end mb-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs gap-1.5"
-                  onClick={() =>
-                    updateDateFilter({
-                      quickFilter: '30days',
-                      dateRange: undefined,
-                    })
-                  }
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset zoom
-                </Button>
-              </div>
-            )}
-            <VisitorChart
-              project={project}
-              startDate={startDate}
-              endDate={endDate}
-              environment={selectedEnvironment}
-              onZoom={handleChartZoom}
-              selectedRange={pendingChartRange}
-            />
-            {pendingChartRange && (
-              <ChartRangeSelectionBar
-                range={pendingChartRange}
-                onApply={applyChartZoom}
-                onCancel={() => setPendingChartRange(null)}
-              />
-            )}
-          </div>
-          <AnalyticsBreakdowns
-            traffic={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <PagesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <ReferrersChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <ChannelsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <UTMCampaignsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            audience={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <LocationsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <LanguagesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <AiAgentsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            technology={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <BrowsersChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <OperatingSystemChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <DevicesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            events={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <EventsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-          />
-        </div>
-      </div>
-    </>
-  )
-}
-interface ChartProps {
-  project: ProjectResponse
-  startDate: Date | undefined
-  endDate: Date | undefined
-  environment: number | undefined
-}
-
-function EventsChart({ project, startDate, endDate, environment }: ChartProps) {
-  const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const { data, isLoading, error } = useQuery({
-    ...getEventsCountOptions({
-      path: {
-        project_id: project.id,
-      },
-      query: {
-        start_date: startDate ? startDate.toISOString() : '',
-        end_date: endDate ? endDate.toISOString() : '',
-        environment_id: environment,
-      },
-    }),
-    enabled: !!startDate && !!endDate,
-  })
-
-  const chartData = React.useMemo(() => {
-    if (!data) return []
-
-    return data
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5)
-      .map((item) => ({
-        event: item.event_name,
-        count: item.count,
-        percentage: item.percentage.toFixed(1),
-      }))
-  }, [data])
-
-  const totalEvents = data?.length ?? 0
-  const hasMore = totalEvents > chartData.length
-
-  const handleViewAll = React.useCallback(() => {
-    const params = new URLSearchParams()
-    const filter = searchParams.get('filter')
-    const from = searchParams.get('from')
-    const to = searchParams.get('to')
-    if (filter) params.set('filter', filter)
-    if (from) params.set('from', from)
-    if (to) params.set('to', to)
-    const qs = params.toString()
-    navigate(
-      `/projects/${project.slug}/analytics/dimensions/events${qs ? `?${qs}` : ''}`
-    )
-  }, [navigate, project.slug, searchParams])
-
-  return (
-    <Card>
-      <CardHeader>
-        <div className="flex items-center justify-between">
-          <div>
-            <CardTitle>Events</CardTitle>
-            <CardDescription>
-              {startDate && endDate
-                ? `${format(startDate, 'LLL dd, y')} - ${format(endDate, 'LLL dd, y')}`
-                : 'Select a date range'}
-            </CardDescription>
-          </div>
-          {!isLoading && !error && chartData.length > 0 && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-xs"
-              onClick={handleViewAll}
-            >
-              View all
-            </Button>
-          )}
-        </div>
-      </CardHeader>
-      <CardContent>
-        {isLoading ? (
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              {['e1', 'e2', 'e3', 'e4', 'e5'].map((key) => (
-                <div key={key} className="flex items-center justify-between">
-                  <div className="h-4 w-[150px] bg-muted animate-pulse rounded" />
-                  <div className="h-4 w-[100px] bg-muted animate-pulse rounded" />
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : error ? (
-          <div className="flex flex-col items-center justify-center py-8 text-center">
-            <p className="text-sm text-muted-foreground mb-2">
-              Failed to load events data
-            </p>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => window.location.reload()}
-            >
-              Try again
-            </Button>
-          </div>
-        ) : !chartData.length ? (
-          <div className="flex flex-col items-center justify-center py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              No data available for the selected period
-            </p>
-          </div>
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Event</TableHead>
-                <TableHead className="text-right">Total</TableHead>
-                <TableHead className="text-right">Percentage</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {chartData.map((item) => (
-                <TableRow
-                  key={item.event}
-                  className="cursor-pointer hover:bg-muted/50"
-                  onClick={(e) => {
-                    // Carry the active date filter into the event detail page.
-                    const params = new URLSearchParams()
-                    const filter = searchParams.get('filter')
-                    const from = searchParams.get('from')
-                    const to = searchParams.get('to')
-                    if (filter) params.set('filter', filter)
-                    if (from) params.set('from', from)
-                    if (to) params.set('to', to)
-                    const qs = params.toString()
-                    const url = `/projects/${project.slug}/analytics/events/${encodeURIComponent(item.event)}${qs ? `?${qs}` : ''}`
-                    if (e.metaKey || e.ctrlKey) {
-                      window.open(url, '_blank')
-                    } else {
-                      navigate(url)
-                    }
-                  }}
-                >
-                  <TableCell className="font-medium">{item.event}</TableCell>
-                  <TableCell className="text-right">
-                    {item.count.toLocaleString()}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {item.percentage}%
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </CardContent>
-      {!isLoading && !error && chartData.length > 0 && (
-        <CardFooter className="flex-col gap-2 text-sm">
-          <div className="leading-none text-muted-foreground">
-            Showing top {chartData.length} of {totalEvents.toLocaleString()}{' '}
-            event{totalEvents === 1 ? '' : 's'} by count
-            {hasMore ? ' — click "View all" to see the rest' : ''}
-          </div>
-        </CardFooter>
-      )}
-    </Card>
-  )
-}
-
-// Funnel Analytics Component
 function FunnelAnalytics({ project }: ProjectAnalyticsProps) {
   const location = useLocation()
 
@@ -1804,6 +1057,7 @@ function renderBaseUrlNote(source: IngestBaseUrlSource, readFailed: boolean) {
 
 function IngestKeySetup({ project }: ProjectAnalyticsProps) {
   const queryClient = useQueryClient()
+  const { cookieless } = useCookielessTracker(project.id)
   const [revokeTarget, setRevokeTarget] =
     React.useState<AnalyticsIngestKey | null>(null)
   // The public address comes from the project's own analytics endpoint, not
@@ -1825,17 +1079,38 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
     path: { project_id: project.id },
   }).queryKey
 
+  // Every key, page by page: the list is newest first and keeps revoked
+  // keys, so the active one can sit behind a full page of newer revoked ones.
+  // The key extends `keysQueryKey`, so invalidating that refetches it.
   const {
-    data: keys,
+    data: allKeys,
     isLoading: isLoadingKeys,
     isError: isErrorKeys,
     refetch: refetchKeys,
   } = useQuery({
-    ...listAnalyticsIngestKeysOptions({ path: { project_id: project.id } }),
+    queryKey: [...keysQueryKey, 'all-pages'] as const,
+    queryFn: ({ signal }) =>
+      fetchAllIngestKeys(async (page) => {
+        const { data } = await listAnalyticsIngestKeys({
+          path: { project_id: project.id },
+          query: { page, page_size: INGEST_KEYS_PAGE_SIZE },
+          signal,
+          throwOnError: true,
+        })
+        return data
+      }),
   })
+  const olderKeys = allKeys?.unread ?? 0
 
-  const invalidateKeys = () =>
-    queryClient.invalidateQueries({ queryKey: keysQueryKey })
+  const invalidateKeys = () => {
+    void queryClient.invalidateQueries({ queryKey: keysQueryKey })
+    // The plain HTTP setup reports whether an active key exists.
+    void queryClient.invalidateQueries({
+      queryKey: getProjectIngestSetupQueryKey({
+        path: { project_id: project.id },
+      }),
+    })
+  }
 
   const createKey = useMutation({
     ...createAnalyticsIngestKeyMutation(),
@@ -1863,15 +1138,10 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
     },
   })
 
-  const activeKeys = React.useMemo(
-    () => (keys ?? []).filter((k: AnalyticsIngestKey) => k.is_active),
-    [keys]
+  const { revokedKeys, primaryKey } = React.useMemo(
+    () => ingestKeyState(allKeys?.keys ?? []),
+    [allKeys]
   )
-  const revokedKeys = React.useMemo(
-    () => (keys ?? []).filter((k: AnalyticsIngestKey) => !k.is_active),
-    [keys]
-  )
-  const primaryKey = activeKeys[0]
   const keySnippetValue = primaryKey?.public_key ?? 'pa_YOUR_INGEST_KEY'
 
   return (
@@ -2037,6 +1307,7 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
           <summary className="cursor-pointer font-medium text-muted-foreground">
             {revokedKeys.length} revoked key
             {revokedKeys.length === 1 ? '' : 's'}
+            {olderKeys > 0 && ` (${olderKeys} older not shown)`}
           </summary>
           <div className="mt-3 space-y-2">
             {revokedKeys.map((k: AnalyticsIngestKey) => (
@@ -2064,31 +1335,43 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
           <TabsContent value="react" className="space-y-3 pt-3">
             <CodeBlock
               language="bash"
-              code="npm install @temps-sdk/react-analytics"
+              code={sdkInstallCommand(
+                'npm',
+                '@temps-sdk/react-analytics',
+                cookieless
+              )}
               showCopy
             />
             <CodeBlock
+              title="layout.tsx"
               language="tsx"
-              code={`import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
+              code={withCookielessTracker(
+                `import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 
 <TempsAnalyticsProvider
   basePath="${baseUrl}"
   ingestKey="${keySnippetValue}"
 >
   {children}
-</TempsAnalyticsProvider>`}
+</TempsAnalyticsProvider>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
           <TabsContent value="script" className="space-y-3 pt-3">
             <CodeBlock
-              language="text"
-              code={`<script
+              title="index.html"
+              language="html"
+              code={withCookielessTracker(
+                `<script
   defer
   data-base-path="${baseUrl}"
   data-ingest-key="${keySnippetValue}"
   src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@latest/dist/temps.min.js">
-</script>`}
+</script>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
@@ -2153,6 +1436,17 @@ function MarkExternalNotice({ project }: ProjectAnalyticsProps) {
   )
 }
 
+/** The framework-agnostic option of the analytics setup. */
+const PLAIN_HTTP_OPTION = 'plain-http'
+
+/** A card of the analytics wizard's framework step. */
+type FrameworkOption = Omit<SdkFrameworkSetup, 'id' | 'packageName'> & {
+  id: string
+  /** Not set by the options that install no React SDK. */
+  packageName?: string
+  icon: () => React.JSX.Element
+}
+
 function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   // An app hosted elsewhere sends its data with an ingest key.
   const [selectedFramework, setSelectedFramework] = React.useState(
@@ -2160,22 +1454,13 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   )
   const [selectedPackageManager, setSelectedPackageManager] =
     React.useState('npm')
+  const identity = useCookielessTracker(project.id)
+  const { cookieless } = identity
 
-  // Package manager commands
-  const getInstallCommand = (basePackage: string) => {
-    switch (selectedPackageManager) {
-      case 'npm':
-        return `npm install ${basePackage}`
-      case 'yarn':
-        return `yarn add ${basePackage}`
-      case 'pnpm':
-        return `pnpm add ${basePackage}`
-      case 'bun':
-        return `bun add ${basePackage}`
-      default:
-        return `npm install ${basePackage}`
-    }
-  }
+  // Package manager commands; a cookieless tracker needs a release that
+  // honours the option, so its install is pinned to one.
+  const getInstallCommand = (basePackage: string) =>
+    sdkInstallCommand(selectedPackageManager, basePackage, cookieless)
 
   // Framework icons as inline SVG components
   const NextJsIcon = () => (
@@ -2196,182 +1481,19 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
     </svg>
   )
 
-  const frameworks = [
-    {
-      id: 'nextjs-app',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'App Router (13+)',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// app/layout.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { Metadata } from "next";
-
-export const metadata: Metadata = {
-  title: "Your App",
-  description: "Your app description",
-};
-
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
-  return (
-    <html lang="en">
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          {children}
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
-    },
-    {
-      id: 'nextjs-pages',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'Pages Router',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// pages/_app.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { AppProps } from 'next/app';
-
-function MyApp({ Component, pageProps }: AppProps) {
-  return (
-    <TempsAnalyticsProvider basePath="/api/_temps">
-      <Component {...pageProps} />
-    </TempsAnalyticsProvider>
-  );
-}
-
-export default MyApp;`,
-      apiRouteCode: `// pages/api/_temps/[...path].ts
-import type { NextApiRequest, NextApiResponse } from 'next';
-
-export default async function handler(
-  req: NextApiRequest,
-  res: NextApiResponse
-) {
-  if (req.method === 'POST') {
-    // Forward analytics events to Temps API
-    const response = await fetch(\`\${process.env.NEXT_PUBLIC_TEMPS_API_URL}/api/analytics/\${process.env.NEXT_PUBLIC_PROJECT_SLUG}/events\`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': \`Bearer \${process.env.TEMPS_API_KEY}\`,
-      },
-      body: JSON.stringify(req.body),
-    });
-
-    if (!response.ok) {
-      return res.status(response.status).json({ error: 'Failed to send analytics' });
-    }
-
-    return res.status(200).json({ success: true });
+  const SDK_FRAMEWORK_ICONS: Record<SdkFrameworkId, () => React.JSX.Element> = {
+    'nextjs-app': NextJsIcon,
+    'nextjs-pages': NextJsIcon,
+    vite: ViteIcon,
+    react: ReactIcon,
+    remix: ReactIcon,
   }
 
-  if (req.method === 'GET') {
-    return res.status(200).json({ status: 'ok' });
-  }
-
-  return res.status(405).json({ error: 'Method not allowed' });
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
-    },
-    {
-      id: 'vite',
-      name: 'Vite',
-      category: 'React',
-      icon: ViteIcon,
-      description: 'React + Vite',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/main.tsx
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics'
-import App from './App'
-
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>,
-)`,
-    },
-    {
-      id: 'react',
-      name: 'React',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Create React App',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/index.tsx
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import App from './App';
-
-const root = ReactDOM.createRoot(
-  document.getElementById('root') as HTMLElement
-);
-
-root.render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>
-);`,
-    },
-    {
-      id: 'remix',
-      name: 'Remix',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Remix Framework',
-      installCommand: 'npm install @temps-sdk/react-analytics',
-      setupCode: `// app/root.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import {
-  Links,
-  Meta,
-  Outlet,
-  Scripts,
-  ScrollRestoration,
-} from "@remix-run/react";
-
-export default function App() {
-  return (
-    <html lang="en">
-      <head>
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <Meta />
-        <Links />
-      </head>
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          <Outlet />
-          <ScrollRestoration />
-          <Scripts />
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-    },
+  const frameworks: FrameworkOption[] = [
+    ...sdkFrameworkSetups(project.slug).map((setup) => ({
+      ...setup,
+      icon: SDK_FRAMEWORK_ICONS[setup.id],
+    })),
     {
       id: 'external',
       name: 'Not hosted on Temps',
@@ -2380,143 +1502,49 @@ export default function App() {
       description: 'Vercel, Netlify, static hosting, or anywhere else',
       setupCode: '',
     },
+    {
+      id: PLAIN_HTTP_OPTION,
+      name: 'Any language or framework',
+      category: 'Other',
+      icon: () => <Code2 className="h-5 w-5" />,
+      description: 'The SDK, a script tag, or plain fetch',
+      setupCode: '',
+    },
   ]
 
-  const selectedFrameworkData =
+  const chosenFramework =
     frameworks.find((f) => f.id === selectedFramework) || frameworks[0]
+  const selectedFrameworkData = {
+    ...chosenFramework,
+    setupCode: withCookielessTracker(chosenFramework.setupCode, cookieless),
+  }
   const isExternal = selectedFramework === 'external'
+  const isPlainHttp = selectedFramework === PLAIN_HTTP_OPTION
 
   // Generate AI prompt for coding agents based on the selected framework
-  const getAnalyticsAiPrompt = () => {
-    const fw = selectedFrameworkData
-    return `Add Temps analytics to my ${fw.name}${fw.description ? ` (${fw.description})` : ''} application.
-
-## Using an AI coding CLI? Install the Temps skill
-
-Works with Claude Code, OpenCode, Codex, and any other CLI that supports the skills format. The \`add-react-analytics\` skill has the canonical, framework-specific instructions and stays up to date.
-
-\`\`\`bash
-# Install the skill (one-time)
-npx skills add https://github.com/gotempsh/temps --skill add-react-analytics
-
-# Then invoke it in your CLI:
-/add-react-analytics
-\`\`\`
-
-If the skill is already installed, just run \`/add-react-analytics\` and skip the manual steps below.
-
-## Installation
-
-\`\`\`bash
-${getInstallCommand(fw.packageName || '@temps-sdk/react-analytics')}
-\`\`\`
-
-## Setup
-
-Wrap the app with the TempsAnalyticsProvider. Here is the framework-specific setup:
-
-\`\`\`tsx
-${fw.setupCode}
-\`\`\`
-${fw.envExample ? `\n## Environment Variables\n\n\`\`\`bash\n${fw.envExample}\n\`\`\`` : ''}
-${fw.apiRouteCode ? `\n## API Route (for proxying analytics events)\n\n\`\`\`typescript\n${fw.apiRouteCode}\n\`\`\`` : ''}
-
-## Provider Configuration
-
-The TempsAnalyticsProvider accepts these options:
-
-\`\`\`tsx
-<TempsAnalyticsProvider
-  basePath="/api/_temps"
-  autoTrack={{
-    pageviews: true,       // Auto-track page views
-    pageLeave: true,       // Track time on page
-    speedAnalytics: true,  // Track Web Vitals (LCP, FCP, CLS, TTFB, INP)
-    engagement: true,      // Track engagement
-    engagementInterval: 30000,
-  }}
-  debug={process.env.NODE_ENV === 'development'}
->
-  {children}
-</TempsAnalyticsProvider>
-\`\`\`
-
-## Available Hooks
-
-| Hook | Purpose |
-|------|---------|
-| \`useTrackEvent\` | Track custom events |
-| \`useAnalytics\` | Access analytics context, identify users |
-| \`useScrollVisibility\` | Track element visibility on scroll |
-| \`usePageLeave\` | Track page leave and time on page |
-| \`useEngagementTracking\` | Heartbeat engagement monitoring |
-| \`useSpeedAnalytics\` | Web Vitals (LCP, FCP, CLS, TTFB, INP) |
-| \`useTrackPageview\` | Manual page view tracking |
-
-## Track Custom Events
-
-\`\`\`tsx
-'use client';
-import { useTrackEvent } from '@temps-sdk/react-analytics';
-
-function MyComponent() {
-  const trackEvent = useTrackEvent();
-
-  const handleClick = () => {
-    trackEvent('button_click', {
-      button_id: 'subscribe',
-      plan: 'premium'
-    });
-  };
-
-  return <button onClick={handleClick}>Subscribe</button>;
-}
-\`\`\`
-
-## Identify Users
-
-\`\`\`tsx
-'use client';
-import { useAnalytics } from '@temps-sdk/react-analytics';
-import { useEffect } from 'react';
-
-function UserProfile({ user }) {
-  const { identify } = useAnalytics();
-
-  useEffect(() => {
-    if (user) {
-      identify(user.id, {
-        email: user.email,
-        name: user.name,
-        plan: user.subscription?.plan
-      });
-    }
-  }, [user, identify]);
-
-  return <div>Profile</div>;
-}
-\`\`\`
-
-## Verification
-
-After implementation:
-1. Check browser DevTools Network tab for \`/api/_temps\` requests
-2. Verify events appear in the Temps dashboard
-3. Confirm Web Vitals are being captured`
-  }
+  const getAnalyticsAiPrompt = () =>
+    analyticsAiPrompt({
+      framework: selectedFrameworkData,
+      installCommand: getInstallCommand(
+        selectedFrameworkData.packageName || '@temps-sdk/react-analytics'
+      ),
+      cookieless,
+    })
 
   const [wizardStep, setWizardStep] = React.useState<WizardStepId>('framework')
   const navigate = useNavigate()
 
-  const { data: hasEventsData } = useQuery({
-    ...hasAnalyticsEventsOptions({ path: { project_id: project.id } }),
-    enabled: !!project.id && wizardStep === 'waiting',
-    refetchInterval: wizardStep === 'waiting' ? 2000 : false,
-    refetchOnWindowFocus: false,
-  })
+  const {
+    start: startCheck,
+    hadEventsBefore,
+    passed: checkPassed,
+  } = useAnalyticsCheck(project.id, wizardStep === 'waiting')
+  const startListening = () => {
+    startCheck()
+    setWizardStep('waiting')
+  }
 
-  const celebrate =
-    wizardStep === 'waiting' && hasEventsData?.has_events === true
+  const celebrate = wizardStep === 'waiting' && checkPassed
 
   React.useEffect(() => {
     if (celebrate) {
@@ -2588,161 +1616,185 @@ After implementation:
 
       {wizardStep === 'install' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="rounded-md bg-muted p-2">
-                {(selectedFrameworkData?.icon || ReactIcon)()}
-              </div>
-              <div className="min-w-0">
-                <p className="font-medium leading-none">
-                  {selectedFrameworkData.name}
-                </p>
-                {selectedFrameworkData.description && (
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {selectedFrameworkData.description}
+          {/* Every snippet, prompt and command below depends on the saved
+              identity mode; none is built from the cookieless fallback. */}
+          <IdentityModeGate identity={identity}>
+            <div className="flex items-center justify-between gap-3 rounded-lg border bg-card p-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="rounded-md bg-muted p-2">
+                  {(selectedFrameworkData?.icon || ReactIcon)()}
+                </div>
+                <div className="min-w-0">
+                  <p className="font-medium leading-none">
+                    {selectedFrameworkData.name}
                   </p>
-                )}
+                  {selectedFrameworkData.description && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {selectedFrameworkData.description}
+                    </p>
+                  )}
+                </div>
               </div>
+              {/* The plain HTTP view carries its own prompt. */}
+              {!isPlainHttp && !isExternal && (
+                <CopyButton
+                  value={getAnalyticsAiPrompt()}
+                  className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
+                >
+                  {HAND_OFF_LABEL}
+                </CopyButton>
+              )}
             </div>
-            {!isExternal && (
-              <CopyButton
-                value={getAnalyticsAiPrompt()}
-                className="shrink-0 rounded-md border border-border px-3 py-1.5 text-xs font-medium"
-              >
-                Copy AI prompt
-              </CopyButton>
-            )}
-          </div>
 
-          {isExternal ? (
-            <>
-              {project.hosting !== 'external' && (
-                <MarkExternalNotice project={project} />
-              )}
-              <IngestKeySetup project={project} />
-            </>
-          ) : (
-            <>
-              <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
-                <div className="flex items-start gap-3">
-                  <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <div className="min-w-0 space-y-2">
-                    <div>
-                      <p className="text-sm font-medium">
-                        Using an AI coding CLI? Run the Temps skill.
-                      </p>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Works with Claude Code, OpenCode, Codex, and any CLI
-                        that supports skills. The{' '}
-                        <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
-                          add-react-analytics
-                        </code>{' '}
-                        skill auto-detects your framework and wires the
-                        provider, env vars, and proxy route for you.
-                      </p>
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        1. Install the skill (one-time)
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`npx skills add https://github.com/gotempsh/temps --skill add-react-analytics`}
-                        showCopy
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                        2. Invoke it in your CLI
-                      </p>
-                      <CodeBlock
-                        language="bash"
-                        code={`/add-react-analytics`}
-                        showCopy
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {selectedFrameworkData.packageName && (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Terminal className="size-4 text-muted-foreground" />
-                    <h3 className="text-sm font-medium">1. Install the SDK</h3>
-                  </div>
-                  <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
-                    {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
-                      const isSelected = selectedPackageManager === pm
-                      return (
-                        <button
-                          key={pm}
-                          type="button"
-                          onClick={() => setSelectedPackageManager(pm)}
-                          className={cn(
-                            'rounded-md px-3 py-1 text-xs font-medium transition-colors',
-                            isSelected
-                              ? 'bg-background text-foreground shadow-sm'
-                              : 'text-muted-foreground hover:text-foreground'
-                          )}
-                          aria-pressed={isSelected}
-                        >
-                          {pm}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <CodeBlock
-                    language="bash"
-                    code={getInstallCommand(selectedFrameworkData.packageName)}
-                    showCopy
-                  />
-                </div>
-              )}
-
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <FileCode className="size-4 text-muted-foreground" />
-                  <h3 className="text-sm font-medium">
-                    {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
-                    app with the provider
-                  </h3>
-                </div>
-                <CodeBlock
-                  language={
-                    selectedFrameworkData.id.includes('next')
-                      ? 'typescript'
-                      : 'javascript'
-                  }
-                  code={selectedFrameworkData.setupCode}
-                  showCopy
+            {isPlainHttp ? (
+              <>
+                <IngestKeySetup project={project} />
+                {/* The key card above already shows the key. */}
+                <PlainHttpSetup
+                  project={project}
+                  signal="analytics"
+                  showCredentialStep={false}
                 />
-              </div>
+                <PlainHttpSetup
+                  project={project}
+                  signal="session_replay"
+                  showCredentialStep={false}
+                />
+              </>
+            ) : isExternal ? (
+              <>
+                {project.hosting !== 'external' && (
+                  <MarkExternalNotice project={project} />
+                )}
+                <IngestKeySetup project={project} />
+              </>
+            ) : (
+              <>
+                <div className="rounded-lg border border-primary/30 bg-primary/5 p-4">
+                  <div className="flex items-start gap-3">
+                    <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
+                    <div className="min-w-0 space-y-2">
+                      <div>
+                        <p className="text-sm font-medium">
+                          Using an AI coding CLI? Run the Temps skill.
+                        </p>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Works with Claude Code, OpenCode, Codex, and any CLI
+                          that supports skills. The{' '}
+                          <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
+                            temps
+                          </code>{' '}
+                          skill detects your framework and wires analytics for
+                          you.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          1. Install the skill (one-time)
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
+                          showCopy
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          2. Invoke it in your CLI
+                        </p>
+                        <CodeBlock
+                          language="bash"
+                          code={analyticsSkillCommand(cookieless)}
+                          showCopy
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
 
-              {selectedFrameworkData.envExample && (
+                {selectedFrameworkData.packageName && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        1. Install the SDK
+                      </h3>
+                    </div>
+                    <div className="flex gap-1 rounded-lg border border-border bg-muted p-1 w-fit">
+                      {['npm', 'yarn', 'pnpm', 'bun'].map((pm) => {
+                        const isSelected = selectedPackageManager === pm
+                        return (
+                          <button
+                            key={pm}
+                            type="button"
+                            onClick={() => setSelectedPackageManager(pm)}
+                            className={cn(
+                              'rounded-md px-3 py-1 text-xs font-medium transition-colors',
+                              isSelected
+                                ? 'bg-background text-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                            aria-pressed={isSelected}
+                          >
+                            {pm}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={getInstallCommand(
+                        selectedFrameworkData.packageName
+                      )}
+                      showCopy
+                    />
+                  </div>
+                )}
+
                 <div className="space-y-3">
                   <div className="flex items-center gap-2">
                     <FileCode className="size-4 text-muted-foreground" />
                     <h3 className="text-sm font-medium">
-                      3. Environment variables
+                      {selectedFrameworkData.packageName ? '2' : '1'}. Wrap your
+                      app with the provider
                     </h3>
                   </div>
                   <CodeBlock
-                    language="bash"
-                    code={selectedFrameworkData.envExample}
+                    language={
+                      selectedFrameworkData.id.includes('next')
+                        ? 'typescript'
+                        : 'javascript'
+                    }
+                    code={selectedFrameworkData.setupCode}
                     showCopy
                   />
                 </div>
-              )}
-            </>
-          )}
+
+                {selectedFrameworkData.envExample && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <FileCode className="size-4 text-muted-foreground" />
+                      <h3 className="text-sm font-medium">
+                        3. Environment variables
+                      </h3>
+                    </div>
+                    <CodeBlock
+                      language="bash"
+                      code={selectedFrameworkData.envExample}
+                      showCopy
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </IdentityModeGate>
 
           <div className="flex items-center justify-between gap-3 pt-2">
             <Button variant="ghost" onClick={() => setWizardStep('framework')}>
               <ArrowLeft className="mr-2 size-4" />
               Back
             </Button>
-            <Button onClick={() => setWizardStep('waiting')}>
+            <Button onClick={startListening}>
               I&apos;ve installed it — start listening
               <ArrowRight className="ml-2 size-4" />
             </Button>
@@ -2753,14 +1805,16 @@ After implementation:
       {wizardStep === 'waiting' && (
         <div className="space-y-6">
           <div className="flex flex-col items-center justify-center gap-4 rounded-xl border bg-card px-6 py-12 text-center">
-            {hasEventsData?.has_events ? (
+            {checkPassed ? (
               <>
                 <div className="flex size-14 items-center justify-center rounded-full bg-emerald-500/10">
                   <Check className="size-7 text-emerald-500" strokeWidth={3} />
                 </div>
                 <div className="space-y-1">
                   <h3 className="text-lg font-semibold">
-                    First event received
+                    {hadEventsBefore
+                      ? 'New event received'
+                      : 'First event received'}
                   </h3>
                   <p className="text-sm text-muted-foreground">
                     Taking you to your analytics dashboard…
@@ -2776,7 +1830,9 @@ After implementation:
                 </div>
                 <div className="space-y-1">
                   <h3 className="text-lg font-semibold">
-                    Waiting for your first event…
+                    {hadEventsBefore
+                      ? 'Waiting for a new event…'
+                      : 'Waiting for your first event…'}
                   </h3>
                   <p className="text-sm text-muted-foreground">
                     Deploy your app or run it locally. We&apos;ll auto-redirect
@@ -2791,7 +1847,7 @@ After implementation:
             )}
           </div>
 
-          {!hasEventsData?.has_events && (
+          {!checkPassed && (
             <details className="rounded-lg border bg-card p-4 text-sm">
               <summary className="cursor-pointer font-medium">
                 Not seeing anything? Double-check the setup.

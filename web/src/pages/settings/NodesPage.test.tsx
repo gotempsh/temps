@@ -49,11 +49,43 @@ test('a refused node list keeps the page heading and explains the refusal', () =
   const client = createClient()
   fail(client, nodesKey, refused)
   const html = render(client)
-  expect(html).toContain('Worker Nodes')
+  expect(html).toMatch(/<h[12][^>]*>Worker nodes<\/h[12]>/)
   expect(html).toContain('Worker nodes: access denied')
   expect(html).toContain('Requires settings:read permission')
   expect(html).not.toContain('Failed to load worker nodes')
   // A refused read is refused again on replay, so no Retry is offered.
   expect(html).not.toContain('Retry')
+  client.clear()
+})
+
+test('a worker that takes no deployments says why to screen readers too', () => {
+  const client = createClient()
+  const message = 'worker-a has almost no free disk; free some space'
+  client.setQueryData(nodesKey, {
+    nodes: [
+      {
+        id: 2,
+        name: 'worker-a',
+        role: 'worker',
+        status: 'active',
+        address: '10.0.0.2',
+        private_address: '10.0.0.2',
+        created_at: '2026-01-01T00:00:00Z',
+        last_heartbeat: '2026-01-01T00:00:00Z',
+        capacity: {},
+        labels: {},
+        build_limits: {},
+        public_ingress_enabled: false,
+        public_ingress_unsupported_reasons: [],
+        build_limits_revision: '0',
+        public_ingress_effective_lease_secs: 60,
+        placement_block: { code: 'NodeDiskFull', message },
+      },
+    ],
+    total: 1,
+  })
+  const html = render(client)
+  expect(html).toContain('No deployments')
+  expect(html).toContain(`<span class="sr-only">: ${message}</span>`)
   client.clear()
 })

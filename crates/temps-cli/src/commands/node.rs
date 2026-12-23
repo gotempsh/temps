@@ -110,7 +110,6 @@ pub struct NodeRemoveCommand {
 // ── API response types ──
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct NodeInfoResponse {
     id: i32,
     name: String,
@@ -119,9 +118,26 @@ struct NodeInfoResponse {
     role: String,
     status: String,
     labels: serde_json::Value,
-    capacity: serde_json::Value,
     last_heartbeat: Option<String>,
     created_at: String,
+    /// Why the node takes no deployments right now. Absent from servers that
+    /// predate it.
+    #[serde(default)]
+    placement_block: Option<NodePlacementBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodePlacementBlock {
+    message: String,
+}
+
+/// Why each listed node takes no deployments, for the nodes that take none.
+fn placement_blocks(nodes: &[NodeInfoResponse]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter_map(|node| node.placement_block.as_ref())
+        .map(|block| block.message.as_str())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,11 +160,7 @@ struct RemoveNodeResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct DrainStatusApiResponse {
-    node_id: i32,
-    node_name: String,
-    status: String,
     remaining_containers: usize,
     /// Sandboxes still on the node (ADR-048). Draining does not move them;
     /// they must be evicted before the node can be removed. Absent from
@@ -161,9 +173,7 @@ struct DrainStatusApiResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct NodeContainerListResponse {
-    containers: Vec<serde_json::Value>,
     total: usize,
 }
 
@@ -179,14 +189,14 @@ fn api_url(base: &str, path: &str) -> String {
     management_api_url(base, &format!("/internal{}", path))
 }
 
-fn make_client() -> reqwest::Client {
+fn make_client() -> anyhow::Result<reqwest::Client> {
     // Strict TLS — CLI talks to the control plane over the public
     // internet. Skipping verification here would let a MitM steal the
     // user's session token. The server-side opt-in (AppSettings.insecure_tls)
     // does NOT apply to CLI binaries.
-    reqwest::Client::builder()
+    temps_core::http_client::client_builder()
         .build()
-        .expect("Failed to build HTTP client")
+        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client for the control-plane API: {e}"))
 }
 
 async fn handle_api_error(response: reqwest::Response) -> anyhow::Error {
@@ -242,7 +252,7 @@ impl NodeCommand {
 }
 
 async fn execute_list(cmd: NodeListCommand) -> anyhow::Result<()> {
-    let client = make_client();
+    let client = make_client()?;
     let url = api_url(&cmd.api_url, "/nodes");
 
     let response = client
@@ -301,6 +311,14 @@ async fn execute_list(cmd: NodeListCommand) -> anyhow::Result<()> {
         );
     }
 
+    let blocked = placement_blocks(&data.nodes);
+    if !blocked.is_empty() {
+        println!();
+        for message in blocked {
+            println!("  {} {}", "Takes no deployments:".bright_yellow(), message);
+        }
+    }
+
     println!();
     println!("  {} node(s) total", data.total);
     println!();
@@ -308,7 +326,7 @@ async fn execute_list(cmd: NodeListCommand) -> anyhow::Result<()> {
 }
 
 async fn execute_show(cmd: NodeShowCommand) -> anyhow::Result<()> {
-    let client = make_client();
+    let client = make_client()?;
 
     let node_url = api_url(&cmd.api_url, &format!("/nodes/{}", cmd.node_id));
     let containers_url = api_url(&cmd.api_url, &format!("/nodes/{}/containers", cmd.node_id));
@@ -361,6 +379,13 @@ async fn execute_show(cmd: NodeShowCommand) -> anyhow::Result<()> {
             .unwrap_or_else(|| "Never".to_string())
     );
     println!("  {} {}", "Created:".bright_white(), node.created_at);
+    if let Some(block) = &node.placement_block {
+        println!(
+            "  {} {}",
+            "Takes no deployments:".bright_yellow(),
+            block.message
+        );
+    }
 
     // Labels
     if let Some(labels) = node.labels.as_object() {
@@ -395,7 +420,7 @@ async fn execute_show(cmd: NodeShowCommand) -> anyhow::Result<()> {
 }
 
 async fn execute_drain(cmd: NodeDrainCommand) -> anyhow::Result<()> {
-    let client = make_client();
+    let client = make_client()?;
     let url = api_url(&cmd.api_url, &format!("/nodes/{}/drain", cmd.node_id));
 
     println!(
@@ -506,7 +531,7 @@ struct UndrainNodeResponse {
 }
 
 async fn execute_undrain(cmd: NodeUndrainCommand) -> anyhow::Result<()> {
-    let client = make_client();
+    let client = make_client()?;
     let url = api_url(&cmd.api_url, &format!("/nodes/{}/drain", cmd.node_id));
 
     println!(
@@ -542,7 +567,7 @@ async fn execute_undrain(cmd: NodeUndrainCommand) -> anyhow::Result<()> {
 async fn execute_remove(cmd: NodeRemoveCommand) -> anyhow::Result<()> {
     if !cmd.yes {
         // Show node info first
-        let client = make_client();
+        let client = make_client()?;
         let show_url = api_url(&cmd.api_url, &format!("/nodes/{}", cmd.node_id));
         let resp = client
             .get(&show_url)
@@ -572,7 +597,7 @@ async fn execute_remove(cmd: NodeRemoveCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let client = make_client();
+    let client = make_client()?;
     let mut url = api_url(&cmd.api_url, &format!("/nodes/{}", cmd.node_id));
     if cmd.force {
         url.push_str("?force=true");
@@ -629,5 +654,44 @@ mod tests {
         }))
         .expect("drain status");
         assert_eq!(status.remaining_sandboxes, 0);
+    }
+
+    fn node(name: &str, placement_block: Option<serde_json::Value>) -> serde_json::Value {
+        let mut node = serde_json::json!({
+            "id": 3,
+            "name": name,
+            "address": "https://10.0.0.3:3100",
+            "private_address": "10.0.0.3",
+            "role": "worker",
+            "status": "active",
+            "labels": {},
+            "last_heartbeat": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        if let Some(block) = placement_block {
+            node["placement_block"] = block;
+        }
+        node
+    }
+
+    #[test]
+    fn the_node_list_says_which_workers_take_no_deployments_and_why() {
+        let list: NodeListResponse = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                node("worker-a", None),
+                node("worker-b", Some(serde_json::json!({
+                    "code": "NodeDiskFull",
+                    "message": "'worker-b' has almost no free disk"
+                }))),
+                // An older server sends no such field.
+                node("worker-c", None),
+            ],
+            "total": 3
+        }))
+        .expect("node list");
+        assert_eq!(
+            placement_blocks(&list.nodes),
+            vec!["'worker-b' has almost no free disk"]
+        );
     }
 }

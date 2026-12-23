@@ -3,10 +3,10 @@
 
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
-import { getProjectBySlug, listMetricNames } from '../../api/sdk.gen.js'
+import { resolveAnalyticsProject } from '../analytics/project.js'
+import { listMetricNames } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { header, list, newline, json as jsonOut, colors, info } from '../../ui/output.js'
+import { header, list, newline, json as jsonOut, colors } from '../../ui/output.js'
 
 interface NamesOptions {
   project?: string
@@ -17,34 +17,24 @@ export async function metricsNames(options: NamesOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-
-  const { data: projectData, error: projectError } = await getProjectBySlug({
-    client,
-    path: { slug: resolved.slug },
-  })
-  if (projectError || !projectData) {
-    throw new Error(`Project "${resolved.slug}" not found`)
-  }
+  // A slug or a numeric project ID (slug first: slugs may be numeric).
+  const project = await resolveAnalyticsProject(options.project)
 
   const names = await withSpinner('Fetching metric names...', async () => {
     const { data, error } = await listMetricNames({
       client,
-      path: { project_id: projectData.id },
+      path: { project_id: project.id },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data?.names ?? []
   })
 
   if (options.json) {
-    jsonOut({ project: resolved.slug, names })
+    jsonOut({ project: project.slug, names })
     return
   }
 
-  header(`Metric Names — ${resolved.slug}`)
+  header(`Metric Names — ${project.slug}`)
   newline()
   if (names.length === 0) {
     console.log(colors.muted('  No metrics have been ingested for this project yet.'))
@@ -55,7 +45,7 @@ export async function metricsNames(options: NamesOptions): Promise<void> {
   newline()
   console.log(
     colors.muted(
-      `  ${names.length} metric(s). Query one with: temps metrics query -p ${resolved.slug} --metric-name <name>`
+      `  ${names.length} metric(s). Query one with: temps metrics query -p ${project.slug} --metric-name <name>`
     )
   )
   newline()

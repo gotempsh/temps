@@ -43,16 +43,17 @@ on:
       # lock-step with what `print_dockerfile` + `print_bundle` actually
       # depend on, otherwise main pushes that change image-affecting code
       # won't republish and hosts will see stale images.
-      - 'crates/temps-agents/src/sandbox/**'
-      - 'crates/temps-agents/examples/print_dockerfile.rs'
-      - 'crates/temps-agents/examples/print_bundle.rs'
+      - 'crates/temps-sandbox-providers/src/**'
+      - 'crates/temps-sandbox-providers/examples/print_dockerfile.rs'
+      - 'crates/temps-sandbox-providers/examples/print_bundle.rs'
       - 'crates/temps-pty-agent/**'
       - 'crates/temps-git-credential/**'
       - 'crates/temps-preview-gateway/**'
       - 'scripts/build-sandbox-images.sh'
       - 'tools/sandbox-runtime/**'
-      - 'crates/temps-sandbox/src/services/sandbox_service.rs'
+      - 'crates/temps-sandbox/src/services/sandbox_service/application_workspace.rs'
       - '.github/workflows/daemon-images.yml'
+      - '.github/scripts/daemon-image-index.sh'
       - '.github/workflows/sandbox-images-beta.yml'
   # Manual fire for testing the workflow itself or rebuilding without a
   # code change. Same dry-run knob as release.yml.
@@ -66,6 +67,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Same CARGO_* and RUST_* variables as release.yml: the cargo cache it reads
+  # from this workflow is keyed on them.
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUST_BACKTRACE: 1
 
 permissions:
@@ -101,16 +105,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
         with:
-          toolchain: stable
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.99.1
 
       - name: Install build dependencies
-        # `temps-agents` -> `temps-deployments` -> `temps-otel`, whose
-        # build script runs `prost-build` and shells out to `protoc`.
-        # The dependency is transitive and invisible from this workflow's
-        # `paths` filter, so a PR that never touches a sandbox path can
-        # still break this job. `release.yml`'s identical
+        # A workspace crate whose build script runs `prost-build` shells out
+        # to `protoc`. `temps-sandbox-providers` has none in its tree today,
+        # but the dependency would be transitive and invisible from this
+        # workflow's `paths` filter, so a PR that never touches a sandbox path
+        # could still break this job. `release.yml`'s identical
         # `prepare-sandbox-context` job installs the same package — keep
         # the two in lock-step.
         run: |
@@ -120,7 +125,8 @@ jobs:
       - name: Cache cargo deps
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: sandbox-image-builder
+          # Read by release.yml's `prepare-sandbox-context`.
+          shared-key: sandbox-image-builder
 
       - name: Build helpers (print_dockerfile + print_bundle)
         # Single source of truth: same examples the runtime ships use of.
@@ -131,20 +137,20 @@ jobs:
           cargo build \
             --example print_dockerfile \
             --example print_bundle \
-            -p temps-agents
+            -p temps-sandbox-providers
 
       - name: Extract versions
         id: version
         run: |
-          # Sandbox image version: pinned constant in docker.rs. The
+          # Sandbox image version: pinned constant in docker/image.rs. The
           # runtime pulls images at this exact tag, so the workflow MUST
           # publish under the same string. A drift between the two is the
           # bug the channel split was designed to prevent.
           IMAGE_VERSION=$(grep -E '^pub const SANDBOX_IMAGE_VERSION' \
-            crates/temps-agents/src/sandbox/docker.rs \
+            crates/temps-sandbox-providers/src/docker/image.rs \
             | sed -E 's/.*"([^"]+)".*/\1/')
           if [ -z "$IMAGE_VERSION" ]; then
-            echo "::error::Failed to extract SANDBOX_IMAGE_VERSION from docker.rs"
+            echo "::error::Failed to extract SANDBOX_IMAGE_VERSION from docker/image.rs"
             exit 1
           fi
           echo "sandbox_image_version=$IMAGE_VERSION" >> $GITHUB_OUTPUT
@@ -243,7 +249,7 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -288,8 +294,12 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-context.outputs.sandbox_image_version }}
             org.opencontainers.image.title=temps-sandbox-${{ matrix.runtime }}
             org.opencontainers.image.description=Temps workspace sandbox image (${{ matrix.runtime }} runtime, beta channel)
-          cache-from: type=gha,scope=sandbox-${{ matrix.runtime }}
-          cache-to: type=gha,scope=sandbox-${{ matrix.runtime }},mode=max
+          # A registry cache, as daemon-images.yml has: layers of six runtimes on
+          # two architectures took 16GB of the 50GB Actions cache, which evicted
+          # the musl build cache that rust-tests.yml depends on. `main` only, and
+          # never on a dry run. A failed export must not fail the publication.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-sandbox-${{ matrix.runtime }}:beta-buildcache
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && format('type=registry,ref=ghcr.io/{0}/temps-sandbox-{1}:beta-buildcache,mode=max,ignore-error=true', github.repository_owner, matrix.runtime) || '' }}
 
   # ─────────────────────────────────────────────────────────────────────
   # Preview gateway has its own crate + own Dockerfile, no shared bundle
@@ -299,7 +309,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
       - name: Set up Cosign for runtime image
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign published runtime image digest
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
@@ -308,7 +318,15 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid published image digest" >&2; exit 1; }
-          cosign sign --yes "$IMAGE_REPOSITORY@$IMAGE_DIGEST"
+          # Retry only Sigstore outages (Rekor once answered 500 to both of
+          # cosign's own attempts), never authentication or input errors.
+          for attempt in 1 2 3 4; do
+            if output=$(cosign sign --yes "$IMAGE_REPOSITORY@$IMAGE_DIGEST" 2>&1); then printf '%s\n' "$output"; break; fi
+            printf '%s\n' "$output" >&2
+            if (( attempt == 4 )) || ! grep -Eqi 'status (429|5[0-9]{2})|timed? ?out|connection (reset|refused)|unexpected EOF|TLS handshake|read on closed response body' <<< "$output"; then exit 1; fi
+            echo "::warning::Sigstore was unavailable signing $IMAGE_REPOSITORY@$IMAGE_DIGEST (attempt $attempt of 4); retrying in $((attempt * ${COSIGN_RETRY_SECONDS:-20}))s" >&2
+            sleep "$((attempt * ${COSIGN_RETRY_SECONDS:-20}))"
+          done
 
 
   build-and-push-preview-gateway:
@@ -330,7 +348,7 @@ jobs:
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -366,11 +384,12 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-context.outputs.gateway_version }}
             org.opencontainers.image.title=temps-preview-gateway
             org.opencontainers.image.description=Temps preview gateway (beta channel)
-          cache-from: type=gha,scope=preview-gateway
-          cache-to: type=gha,scope=preview-gateway,mode=max
+          # See the sandbox images above.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-preview-gateway:beta-buildcache
+          cache-to: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) && format('type=registry,ref=ghcr.io/{0}/temps-preview-gateway:beta-buildcache,mode=max,ignore-error=true', github.repository_owner) || '' }}
       - name: Set up Cosign for runtime image
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign published runtime image digest
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
@@ -379,4 +398,12 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid published image digest" >&2; exit 1; }
-          cosign sign --yes "$IMAGE_REPOSITORY@$IMAGE_DIGEST"
+          # Retry only Sigstore outages (Rekor once answered 500 to both of
+          # cosign's own attempts), never authentication or input errors.
+          for attempt in 1 2 3 4; do
+            if output=$(cosign sign --yes "$IMAGE_REPOSITORY@$IMAGE_DIGEST" 2>&1); then printf '%s\n' "$output"; break; fi
+            printf '%s\n' "$output" >&2
+            if (( attempt == 4 )) || ! grep -Eqi 'status (429|5[0-9]{2})|timed? ?out|connection (reset|refused)|unexpected EOF|TLS handshake|read on closed response body' <<< "$output"; then exit 1; fi
+            echo "::warning::Sigstore was unavailable signing $IMAGE_REPOSITORY@$IMAGE_DIGEST (attempt $attempt of 4); retrying in $((attempt * ${COSIGN_RETRY_SECONDS:-20}))s" >&2
+            sleep "$((attempt * ${COSIGN_RETRY_SECONDS:-20}))"
+          done

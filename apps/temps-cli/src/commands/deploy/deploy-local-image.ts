@@ -29,6 +29,7 @@ import {
   icons,
   colors,
   box,
+  failure,
 } from '../../ui/output.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, createWriteStream, writeFileSync, mkdirSync, createReadStream } from 'node:fs'
@@ -38,9 +39,14 @@ import { pipeline } from 'node:stream/promises'
 import { resolve, basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
+import type { GenerateDockerfileRequest } from '../../api/types.gen.js'
+import { environmentNotFound } from './environment-not-found.js'
 
 interface DeployLocalImageOptions {
   image?: string
+  buildCommand?: string
+  installCommand?: string
+  outputDir?: string
   dockerfile?: string
   context?: string
   buildArg?: string[]
@@ -233,7 +239,7 @@ export async function uploadImageArchive(
   }
 }
 
-interface ResolvedDeployment {
+export interface ResolvedDeployment {
   id: number
   slug: string
 }
@@ -246,7 +252,7 @@ async function resolveUploadedDeployment(
     const errorText = await response.text()
     failSpinner(`Upload failed: ${response.status}`)
     info(`URL: ${finalUrl}`)
-    warning(`Response: ${errorText}`)
+    failure(`Response: ${errorText}`)
     return undefined
   }
 
@@ -256,7 +262,7 @@ async function resolveUploadedDeployment(
   } catch {
     failSpinner('Failed to parse deployment response')
     info(`URL: ${finalUrl}`)
-    warning(`Response: ${responseText}`)
+    failure(`Response: ${responseText}`)
     return undefined
   }
 }
@@ -344,6 +350,156 @@ export async function writeArchiveStream(
   return totalBytes
 }
 
+export interface UploadLocalImageOptions {
+  /** An image in the local Docker daemon. */
+  imageName: string
+  projectId: number
+  environmentId: number
+  tag?: string
+  healthCheckPath?: string
+  timeoutSecs: number
+}
+
+/**
+ * Export an image from the local Docker daemon, upload it and start its
+ * deployment. Returns the deployment the server started, or `undefined` after
+ * saying why none was (the image is too large, the export failed, the server
+ * refused it). Shared by `deploy:local-image` and `plugin add`.
+ */
+export async function uploadLocalImage(
+  options: UploadLocalImageOptions
+): Promise<ResolvedDeployment | undefined> {
+  const imageName = options.imageName
+  const tempFilename = `temps-image-${Date.now()}.tar`
+  const tempFilePath = join(tmpdir(), tempFilename)
+  const operationController = new AbortController()
+  const removeInterruptHandlers = installInterruptHandlers(operationController)
+
+  let deployment: ResolvedDeployment | undefined
+  try {
+    deployment = await withTemporaryFileCleanup(tempFilePath, async () => {
+      startSpinner('Exporting image with docker save...')
+
+      let exportedSize: number
+      try {
+        exportedSize = await dockerSaveToFile(
+          imageName,
+          tempFilePath,
+          (progress) => {
+            updateSpinner(`Exporting image... ${formatFileSize(progress)} saved`)
+          },
+          operationController.signal
+        )
+        succeedSpinner(`Image exported: ${formatFileSize(exportedSize)}`)
+      } catch (err) {
+        failSpinner('Failed to export image')
+        if (err instanceof Error) {
+          warning(err.message)
+        }
+        if (operationController.signal.aborted) throw err
+        return undefined
+      }
+
+      const MAX_SIZE = 1024 * 1024 * 1024
+      if (exportedSize > MAX_SIZE) {
+        failure(`Image size (${formatFileSize(exportedSize)}) exceeds maximum allowed (1 GB)`)
+        return undefined
+      }
+
+      startSpinner('Uploading image to server...')
+
+      const apiUrl = normalizeApiUrl(config.get('apiUrl'))
+      const apiKey = await credentials.getApiKey()
+      if (!apiKey) {
+        throw new Error('Cannot upload the local image because no API key is configured')
+      }
+      const uploadUrl = `${apiUrl}/projects/${options.projectId}/environments/${options.environmentId}/deploy/image-upload`
+
+      // Sent with the upload and stored on the resulting deployment so a
+      // lost response (e.g. after `reconcileTimedOutImport`'s wait expires)
+      // can be resolved by exact ID instead of guessing from timing, and so
+      // a literal retry with the same ID reuses that deployment instead of
+      // importing and deploying the image again.
+      const uploadRequestId = randomUUID()
+
+      const queryParams = new URLSearchParams()
+      queryParams.set('upload_request_id', uploadRequestId)
+      if (options.tag) {
+        queryParams.set('tag', options.tag)
+      }
+      const healthCheckPath = options.healthCheckPath?.trim()
+      if (healthCheckPath) {
+        if (!healthCheckPath.startsWith('/')) {
+          throw new Error('--health-check-path must start with "/" (e.g. /api/healthz)')
+        }
+        queryParams.set('health_check_path', healthCheckPath)
+      }
+      const finalUrl = `${uploadUrl}?${queryParams.toString()}`
+
+      const filename = `${imageName.replace(/[/:]/g, '-')}.tar`
+
+      let awaitingServerImport = false
+
+      let response: Response
+      try {
+        response = await uploadImageArchive({
+          url: finalUrl,
+          apiKey,
+          archivePath: tempFilePath,
+          filename,
+          archiveSize: exportedSize,
+          responseTimeoutMs: options.timeoutSecs * 1_000,
+          signal: operationController.signal,
+          onProgress: (uploadedBytes) => {
+            updateSpinner(
+              `Uploading... ${formatFileSize(uploadedBytes)} / ${formatFileSize(exportedSize)}`
+            )
+          },
+          onAwaitingImport: () => {
+            awaitingServerImport = true
+            updateSpinner('Upload complete. Waiting for the server to import the image...')
+          },
+        })
+      } catch (err) {
+        // The archive was already fully sent when this failed, so the server
+        // may still finish importing the image and create a deployment.
+        // Reporting a bare failure would invite a retry that deploys the
+        // same image twice — reconcile before deciding the outcome.
+        if (!awaitingServerImport) throw err
+
+        updateSpinner('Checking whether the server started a deployment before retrying...')
+        const reconciled = await reconcileTimedOutImport({
+          projectId: options.projectId,
+          environmentId: options.environmentId,
+          uploadRequestId,
+        })
+
+        if (reconciled) {
+          succeedSpinner(
+            `Server import continued after the local connection dropped — deployment ${reconciled.id} is running`
+          )
+          return reconciled
+        }
+
+        failSpinner('No confirmation received from the server')
+        if (err instanceof Error) warning(err.message)
+        warning('No deployment was found for this upload yet — it is safe to retry.')
+        if (operationController.signal.aborted) throw err
+        return undefined
+      }
+
+      return await resolveUploadedDeployment(response, finalUrl)
+    })
+  } catch (err) {
+    failSpinner('Deployment failed')
+    throw err
+  } finally {
+    removeInterruptHandlers()
+  }
+
+  return deployment
+}
+
 export async function deployLocalImage(options: DeployLocalImageOptions): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -354,7 +510,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   try {
     timeoutSecondsValue = resolveTimeoutSeconds(options.timeout)
   } catch (err) {
-    warning(err instanceof Error ? err.message : String(err))
+    failure(err instanceof Error ? err.message : String(err))
     return
   }
 
@@ -362,7 +518,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deploy:local-image --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -490,8 +646,13 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
       }
     }
   } else if (!options.environmentId) {
-    warning('No environments found for this project')
+    failure('No environments found for this project')
     info('Create an environment first or specify --environment-id directly')
+    return
+  }
+
+  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
+    failure(environmentNotFound(options.environment, projectName, environments))
     return
   }
 
@@ -512,14 +673,14 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
 
     // Check if Dockerfile exists — if not, try to generate one from the project's preset
     if (!existsSync(resolvedDockerfile)) {
-      const generated = await tryGenerateDockerfile(options.project)
+      const generated = await tryGenerateDockerfile(options.project, dockerfileOverrides(options))
 
       if (generated) {
         resolvedDockerfile = generated.dockerfilePath
         generatedBuildArgs = generated.buildArgs
         success(`Dockerfile generated from ${colors.bold(generated.preset)} preset`)
       } else {
-        warning(`Dockerfile not found: ${resolvedDockerfile}`)
+        failure(`Dockerfile not found: ${resolvedDockerfile}`)
         info('Options:')
         info('  1. Create a Dockerfile in the current directory')
         info('  2. Specify a Dockerfile path: --dockerfile <path>')
@@ -593,7 +754,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
 
     succeedSpinner(`Found local image: ${imageName}`)
   } else {
-    warning('No image specified and build is disabled')
+    failure('No image specified and build is disabled')
     info('Use: temps deploy:local-image --image <image-name>')
     info('Or remove --no-build to build from Dockerfile')
     return
@@ -615,132 +776,14 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   newline()
 
   // ─── Step 5: Export, upload, and deploy ──────────────────────────────────
-  const tempFilename = `temps-image-${Date.now()}.tar`
-  const tempFilePath = join(tmpdir(), tempFilename)
-  const operationController = new AbortController()
-  const removeInterruptHandlers = installInterruptHandlers(operationController)
-
-  let deployment: ResolvedDeployment | undefined
-  try {
-    deployment = await withTemporaryFileCleanup(tempFilePath, async () => {
-      startSpinner('Exporting image with docker save...')
-
-      let exportedSize: number
-      try {
-        exportedSize = await dockerSaveToFile(
-          imageName,
-          tempFilePath,
-          (progress) => {
-            updateSpinner(`Exporting image... ${formatFileSize(progress)} saved`)
-          },
-          operationController.signal
-        )
-        succeedSpinner(`Image exported: ${formatFileSize(exportedSize)}`)
-      } catch (err) {
-        failSpinner('Failed to export image')
-        if (err instanceof Error) {
-          warning(err.message)
-        }
-        if (operationController.signal.aborted) throw err
-        return undefined
-      }
-
-      const MAX_SIZE = 1024 * 1024 * 1024
-      if (exportedSize > MAX_SIZE) {
-        warning(`Image size (${formatFileSize(exportedSize)}) exceeds maximum allowed (1 GB)`)
-        return undefined
-      }
-
-      startSpinner('Uploading image to server...')
-
-      const apiUrl = normalizeApiUrl(config.get('apiUrl'))
-      const apiKey = await credentials.getApiKey()
-      if (!apiKey) {
-        throw new Error('Cannot upload the local image because no API key is configured')
-      }
-      const uploadUrl = `${apiUrl}/projects/${projectData.id}/environments/${environmentId}/deploy/image-upload`
-
-      // Sent with the upload and stored on the resulting deployment so a
-      // lost response (e.g. after `reconcileTimedOutImport`'s wait expires)
-      // can be resolved by exact ID instead of guessing from timing, and so
-      // a literal retry with the same ID reuses that deployment instead of
-      // importing and deploying the image again.
-      const uploadRequestId = randomUUID()
-
-      const queryParams = new URLSearchParams()
-      queryParams.set('upload_request_id', uploadRequestId)
-      if (options.tag) {
-        queryParams.set('tag', options.tag)
-      }
-      const healthCheckPath = options.healthCheckPath?.trim()
-      if (healthCheckPath) {
-        if (!healthCheckPath.startsWith('/')) {
-          throw new Error('--health-check-path must start with "/" (e.g. /api/healthz)')
-        }
-        queryParams.set('health_check_path', healthCheckPath)
-      }
-      const finalUrl = `${uploadUrl}?${queryParams.toString()}`
-
-      const filename = `${imageName.replace(/[/:]/g, '-')}.tar`
-
-      let awaitingServerImport = false
-
-      let response: Response
-      try {
-        response = await uploadImageArchive({
-          url: finalUrl,
-          apiKey,
-          archivePath: tempFilePath,
-          filename,
-          archiveSize: exportedSize,
-          responseTimeoutMs: timeoutSecondsValue * 1_000,
-          signal: operationController.signal,
-          onProgress: (uploadedBytes) => {
-            updateSpinner(
-              `Uploading... ${formatFileSize(uploadedBytes)} / ${formatFileSize(exportedSize)}`
-            )
-          },
-          onAwaitingImport: () => {
-            awaitingServerImport = true
-            updateSpinner('Upload complete. Waiting for the server to import the image...')
-          },
-        })
-      } catch (err) {
-        // The archive was already fully sent when this failed, so the server
-        // may still finish importing the image and create a deployment.
-        // Reporting a bare failure would invite a retry that deploys the
-        // same image twice — reconcile before deciding the outcome.
-        if (!awaitingServerImport) throw err
-
-        updateSpinner('Checking whether the server started a deployment before retrying...')
-        const reconciled = await reconcileTimedOutImport({
-          projectId: projectData.id,
-          environmentId: environmentId as number,
-          uploadRequestId,
-        })
-
-        if (reconciled) {
-          succeedSpinner(
-            `Server import continued after the local connection dropped — deployment ${reconciled.id} is running`
-          )
-          return reconciled
-        }
-
-        failSpinner('No confirmation received from the server')
-        if (err instanceof Error) warning(err.message)
-        warning('No deployment was found for this upload yet — it is safe to retry.')
-        if (operationController.signal.aborted) throw err
-        return undefined
-      }
-
-      return await resolveUploadedDeployment(response, finalUrl)
-    })
-  } catch (err) {
-    failSpinner('Deployment failed')
-    throw err
-  } finally {
-    removeInterruptHandlers()
-  }
+  const deployment = await uploadLocalImage({
+    imageName,
+    projectId: projectData.id,
+    environmentId: environmentId as number,
+    tag: options.tag,
+    healthCheckPath: options.healthCheckPath,
+    timeoutSecs: timeoutSecondsValue,
+  })
 
   if (!deployment) return
 
@@ -775,7 +818,7 @@ interface DockerBuildOptions {
   onOutput?: (line: string) => void
 }
 
-async function dockerBuild(options: DockerBuildOptions): Promise<void> {
+export async function dockerBuild(options: DockerBuildOptions): Promise<void> {
   return new Promise((resolve, reject) => {
     const args = [
       'build',
@@ -837,7 +880,7 @@ async function dockerBuild(options: DockerBuildOptions): Promise<void> {
   })
 }
 
-async function checkImageExists(imageName: string): Promise<boolean> {
+export async function checkImageExists(imageName: string): Promise<boolean> {
   return new Promise((resolve) => {
     const docker = spawn('docker', ['image', 'inspect', imageName], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -942,8 +985,20 @@ interface GeneratedDockerfile {
  * Try to generate a Dockerfile from the project's preset via the API.
  * Returns null if the project has no preset or generation fails.
  */
+/** The build settings `--build-command`, `--install-command` and `--output-dir` put in a generated Dockerfile. */
+export function dockerfileOverrides(
+  options: Pick<DeployLocalImageOptions, 'buildCommand' | 'installCommand' | 'outputDir'>
+): Pick<GenerateDockerfileRequest, 'build_command' | 'install_command' | 'output_dir'> {
+  return {
+    ...(options.buildCommand !== undefined && { build_command: options.buildCommand }),
+    ...(options.installCommand !== undefined && { install_command: options.installCommand }),
+    ...(options.outputDir !== undefined && { output_dir: options.outputDir }),
+  }
+}
+
 async function tryGenerateDockerfile(
-  projectSlug?: string
+  projectSlug: string | undefined,
+  overrides: Pick<GenerateDockerfileRequest, 'build_command' | 'install_command' | 'output_dir'>
 ): Promise<GeneratedDockerfile | null> {
   let slug = projectSlug
   if (!slug) {
@@ -988,6 +1043,7 @@ async function tryGenerateDockerfile(
         package_manager: packageManager,
         project_name: slug,
         use_buildkit: true,
+        ...overrides,
       },
     })
 

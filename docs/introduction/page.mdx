@@ -194,7 +194,9 @@ Description=Temps Platform
 After=network.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=600
 EnvironmentFile=/etc/temps/temps.env
 ExecStart=/usr/local/bin/temps serve \
   --address 0.0.0.0:80 \
@@ -202,6 +204,7 @@ ExecStart=/usr/local/bin/temps serve \
   --console-address 0.0.0.0:8081
 Restart=always
 RestartSec=10
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -210,6 +213,14 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now temps
 ```
+
+`Type=notify` with `NotifyAccess=main` is what lets a one-click update keep
+ports 80 and 443 open: Temps starts the new version alongside the running one,
+hands it the listening sockets and then tells systemd that the new process is
+the unit's main one. Without them the update still works, but it closes the
+ports for the few seconds the restart takes. `TimeoutStartSec=600` leaves room
+for database migrations on a first start; Temps reports readiness as soon as
+its listeners are bound.
 
 ---
 
@@ -220,10 +231,11 @@ sudo systemctl enable --now temps
 If Temps hangs during startup, it's likely waiting for the screenshot provider to initialize. Disable it with:
 
 ```bash
-export TEMPS_SCREENSHOT_PROVIDER=noop
 export TEMPS_DATABASE_URL="..."
-temps serve --address 0.0.0.0:80
+temps serve --address 0.0.0.0:80 --screenshot-provider noop
 ```
+
+The flag is saved into the `screenshots.provider` setting the first time it is used (while that setting is still at its default); after that, change the provider in **Settings > Screenshots**.
 
 ### Database connection issues
 
@@ -261,6 +273,8 @@ Temps supports **any application that can run in a container**:
 | **Databases**     | PostgreSQL, Redis, MySQL             | Managed services    |
 | **Custom Apps**   | Anything with a Dockerfile           | Full Docker support |
 
+For the platforms Temps runs on, multi-node setups, upgrades and backups, see [What Temps supports](/docs/capabilities).
+
 ---
 
 ## Why Temps?
@@ -296,6 +310,9 @@ Running 5 apps with analytics, error tracking, and monitoring:
   </Button>
   <Button href="/docs/installation" variant="text" arrow="right">
     Detailed installation guide
+  </Button>
+  <Button href="/docs/capabilities" variant="text" arrow="right">
+    What Temps supports
   </Button>
   <Button href="/docs/cli" variant="text" arrow="right">
     CLI reference

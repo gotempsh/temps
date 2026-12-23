@@ -18,8 +18,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use super::{
-    minor_units_from_f64, NormalizedEvent, NormalizedEventType, ProviderError, RevenueProvider,
-    SubscriptionStatus,
+    minor_units_from_f64, require_signing_secret, NormalizedEvent, NormalizedEventType,
+    ProviderError, RevenueProvider, SubscriptionStatus,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -77,6 +77,8 @@ impl StripeProvider {
         body: &[u8],
         signing_secret: &str,
     ) -> Result<i64, ProviderError> {
+        require_signing_secret(signing_secret)?;
+
         let header_val = headers
             .get(STRIPE_SIGNATURE_HEADER)
             .ok_or(ProviderError::MissingHeader {
@@ -791,5 +793,25 @@ mod tests {
             .verify_and_parse(&headers(sig), tampered, SECRET)
             .unwrap_err();
         assert!(matches!(err, ProviderError::InvalidSignature));
+    }
+
+    /// Anyone who knows the URL can compute this signature.
+    #[test]
+    fn an_empty_or_blank_secret_never_verifies() {
+        let ts = fixed_clock();
+        let body = br#"{"id":"evt_1","type":"charge.succeeded","created":1,"data":{"object":{"id":"ch_1","amount":100,"currency":"usd"}}}"#;
+        for secret in ["", " ", "\n\t"] {
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(format!("{}.", ts).as_bytes());
+            mac.update(body);
+            let sig = format!("t={},v1={}", ts, hex::encode(mac.finalize().into_bytes()));
+            let err = provider()
+                .verify_and_parse(&headers(sig), body, secret)
+                .unwrap_err();
+            assert!(
+                matches!(err, ProviderError::EmptySigningSecret),
+                "secret {secret:?}: got {err:?}"
+            );
+        }
     }
 }

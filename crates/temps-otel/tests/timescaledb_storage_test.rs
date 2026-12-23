@@ -6,6 +6,14 @@
 //! These tests require a Docker-accessible TimescaleDB instance.
 //! They skip gracefully when Docker is unavailable (no `#[ignore]`).
 
+// Test-only helpers outside `#[test]` fns (fixtures, mock servers, setup):
+// a panic there is the test failure, which is what we want.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helpers: panicking is how a test fails"
+)]
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
@@ -19,8 +27,8 @@ use temps_otel::types::*;
 ///
 /// Uses `TestDatabase::with_migrations()` which acquires a global lock to avoid
 /// concurrent extension creation conflicts on the shared container.
-async fn setup_storage() -> Option<(temps_database::test_utils::TestDatabase, TimescaleDbStorage)> {
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+async fn setup_storage() -> Option<(temps_test_utils::TestDatabase, TimescaleDbStorage)> {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
         Err(e) => {
             println!("Docker/TestDatabase not available, skipping test: {}", e);
@@ -38,8 +46,8 @@ async fn setup_storage() -> Option<(temps_database::test_utils::TestDatabase, Ti
 /// `facets` maps attribute key -> slot (1..=20).
 async fn setup_storage_with_facets(
     facets: &[(&str, u8)],
-) -> Option<(temps_database::test_utils::TestDatabase, TimescaleDbStorage)> {
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+) -> Option<(temps_test_utils::TestDatabase, TimescaleDbStorage)> {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
         Err(e) => {
             println!("Docker/TestDatabase not available, skipping test: {}", e);
@@ -126,9 +134,10 @@ fn sample_log(
     trace_id: Option<&str>,
 ) -> LogRecord {
     LogRecord {
+        workload: None,
         ingest_identity: None,
         attribute_types: Default::default(),
-        project_id,
+        project_id: Some(project_id),
         deployment_id: None,
         resource: test_resource(),
         timestamp: Utc::now(),
@@ -308,6 +317,714 @@ async fn test_has_traces() {
     assert!(
         !storage.has_traces(project_without_spans).await.unwrap(),
         "a different project must not see another project's spans"
+    );
+}
+
+/// A project Temps never deploys (External), with `production` and a
+/// `Staging` environment, returning `(project_id, production_id, staging_id)`.
+async fn insert_external_project_with_environments(
+    db: &sea_orm::DatabaseConnection,
+    slug: &str,
+) -> (i32, i32, i32) {
+    use sea_orm::{ActiveModelTrait, Set};
+    let project_id = temps_entities::projects::ActiveModel {
+        name: Set(slug.into()),
+        repo_name: Set(String::new()),
+        repo_owner: Set(String::new()),
+        directory: Set("/".into()),
+        main_branch: Set("main".into()),
+        preset: Set(temps_entities::preset::Preset::Dockerfile),
+        slug: Set(slug.into()),
+        is_deleted: Set(false),
+        is_public_repo: Set(false),
+        attack_mode: Set(false),
+        error_source_context_enabled: Set(false),
+        error_source_root: Set(None),
+        enable_preview_environments: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert project")
+    .id;
+    let mut ids = Vec::new();
+    for (name, slug) in [("production", "production"), ("Staging", "staging")] {
+        let id = temps_entities::environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set(name.to_string()),
+            slug: Set(slug.to_string()),
+            subdomain: Set(format!("{slug}-{project_id}")),
+            host: Set(format!("{slug}-{project_id}.example.test")),
+            upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert environment")
+        .id;
+        ids.push(id);
+    }
+    (project_id, ids[0], ids[1])
+}
+
+/// An External project's telemetry has no deployment: its environment is
+/// only the `deployment.environment` resource attribute (OTLP) or the SDK's
+/// environment (Sentry). Filtering traces by that environment must find
+/// them, on every read path, and must not find the other environment's.
+#[tokio::test]
+async fn environment_filter_finds_spans_without_a_deployment_by_environment_name() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
+
+    let in_environment = |trace: &str, environment: &str| {
+        let mut span = sample_span(
+            project_id,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            &format!("{trace}-op"),
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            10.0,
+        );
+        span.resource.deployment_environment = Some(environment.to_string());
+        span
+    };
+    storage
+        .store_spans(vec![
+            // The SDK sends the environment's slug; matching ignores case.
+            in_environment("trace_staging", "staging"),
+            in_environment("trace_production", "production"),
+        ])
+        .await
+        .unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    let query = |environment_id: i32| TraceQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        start_time: Some(start),
+        end_time: Some(end),
+        ..Default::default()
+    };
+
+    for (environment_id, expected_trace) in [
+        (staging_id, "trace_staging"),
+        (production_id, "trace_production"),
+    ] {
+        let spans = storage.query_spans(query(environment_id)).await.unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "query_spans for environment {environment_id}"
+        );
+
+        // Summary table path.
+        let summaries = storage
+            .query_trace_summaries(query(environment_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "trace summaries for environment {environment_id}"
+        );
+        assert_eq!(
+            storage.count_traces(query(environment_id)).await.unwrap(),
+            1
+        );
+
+        // Span-aggregation path (a name pattern forces it).
+        let by_name = TraceQuery {
+            name_pattern: Some("-op".into()),
+            ..query(environment_id)
+        };
+        let summaries = storage
+            .query_trace_summaries(by_name.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "span-aggregated summaries for environment {environment_id}"
+        );
+        assert_eq!(storage.count_traces(by_name).await.unwrap(), 1);
+
+        let stats = storage
+            .query_span_stats(SpanStatsQuery {
+                environment_id: Some(environment_id),
+                ..stats_query(vec![project_id], start, end)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stats
+                .iter()
+                .map(|s| s.span_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![format!("{expected_trace}-op").as_str()],
+            "span stats for environment {environment_id}"
+        );
+    }
+}
+
+/// The environment filter matches a span without a deployment by the name of
+/// an environment in the span's own project. Another project's environment
+/// with the same name must not match it.
+#[tokio::test]
+async fn environment_filter_ignores_a_same_named_environment_of_another_project() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, _) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
+    let (_, other_production_id, _) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "other-app").await;
+
+    let mut span = sample_span(
+        project_id,
+        "trace_production",
+        "trace_production-root",
+        None,
+        "trace_production-op",
+        SpanKind::Server,
+        SpanStatusCode::Ok,
+        10.0,
+    );
+    span.resource.deployment_environment = Some("production".to_string());
+    storage.store_spans(vec![span]).await.unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    let query = |environment_id: i32| TraceQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        start_time: Some(start),
+        end_time: Some(end),
+        ..Default::default()
+    };
+
+    let spans = storage.query_spans(query(production_id)).await.unwrap();
+    assert_eq!(spans.len(), 1, "own production environment");
+
+    let spans = storage
+        .query_spans(query(other_production_id))
+        .await
+        .unwrap();
+    assert!(
+        spans.is_empty(),
+        "another project's production environment matched {} span(s)",
+        spans.len()
+    );
+    assert!(storage
+        .query_trace_summaries(query(other_production_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage
+            .count_traces(query(other_production_id))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// An External project's logs have no deployment: the environment filter
+/// finds them by their `deployment.environment` resource attribute, on the
+/// list and its count, and never by another project's environment.
+#[tokio::test]
+async fn environment_filter_finds_logs_without_a_deployment_by_environment_name() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "other-app").await;
+
+    let in_environment = |body: &str, environment: &str| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = Some(environment.to_string());
+        log
+    };
+    storage
+        .store_logs(vec![
+            // The environment is named `Staging`; the exporter sends its slug.
+            in_environment("staging line", "staging"),
+            // Matching ignores case.
+            in_environment("production line", "PRODUCTION"),
+            in_environment("unknown line", "qa"),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: Option<i32>| LogQuery {
+        project_id,
+        environment_id,
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    for (environment_id, expected) in [
+        (staging_id, "staging line"),
+        (production_id, "production line"),
+    ] {
+        assert_eq!(
+            bodies(
+                storage
+                    .query_logs(query(Some(environment_id)))
+                    .await
+                    .unwrap()
+            ),
+            vec![expected.to_string()],
+            "logs for environment {environment_id}"
+        );
+        assert_eq!(
+            storage
+                .count_logs(query(Some(environment_id)))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Without the filter every log of the project is listed.
+    assert_eq!(
+        bodies(storage.query_logs(query(None)).await.unwrap()),
+        vec!["production line", "staging line", "unknown line"]
+    );
+    assert_eq!(storage.count_logs(query(None)).await.unwrap(), 3);
+
+    // Another project's environment of the same name selects nothing here.
+    assert!(storage
+        .query_logs(query(Some(other_staging_id)))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage
+            .count_logs(query(Some(other_staging_id)))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// Path-based ingest stored the `0` of `/{project}/{environment}/0/...` as
+/// the deployment id before it read it as "no deployment". Those logs,
+/// spans and trace summaries are still found by their environment label.
+#[tokio::test]
+async fn environment_filter_reads_a_stored_deployment_id_of_zero_as_none() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "path-zero-app").await;
+
+    let log = |body: &str, environment: &str| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.deployment_id = Some(0);
+        log.resource.deployment_environment = Some(environment.to_string());
+        log
+    };
+    storage
+        .store_logs(vec![
+            log("stored staging line", "staging"),
+            log("stored production line", "production"),
+        ])
+        .await
+        .unwrap();
+    let span = |trace: &str, environment: &str| {
+        let mut span = sample_span(
+            project_id,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            &format!("{trace}-op"),
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            10.0,
+        );
+        span.deployment_id = Some(0);
+        span.resource.deployment_environment = Some(environment.to_string());
+        span
+    };
+    storage
+        .store_spans(vec![
+            span("trace_zero_staging", "staging"),
+            span("trace_zero_production", "production"),
+        ])
+        .await
+        .unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    for (environment_id, line, trace) in [
+        (staging_id, "stored staging line", "trace_zero_staging"),
+        (
+            production_id,
+            "stored production line",
+            "trace_zero_production",
+        ),
+    ] {
+        let logs = storage
+            .query_logs(LogQuery {
+                project_id,
+                environment_id: Some(environment_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            logs.into_iter().map(|l| l.body).collect::<Vec<_>>(),
+            vec![line.to_string()],
+            "logs of environment {environment_id}"
+        );
+        let query = TraceQuery {
+            project_id,
+            environment_id: Some(environment_id),
+            start_time: Some(start),
+            end_time: Some(end),
+            ..Default::default()
+        };
+        let spans = storage.query_spans(query.clone()).await.unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![trace],
+            "spans of environment {environment_id}"
+        );
+        let summaries = storage.query_trace_summaries(query).await.unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![trace],
+            "trace summaries of environment {environment_id}"
+        );
+    }
+}
+
+/// A log sent through a Sentry DSN created for an environment belongs to
+/// that environment, whatever environment label the SDK sent, or none.
+#[tokio::test]
+async fn environment_filter_follows_the_environment_of_the_sentry_dsn() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "dsn-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "dsn-other-app").await;
+
+    let through_dsn = |body: &str, dsn_environment: i32, label: Option<&str>| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = label.map(String::from);
+        log.attributes.insert(
+            "temps.sentry.environment_id".into(),
+            dsn_environment.to_string(),
+        );
+        log
+    };
+    storage
+        .store_logs(vec![
+            through_dsn("staging dsn, no label", staging_id, None),
+            // The SDK says production; the DSN was made for staging.
+            through_dsn(
+                "staging dsn, production label",
+                staging_id,
+                Some("production"),
+            ),
+            through_dsn("production dsn", production_id, Some("production")),
+            // A DSN environment of another project never moves a log here.
+            through_dsn("foreign dsn", other_staging_id, Some("staging")),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    assert_eq!(
+        bodies(storage.query_logs(query(staging_id)).await.unwrap()),
+        vec!["staging dsn, no label", "staging dsn, production label"]
+    );
+    assert_eq!(storage.count_logs(query(staging_id)).await.unwrap(), 2);
+    assert_eq!(
+        bodies(storage.query_logs(query(production_id)).await.unwrap()),
+        vec!["production dsn"]
+    );
+    assert_eq!(storage.count_logs(query(production_id)).await.unwrap(), 1);
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A log sent with an OTLP token scoped to an environment belongs to that
+/// environment, whatever label it sent, or none, and before a Sentry DSN's.
+#[tokio::test]
+async fn environment_filter_follows_the_environment_of_the_ingest_token() {
+    use temps_otel::ingest::decode::{INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATTRIBUTE};
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "token-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "token-other-app").await;
+
+    let through_token = |body: &str, token_environment: i32, label: Option<&str>| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = label.map(String::from);
+        log.attributes.insert(
+            INGEST_ENVIRONMENT_ATTRIBUTE.into(),
+            token_environment.to_string(),
+        );
+        log
+    };
+    let mut both = through_token("staging token, production dsn", staging_id, None);
+    both.attributes.insert(
+        SENTRY_ENVIRONMENT_ATTRIBUTE.into(),
+        production_id.to_string(),
+    );
+    storage
+        .store_logs(vec![
+            through_token("staging token, no label", staging_id, None),
+            // The sender says production; the token is scoped to staging.
+            through_token(
+                "staging token, production label",
+                staging_id,
+                Some("production"),
+            ),
+            both,
+            through_token("production token", production_id, Some("staging")),
+            // Another project's environment never moves a log here.
+            through_token("foreign token", other_staging_id, Some("staging")),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    assert_eq!(
+        bodies(storage.query_logs(query(staging_id)).await.unwrap()),
+        vec![
+            "staging token, no label",
+            "staging token, production dsn",
+            "staging token, production label"
+        ]
+    );
+    assert_eq!(storage.count_logs(query(staging_id)).await.unwrap(), 3);
+    assert_eq!(
+        bodies(storage.query_logs(query(production_id)).await.unwrap()),
+        vec!["production token"]
+    );
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A log's deployment selects an environment only when the deployment is
+/// in the log's own project.
+#[tokio::test]
+async fn environment_filter_ignores_a_deployment_of_another_project() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, _, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "deployed-app").await;
+    let (other_project_id, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "deployed-other-app").await;
+    let insert_deployment = |project: i32, environment: i32, slug: &'static str| {
+        let db = test_db.db.clone();
+        async move {
+            let row = db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO deployments (project_id, environment_id, created_at, updated_at, \
+                     slug, state, metadata) \
+                     VALUES ($1, $2, NOW(), NOW(), $3, 'completed', '{}'::json) RETURNING id",
+                    [project.into(), environment.into(), slug.into()],
+                ))
+                .await
+                .expect("insert deployment")
+                .expect("deployment row");
+            row.try_get::<i32>("", "id").expect("deployment id")
+        }
+    };
+    let own = insert_deployment(project_id, staging_id, "own-staging").await;
+    let foreign = insert_deployment(other_project_id, other_staging_id, "foreign-staging").await;
+
+    let deployed = |body: &str, deployment_id: i32| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.deployment_id = Some(deployment_id);
+        log.resource.deployment_environment = None;
+        log
+    };
+    storage
+        .store_logs(vec![
+            deployed("own deployment", own),
+            deployed("foreign deployment", foreign),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies: Vec<String> = storage
+        .query_logs(query(staging_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(bodies, vec!["own deployment"]);
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage.count_logs(query(other_staging_id)).await.unwrap(),
+        0
+    );
+}
+
+/// The platform records an environment's connections as workload `deployment/<environment id>`; a sandbox's (service, function, job) belong to no environment, like a span without one.
+#[tokio::test]
+async fn environment_filter_finds_platform_records_of_the_environment() {
+    use temps_workload::{WorkloadKind, WorkloadRef};
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "recorded-app").await;
+
+    let recorded = |body: &str, workload: WorkloadRef| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.workload = Some(workload);
+        log.resource.deployment_environment = None;
+        log
+    };
+    let staging = WorkloadRef::new(WorkloadKind::Deployment, i64::from(staging_id));
+    storage
+        .store_logs(vec![
+            recorded("staging connection", staging),
+            recorded(
+                "production connection",
+                WorkloadRef::new(WorkloadKind::Deployment, i64::from(production_id)),
+            ),
+            // Same number, another kind: never the environment's.
+            recorded(
+                "sandbox connection",
+                WorkloadRef::new(WorkloadKind::Sandbox, i64::from(staging_id)),
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: Option<i32>, workload: Option<WorkloadRef>| LogQuery {
+        project_id,
+        environment_id,
+        workload,
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    // Each environment lists its own recorded connections, with or without the workload filter.
+    for workload in [None, Some(staging)] {
+        assert_eq!(
+            bodies(
+                storage
+                    .query_logs(query(Some(staging_id), workload))
+                    .await
+                    .unwrap()
+            ),
+            vec!["staging connection".to_string()],
+            "workload filter {workload:?}"
+        );
+        assert_eq!(
+            storage
+                .count_logs(query(Some(staging_id), workload))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        bodies(
+            storage
+                .query_logs(query(Some(production_id), None))
+                .await
+                .unwrap()
+        ),
+        vec!["production connection".to_string()]
+    );
+    assert_eq!(
+        storage
+            .count_logs(query(Some(production_id), None))
+            .await
+            .unwrap(),
+        1
+    );
+    // Without an environment every record of the project is listed.
+    assert_eq!(
+        bodies(storage.query_logs(query(None, None)).await.unwrap()),
+        vec![
+            "production connection",
+            "sandbox connection",
+            "staging connection"
+        ]
     );
 }
 
@@ -856,8 +1573,8 @@ async fn test_trace_summary_reconciliation_handles_out_of_order_commit() {
             .expect("lower-ID transaction commits after reconciliation starts");
     };
     let (reconciliation, competing_reconciliation, ()) = tokio::join!(
-        temps_database::reconcile_otel_trace_summaries(&reconcile_db),
-        temps_database::reconcile_otel_trace_summaries(&competing_db),
+        temps_schema::reconcile_otel_trace_summaries(&reconcile_db),
+        temps_schema::reconcile_otel_trace_summaries(&competing_db),
         release_held,
     );
     reconciliation.expect("reconciliation succeeds");
@@ -995,6 +1712,180 @@ async fn duplicate_metric_batch_insert_duplicates_rows() {
         "otel_metrics has no unique key, so the same point is counted twice — \
          a retried batch would inflate every aggregate built on it"
     );
+}
+
+/// Records the platform observed about a workload are stored with its kind
+/// and id and read back by them alone: another workload's, another kind's
+/// with the same id, and the project's own logs are not returned. A
+/// workload without a project keeps its records, which no project sees.
+#[tokio::test]
+async fn log_records_are_stored_and_read_per_workload() {
+    use temps_workload::{WorkloadKind, WorkloadRef};
+
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let sandbox = |id| WorkloadRef::new(WorkloadKind::Sandbox, id);
+    let observed = |workload: Option<WorkloadRef>, body: &str| LogRecord {
+        workload,
+        ..sample_log(1, LogSeverity::Info, body, None)
+    };
+    storage
+        .store_logs(vec![
+            observed(None, "workload line"),
+            observed(Some(sandbox(42)), "sandbox 42 connection"),
+            observed(Some(sandbox(43)), "sandbox 43 connection"),
+            observed(
+                Some(WorkloadRef::new(WorkloadKind::Deployment, 42)),
+                "environment 42 connection",
+            ),
+            LogRecord {
+                project_id: None,
+                ..observed(Some(sandbox(44)), "projectless sandbox connection")
+            },
+        ])
+        .await
+        .expect("store");
+
+    let of = |workload: WorkloadRef, project_id: i32| LogQuery {
+        project_id,
+        workload: Some(workload),
+        ..Default::default()
+    };
+    let found = storage
+        .query_logs(of(sandbox(42), 1))
+        .await
+        .expect("workload query");
+    assert_eq!(
+        found
+            .iter()
+            .map(|r| (r.body.as_str(), r.workload, r.project_id))
+            .collect::<Vec<_>>(),
+        vec![("sandbox 42 connection", Some(sandbox(42)), Some(1))]
+    );
+    let environment = storage
+        .query_logs(of(WorkloadRef::new(WorkloadKind::Deployment, 42), 1))
+        .await
+        .expect("query");
+    assert_eq!(
+        environment
+            .iter()
+            .map(|r| r.body.as_str())
+            .collect::<Vec<_>>(),
+        vec!["environment 42 connection"],
+        "the same id of another kind is another workload"
+    );
+
+    // Project 0 names no project: nothing, never everything.
+    let none = storage.query_logs(of(sandbox(44), 0)).await.expect("query");
+    assert!(none.is_empty(), "{none:?}");
+    // Only a caller that authorized the workload itself reads it in any
+    // project, or none.
+    let unowned = storage
+        .query_logs(LogQuery {
+            workload_in_any_project: true,
+            ..of(sandbox(44), 0)
+        })
+        .await
+        .expect("query");
+    assert_eq!(
+        unowned
+            .iter()
+            .map(|r| (r.body.as_str(), r.project_id))
+            .collect::<Vec<_>>(),
+        vec![("projectless sandbox connection", None)],
+        "a workload without a project keeps its records"
+    );
+
+    let count = |workload| {
+        storage.count_logs(LogQuery {
+            project_id: 1,
+            workload,
+            limit: Some(1),
+            ..Default::default()
+        })
+    };
+    assert_eq!(count(Some(sandbox(42))).await.expect("count"), 1);
+    assert_eq!(
+        count(None).await.expect("count"),
+        4,
+        "the count ignores the limit, and the project does not see the projectless record"
+    );
+
+    let all = storage
+        .query_logs(LogQuery {
+            project_id: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("project query");
+    assert_eq!(all.len(), 4);
+}
+
+/// More rows than one statement can bind (PostgreSQL's 65,535 parameters,
+/// 16 per row) are stored, in several statements of one transaction.
+#[tokio::test]
+async fn a_log_batch_larger_than_one_statement_is_stored_whole() {
+    let Some((db, storage)) = setup_storage().await else {
+        return;
+    };
+    let logs: Vec<LogRecord> = (0..4_200)
+        .map(|i| sample_log(31, LogSeverity::Warn, &format!("line {i}"), None))
+        .collect();
+    assert_eq!(storage.store_logs(logs).await.unwrap(), 4_200);
+    use sea_orm::ConnectionTrait;
+    let row = db
+        .db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM otel_log_events WHERE project_id = 31",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 4_200);
+}
+
+/// A metrics batch bigger than one statement's 65,535 bind parameters (31
+/// per row, so 2,114 rows) is stored whole. One OTLP export carries every data
+/// point a service collected, so a service with many attribute sets reaches
+/// this in a single request, and before chunking the whole export (custom
+/// counters included) failed with it.
+#[tokio::test]
+async fn a_metric_batch_larger_than_one_statement_is_stored_whole() {
+    let Some((db, storage)) = setup_storage().await else {
+        return;
+    };
+    let points: Vec<MetricPoint> = (0..2_500)
+        .map(|i| {
+            sample_metric(
+                32,
+                if i == 2_499 {
+                    "app.auth.failures"
+                } else {
+                    "http.requests"
+                },
+                i as f64,
+            )
+        })
+        .collect();
+    assert_eq!(storage.store_metrics(points).await.unwrap(), 2_500);
+    use sea_orm::ConnectionTrait;
+    let row = db
+        .db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM otel_metrics WHERE project_id = 32",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 2_500);
+    assert!(storage
+        .list_metric_names(32)
+        .await
+        .unwrap()
+        .contains(&"app.auth.failures".to_string()));
 }
 
 #[tokio::test]
@@ -1256,6 +2147,104 @@ async fn test_archive_logs_without_s3() {
     assert_eq!(archived, 0);
 }
 
+/// An S3 endpoint on loopback that accepts every upload and counts them.
+async fn s3_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let uploads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = uploads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                loop {
+                    // One request: its head, then a body of Content-Length.
+                    let head_end = loop {
+                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                        let mut chunk = [0u8; 8192];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if head.contains("expect: 100-continue") {
+                        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                    }
+                    while buffer.len() < head_end + length {
+                        let mut chunk = [0u8; 8192];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    buffer.drain(..head_end + length);
+                    if head.starts_with("put ") {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nETag: \"stub\"\r\nContent-Length: 0\r\n\r\n";
+                    if stream.write_all(answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{address}"), uploads)
+}
+
+/// With S3 configured, the count returned is what was archived: records of
+/// a workload without a project stay out of the archive and its count.
+#[tokio::test]
+async fn archived_logs_are_counted_without_the_projectless_ones() {
+    // Archiving touches no database: a mock connection, so the test always
+    // runs, with or without one.
+    let db = std::sync::Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+    );
+    let (endpoint, uploads) = s3_stub().await;
+    let archiver = temps_otel::storage::timescaledb::S3LogArchiver::new(
+        "us-east-1",
+        Some(&endpoint),
+        "test-access-key",
+        "test-secret-key",
+        "logs".to_string(),
+        "archive".to_string(),
+    )
+    .await
+    .unwrap();
+    let storage = TimescaleDbStorage::new(db, Some(std::sync::Arc::new(archiver)));
+    let projectless = LogRecord {
+        project_id: None,
+        ..sample_log(1, LogSeverity::Info, "a projectless workload's line", None)
+    };
+    let archived = storage
+        .archive_logs(vec![
+            sample_log(1, LogSeverity::Info, "one", None),
+            projectless,
+            sample_log(1, LogSeverity::Info, "two", None),
+            sample_log(2, LogSeverity::Info, "three", None),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(archived, 3);
+    assert_eq!(
+        uploads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one object per project"
+    );
+}
+
 // ── Storage quota ───────────────────────────────────────────────────
 
 #[tokio::test]
@@ -1422,31 +2411,74 @@ async fn test_get_storage_quota_disabled_skips_database() {
     assert!(!exceeded);
 }
 
-// ── Retention is a no-op (Timescale's policy is the source of truth) ─
+// ── Retention: Timescale's policies expire the hypertables, the sweep the summaries ─
 
+/// `apply_retention` deletes no hypertable row and sweeps a trace summary once the `otel_spans` retention has dropped its spans.
 #[tokio::test]
-async fn test_apply_retention_is_a_noop() {
-    // `apply_retention` was changed to a no-op. The OTel hypertables
-    // enforce retention via `add_retention_policy(..., INTERVAL '90 days')`
-    // registered in `m20260225_000001_create_otel_tables` — Timescale
-    // calls `drop_chunks` internally, which is atomic and chunk-aware.
-    //
-    // The previous app-level `DELETE FROM otel_metrics WHERE timestamp <
-    // NOW() - …` raced with the native policy: planner snapshots a chunk
-    // list, the policy worker drops one of those chunks, the executor
-    // hits the stale OID → `chunk not found`. That error bubbled up as
-    // a migration failure in prod logs.
-    //
-    // This test pins the contract that `apply_retention` always returns
-    // 0 regardless of how much old data exists. A regression that
-    // re-adds the app-level DELETE would need to delete this test or it
-    // would fail.
-    let Some((_db, storage)) = setup_storage().await else {
+async fn apply_retention_sweeps_trace_summaries_on_the_span_retention_window() {
+    use sea_orm::ConnectionTrait;
+    let Some((test_db, storage)) = setup_storage().await else {
         return;
     };
+    let db = test_db.db.as_ref();
+    let span_at = |trace: &str, age_days: i64| {
+        let mut span = sample_span(
+            1,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            "GET /",
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            5.0,
+        );
+        span.start_time = Utc::now() - Duration::days(age_days);
+        span.end_time = span.start_time + Duration::milliseconds(5);
+        span
+    };
+    storage
+        .store_spans(vec![span_at("old-trace", 40), span_at("new-trace", 1)])
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "SELECT remove_retention_policy('otel_spans', if_exists => true); \
+         SELECT add_retention_policy('otel_spans', INTERVAL '30 days')",
+    )
+    .await
+    .unwrap();
 
-    let deleted = storage.apply_retention(1).await.unwrap();
-    assert_eq!(deleted, 0, "apply_retention must never report deletions");
+    let count = |sql: &'static str| async move {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql.to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap()
+    };
+    let summaries = |trace: &'static str| match trace {
+        "old-trace" => {
+            count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'old-trace'")
+        }
+        _ => count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'new-trace'"),
+    };
+
+    // Past the 30-day policy, but the old span's chunk is still stored: its summary stays.
+    assert_eq!(storage.apply_retention(0).await.unwrap(), 0);
+    assert_eq!(summaries("old-trace").await, 1);
+    // Spans are left to the TimescaleDB policy, never deleted by the application.
+    assert_eq!(count("SELECT count(*) AS n FROM otel_spans").await, 2);
+
+    // The policy job drops the old chunk; the next pass removes that summary and keeps the recent one.
+    db.execute_unprepared("SELECT drop_chunks('otel_spans', older_than => INTERVAL '30 days')")
+        .await
+        .unwrap();
+    assert_eq!(storage.apply_retention(0).await.unwrap(), 1);
+    assert_eq!(summaries("old-trace").await, 0);
+    assert_eq!(summaries("new-trace").await, 1);
+    assert_eq!(count("SELECT count(*) AS n FROM otel_spans").await, 1);
 }
 
 // ── Project isolation ───────────────────────────────────────────────
@@ -2451,6 +3483,7 @@ fn stats_query(project_ids: Vec<i32>, start: DateTime<Utc>, end: DateTime<Utc>) 
         sort_order: SortOrder::default(),
         limit: None,
         offset: None,
+        apdex_threshold_ms: None,
     }
 }
 
@@ -2535,6 +3568,26 @@ async fn test_span_stats_aggregates_percentiles_and_ratios() {
     // steady one is not meaningfully faster on average.
     assert!(erratic.tail_ratio > steady.tail_ratio);
     assert!(erratic.coefficient_of_variation > steady.coefficient_of_variation);
+    assert_eq!(erratic.apdex, None, "no threshold asked for, no score");
+
+    // Apdex with T = 100ms: steady has one satisfied call (100ms) and 19
+    // tolerating ones; erratic has 18 satisfied and the two 2s calls
+    // frustrate.
+    let scored = storage
+        .query_span_stats(SpanStatsQuery {
+            apdex_threshold_ms: Some(100.0),
+            ..stats_query(vec![1], window_start, now)
+        })
+        .await
+        .expect("query span stats with apdex");
+    let steady = scored.iter().find(|r| r.span_name == "steady").unwrap();
+    assert_eq!(steady.satisfied_count, Some(1));
+    assert_eq!(steady.tolerating_count, Some(19));
+    assert_eq!(steady.apdex, Some(0.525));
+    let erratic = scored.iter().find(|r| r.span_name == "erratic").unwrap();
+    assert_eq!(erratic.satisfied_count, Some(18));
+    assert_eq!(erratic.frustrated_count, Some(2));
+    assert_eq!(erratic.apdex, Some(0.9));
 }
 
 #[tokio::test]
@@ -3172,4 +4225,793 @@ async fn typed_log_column_default_preserves_compressed_history() {
         logs[0].attribute_types.is_empty(),
         "historical types must not be invented"
     );
+}
+
+/// `http.target` carries the query string, so a page path matches it with or
+/// without one, and nothing that merely starts with the same characters,
+/// through the JSON attributes and through a facet column alike.
+#[tokio::test]
+async fn test_query_spans_matches_a_request_path_with_or_without_its_query() {
+    for faceted in [false, true] {
+        let setup = if faceted {
+            setup_storage_with_facets(&[("http.target", 2)]).await
+        } else {
+            setup_storage().await
+        };
+        let Some((_db, storage)) = setup else {
+            return;
+        };
+        let project_id = 31;
+        let targets = [
+            ("p001", "/products/42"),
+            ("p002", "/products/42?ref=home"),
+            ("p003", "/products/42#reviews"),
+            ("p004", "/products/420"),
+            ("p005", "/products/42/reviews"),
+        ];
+        let spans = targets
+            .iter()
+            .map(|(span_id, target)| {
+                let mut span = sample_span(
+                    project_id,
+                    &format!("trace_{span_id}"),
+                    span_id,
+                    None,
+                    "GET /products/:id",
+                    SpanKind::Server,
+                    SpanStatusCode::Ok,
+                    20.0,
+                );
+                span.attributes
+                    .insert("http.target".to_string(), target.to_string());
+                span
+            })
+            .collect();
+        storage.store_spans(spans).await.unwrap();
+
+        let mut found: Vec<String> = storage
+            .query_spans(TraceQuery {
+                project_id,
+                attribute_path: Some(AttributePath {
+                    key: "http.target".to_string(),
+                    path: "/products/42".to_string(),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|span| span.span_id)
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["p001", "p002", "p003"], "faceted: {faceted}");
+    }
+}
+
+/// A bounded trace read returns the first spans by start time and no more.
+#[tokio::test]
+async fn test_get_trace_spans_reads_only_the_first_spans_of_a_trace() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 32;
+    let base = Utc::now() - Duration::minutes(10);
+    let spans = (0..5)
+        .map(|index| {
+            let mut span = sample_span(
+                project_id,
+                "trace_bounded",
+                &format!("s{index}"),
+                None,
+                "SELECT row",
+                SpanKind::Client,
+                SpanStatusCode::Ok,
+                1.0,
+            );
+            span.start_time = base + Duration::seconds(index);
+            span.end_time = span.start_time + Duration::milliseconds(1);
+            span
+        })
+        .collect();
+    storage.store_spans(spans).await.unwrap();
+
+    let first: Vec<String> = storage
+        .get_trace_spans(project_id, "trace_bounded", 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|span| span.span_id)
+        .collect();
+    assert_eq!(first, vec!["s0", "s1", "s2"]);
+    assert_eq!(
+        storage
+            .get_trace(project_id, "trace_bounded")
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+}
+
+// ── Windowed percentiles over CUMULATIVE histograms ─────────────────────────
+
+/// Bounds shared by the windowed-histogram fixtures: (0,10] (10,50] (50,100]
+/// (100,500] (500,1000] (1000,+Inf).
+const WINDOW_BOUNDS: [f64; 5] = [10.0, 50.0, 100.0, 500.0, 1000.0];
+
+/// A five-minute-aligned instant two hours back, so every fixture window is a
+/// whole `time_bucket('5 minutes')` and never straddles "now".
+fn window_origin() -> DateTime<Utc> {
+    let now = Utc::now()
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("second 0 is always valid");
+    let aligned = now - Duration::minutes(i64::from(now.minute() % 5));
+    aligned - Duration::hours(2)
+}
+
+/// One cumulative snapshot of a single `http.server.duration`-style series
+/// that started at `start`.
+fn cumulative_snapshot(
+    project_id: i32,
+    name: &str,
+    start: DateTime<Utc>,
+    at: DateTime<Utc>,
+    bucket_counts: [u64; 6],
+    attributes: &[(&str, &str)],
+) -> MetricPoint {
+    // Each observation sits at the midpoint of its bucket, so `sum` is a
+    // plausible running total for the counts.
+    const MIDPOINTS: [f64; 6] = [5.0, 30.0, 75.0, 300.0, 750.0, 1500.0];
+    let mut p = MetricPoint::skeleton(
+        project_id,
+        Some(1),
+        test_resource(),
+        name.into(),
+        MetricType::Histogram,
+        "ms".into(),
+        at,
+        attributes
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+    );
+    let count: u64 = bucket_counts.iter().sum();
+    let sum: f64 = bucket_counts
+        .iter()
+        .zip(MIDPOINTS)
+        .map(|(c, m)| *c as f64 * m)
+        .sum();
+    p.start_time = Some(start);
+    p.temporality = Some(AggregationTemporality::Cumulative);
+    p.histogram_count = Some(count);
+    p.histogram_sum = Some(sum);
+    // Lifetime min/max, as an SDK reports them on a cumulative point.
+    p.histogram_min = Some(1.0);
+    p.histogram_max = Some(1200.0);
+    p.histogram_bounds = Some(WINDOW_BOUNDS.to_vec());
+    p.histogram_bucket_counts = Some(bucket_counts.to_vec());
+    // The synthetic lifetime mean the decoder writes as the scalar `value`.
+    p.value = Some(sum / count as f64);
+    p
+}
+
+fn p95_query(project_id: i32, name: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> MetricQuery {
+    MetricQuery {
+        project_id,
+        metric_name: Some(name.into()),
+        start_time: Some(from),
+        end_time: Some(to),
+        bucket_interval: Some("5 minutes".into()),
+        aggregation: MetricAggregation::Quantile(0.95),
+        ..Default::default()
+    }
+}
+
+/// DELTA histogram points in one bucket whose bucket layouts differ (a
+/// rollout of new bounds) are all counted, coarsened onto the bounds they
+/// share; a histogram with no bounds is still read as a histogram; and the
+/// row limit counts buckets, so a limited query still reads every layout of
+/// the buckets it returns.
+#[tokio::test]
+async fn delta_histograms_with_different_bounds_are_all_counted() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 144;
+    let name = "app.job.duration";
+    let origin = window_origin();
+    let point = |minute: i64, bounds: Vec<f64>, counts: Vec<u64>, sum: f64| {
+        let mut p = histogram_point(project_id, name);
+        p.timestamp = origin + Duration::minutes(minute);
+        p.histogram_count = Some(counts.iter().sum());
+        p.histogram_sum = Some(sum);
+        p.histogram_min = None;
+        p.histogram_max = None;
+        p.histogram_bounds = Some(bounds);
+        p.histogram_bucket_counts = Some(counts);
+        p
+    };
+    storage
+        .store_metrics(vec![
+            point(1, vec![10.0, 100.0], vec![3, 0, 1], 200.0),
+            point(2, vec![10.0, 50.0, 100.0], vec![2, 1, 1, 0], 150.0),
+            point(6, Vec::new(), vec![4], 40.0),
+        ])
+        .await
+        .unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(10));
+    query.aggregation = MetricAggregation::Count;
+    let buckets = storage.query_metrics(query.clone()).await.unwrap();
+    assert_eq!(buckets.len(), 2, "{buckets:?}");
+    let first = &buckets[0];
+    assert_eq!((first.count, first.value), (8, 8.0));
+    let summary = first
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(summary.sum, 350.0);
+    // Shared bounds [10, 100]: (10,50] and (50,100] both lie in (10,100].
+    assert_eq!(summary.bounds, vec![10.0, 100.0]);
+    assert_eq!(summary.bucket_counts, vec![5, 2, 1]);
+    let second = &buckets[1];
+    assert_eq!((second.count, second.value), (4, 4.0));
+    let no_bounds = second
+        .histogram_summary
+        .as_ref()
+        .expect("a histogram window");
+    assert_eq!(
+        (no_bounds.bounds.clone(), no_bounds.bucket_counts.clone()),
+        (Vec::<f64>::new(), vec![4])
+    );
+
+    // A limit of one bucket still reads both layouts of that bucket.
+    query.limit = Some(1);
+    let limited = storage.query_metrics(query).await.unwrap();
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].count, 8);
+}
+
+/// A DELTA histogram point may omit its sum (OTLP recommends it for negative
+/// observations). Its mean is estimated from its buckets, not read as zero.
+#[tokio::test]
+async fn a_delta_histogram_without_a_sum_reports_a_mean_inside_its_buckets() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 145;
+    let name = "app.temperature.delta";
+    let origin = window_origin();
+    let mut p = histogram_point(project_id, name);
+    p.timestamp = origin + Duration::minutes(1);
+    p.histogram_count = Some(2);
+    p.histogram_sum = None;
+    p.histogram_min = None;
+    p.histogram_max = None;
+    p.histogram_bounds = Some(vec![-20.0, -10.0]);
+    p.histogram_bucket_counts = Some(vec![0, 2, 0]);
+    storage.store_metrics(vec![p]).await.unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    query.aggregation = MetricAggregation::Avg;
+    let buckets = storage.query_metrics(query).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    // Both observations are in (-20, -10]: estimated at -15 each.
+    assert_eq!((buckets[0].count, buckets[0].avg_value), (2, -15.0));
+}
+
+/// With an unaligned query start, a snapshot taken before the start in the
+/// bucket that holds it is that bucket's baseline: only what was observed
+/// after it is counted, not everything since the previous bucket.
+#[tokio::test]
+async fn a_pre_start_snapshot_is_the_baseline_of_the_start_bucket() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 146;
+    let name = "http.server.duration";
+    let origin = window_origin();
+    let started = origin - Duration::hours(1);
+    let snap = |minutes: i64, fast: u64| {
+        cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin + Duration::minutes(minutes),
+            [fast, 0, 0, 0, 0, 0],
+            &[],
+        )
+    };
+    storage
+        .store_metrics(vec![snap(4, 90), snap(6, 100), snap(9, 110)])
+        .await
+        .unwrap();
+
+    let mut query = p95_query(
+        project_id,
+        name,
+        origin + Duration::minutes(7),
+        origin + Duration::minutes(15),
+    );
+    query.aggregation = MetricAggregation::Count;
+    let got: Vec<_> = storage
+        .query_metrics(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.bucket, b.count))
+        .collect();
+    assert_eq!(got, vec![(origin + Duration::minutes(5), 10)]);
+}
+
+/// The row limit keeps the same (bucket, group) keys in the DELTA query, the
+/// CUMULATIVE fold and the final truncation, so a limited query returns a
+/// group with both of its temporalities rather than half of each of two.
+#[tokio::test]
+async fn the_row_limit_keeps_one_group_whole_across_temporalities() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 147;
+    let name = "http.server.duration";
+    let origin = window_origin();
+    let started = origin - Duration::hours(1);
+    let mut points = Vec::new();
+    for attrs in [&[][..], &[("tenant", "z")][..]] {
+        let mut delta = histogram_point(project_id, name);
+        delta.timestamp = origin + Duration::minutes(1);
+        delta.attributes = attrs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        points.push(delta);
+        points.push(cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin - Duration::minutes(1),
+            [10, 0, 0, 0, 0, 0],
+            attrs,
+        ));
+        points.push(cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            origin + Duration::minutes(2),
+            [17, 0, 0, 0, 0, 0],
+            attrs,
+        ));
+    }
+    storage.store_metrics(points).await.unwrap();
+
+    let mut query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    query.aggregation = MetricAggregation::Count;
+    query.group_by = vec!["tenant".into()];
+    query.limit = Some(1);
+    let buckets = storage.query_metrics(query).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    // `["z"]` orders before `[null]` byte-wise; 100 delta + 7 cumulative.
+    assert_eq!(
+        buckets[0].series_key,
+        Some(vec![("tenant".to_string(), "z".to_string())])
+    );
+    assert_eq!(buckets[0].count, 107);
+}
+
+/// A query over several metrics (no `metric_name`) may hold a gauge row and
+/// a histogram window with the same bucket and group. They are different
+/// data, so both are returned; neither replaces the other.
+#[tokio::test]
+async fn a_gauge_and_a_histogram_in_one_bucket_are_both_returned() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 148;
+    let origin = window_origin();
+    let mut gauge = gauge_point(project_id, "app.queue.depth", 7.0, BTreeMap::new());
+    gauge.timestamp = origin + Duration::minutes(1);
+    let mut histogram = histogram_point(project_id, "app.job.duration");
+    histogram.timestamp = origin + Duration::minutes(2);
+    storage.store_metrics(vec![gauge, histogram]).await.unwrap();
+
+    let mut query = p95_query(project_id, "unused", origin, origin + Duration::minutes(5));
+    query.metric_name = None;
+    query.aggregation = MetricAggregation::Count;
+    let buckets = storage.query_metrics(query).await.unwrap();
+    let got: Vec<_> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.count, b.histogram_summary.is_some()))
+        .collect();
+    let bucket = origin;
+    assert_eq!(got, vec![(bucket, 1, false), (bucket, 100, true)]);
+}
+
+/// Distribution samples stored one per point (no bounds, one observation,
+/// `value` = the sample, as Sentry metrics are) stay scalar rows: quantiles
+/// are computed over the samples, not over a one-bucket histogram.
+#[tokio::test]
+async fn single_sample_points_without_bounds_are_scalar_samples() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 150;
+    let name = "app.request.size";
+    let origin = window_origin();
+    let points = [1.0, 3.0, 5.0, 7.0, 9.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sample)| {
+            let mut p = histogram_point(project_id, name);
+            p.timestamp = origin + Duration::minutes(i as i64 % 4);
+            p.value = Some(sample);
+            p.histogram_count = Some(1);
+            p.histogram_sum = Some(sample);
+            p.histogram_min = Some(sample);
+            p.histogram_max = Some(sample);
+            p.histogram_bounds = Some(Vec::new());
+            p.histogram_bucket_counts = Some(vec![1]);
+            p
+        })
+        .collect();
+    storage.store_metrics(points).await.unwrap();
+
+    let query = p95_query(project_id, name, origin, origin + Duration::minutes(5));
+    let buckets = storage.query_metrics(query.clone()).await.unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    assert!(buckets[0].histogram_summary.is_none(), "{buckets:?}");
+    assert!((buckets[0].value - 8.6).abs() < 1e-9, "{buckets:?}");
+
+    let mut sum = query;
+    sum.aggregation = MetricAggregation::Sum;
+    let buckets = storage.query_metrics(sum).await.unwrap();
+    assert_eq!((buckets.len(), buckets[0].value), (1, 25.0), "{buckets:?}");
+}
+
+/// The row limit counts (bucket, group) keys in the same group order as the
+/// histogram readers: scalar groups come back in byte order, and a key that
+/// holds both a scalar row and a histogram window keeps both.
+#[tokio::test]
+async fn the_row_limit_counts_keys_in_one_group_order() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 149;
+    let origin = window_origin();
+    let tenant = |t: &str| BTreeMap::from([("tenant".to_string(), t.to_string())]);
+    let mut points = Vec::new();
+    for t in ["z", "a"] {
+        let mut gauge = gauge_point(project_id, "app.queue.depth", 1.0, tenant(t));
+        gauge.timestamp = origin + Duration::minutes(1);
+        points.push(gauge);
+    }
+    let mut histogram = histogram_point(project_id, "app.job.duration");
+    histogram.timestamp = origin + Duration::minutes(2);
+    histogram.attributes = tenant("a");
+    points.push(histogram);
+    storage.store_metrics(points).await.unwrap();
+
+    let mut query = p95_query(project_id, "unused", origin, origin + Duration::minutes(5));
+    query.metric_name = None;
+    query.aggregation = MetricAggregation::Count;
+    query.group_by = vec!["tenant".into()];
+    query.limit = Some(1);
+    let got: Vec<_> = storage
+        .query_metrics(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.series_key, b.count, b.histogram_summary.is_some()))
+        .collect();
+    let a = Some(vec![("tenant".to_string(), "a".to_string())]);
+    assert_eq!(got, vec![(a.clone(), 1, false), (a, 100, true)]);
+}
+
+/// A cumulative histogram is a running total since the series started, so the
+/// p95 of a 5-minute bucket must come from the observations made *in* that
+/// bucket (latest snapshot minus the one before it), not from the lifetime
+/// distribution. The fixture has 1,000 fast requests before the query window,
+/// then 100 fast, 100 slow and 100 medium requests in three windows: the
+/// per-window p95 must follow the distribution (9.5 → 480 → 48), where the
+/// lifetime distribution would keep every window under 10 ms.
+#[tokio::test]
+async fn cumulative_histogram_p95_is_computed_per_window() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 140;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let started = t0 - Duration::hours(1);
+    let snap = |minutes: i64, counts: [u64; 6]| {
+        cumulative_snapshot(
+            project_id,
+            name,
+            started,
+            t0 + Duration::minutes(minutes),
+            counts,
+            &[],
+        )
+    };
+    storage
+        .store_metrics(vec![
+            // Before the query window: the baseline for the first bucket.
+            snap(-1, [1000, 0, 0, 0, 0, 0]),
+            // [t0, t0+5m): +100 fast (0,10].
+            snap(2, [1050, 0, 0, 0, 0, 0]),
+            snap(4, [1100, 0, 0, 0, 0, 0]),
+            // [t0+5m, t0+10m): +100 slow (100,500].
+            snap(9, [1100, 0, 0, 100, 0, 0]),
+            // [t0+10m, t0+15m): +100 medium (10,50].
+            snap(14, [1100, 100, 0, 100, 0, 0]),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(p95_query(project_id, name, t0, t0 + Duration::minutes(15)))
+        .await
+        .unwrap();
+
+    let windows: Vec<(DateTime<Utc>, f64, i64)> = buckets
+        .iter()
+        .map(|b| (b.bucket, b.value, b.count))
+        .collect();
+    assert_eq!(
+        windows.len(),
+        3,
+        "one bucket per 5-minute window, none for the lookback: {windows:?}"
+    );
+    let expected = [
+        (t0, 9.5),
+        (t0 + Duration::minutes(5), 480.0),
+        (t0 + Duration::minutes(10), 48.0),
+    ];
+    for ((bucket, p95, count), (want_bucket, want_p95)) in windows.iter().zip(expected) {
+        assert_eq!(*bucket, want_bucket);
+        assert!(
+            (p95 - want_p95).abs() < 0.01,
+            "p95 of window {bucket} should be {want_p95}, got {p95} ({windows:?})"
+        );
+        assert_eq!(*count, 100, "each window saw 100 observations");
+    }
+    let first = &buckets[0];
+    let summary = first.histogram_summary.as_ref().expect("histogram summary");
+    assert_eq!(summary.count, 100);
+    assert_eq!(summary.bucket_counts, vec![100, 0, 0, 0, 0, 0]);
+    // Window mean, not the lifetime mean the scalar column carries.
+    assert!(
+        (first.avg_value - 5.0).abs() < 1e-9,
+        "avg {}",
+        first.avg_value
+    );
+}
+
+/// A process restart begins a new cumulative series (a new start time and
+/// counts back near zero). The window holding the restart counts what the new
+/// process observed; it must not subtract the old process's totals (negative)
+/// or add them again.
+#[tokio::test]
+async fn cumulative_histogram_window_survives_a_restart() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 141;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let first_process = t0 - Duration::hours(1);
+    let second_process = t0 + Duration::minutes(6);
+    storage
+        .store_metrics(vec![
+            cumulative_snapshot(
+                project_id,
+                name,
+                first_process,
+                t0 - Duration::minutes(1),
+                [500, 0, 0, 0, 0, 0],
+                &[],
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                first_process,
+                t0 + Duration::minutes(4),
+                [600, 0, 0, 0, 0, 0],
+                &[],
+            ),
+            // Restarted in the second window; 20 slow requests since.
+            cumulative_snapshot(
+                project_id,
+                name,
+                second_process,
+                t0 + Duration::minutes(9),
+                [0, 0, 0, 20, 0, 0],
+                &[],
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(p95_query(project_id, name, t0, t0 + Duration::minutes(10)))
+        .await
+        .unwrap();
+    let counts: Vec<(DateTime<Utc>, u64)> = buckets
+        .iter()
+        .map(|b| {
+            (
+                b.bucket,
+                b.histogram_summary.as_ref().map_or(0, |s| s.count),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        vec![(t0, 100), (t0 + Duration::minutes(5), 20)],
+        "the restart window counts only the new process's requests"
+    );
+    assert!(
+        (buckets[1].value - 480.0).abs() < 0.01,
+        "p95 {}",
+        buckets[1].value
+    );
+}
+
+/// Two replicas export the same attribute set with different start times. Both
+/// are separate cumulative series, and a window sums their increases.
+#[tokio::test]
+async fn cumulative_histogram_window_sums_replicas_per_group() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 142;
+    let name = "http.server.duration";
+    let t0 = window_origin();
+    let a = t0 - Duration::hours(3);
+    let b = t0 - Duration::hours(2);
+    let get = [("http.route", "/items")];
+    storage
+        .store_metrics(vec![
+            cumulative_snapshot(
+                project_id,
+                name,
+                a,
+                t0 - Duration::minutes(1),
+                [10, 0, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                b,
+                t0 - Duration::minutes(1),
+                [0, 7, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                a,
+                t0 + Duration::minutes(3),
+                [40, 0, 0, 0, 0, 0],
+                &get,
+            ),
+            cumulative_snapshot(
+                project_id,
+                name,
+                b,
+                t0 + Duration::minutes(3),
+                [0, 17, 0, 0, 0, 0],
+                &get,
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let buckets = storage
+        .query_metrics(MetricQuery {
+            group_by: vec!["http.route".into()],
+            ..p95_query(project_id, name, t0, t0 + Duration::minutes(5))
+        })
+        .await
+        .unwrap();
+    assert_eq!(buckets.len(), 1, "{buckets:?}");
+    let summary = buckets[0].histogram_summary.as_ref().expect("summary");
+    assert_eq!(summary.bucket_counts, vec![30, 10, 0, 0, 0, 0]);
+    assert_eq!(
+        buckets[0].series_key,
+        Some(vec![("http.route".to_string(), "/items".to_string())])
+    );
+}
+
+/// Instrumentations on different HTTP semantic-convention versions record the
+/// same attribute as `http.method` or `http.request.method`. A group-by or a
+/// filter on either name sees both.
+#[tokio::test]
+async fn http_semconv_renames_group_and_filter_under_either_name() {
+    let Some((_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let project_id = 143;
+    let name = "http.server.requests";
+    // One timestamp for every point, so they share a bucket whatever the
+    // clock reads.
+    let ts = Utc::now() - Duration::seconds(30);
+    let point = |attrs: &[(&str, &str)], value: f64| {
+        let mut p = gauge_point(
+            project_id,
+            name,
+            value,
+            attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+        p.timestamp = ts;
+        p
+    };
+    storage
+        .store_metrics(vec![
+            point(&[("http.method", "GET"), ("http.status_code", "200")], 1.0),
+            point(
+                &[
+                    ("http.request.method", "GET"),
+                    ("http.response.status_code", "200"),
+                ],
+                3.0,
+            ),
+            point(
+                &[
+                    ("http.request.method", "POST"),
+                    ("http.response.status_code", "500"),
+                ],
+                5.0,
+            ),
+        ])
+        .await
+        .unwrap();
+    let base = MetricQuery {
+        project_id,
+        metric_name: Some(name.into()),
+        bucket_interval: Some("1 hour".into()),
+        aggregation: MetricAggregation::Sum,
+        ..Default::default()
+    };
+
+    for key in ["http.method", "http.request.method"] {
+        let mut series: Vec<(String, f64)> = storage
+            .query_metrics(MetricQuery {
+                group_by: vec![key.into()],
+                ..base.clone()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.series_key.unwrap()[0].1.clone(), b.value))
+            .collect();
+        series.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            series,
+            vec![("GET".to_string(), 4.0), ("POST".to_string(), 5.0)],
+            "group by {key}"
+        );
+    }
+
+    for (key, value) in [
+        ("http.status_code", "200"),
+        ("http.response.status_code", "200"),
+    ] {
+        let buckets = storage
+            .query_metrics(MetricQuery {
+                label_filters: vec![(key.into(), value.into())],
+                ..base.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(buckets.len(), 1, "filter {key}");
+        assert_eq!(
+            buckets[0].value, 4.0,
+            "filter {key}={value} matches both names"
+        );
+    }
 }

@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "build script: panicking is how a build script reports failure, and it reads the variables Cargo sets for it"
+)]
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -64,6 +70,12 @@ fn main() {
     build_web(&web_dir, &dist_dir);
 }
 
+/// `git describe` pattern for server release tags (`v0.1.0`, `v0.1.0-rc.1`,
+/// nightlies). The repository also carries `libraries/v*` and `sdk/*` tags,
+/// often on the newest commit of `main`; a build from there must not call
+/// itself `libraries/v0.1.0-beta.66`.
+const SERVER_TAG_PATTERN: &str = "v[0-9]*";
+
 fn set_git_version_info() {
     // Get git commit hash
     let commit_hash = Command::new("git")
@@ -83,7 +95,13 @@ fn set_git_version_info() {
 
     // Get git tag (if on a tag)
     let git_tag = Command::new("git")
-        .args(["describe", "--tags", "--exact-match"])
+        .args([
+            "describe",
+            "--tags",
+            "--exact-match",
+            "--match",
+            SERVER_TAG_PATTERN,
+        ])
         .output()
         .ok()
         .and_then(|output| {
@@ -97,7 +115,13 @@ fn set_git_version_info() {
 
     // Get the most recent tag
     let latest_tag = Command::new("git")
-        .args(["describe", "--tags", "--abbrev=0"])
+        .args([
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            SERVER_TAG_PATTERN,
+        ])
         .output()
         .ok()
         .and_then(|output| {
@@ -198,7 +222,13 @@ fn build_web(web_dir: &std::path::Path, dist_dir: &std::path::Path) {
     // Prefer TEMPS_VERSION env var (set by CI), then git tag, then fallback to Cargo version
     let git_tag = env::var("TEMPS_VERSION").ok().unwrap_or_else(|| {
         Command::new("git")
-            .args(["describe", "--tags", "--abbrev=0"])
+            .args([
+                "describe",
+                "--tags",
+                "--abbrev=0",
+                "--match",
+                SERVER_TAG_PATTERN,
+            ])
             .output()
             .ok()
             .and_then(|output| {
@@ -281,6 +311,18 @@ fn run_cmd(cmd: &str, args: &[&str], dir: &std::path::Path) {
 /// Ensure a placeholder dist directory exists for include_dir! macro
 /// This prevents build errors when web build is skipped in debug mode
 fn ensure_placeholder_dist(dist_dir: &std::path::Path) {
+    // `dist/` is untracked, so a fresh checkout lacks it even when a restored
+    // target directory says this script already ran (CI backdates unchanged
+    // sources so cached units stay fresh). Watching the placeholder makes
+    // Cargo rerun the script when it is missing. Only the placeholder path
+    // emits this: it writes index.html once, backdated, so the script then
+    // stays fresh, whereas the release path rewrites dist/ on every run and
+    // would never settle.
+    println!(
+        "cargo:rerun-if-changed={}",
+        dist_dir.join("index.html").display()
+    );
+
     // Create dist directory if it doesn't exist
     if !dist_dir.exists() {
         fs::create_dir_all(dist_dir).unwrap_or_else(|e| {
@@ -347,6 +389,14 @@ fn ensure_placeholder_dist(dist_dir: &std::path::Path) {
             eprintln!("Failed to create placeholder index.html: {}", e);
             std::process::exit(1);
         });
+        // Cargo compares the watched file with the time this script started,
+        // so a placeholder written now would look changed and run the script,
+        // and rebuild this crate, once more. Backdate it.
+        if let Ok(file) = fs::File::options().write(true).open(&index_html) {
+            let written_long_ago =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+            let _ = file.set_modified(written_long_ago);
+        }
 
         println!("cargo:warning=Created placeholder index.html for development");
     }

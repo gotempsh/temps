@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { problemDetail } from './api-problem'
 import { startFirstImageDeploy } from './first-image-deploy'
 
 /**
@@ -183,4 +184,14 @@ export async function startSampleDeploy<
   } catch (error) {
     return { status: 'deploy_failed', projectSlug: project.slug, error }
   }
+}
+
+/** Why the sample's deployment did not start, or undefined when it did. */
+export function sampleStartError(
+  result: SampleDeployResult
+): string | undefined {
+  if (result.status === 'started') return undefined
+  return result.status === 'deploy_failed'
+    ? problemDetail(result.error, 'The deployment did not start.')
+    : 'The project has no environment to deploy to.'
 }

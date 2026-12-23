@@ -9,7 +9,6 @@
 //! Host-authenticated development harnesses are intentionally absent: they are
 //! selected by an application thread and run through the agent runtime.
 
-use anyhow::Result as AnyhowResult;
 use axum::{
     extract::State,
     http::StatusCode,
@@ -21,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use temps_auth::permission_guard;
-use temps_auth::permissions::Permission;
-use temps_auth::RequireAuth;
+use temps_authz::permission_guard;
+use temps_authz::permissions::Permission;
+use temps_authz::RequireAuth;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::{problemdetails, AuditContext, AuditOperation, RequestMetadata};
 use utoipa::{OpenApi, ToSchema};
@@ -314,20 +313,19 @@ impl AuditOperation for AiSummaryPreferenceUpdatedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> AnyhowResult<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation: {e}"))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
 /// Shown when no active provider key exists. The wording is user-facing: the
 /// console renders it verbatim in the assistant's onboarding state.
+/// It names no vendor: any supported provider's key is enough.
 const NO_PROVIDER_REASON: &str =
-    "No AI provider is configured. Add an OpenRouter API key to start managing Temps by chat.";
+    "No AI provider is configured. Add a provider key to start managing Temps by chat.";
 
-/// Opens the provider-key dialog on the OpenRouter row, so a single key is the
-/// only thing the operator has to supply.
-const NO_PROVIDER_SETUP_PATH: &str = "/ai-gateway?add=openrouter";
+/// The AI providers page, where a key for any supported provider is added.
+const NO_PROVIDER_SETUP_PATH: &str = "/ai-gateway";
 
 /// `(configured, reason, setup_path)` for the capability response. When
 /// unconfigured, both `reason` and `setup_path` are always present so the UI
@@ -490,7 +488,7 @@ async fn get_ai_provider_status(
     Ok(Json(response))
 }
 
-fn can_read_provider_status(auth: &temps_auth::AuthContext) -> bool {
+fn can_read_provider_status(auth: &temps_authz::AuthContext) -> bool {
     provider_status_permission_granted(
         auth.has_permission(&Permission::AiGatewayRead),
         auth.has_permission(&Permission::ProjectsRead),
@@ -658,7 +656,11 @@ mod tests {
         assert!(reason
             .as_deref()
             .is_some_and(|reason| reason.starts_with("No AI provider is configured")));
-        assert_eq!(setup_path.as_deref(), Some("/ai-gateway?add=openrouter"));
+        // Any supported provider will do, so neither names one.
+        assert!(reason
+            .as_deref()
+            .is_some_and(|reason| !reason.contains("OpenRouter")));
+        assert_eq!(setup_path.as_deref(), Some("/ai-gateway"));
     }
 
     #[test]

@@ -123,7 +123,7 @@ export function isLoopbackHost(host: string): boolean {
  * loopback name (Let's Encrypt cannot reach those). Mirrors
  * `public_preview_domain` in the proxy startup wiring.
  */
-function publicPreviewDomain(
+export function publicPreviewDomain(
   previewDomain: string | null | undefined
 ): string | null {
   const domain = (previewDomain ?? '')

@@ -85,6 +85,7 @@ import {
 import { useJoinGroupAfterCreate } from '@/components/project-groups/useJoinGroupAfterCreate'
 import {
   normalizeTemplateServiceType,
+  selectCreatedDatabase,
   toggleDatabaseSelection,
 } from '@/lib/template-service-requirements'
 import { useAllServices } from '@/hooks/useAllServices'
@@ -315,21 +316,18 @@ export function ManualProjectConfigurator({
     )
   }
 
-  // Get the service types that are already selected (either existing or newly created)
-  const getSelectedServiceTypes = useCallback((): Set<string> => {
-    const currentServices = form.getValues('storageServices') || []
-    const selectedTypes = new Set<string>()
-
-    // Add types from selected existing services
-    currentServices.forEach((serviceId: number) => {
-      const service = availableServices.find((item) => item.id === serviceId)
-      if (service) {
-        selectedTypes.add(normalizeTemplateServiceType(service.service_type))
-      }
-    })
-
-    return selectedTypes
-  }, [form, availableServices])
+  // The selected database of a type, which a new one of that type replaces
+  const getSelectedServiceOfType = useCallback(
+    (typeId: string) => {
+      const currentServices = form.getValues('storageServices') || []
+      return availableServices.find(
+        (service) =>
+          currentServices.includes(service.id) &&
+          normalizeTemplateServiceType(service.service_type) === typeId
+      )
+    },
+    [form, availableServices]
+  )
 
   // Service selection handler
   const handleServiceToggle = useCallback(
@@ -347,6 +345,25 @@ export function ManualProjectConfigurator({
         return
       }
       form.setValue('storageServices', result.selectedServiceIds)
+    },
+    [form, availableServices]
+  )
+
+  // A database created from this form is linked, replacing the selected one
+  // of the same type (both would publish the same variables).
+  const linkCreatedDatabase = useCallback(
+    (service: ExternalServiceInfo) => {
+      const result = selectCreatedDatabase(
+        form.getValues('storageServices') || [],
+        service,
+        [...availableServices, service]
+      )
+      form.setValue('storageServices', result.selectedServiceIds)
+      if (result.replaced.length > 0) {
+        toast.info(
+          `${service.name} replaces ${result.replaced.map((s) => s.name).join(', ')}`
+        )
+      }
     },
     [form, availableServices]
   )
@@ -433,7 +450,7 @@ export function ManualProjectConfigurator({
         name="sourceType"
         render={({ field }) => (
           <FormItem>
-            <FormLabel>Deployment Method</FormLabel>
+            <FormLabel>Deployment method</FormLabel>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {SOURCE_TYPE_OPTIONS.map((option) => {
                 const Icon = option.icon
@@ -566,7 +583,7 @@ export function ManualProjectConfigurator({
             <FormLabel>
               {sourceType === 'docker_image'
                 ? 'Container Port'
-                : 'Application Port'}
+                : 'Application port'}
             </FormLabel>
             <FormControl>
               <Input
@@ -608,45 +625,29 @@ export function ManualProjectConfigurator({
           disabled={areServicesPending}
         >
           <Plus className="h-4 w-4 mr-2" />
-          Add Database
+          Add database
           <ChevronDown className="h-4 w-4 ml-1" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-64">
         {ADD_SERVICE_TYPES.map((type) => {
-          const selectedTypes = getSelectedServiceTypes()
-          const isTypeAlreadySelected = selectedTypes.has(type.id)
+          const selectedOfType = getSelectedServiceOfType(type.id)
           return (
             <DropdownMenuItem
               key={type.id}
               onClick={() => {
-                if (isTypeAlreadySelected) {
-                  toast.error(`A ${type.name} database is already selected`, {
-                    description:
-                      'Only one database of each type can be linked to a project.',
-                  })
-                  return
-                }
                 setSelectedServiceType(type.id)
                 setIsCreateServiceDialogOpen(true)
               }}
-              className={cn(
-                'flex items-center gap-3 py-2.5',
-                isTypeAlreadySelected && 'opacity-50 cursor-not-allowed'
-              )}
+              className="flex items-center gap-3 py-2.5"
             >
               <ServiceLogo service={type.id} className="h-6 w-6" />
-              <div className="flex flex-col">
-                <span className="font-medium">
-                  {type.name}
-                  {isTypeAlreadySelected && (
-                    <span className="text-xs text-muted-foreground ml-2">
-                      (already selected)
-                    </span>
-                  )}
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  {type.description}
+              <div className="flex min-w-0 flex-1 flex-col">
+                <span className="font-medium">{type.name}</span>
+                <span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  {selectedOfType
+                    ? `New one replaces ${selectedOfType.name}`
+                    : type.description}
                 </span>
               </div>
             </DropdownMenuItem>
@@ -691,7 +692,7 @@ export function ManualProjectConfigurator({
 
         {availableServices.length > 0 && (
           <div>
-            <h4 className="text-sm font-medium mb-3">Existing Databases</h4>
+            <h4 className="text-sm font-medium mb-3">Existing databases</h4>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {availableServices.map((service) => {
                 const isSelected = watchedServices.includes(service.id)
@@ -999,7 +1000,7 @@ export function ManualProjectConfigurator({
           {/* Source Type Selection */}
           <Card>
             <CardHeader>
-              <CardTitle>Deployment Method</CardTitle>
+              <CardTitle>Deployment method</CardTitle>
               <CardDescription>
                 Choose how you want to deploy your application
               </CardDescription>
@@ -1037,7 +1038,7 @@ export function ManualProjectConfigurator({
           <Card>
             <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-1.5">
-                <CardTitle>Environment Variables</CardTitle>
+                <CardTitle>Environment variables</CardTitle>
                 <CardDescription>
                   Add app configuration and credentials. Database connection
                   variables above are included automatically.
@@ -1060,7 +1061,7 @@ export function ManualProjectConfigurator({
                   onClick={addEnvironmentVariable}
                 >
                   <Plus className="h-4 w-4 mr-2" />
-                  Add Variable
+                  Add variable
                 </Button>
               </div>
             </CardHeader>
@@ -1123,12 +1124,7 @@ export function ManualProjectConfigurator({
               : [...previousServices, service]
           )
           setSelectedServiceType(null)
-          // Automatically add the newly created service to the form selection
-          const currentServices = form.getValues('storageServices') || []
-          form.setValue(
-            'storageServices',
-            Array.from(new Set([...currentServices, service.id]))
-          )
+          linkCreatedDatabase(service)
           void refetchServices()
         }}
       />

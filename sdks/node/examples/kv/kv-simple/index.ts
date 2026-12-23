@@ -11,7 +11,7 @@
  *
  * Environment variables required (Bun loads .env automatically):
  * - TEMPS_API_URL: Your Temps API URL (e.g., https://app.temps.kfs.es)
- * - TEMPS_TOKEN: Your API key or deployment token
+ * - TEMPS_API_TOKEN: Your API key or deployment token
  * - TEMPS_PROJECT_ID: Project ID (required for API keys, optional for deployment tokens)
  */
 
@@ -76,7 +76,7 @@ async function main() {
     // When using deployment tokens, projectId is embedded in the token
     const client = createClient({
       apiUrl: process.env.TEMPS_API_URL,
-      token: process.env.TEMPS_TOKEN,
+      token: process.env.TEMPS_API_TOKEN,
       // projectId can be set here or via TEMPS_PROJECT_ID env var
       projectId: process.env.TEMPS_PROJECT_ID ? parseInt(process.env.TEMPS_PROJECT_ID, 10) : undefined,
     });

@@ -14,6 +14,7 @@
 //! windows roll over without a sweep. Updates are lock-free.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 const ROWS: usize = 4;
 const WIDTH_BITS: u32 = 18;
@@ -29,15 +30,17 @@ const ROW_SEEDS: [u64; ROWS] = [
 ];
 
 /// Hourly request counts for every clearance on one ingress, in
-/// `ROWS * WIDTH * 8` bytes (8 MiB).
+/// `ROWS * WIDTH * 8` bytes (8 MiB). They are allocated for the first
+/// request counted: most servers never admit a clearance, and then this
+/// takes nothing.
 pub(crate) struct BudgetCounter {
-    cells: Box<[AtomicU64]>,
+    cells: OnceLock<Box<[AtomicU64]>>,
 }
 
 impl BudgetCounter {
     pub(crate) fn new() -> Self {
         Self {
-            cells: (0..ROWS * WIDTH).map(|_| AtomicU64::new(0)).collect(),
+            cells: OnceLock::new(),
         }
     }
 
@@ -54,11 +57,14 @@ impl BudgetCounter {
     /// far past its budget would push out everyone sharing a single cell
     /// with it, rather than all four.
     pub(crate) fn record(&self, budget_id: &[u8; 8], now: u64) -> u32 {
+        let cells = self
+            .cells
+            .get_or_init(|| (0..ROWS * WIDTH).map(|_| AtomicU64::new(0)).collect());
         let window = u32::try_from(now / SECONDS_PER_WINDOW).unwrap_or(u32::MAX);
         let id = u64::from_le_bytes(*budget_id);
         let mut used = u32::MAX;
         for (row, seed) in ROW_SEEDS.iter().enumerate() {
-            let cell = &self.cells[row * WIDTH + column(id, *seed)];
+            let cell = &cells[row * WIDTH + column(id, *seed)];
             used = used.min(increment(cell, window));
         }
         used
@@ -110,6 +116,17 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn nothing_is_allocated_before_the_first_request() {
+        let counter = BudgetCounter::new();
+        assert!(counter.cells.get().is_none());
+        counter.record(&[1; 8], NOW);
+        assert_eq!(
+            counter.cells.get().map(|cells| cells.len()),
+            Some(ROWS * WIDTH)
+        );
+    }
 
     #[test]
     fn counts_each_id_separately() {

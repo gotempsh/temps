@@ -5,6 +5,12 @@
 use crate::{build_protocol::BuildSpec, ImageInfo};
 use serde::{Deserialize, Serialize};
 
+/// The runner cuts a piece of build output to this many characters, so a piece
+/// this long may end in the middle of a word.
+pub const MAX_RUNNER_LOG_LINE_CHARS: usize = 2048;
+/// The runner cuts its failure message to this many characters.
+pub const MAX_RUNNER_FAILURE_CHARS: usize = 1024;
+
 #[derive(Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RunnerClaim {
     // Published as a credential, but a `String` here: the runner serializes

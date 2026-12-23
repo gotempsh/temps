@@ -10,13 +10,14 @@ import {
   getCustomDomain,
   updateCustomDomain,
   deleteCustomDomain,
+  getEnvironments,
   linkCustomDomainToCertificate,
 } from '../../api/sdk.gen.js'
-import type { CustomDomainResponse } from '../../api/types.gen.js'
+import type { CustomDomainResponse, EnvironmentResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { promptText, promptConfirm, promptSelect } from '../../ui/prompts.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   projectId: string
@@ -30,6 +31,7 @@ interface CreateOptions {
   branch?: string
   redirectTo?: string
   statusCode?: string
+  service?: string
   yes?: boolean
 }
 
@@ -47,6 +49,7 @@ interface UpdateOptions {
   branch?: string
   redirectTo?: string
   statusCode?: string
+  service?: string
 }
 
 interface RemoveOptions {
@@ -62,9 +65,20 @@ interface LinkCertOptions {
   certificateId: string
 }
 
-/** Custom-domain API timestamps are epoch milliseconds. */
-export function customDomainTimestamp(timestampMillis: number): Date {
-  return new Date(timestampMillis)
+/** Custom-domain API timestamps are ISO 8601 strings in UTC. */
+/** The redirect codes the server answers with; anything else is stored by mistake. */
+const REDIRECT_STATUS_CODES = [301, 302, 303, 307, 308]
+
+/**
+ * The status a redirect is answered with, as the proxy picks it: the stored
+ * code when it is a redirect code, otherwise 301, marked as the default.
+ */
+export function redirectStatusLabel(stored: number | null | undefined): string {
+  return stored != null && REDIRECT_STATUS_CODES.includes(stored) ? String(stored) : '301 (default)'
+}
+
+export function customDomainTimestamp(timestamp: string): Date {
+  return new Date(timestamp)
 }
 
 export function registerCustomDomainsCommands(program: Command): void {
@@ -87,10 +101,11 @@ export function registerCustomDomainsCommands(program: Command): void {
     .description('Create a custom domain for a project')
     .requiredOption('--project-id <id>', 'Project ID')
     .option('-d, --domain <domain>', 'Domain name')
-    .option('--environment-id <id>', 'Environment ID', '0')
+    .option('--environment-id <id>', "Environment ID (default: the project's production environment)")
     .option('--branch <branch>', 'Branch name')
     .option('--redirect-to <url>', 'Redirect target URL')
-    .option('--status-code <code>', 'HTTP status code for redirects')
+    .option('--status-code <code>', 'HTTP status code for redirects (the server uses 301 when left out)')
+    .option('--service <name>', 'Docker Compose service the domain routes to (compose projects only)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createCustomDomainAction)
 
@@ -112,6 +127,7 @@ export function registerCustomDomainsCommands(program: Command): void {
     .option('--branch <branch>', 'New branch name')
     .option('--redirect-to <url>', 'New redirect target URL')
     .option('--status-code <code>', 'New HTTP status code for redirects')
+    .option('--service <name>', 'Docker Compose service the domain routes to ("" routes to the default service)')
     .action(updateCustomDomainAction)
 
   customDomains
@@ -139,7 +155,7 @@ async function listCustomDomains(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -183,13 +199,44 @@ async function listCustomDomains(options: ListOptions): Promise<void> {
   newline()
 }
 
+/**
+ * The environment a domain belongs to when `--environment-id` is omitted:
+ * the project's production environment, else its only non-preview one, else
+ * `undefined` when the project has nothing a domain can point at.
+ *
+ * Preview environments are excluded because they come and go with their
+ * branch, taking a custom domain's route with them.
+ */
+export function defaultEnvironment(
+  environments: Pick<EnvironmentResponse, 'id' | 'name' | 'slug' | 'is_preview'>[],
+): Pick<EnvironmentResponse, 'id' | 'name' | 'slug' | 'is_preview'> | undefined {
+  const durable = environments.filter((environment) => !environment.is_preview)
+  return (
+    durable.find((environment) => environment.slug === 'production' || environment.name.toLowerCase() === 'production') ??
+    durable[0]
+  )
+}
+
+/**
+ * The environments a domain can be created for. Fails with the API's own
+ * explanation rather than sending environment 0, which the server rejects
+ * with "Environment 0 not found" (#2438).
+ */
+async function projectEnvironments(projectId: number): Promise<EnvironmentResponse[]> {
+  const { data, error } = await getEnvironments({ client, path: { project_id: projectId } })
+  if (error || !data) {
+    throw new Error(`Could not read the environments of project ${projectId}: ${getErrorMessage(error)}`)
+  }
+  return data
+}
+
 async function createCustomDomainAction(options: CreateOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -198,22 +245,47 @@ async function createCustomDomainAction(options: CreateOptions): Promise<void> {
 
   if (options.yes && options.domain) {
     domain = options.domain
-    environmentId = options.environmentId ? parseInt(options.environmentId, 10) : 0
   } else {
     domain = options.domain || await promptText({
       message: 'Domain name',
       required: true,
     })
+  }
 
-    const envInput = options.environmentId || await promptText({
-      message: 'Environment ID (0 for production)',
-      default: '0',
-    })
-    environmentId = parseInt(envInput, 10)
+  // `--environment-id` used to default to `0`, which is no environment: every
+  // run without the flag was rejected with "Environment 0 not found" and no
+  // domain was created (#2438). Without the flag the project's environments
+  // are read and one is chosen — picked on a terminal, the production one
+  // under `--yes`.
+  if (options.environmentId) {
+    environmentId = parseInt(options.environmentId, 10)
+  } else {
+    const environments = await withSpinner('Fetching environments...', () => projectEnvironments(projectId))
+    const fallback = defaultEnvironment(environments)
+    if (!fallback) {
+      failure(`Project ${projectId} has no environment a custom domain can point at`)
+      info(`Create one first: temps environments create --project ${projectId}`)
+      return
+    }
+    if (options.yes) {
+      environmentId = fallback.id
+      info(`Using environment ${colors.bold(fallback.name)} (${fallback.id})`)
+    } else {
+      const picked = await promptSelect({
+        message: 'Environment',
+        choices: environments.map((environment) => ({
+          name: `${environment.name} (${environment.id})`,
+          value: String(environment.id),
+          description: environment.is_preview ? 'Preview environment' : undefined,
+        })),
+        default: String(fallback.id),
+      })
+      environmentId = parseInt(picked, 10)
+    }
   }
 
   if (isNaN(environmentId)) {
-    warning('Invalid environment ID')
+    failure('Invalid environment ID')
     return
   }
 
@@ -230,6 +302,7 @@ async function createCustomDomainAction(options: CreateOptions): Promise<void> {
         ...(options.branch && { branch: options.branch }),
         ...(options.redirectTo && { redirect_to: options.redirectTo }),
         ...(options.statusCode && { status_code: parseInt(options.statusCode, 10) }),
+        ...(options.service && { service_name: options.service }),
       },
     })
     if (error) {
@@ -252,13 +325,13 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -292,9 +365,7 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
   }
   if (domain.redirect_to) {
     keyValue('Redirect To', domain.redirect_to)
-  }
-  if (domain.status_code) {
-    keyValue('Status Code', domain.status_code)
+    keyValue('Status Code', redirectStatusLabel(domain.status_code))
   }
   if (domain.domain_id) {
     keyValue('Linked Domain ID', domain.domain_id)
@@ -323,6 +394,7 @@ export function buildCustomDomainUpdateBody(options: {
   branch?: string
   redirectTo?: string
   statusCode?: string
+  service?: string
 }): Record<string, unknown> {
   const body: Record<string, unknown> = {}
   if (options.domain) {
@@ -340,6 +412,9 @@ export function buildCustomDomainUpdateBody(options: {
   if (options.statusCode) {
     body.status_code = parseInt(options.statusCode, 10)
   }
+  if (options.service !== undefined) {
+    body.service_name = options.service || null
+  }
   return body
 }
 
@@ -349,21 +424,21 @@ async function updateCustomDomainAction(options: UpdateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
   const body = buildCustomDomainUpdateBody(options)
 
   if (Object.keys(body).length === 0) {
-    warning('No update options provided')
-    info('Use --domain, --environment-id, --branch, --redirect-to, or --status-code to update fields')
+    failure('No update options provided')
+    info('Use --domain, --environment-id, --branch, --redirect-to, --status-code or --service to update fields')
     return
   }
 
@@ -391,13 +466,13 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -408,7 +483,7 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !domain) {
-    warning(`Custom domain ${options.domainId} not found`)
+    failure(`Custom domain ${options.domainId} not found`)
     return
   }
 
@@ -420,7 +495,7 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -444,19 +519,19 @@ async function linkCertificate(options: LinkCertOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
   const certificateId = parseInt(options.certificateId, 10)
   if (isNaN(certificateId)) {
-    warning('Invalid certificate ID')
+    failure('Invalid certificate ID')
     return
   }
 

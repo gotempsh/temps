@@ -8,6 +8,7 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use temps_core::escape::escape_like;
 use temps_entities::{projects, source_files, source_maps};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -17,6 +18,11 @@ use super::types::CreateErrorEventData;
 mod artifacts;
 mod build_credentials;
 mod debug_ids;
+/// Regular, index and Hermes source maps.
+pub mod decode;
+/// ProGuard and R8 deobfuscation (ADR 111, D7).
+pub mod proguard;
+mod release_index;
 pub use artifacts::{ArtifactAssembly, ArtifactUploadError, ARTIFACT_WORKERS, CHUNK_BYTES};
 pub use build_credentials::{BuildCredentialError, ProjectBuildCredential};
 
@@ -127,11 +133,19 @@ impl From<source_files::Model> for SourceFileInfo {
 /// Service for managing source maps and symbolicating stack traces
 pub struct SourceMapService {
     db: Arc<DatabaseConnection>,
+    /// Parsed ProGuard mappings.
+    proguard: Arc<proguard::ProguardCache>,
+    /// The source map paths of each release, read once per release.
+    release_index: release_index::ReleaseMapIndex,
 }
 
 impl SourceMapService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            proguard: Arc::default(),
+            release_index: release_index::ReleaseMapIndex::default(),
+        }
     }
 
     /// Upload a source map for a specific release and file path.
@@ -162,8 +176,9 @@ impl SourceMapService {
         validate_source_map_size(project_id, release, file_path, source_map_data.len())?;
 
         // Validate that the data is a valid source map
-        sourcemap::SourceMap::from_slice(&source_map_data)
-            .map_err(|e| SourceMapError::ParseError(format!("Invalid source map: {}", e)))?;
+        decode::decode_source_map(&source_map_data).map_err(|e| {
+            SourceMapError::ParseError(format!("Invalid source map for {file_path}: {e}"))
+        })?;
 
         let size_bytes = source_map_data.len() as i64;
         let checksum = {
@@ -205,6 +220,7 @@ impl SourceMapService {
         };
 
         let model = new_map.insert(self.db.as_ref()).await?;
+        self.release_index.forget(project_id, release).await;
         Ok(SourceMapInfo::from(model))
     }
 
@@ -295,6 +311,7 @@ impl SourceMapService {
             .filter(source_maps::Column::Release.eq(release))
             .exec(self.db.as_ref())
             .await?;
+        self.release_index.forget(project_id, release).await;
 
         debug!(
             "Deleted {} source maps for project_id={} release='{}'",
@@ -359,6 +376,7 @@ impl SourceMapService {
             .await?;
 
         if result.rows_affected > 0 {
+            self.release_index.forget_all();
             debug!(
                 "Cleaned up {} stale source map(s) for project {} (keeping releases: {:?})",
                 result.rows_affected, project_id, keep_releases
@@ -386,6 +404,7 @@ impl SourceMapService {
         source_maps::Entity::delete_by_id(map.id)
             .exec(self.db.as_ref())
             .await?;
+        self.release_index.forget(project_id, &map.release).await;
 
         Ok(())
     }
@@ -403,6 +422,7 @@ impl SourceMapService {
     ) -> Result<(), SourceMapError> {
         if let Some(raw) = &mut error_data.raw_sentry_event {
             self.symbolicate_debug_ids(error_data.project_id, raw).await;
+            let types_changed = self.symbolicate_proguard(error_data.project_id, raw).await;
             if let Some(values) = raw
                 .pointer("/exception/values")
                 .and_then(serde_json::Value::as_array)
@@ -410,6 +430,23 @@ impl SourceMapService {
                 for (exception, value) in error_data.exceptions.iter_mut().zip(values) {
                     if let Some(stack) = value.get("stacktrace") {
                         exception.stack_trace = Some(stack.clone());
+                    }
+                    // A deobfuscated exception shows its class from the
+                    // source. Its group was chosen before, from the event
+                    // as sent, so it does not change.
+                    if types_changed {
+                        if let Some(ty) = value.get("type").and_then(serde_json::Value::as_str) {
+                            exception.exception_type = ty.to_string();
+                        }
+                        exception.module = value
+                            .get("module")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                    }
+                }
+                if types_changed {
+                    if let Some(last) = error_data.exceptions.last() {
+                        error_data.exception_type = Some(last.exception_type.clone());
                     }
                 }
             }
@@ -478,6 +515,27 @@ impl SourceMapService {
         Ok(())
     }
 
+    /// The exception type a stored crash has once the ProGuard mappings
+    /// uploaded since it arrived are applied, or `None` when they change
+    /// nothing. Leaves `data` as it is.
+    pub async fn proguard_exception_type(
+        &self,
+        project_id: i32,
+        data: &serde_json::Value,
+    ) -> Option<String> {
+        let mut event = data.get("sentry")?.clone();
+        if !self.refresh_stored_proguard(project_id, &mut event).await {
+            return None;
+        }
+        event
+            .pointer("/exception/values")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|exceptions| exceptions.last())
+            .and_then(|exception| exception.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    }
+
     /// Symbolicate stack traces in a raw stored event (JSONB `data` column) on the fly.
     ///
     /// This is used at read time to symbolicate events that were stored before
@@ -486,9 +544,15 @@ impl SourceMapService {
     /// The data structure is: `{ "sentry": { "release": "...", "exception": { "values": [{ "stacktrace": { "frames": [...] } }] } } }`
     ///
     /// Frames already marked with `"symbolicated": true` are skipped.
+    ///
+    /// A crash stored before its ProGuard mapping was uploaded is
+    /// deobfuscated here: `stack_trace` and `exception_type` are set to
+    /// what the mapping says.
     pub async fn symbolicate_stored_event(&self, project_id: i32, data: &mut serde_json::Value) {
+        let mut deobfuscated = false;
         if let Some(event) = data.get_mut("sentry") {
             self.symbolicate_debug_ids(project_id, event).await;
+            deobfuscated = self.refresh_stored_proguard(project_id, event).await;
         }
         let debug_frames = data
             .get("sentry")
@@ -501,19 +565,31 @@ impl SourceMapService {
                     .or_else(|| event.pointer("/stacktrace/frames"))
             })
             .filter(|frames| {
-                frames.as_array().is_some_and(|frames| {
-                    frames.iter().any(|frame| {
-                        frame.get("debug_id").is_some()
-                            && frame
-                                .get("symbolicated")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
+                deobfuscated
+                    || frames.as_array().is_some_and(|frames| {
+                        frames.iter().any(|frame| {
+                            frame.get("debug_id").is_some()
+                                && frame
+                                    .get("symbolicated")
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                        })
                     })
-                })
             })
             .cloned();
         if let Some(frames) = debug_frames {
             data["stack_trace"] = frames;
+        }
+        if deobfuscated {
+            let exception_type = data
+                .pointer("/sentry/exception/values")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|exceptions| exceptions.last())
+                .and_then(|exception| exception.get("type"))
+                .cloned();
+            if let Some(exception_type) = exception_type {
+                data["exception_type"] = exception_type;
+            }
         }
         // Extract the release from the sentry data
         let release = match data
@@ -597,12 +673,14 @@ impl SourceMapService {
 
                 let colno = obj.get("colno").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
-                if let Some(resolved) = self
+                let lookup = self
                     .resolve_frame(project_id, &release, &filename, lineno, colno)
-                    .await
-                {
+                    .await;
+                if let FrameLookup::Resolved(resolved) = lookup {
                     apply_resolved_to_json(obj, resolved, &filename);
                     any_symbolicated = true;
+                } else if let FrameLookup::Unusable { source_map, error } = lookup {
+                    record_unusable_map(obj, &source_map, &error);
                 } else if native_enabled && !obj.contains_key("context_line") {
                     // Native frame: filename+lineno are already original; just
                     // attach the source code lines from an uploaded source file.
@@ -683,11 +761,13 @@ impl SourceMapService {
             let colno = obj.get("colno").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
             // Try to find and apply source map for this frame
-            if let Some(resolved) = self
+            let lookup = self
                 .resolve_frame(project_id, release, &filename, lineno, colno)
-                .await
-            {
+                .await;
+            if let FrameLookup::Resolved(resolved) = lookup {
                 apply_resolved_to_json(obj, resolved, &filename);
+            } else if let FrameLookup::Unusable { source_map, error } = lookup {
+                record_unusable_map(obj, &source_map, &error);
             } else if native_enabled {
                 // Native frame (Go/Rust/etc.): filename+lineno are already the
                 // original coordinates, so there is nothing to un-minify — we
@@ -711,9 +791,21 @@ impl SourceMapService {
         filename: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
+    ) -> FrameLookup {
+        // The release's maps are listed once and matched here; a release
+        // without any, most of them, costs nothing per frame.
+        let paths = self
+            .release_index
+            .paths(self.db.as_ref(), project_id, release)
+            .await;
+        if paths.is_empty() {
+            return FrameLookup::NotFound;
+        }
         // Try multiple path normalizations to find a matching source map
         let candidates = generate_lookup_paths(filename);
+        // A map that matched but could not be used, reported when no other
+        // candidate resolves the frame.
+        let mut unusable = None;
 
         debug!(
             "resolve_frame: project={} release='{}' filename='{}' candidates={:?}",
@@ -722,38 +814,33 @@ impl SourceMapService {
 
         // Phase 1: Exact match against candidate paths
         for candidate in &candidates {
-            if let Some(resolved) = self
-                .try_source_map(project_id, release, filename, candidate, lineno, colno)
-                .await
-            {
-                debug!(
-                    "resolve_frame: MATCHED candidate '{}' → {}:{}:{}",
-                    candidate, resolved.file, resolved.line, resolved.column
-                );
-                return Some(resolved);
+            let Some(path) = release_index::exact(&paths, candidate) else {
+                continue;
+            };
+            match self.try_source_map(path.id, filename, lineno, colno).await {
+                FrameLookup::Resolved(resolved) => {
+                    debug!(
+                        "resolve_frame: MATCHED candidate '{}' → {}:{}:{}",
+                        candidate, resolved.file, resolved.line, resolved.column
+                    );
+                    return FrameLookup::Resolved(resolved);
+                }
+                found @ FrameLookup::Unusable { .. } => {
+                    unusable.get_or_insert(found);
+                }
+                FrameLookup::NotFound => {}
             }
         }
 
         // Phase 2: Suffix-based match as fallback (handles bare filenames like "route.js")
         // Only attempt if the filename looks like a bare basename (no path separators, no scheme)
         if !filename.contains('/') && !filename.contains("://") {
-            let suffix_pattern = format!("%/{}", escape_like(filename));
-            debug!(
-                "resolve_frame: trying suffix match with pattern '{}'",
-                suffix_pattern
-            );
-            let source_map = source_maps::Entity::find()
-                .filter(source_maps::Column::ProjectId.eq(project_id))
-                .filter(source_maps::Column::Release.eq(release))
-                .filter(source_maps::Column::FilePath.like(&suffix_pattern))
-                .one(self.db.as_ref())
-                .await
-                .ok()
-                .flatten();
-
-            if let Some(map) = source_map {
-                debug!("resolve_frame: suffix match found: '{}'", map.file_path);
-                return self.apply_source_map(&map, filename, lineno, colno);
+            if let Some(path) = release_index::by_basename(&paths, filename) {
+                debug!("resolve_frame: suffix match found: '{}'", path.file_path);
+                match self.try_source_map(path.id, filename, lineno, colno).await {
+                    FrameLookup::NotFound => {}
+                    found => return found,
+                }
             }
         }
 
@@ -761,29 +848,26 @@ impl SourceMapService {
             "resolve_frame: NO match found for '{}' in release '{}'",
             filename, release
         );
-        None
+        unusable.unwrap_or(FrameLookup::NotFound)
     }
 
-    /// Try to find and apply a source map for a specific candidate path.
+    /// Load the source map `id` and apply it to the frame.
     async fn try_source_map(
         &self,
-        project_id: i32,
-        release: &str,
+        id: i32,
         original_filename: &str,
-        candidate: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
-        let source_map = source_maps::Entity::find()
-            .filter(source_maps::Column::ProjectId.eq(project_id))
-            .filter(source_maps::Column::Release.eq(release))
-            .filter(source_maps::Column::FilePath.eq(candidate))
+    ) -> FrameLookup {
+        let source_map = source_maps::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await
             .ok()
-            .flatten()?;
-
-        self.apply_source_map(&source_map, original_filename, lineno, colno)
+            .flatten();
+        match source_map {
+            Some(map) => self.apply_source_map(&map, original_filename, lineno, colno),
+            None => FrameLookup::NotFound,
+        }
     }
 
     /// Parse a source map and resolve coordinates, extracting source context if available.
@@ -793,14 +877,14 @@ impl SourceMapService {
         original_filename: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
-        match sourcemap::SourceMap::from_slice(&map.source_map_data) {
+    ) -> FrameLookup {
+        match decode::decode_source_map(&map.source_map_data) {
             Ok(sm) => {
                 // Source maps use 0-indexed lines and columns,
                 // but Sentry uses 1-indexed lines and 0-indexed columns
                 let line = if lineno > 0 { lineno - 1 } else { 0 };
 
-                if let Some(token) = sm.lookup_token(line, colno) {
+                if let Some(token) = decode::token_on_line(&sm, line, colno) {
                     let file = token.get_source().unwrap_or(original_filename).to_string();
                     let resolved_line = token.get_src_line() + 1; // Back to 1-indexed
                     let resolved_col = token.get_src_col();
@@ -814,7 +898,7 @@ impl SourceMapService {
                             (None, vec![], vec![])
                         };
 
-                    return Some(ResolvedFrame {
+                    return FrameLookup::Resolved(ResolvedFrame {
                         file,
                         line: resolved_line,
                         column: resolved_col,
@@ -824,14 +908,17 @@ impl SourceMapService {
                         post_context,
                     });
                 }
-                None
+                FrameLookup::NotFound
             }
-            Err(e) => {
+            Err(error) => {
                 warn!(
                     "Failed to parse source map for file '{}' release '{}': {}",
-                    map.file_path, map.release, e
+                    map.file_path, map.release, error
                 );
-                None
+                FrameLookup::Unusable {
+                    source_map: map.file_path.clone(),
+                    error,
+                }
             }
         }
     }
@@ -847,23 +934,27 @@ impl SourceMapService {
     /// Whether native source-context resolution is enabled for this project.
     /// Off by default; a single query per event keeps this off the per-frame path.
     pub async fn source_context_enabled(&self, project_id: i32) -> bool {
-        match projects::Entity::find_by_id(project_id)
-            .select_only()
-            .column(projects::Column::ErrorSourceContextEnabled)
-            .into_tuple::<bool>()
-            .one(self.db.as_ref())
-            .await
-        {
-            Ok(Some(enabled)) => enabled,
-            Ok(None) => false,
-            Err(e) => {
-                warn!(
-                    "Failed to read error_source_context_enabled for project {}: {}",
-                    project_id, e
-                );
-                false
+        let read = async {
+            match projects::Entity::find_by_id(project_id)
+                .select_only()
+                .column(projects::Column::ErrorSourceContextEnabled)
+                .into_tuple::<bool>()
+                .one(self.db.as_ref())
+                .await
+            {
+                Ok(enabled) => Some(enabled.unwrap_or(false)),
+                Err(e) => {
+                    warn!(
+                        "Failed to read error_source_context_enabled for project {}: {}",
+                        project_id, e
+                    );
+                    None
+                }
             }
-        }
+        };
+        self.release_index
+            .source_context_enabled(project_id, read)
+            .await
     }
 
     /// Upload a raw source file for a release. Upserts on (project, release, file_path).
@@ -1170,16 +1261,32 @@ fn has_parent_dir_component(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-/// Escape `LIKE` metacharacters (`\`, `%`, `_`) so an attacker-controlled frame
-/// filename is matched literally by a trailing-suffix `LIKE`. PostgreSQL's
-/// default `LIKE` escape character is `\`, so escaping in the bound value is
-/// sufficient (no `ESCAPE` clause needed). Without this, a filename containing
-/// `_` or `%` would match unrelated stored files and could surface the wrong
-/// file's source in the error UI.
-fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+/// What looking a frame up in the release's source maps found.
+enum FrameLookup {
+    Resolved(ResolvedFrame),
+    /// A map matched the frame's file but cannot be used.
+    Unusable {
+        source_map: String,
+        error: decode::SourceMapDecodeError,
+    },
+    NotFound,
+}
+
+/// Say on the frame why its source map was not applied, so the reason is
+/// visible on the event instead of only in the server log.
+fn record_unusable_map(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    source_map: &str,
+    error: &decode::SourceMapDecodeError,
+) {
+    obj.insert(
+        "symbolication_error".to_string(),
+        serde_json::json!({
+            "reason": error.code(),
+            "source_map": source_map,
+            "detail": error.to_string(),
+        }),
+    );
 }
 
 /// A resolved stack frame with original source coordinates and source context.
@@ -1371,6 +1478,11 @@ fn apply_resolved_to_json(
 /// - "~/assets/main.js" → "~/assets/main.js" (already normalized)
 /// - "app:///src/main.js" → "~/src/main.js"
 /// - "/assets/main.js" → "~/assets/main.js"
+///
+/// This is also the storage key for uploaded maps and source files, so it
+/// keeps `?` and `#`: they are legal in file names, and dropping them would
+/// let two different uploads share a key and replace each other. Lookups
+/// strip a URL's query and fragment in [`generate_lookup_paths`] instead.
 fn normalize_file_path(path: &str) -> String {
     // Already normalized
     if path.starts_with("~/") {
@@ -1459,12 +1571,73 @@ fn generate_lookup_paths(filename: &str) -> Vec<String> {
         add(rewritten);
     }
 
+    // A frame URL carrying a cache-busting query or a fragment
+    // (`https://example.com/assets/main.js?v=3`) names the same file as the
+    // bare URL. Try the bare URL's candidates after the ones above, so a map
+    // stored with the query still wins. Only URLs: in a file path `?` and `#`
+    // are part of the name.
+    if let Some(bare) = strip_url_query_and_fragment(filename) {
+        for candidate in generate_lookup_paths(bare) {
+            add(candidate);
+        }
+    }
+
     paths
+}
+
+/// The URL without its `?query` and `#fragment`, or `None` when `filename`
+/// is not a URL or has neither.
+///
+/// A URL starts with a scheme (`https://`, `app:///`); a `://` later on, as in
+/// `~/src/a.js?url=https://example.com/file.js`, does not make a file path a
+/// URL. A scheme holds no `?` or `#`, so the first one found ends the path.
+fn strip_url_query_and_fragment(filename: &str) -> Option<&str> {
+    let (scheme, _) = filename.split_once("://")?;
+    let mut chars = scheme.chars();
+    let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    if !starts_with_letter
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let end = filename.find(['?', '#'])?;
+    Some(&filename[..end])
 }
 
 #[cfg(test)]
 mod tests {
     use super::{native_suffix_candidates, MAX_NATIVE_SUFFIX_ATTEMPTS};
+
+    /// A frame on a line the map has no mapping for is left as it is, not
+    /// moved to the map's last token.
+    #[test]
+    fn a_frame_past_the_end_of_its_map_is_left_unchanged() {
+        let service = super::SourceMapService::new(std::sync::Arc::new(
+            sea_orm::DatabaseConnection::Disconnected,
+        ));
+        let map = temps_entities::source_maps::Model {
+            id: 1,
+            project_id: 1,
+            release: "1.0.0".into(),
+            file_path: "~/bundle.js".into(),
+            source_map_data: br#"{"version":3,"file":"bundle.js","sources":["src/math.ts"],"names":["add"],"mappings":"AAAO,SAASA"}"#.to_vec(),
+            dist: None,
+            size_bytes: 0,
+            checksum: None,
+            debug_id: None,
+            artifact_bundle: None,
+            artifact_bundle_count: None,
+            created_at: chrono::Utc::now(),
+        };
+        assert!(matches!(
+            service.apply_source_map(&map, "bundle.js", 1, 9),
+            super::FrameLookup::Resolved(_)
+        ));
+        assert!(matches!(
+            service.apply_source_map(&map, "bundle.js", 41, 2),
+            super::FrameLookup::NotFound
+        ));
+    }
 
     /// Ordinary frames are unaffected: every suffix from the full path down to
     /// the bare basename is tried, most specific first.
@@ -1521,7 +1694,6 @@ mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
     use std::sync::Arc;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::projects;
 
     #[test]
@@ -1575,12 +1747,6 @@ mod tests {
             "mappings": "AACA,IAAAA"
         }))
         .unwrap()
-    }
-
-    async fn setup_test_db() -> TestDatabase {
-        TestDatabase::with_migrations()
-            .await
-            .expect("Failed to create test database")
     }
 
     async fn create_test_project(db: &Arc<DatabaseConnection>) -> i32 {
@@ -1643,7 +1809,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn debug_id_artifacts_native_storage_isolation_retry_and_late_symbolication() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let project = create_test_project(&db).await;
         let other = create_test_project(&db).await;
@@ -1793,7 +1959,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_source_context_enabled_reads_project_flag() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1801,13 +1967,16 @@ mod tests {
         // Default: off.
         assert!(!service.source_context_enabled(project_id).await);
         set_source_context(&db, project_id, true).await;
+        // The flag is written by the project settings, not this service: a
+        // running service reads it again within `INDEX_TTL`; a new one at once.
+        let service = SourceMapService::new(db.clone());
         assert!(service.source_context_enabled(project_id).await);
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn test_native_source_context_resolves_when_enabled() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1844,10 +2013,47 @@ mod tests {
         assert_eq!(frame["function"].as_str(), Some("(*Gateway).handle"));
     }
 
+    /// Uploads are upserted by their normalized path. Two source files whose
+    /// names differ only after a `#` or `?` are different files: uploading
+    /// the second must not replace the first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_upload_source_file_keeps_neighbours_differing_after_hash_or_query() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = SourceMapService::new(db.clone());
+        let project_id = create_test_project(&db).await;
+
+        for path in ["src/a#1.rs", "src/a#2.rs", "src/b.rs?raw", "src/b.rs"] {
+            service
+                .upload_source_file(project_id, "v1", path, path.as_bytes().to_vec())
+                .await
+                .expect("upload source file");
+        }
+
+        let mut stored: Vec<String> = service
+            .list_source_files(project_id, "v1")
+            .await
+            .expect("list source files")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect();
+        stored.sort();
+        assert_eq!(
+            stored,
+            vec![
+                "~/src/a#1.rs",
+                "~/src/a#2.rs",
+                "~/src/b.rs",
+                "~/src/b.rs?raw"
+            ]
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn test_native_source_context_skipped_when_disabled() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await; // opt-in defaults to false
@@ -1877,7 +2083,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_native_source_context_suffix_match() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1913,7 +2119,7 @@ mod tests {
         // A binary built without `-trimpath` reports the Docker build path
         // (e.g. "/src/...") which the uploaded module-relative path lacks.
         // The trailing-suffix match must still resolve it.
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1954,7 +2160,7 @@ mod tests {
         // A frame filename containing `_` must be matched literally by the
         // trailing-suffix LIKE, not as a single-char wildcard that could pull an
         // unrelated file's source into the frame.
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2001,7 +2207,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_upload_and_list_source_maps() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2037,7 +2243,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_upload_replaces_existing() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2078,7 +2284,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_upload_normalizes_url_paths() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2106,7 +2312,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_list_releases() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2134,7 +2340,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_delete_release() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2162,7 +2368,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_upload_rejects_invalid_source_map() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2187,7 +2393,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_upload_rejects_empty_release() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2205,6 +2411,102 @@ mod tests {
             normalize_file_path("https://example.com/assets/main.js"),
             "~/assets/main.js"
         );
+    }
+
+    /// The storage key keeps `?` and `#`: two uploads whose names differ only
+    /// after one of them must not share a key, or the second replaces the first.
+    #[test]
+    fn test_normalize_file_path_keeps_query_and_fragment_in_storage_keys() {
+        assert_eq!(normalize_file_path("src/a#1.rs"), "~/src/a#1.rs");
+        assert_ne!(
+            normalize_file_path("src/a#1.rs"),
+            normalize_file_path("src/a#2.rs")
+        );
+        assert_ne!(
+            normalize_file_path("~/main.js?v=1"),
+            normalize_file_path("~/main.js?v=2")
+        );
+    }
+
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_or_fragment_has_clean_candidate() {
+        for url in [
+            "https://example.com/assets/main.js?v=3",
+            "https://example.com/assets/main.js#frag",
+            "https://example.com/assets/main.js?v=3#frag",
+        ] {
+            let paths = generate_lookup_paths(url);
+            assert!(paths.contains(&"~/assets/main.js".to_string()), "{url}");
+        }
+    }
+
+    /// A map uploaded under the query form keeps resolving, ahead of the bare form.
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_tries_stored_query_form_first() {
+        let paths = generate_lookup_paths("https://example.com/assets/main.js?v=3");
+        let with_query = paths.iter().position(|p| p == "~/assets/main.js?v=3");
+        let bare = paths.iter().position(|p| p == "~/assets/main.js");
+        assert!(
+            matches!((with_query, bare), (Some(q), Some(b)) if q < b),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_still_rewrites_next() {
+        let paths = generate_lookup_paths("https://example.com/.next/static/chunks/main.js?v=3");
+        assert!(
+            paths.contains(&"~/_next/static/chunks/main.js".to_string()),
+            "{paths:?}"
+        );
+    }
+
+    /// A `://` inside a file path's name does not make it a URL, so the
+    /// path is not cut back to a different file whose map would then apply.
+    #[test]
+    fn test_generate_lookup_paths_file_path_containing_a_url_is_not_truncated() {
+        for path in [
+            "~/src/a.js?url=https://example.com/file.js",
+            "src/a.js#https://example.com/file.js",
+        ] {
+            let paths = generate_lookup_paths(path);
+            assert!(
+                !paths.iter().any(|p| p == "~/src/a.js" || p == "src/a.js"),
+                "{path}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_url_query_and_fragment_requires_a_leading_scheme() {
+        assert_eq!(
+            strip_url_query_and_fragment("app:///src/main.js?v=1"),
+            Some("app:///src/main.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js#f"),
+            Some("https://example.com/a.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("~/src/a.js?url=https://example.com/f.js"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("://example.com/a.js?v=1"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js"),
+            None
+        );
+    }
+
+    /// Outside a URL, `#` and `?` are part of the file name.
+    #[test]
+    fn test_generate_lookup_paths_file_path_is_not_truncated() {
+        let paths = generate_lookup_paths("src/a#1.rs");
+        assert!(!paths.contains(&"~/src/a".to_string()), "{paths:?}");
+        assert!(paths.contains(&"~/src/a#1.rs".to_string()), "{paths:?}");
     }
 
     #[test]
@@ -2299,7 +2601,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_symbolicate_nextjs_server_frame_via_abs_path() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2353,7 +2655,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_symbolicate_bare_filename_suffix_match() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2401,7 +2703,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_symbolicate_stored_event_on_the_fly() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2484,7 +2786,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_symbolicate_stored_event_skips_already_symbolicated() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -2586,7 +2888,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_symbolicate_includes_source_context() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = SourceMapService::new(db.clone());
         let project_id = create_test_project(&db).await;

@@ -34,7 +34,11 @@ impl TempsPlugin for PerformancePlugin {
 
             let db = context.require_service::<sea_orm::DatabaseConnection>();
 
-            let performance_service = Arc::new(PerformanceService::new(db));
+            // Registered by the events plugin, which registers first: one
+            // visitor-creation budget per project for both ingest paths.
+            let visitor_creation_cap =
+                context.require_service::<temps_analytics_events::VisitorCreationCap>();
+            let performance_service = Arc::new(PerformanceService::new(db, visitor_creation_cap));
             context.register_service(performance_service);
 
             debug!("Performance services registered successfully");
@@ -57,6 +61,17 @@ impl TempsPlugin for PerformancePlugin {
                 .require_service::<temps_analytics::AnalyticsIngestKeyService>(),
             ingest_rate_limiter: context
                 .require_service::<temps_analytics::AnalyticsIngestRateLimiter>(),
+            traffic_filters: context
+                .require_service::<temps_analytics_events::traffic_settings::TrafficFilterService>(
+                ),
+            traffic_settings: context.require_service::<
+                temps_analytics_events::traffic_settings::ProjectAnalyticsSettingsService,
+            >(),
+            referrer_excluded_page_views: context.require_service::<
+                temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
+            >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))
@@ -88,6 +103,17 @@ impl TempsPlugin for PerformancePlugin {
             project_access_checker: None,
             ingest_key_service,
             ingest_rate_limiter,
+            traffic_filters: context
+                .require_service::<temps_analytics_events::traffic_settings::TrafficFilterService>(
+                ),
+            traffic_settings: context.require_service::<
+                temps_analytics_events::traffic_settings::ProjectAnalyticsSettingsService,
+            >(),
+            referrer_excluded_page_views: context.require_service::<
+                temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
+            >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))

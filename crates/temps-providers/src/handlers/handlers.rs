@@ -24,6 +24,7 @@ use temps_core::{
     },
     problemdetails::Problem,
 };
+use temps_providers_core::service_errors::worker_node_required;
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
@@ -49,82 +50,9 @@ use crate::handlers::types::{
     ServiceMemberInfo, ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery,
     ServiceTypeRoute, UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
 };
-use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions};
+use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions, SwitchoverStatus};
 use temps_core::AuditContext;
 use temps_core::RequestMetadata;
-
-/// The shared, uniform mapping for the two `ExternalServiceError` variants
-/// that both mean "this process cannot run containers here".
-///
-/// Both produce the same 409 `WORKER_NODE_REQUIRED` Problem (built in
-/// `temps_core`), so the status code, error code, title, remedy sentence and
-/// `setup_path` are byte-identical on every endpoint in every crate. Before
-/// this existed the same condition surfaced as a 500 on one route, a 409 on
-/// another and a 503 on a third, which is unreadable for a self-hosted
-/// operator who has nobody to ask.
-///
-/// Returns `None` for every other variant, so callers keep their own, more
-/// specific classification.
-pub(crate) fn worker_node_required(
-    error: &crate::services::ExternalServiceError,
-) -> Option<Problem> {
-    use crate::services::ExternalServiceError as E;
-    match error {
-        // Capability: this process has no daemon at all.
-        E::DockerUnavailable(inner) => Some(Problem::from(inner)),
-        // Policy: a daemon may exist, but the serve profile forbids local
-        // workloads. Same remedy, so the same response.
-        E::LocalWorkloadsDisabled { .. } => {
-            Some(temps_core::worker_node_required_problem(error.to_string()))
-        }
-        E::ServiceNameConflict { .. }
-        | E::ServiceNameRestoreConflict { .. }
-        | E::ServiceContainerRestoreConflict { .. }
-        | E::AmbiguousServiceName { .. }
-        | E::ServiceResourceConflict { .. }
-        | E::ServiceContainerConflict { .. }
-        | E::ServiceNotFound { .. }
-        | E::ServiceNotFoundByName { .. }
-        | E::ServiceNotFoundBySlug { .. }
-        | E::InitializationFailed { .. }
-        | E::UpgradeRejected { .. }
-        | E::EncryptionFailed { .. }
-        | E::DecryptionFailed { .. }
-        | E::InvalidServiceType { .. }
-        | E::ServiceNotLinkedToProject { .. }
-        | E::SandboxAccessUnsupported { .. }
-        | E::SandboxNamespaceConflict { .. }
-        | E::NoSandboxAccessEngine { .. }
-        | E::ServiceClaimDenied { .. }
-        | E::InvalidDatabaseProvisioning { .. }
-        | E::ProjectNotFound { .. }
-        | E::EnvironmentNotFound { .. }
-        | E::DatabaseError { .. }
-        | E::ArchiveSourceDesynced { .. }
-        | E::ParameterValidationFailed { .. }
-        | E::DataSafetyRefusal { .. }
-        | E::StartFailed { .. }
-        | E::UpgradeInProgress { .. }
-        | E::StopFailed { .. }
-        | E::DeletionFailed { .. }
-        | E::ServiceHasLinkedProjects { .. }
-        | E::EnvironmentVariableNotFound { .. }
-        | E::ParameterNotFound { .. }
-        | E::ParameterNotSensitive { .. }
-        | E::EncryptedVariableAccessDenied { .. }
-        | E::DockerError { .. }
-        | E::DuplicateServiceType { .. }
-        | E::InternalError { .. }
-        | E::ControlPlaneAddressRequired { .. }
-        | E::ControlPlaneMemberUnreachable { .. }
-        | E::ClusterPortsUnavailable { .. }
-        | E::ClusterMemberLimitExceeded { .. }
-        | E::ClusterMemberProvisioning { .. }
-        | E::ClusterNotSettled { .. }
-        | E::ClusterBusy { .. }
-        | E::LockTimeout { .. } => None,
-    }
-}
 
 /// Classify an `ExternalServiceError` that a handler would otherwise report as
 /// a generic 500.
@@ -139,11 +67,72 @@ pub(crate) fn external_service_problem(
     error: &crate::services::ExternalServiceError,
     detail: String,
 ) -> Problem {
-    worker_node_required(error)
+    engine_problem(error)
+        .or_else(|| worker_node_required(error))
+        .or_else(|| missing_resource_problem(error))
         .or_else(|| data_safety_problem(error))
         .or_else(|| service_name_problem(error))
         .or_else(|| cluster_placement_problem(error))
         .unwrap_or_else(|| internal_server_error().detail(detail).build())
+}
+
+/// The cluster routes: a request the cluster's state or topology forbids is a
+/// 400, and everything else takes the shared classification, including 404 for
+/// a missing service, member or node. Decided by variant, because the messages
+/// quote container output and a message is free to change.
+fn cluster_operation_problem(
+    error: &crate::services::ExternalServiceError,
+    operation: &str,
+) -> Problem {
+    if matches!(
+        error,
+        crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+    ) {
+        return bad_request().detail(error.to_string()).build();
+    }
+    external_service_problem(error, format!("Failed to {operation}: {error}"))
+}
+
+fn service_health_problem(error: crate::services::ExternalServiceError) -> Problem {
+    match error {
+        crate::services::ExternalServiceError::ServiceNotFound { .. } => {
+            not_found().detail("Service not found").build()
+        }
+        other => internal_server_error()
+            .detail(format!("Health check failed: {}", other))
+            .build(),
+    }
+}
+
+/// An engine error the caller can act on: its own status, with the service ID
+/// when the manager had one.
+fn engine_problem(error: &crate::services::ExternalServiceError) -> Option<Problem> {
+    let crate::services::ExternalServiceError::Engine { service_id, source } = error else {
+        return None;
+    };
+    let problem = Problem::from(source.as_ref());
+    Some(match service_id {
+        Some(service_id) => problem.with_value("service_id", *service_id),
+        None => problem,
+    })
+}
+
+/// Something the request named doesn't exist: a 404, so a client can tell that
+/// from Temps being broken. Matched on the variant because the messages carry the
+/// ID, which is why comparing `to_string()` to "Project not found" never matched.
+fn missing_resource_problem(error: &crate::services::ExternalServiceError) -> Option<Problem> {
+    use crate::services::ExternalServiceError as E;
+    matches!(
+        error,
+        E::ProjectNotFound { .. }
+            | E::EnvironmentNotFound { .. }
+            | E::ServiceNotFound { .. }
+            | E::ServiceNotFoundByName { .. }
+            | E::ServiceNotFoundBySlug { .. }
+            | E::ClusterMemberNotFound { .. }
+            | E::NodeNotFound { .. }
+    )
+    .then(|| not_found().detail(error.to_string()).build())
 }
 
 /// A change refused because it would leave the service without its data
@@ -170,6 +159,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // Archiving the service cannot be set up (an HA cluster): a 409
+        // saying why, never a 500.
+        E::ContinuousArchiveUnsupported { service_id, .. } => Some(
+            conflict()
+                .title("Continuous Archiving Not Available")
+                .detail(error.to_string())
+                .value("error_code", "CONTINUOUS_ARCHIVE_UNSUPPORTED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // Every other condition keeps its own classification.
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
@@ -180,6 +179,8 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
+        | E::ClusterMemberNotFound { .. }
+        | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
         | E::EncryptionFailed { .. }
@@ -193,9 +194,12 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -207,16 +211,30 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
+        | E::AgentUnanswered { .. }
+        | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
+        | E::InvalidHealthcheck { .. }
+        | E::HealthcheckUnsupported { .. }
+        | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
-        | E::LockTimeout { .. } => None,
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalUnconfirmed { .. }
+        | E::ClusterClaimTakenOver { .. }
+        | E::ClusterClaimUnconfirmed { .. }
+        | E::LockTimeout { .. }
+        | E::HealthcheckSettingsBusy { .. }
+        | E::Engine { .. } => None,
     }
 }
 
@@ -239,6 +257,8 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
+        | E::ClusterMemberNotFound { .. }
+        | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
         | E::EncryptionFailed { .. }
@@ -250,10 +270,13 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -265,16 +288,31 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
+        | E::AgentUnanswered { .. }
+        | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
+        | E::InvalidHealthcheck { .. }
+        | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
+        | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalUnconfirmed { .. }
+        | E::ClusterClaimTakenOver { .. }
+        | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
+        | E::HealthcheckSettingsBusy { .. }
+        | E::Engine { .. }
         | E::NoSandboxAccessEngine { .. }
         | E::SandboxAccessUnsupported { .. }
         | E::SandboxNamespaceConflict { .. } => None,
@@ -299,7 +337,27 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterMemberProvisioning { .. } => "Cluster Member Still Provisioning",
         E::ClusterNotSettled { .. } => "Cluster Not Ready",
         E::ClusterBusy { .. } => "Cluster Busy",
+        // The monitor's state would not keep every acknowledged write:
+        // nothing changed, retry once the cluster is protected.
+        E::SwitchoverRefused { .. } => "Switchover Refused",
+        // Stopped part way; `detail` says whether the primary is still
+        // read-only and what to do.
+        E::SwitchoverFailed { .. } => "Switchover Not Completed",
+        // The monitor still lists the member: retrying finishes it.
+        E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
+        E::ClusterMemberRemovalUnconfirmed { .. } => "Cluster Member Removal Unconfirmed",
+        E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
+        E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
         E::LockTimeout { .. } => "Service Busy",
+        E::HealthcheckSettingsBusy { .. } => "Healthcheck Settings Busy",
+        // The service's container cannot resolve the overlay address its
+        // backup would use: the operator recreates it, nothing failed.
+        E::ClusterDnsUnavailable { .. } => "Service Container Lacks Cluster DNS",
+        // A worker node at its limit of backups and restores: retry once
+        // one finishes.
+        E::NodeBusy { .. } => "Node Busy",
+        // The node a service runs on is offline: nothing is sent to it.
+        E::ServiceNodeLost { .. } => "Service Node Offline",
         // The request itself is invalid, not in conflict with any state.
         E::ClusterMemberLimitExceeded { .. } => {
             return Some(
@@ -320,6 +378,8 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
+        | E::ClusterMemberNotFound { .. }
+        | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
         | E::EncryptionFailed { .. }
@@ -334,10 +394,12 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -349,8 +411,14 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
+        | E::AgentUnanswered { .. }
         | E::DockerUnavailable(_)
-        | E::LocalWorkloadsDisabled { .. } => return None,
+        | E::LocalWorkloadsDisabled { .. }
+        | E::InvalidHealthcheck { .. }
+        | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
+        | E::HealthcheckDefaultConflictsWithService { .. }
+        | E::Engine { .. } => return None,
     };
     Some(conflict().title(title).detail(error.to_string()).build())
 }
@@ -512,10 +580,8 @@ async fn import_external_service(
         .await
         .map_err(|e| {
             error!("Failed to import service: {}", e);
-            if let Some(error) = e.downcast_ref::<crate::services::ExternalServiceError>() {
-                if let Some(problem) = service_name_problem(error) {
-                    return problem;
-                }
+            if let Some(problem) = engine_problem(&e).or_else(|| service_name_problem(&e)) {
+                return problem;
             }
             bad_request()
                 .detail(format!("Failed to import service: {}", e))
@@ -668,7 +734,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/external-services/{id}/log-ingestion",
             get(get_service_log_ingestion).put(update_service_log_ingestion),
         )
-        .merge(super::query_handlers::configure_query_routes())
+        .merge(temps_auth::never_for_plugins(
+            super::query_handlers::configure_query_routes(),
+            "The contents of a database or bucket",
+        ))
         .merge(super::metrics_handlers::configure_metrics_routes())
 }
 
@@ -788,7 +857,7 @@ async fn resolve_external_service_list_scope(
     auth: &temps_auth::AuthContext,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
 ) -> Result<ExternalServiceListScope, Problem> {
-    if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(ExternalServiceListScope::FleetWide);
     }
 
@@ -859,6 +928,33 @@ async fn get_service(
     }
 }
 
+/// Refuse a credential the AI assistant put in a service's `parameters`.
+///
+/// `parameters` is a free-form map, so the secret-slot layer cannot tell a
+/// password in it from any other value, and one the assistant passes is one
+/// the model typed. Temps generates every credential a managed service needs
+/// when it is left out, so the assistant leaves them out. The error names the
+/// parameters, never their values.
+fn refuse_assistant_supplied_secrets(
+    parameters: &HashMap<String, serde_json::Value>,
+) -> Result<(), Problem> {
+    let supplied =
+        crate::services::ExternalServiceManager::supplied_sensitive_parameters(parameters);
+    if supplied.is_empty() {
+        return Ok(());
+    }
+    Err(temps_core::error_builder::bad_request()
+        .title("Credentials Are Generated")
+        .detail(format!(
+            "Leave out {}: Temps generates a service's credentials, and a value the assistant \
+             passes would go through the chat. The user can change them in the console \
+             afterwards.",
+            supplied.join(", ")
+        ))
+        .value("parameters", supplied)
+        .build())
+}
+
 /// Create new external service
 #[utoipa::path(
     post,
@@ -877,9 +973,13 @@ async fn create_service(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<AppState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(request): Json<CreateExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesCreate);
+    if ai_call.is_some() {
+        refuse_assistant_supplied_secrets(&request.parameters)?;
+    }
 
     if let Some(project_id) = request.project_id {
         project_permission_guard!(
@@ -904,6 +1004,7 @@ async fn create_service(
     let target_project_id = request.project_id;
     let engine = crate::externalsvc::ServiceType::from(request.service_type.clone()).to_string();
 
+    let service_name = request.name.clone();
     let service_config = crate::services::CreateExternalServiceRequest {
         name: request.name.clone(),
         service_type: request.service_type.into(),
@@ -921,9 +1022,45 @@ async fn create_service(
             .collect(),
     };
 
+    // The creation and everything that follows it (the project link, the
+    // audit entry, monitoring) run in a task of their own: a client that goes
+    // away -- a closed page, a dropped connection, a client timeout -- cancels
+    // only this wait, never a service half created or created but unlinked
+    // and unaudited (#2503).
+    let creation = tokio::spawn(create_service_and_follow_up(
+        app_state.clone(),
+        auth.user_id(),
+        metadata,
+        engine,
+        target_project_id,
+        service_config,
+    ));
+    match creation.await {
+        Ok(result) => result,
+        Err(join_error) => Err(internal_server_error()
+            .detail(format!(
+                "Creating service '{}' stopped before it finished: {join_error}",
+                service_name
+            ))
+            .build()),
+    }
+}
+
+/// Create a service and do what its creation request asked for afterwards:
+/// link it to `target_project_id`, audit it, set up its monitoring. Runs in a
+/// task of its own (see [`create_service`]), so it finishes even when the
+/// request that started it goes away.
+async fn create_service_and_follow_up(
+    app_state: Arc<AppState>,
+    user_id: i32,
+    metadata: RequestMetadata,
+    engine: String,
+    target_project_id: Option<i32>,
+    service_config: crate::services::CreateExternalServiceRequest,
+) -> Result<(StatusCode, Json<crate::services::ExternalServiceInfo>), Problem> {
     match app_state
         .external_service_manager
-        .create_service_for_user(service_config, auth.user_id())
+        .create_service_for_user(service_config, user_id)
         .await
     {
         Ok(service) => {
@@ -940,7 +1077,12 @@ async fn create_service(
                     );
                     return Err(rollback_unlinked_service(
                         &app_state,
-                        service.id,
+                        &service,
+                        AuditContext {
+                            user_id,
+                            ip_address: Some(metadata.ip_address.clone()),
+                            user_agent: metadata.user_agent.clone(),
+                        },
                         format!("could not link it to project {project_id}: {link_error}"),
                     )
                     .await);
@@ -972,7 +1114,12 @@ async fn create_service(
                     }
                     return Err(rollback_unlinked_service(
                         &app_state,
-                        service.id,
+                        &service,
+                        AuditContext {
+                            user_id,
+                            ip_address: Some(metadata.ip_address.clone()),
+                            user_agent: metadata.user_agent.clone(),
+                        },
                         format!(
                             "workspace network reconciliation for project {project_id} failed: {network_error}"
                         ),
@@ -984,7 +1131,7 @@ async fn create_service(
             // Create audit log with metadata
             let audit = ExternalServiceCreatedAudit {
                 context: AuditContext {
-                    user_id: auth.user_id(),
+                    user_id,
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
@@ -1009,8 +1156,7 @@ async fn create_service(
             //   service that is effectively still first-booting.
             let engine = service.service_type.to_string();
             if let Err(e) =
-                temps_monitoring::seed_default_rules(app_state.db.as_ref(), service.id, &engine)
-                    .await
+                temps_alarms::seed_default_rules(app_state.db.as_ref(), service.id, &engine).await
             {
                 error!(
                     service_id = service.id,
@@ -1027,9 +1173,7 @@ async fn create_service(
                     .await
                 {
                     crate::handlers::metrics_handlers::provision_otlp_ingest_key(
-                        &app_state,
-                        &model,
-                        auth.user_id(),
+                        &app_state, &model, user_id,
                     )
                     .await;
                 }
@@ -1062,7 +1206,14 @@ async fn create_service(
             if let Some(problem) = worker_node_required(&e) {
                 return Err(problem);
             }
-            if error_msg.contains("validation failed") {
+            // A rejected name, port or password is the caller's to fix: a
+            // 400 naming the field and the rule, before any container or
+            // volume was created (#2455). Matched on the variant, not on the
+            // message, so a reworded error cannot turn it into a 500.
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 return Err(bad_request().detail(&error_msg).build());
             }
             Err(external_service_problem(
@@ -1093,7 +1244,9 @@ fn service_create_failure_code(
         | E::ClusterMemberLimitExceeded { .. } => OperationFailureCode::InvalidConfiguration,
         E::DuplicateServiceType { .. } => OperationFailureCode::Conflict,
         E::ProjectNotFound { .. } | E::EnvironmentNotFound { .. } => OperationFailureCode::NotFound,
-        E::DatabaseError { .. } => OperationFailureCode::Database,
+        E::DatabaseError { .. } | E::MonitorDropNotRecorded { .. } => {
+            OperationFailureCode::Database
+        }
         other => OperationFailureCode::classify(&other.to_string()),
     }
 }
@@ -1121,21 +1274,76 @@ fn service_link_problem(error: crate::services::ExternalServiceError) -> Problem
     }
 }
 
+/// The audit entry for a deleted service, naming what its deletion left
+/// behind on offline nodes. `rollback_reason` is set when a failed create
+/// deleted it.
+fn service_deleted_audit(
+    context: AuditContext,
+    service_id: i32,
+    name: String,
+    service_type: String,
+    deletion: &crate::services::ServiceDeletion,
+    rollback_reason: Option<String>,
+) -> ExternalServiceDeletedAudit {
+    ExternalServiceDeletedAudit {
+        context,
+        service_id,
+        name,
+        service_type,
+        orphaned_containers: deletion
+            .orphaned_containers
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        unrevoked_credential_project_ids: deletion.unrevoked_credential_project_ids.clone(),
+        rollback_reason,
+    }
+}
+
+/// Delete a service whose create failed after it was stored. The response
+/// stays the create's error; when the deletion left containers or
+/// credentials behind on an offline node, it is audit-logged so they are
+/// not only in the server log.
 async fn rollback_unlinked_service(
     app_state: &AppState,
-    service_id: i32,
+    service: &crate::services::ExternalServiceInfo,
+    context: AuditContext,
     reason: String,
 ) -> Problem {
+    let service_id = service.id;
     match app_state
         .external_service_manager
         .delete_service(service_id)
         .await
     {
-        Ok(()) => internal_server_error()
-            .detail(format!(
-                "Service creation was rolled back because {reason}"
-            ))
-            .build(),
+        Ok(deletion) => {
+            if !deletion.orphaned_containers.is_empty()
+                || !deletion.unrevoked_credential_project_ids.is_empty()
+            {
+                let audit = service_deleted_audit(
+                    context,
+                    service_id,
+                    service.name.clone(),
+                    service.service_type.to_string(),
+                    &deletion,
+                    Some(reason.clone()),
+                );
+                warn!(
+                    service_id,
+                    orphaned = ?audit.orphaned_containers,
+                    "Rolled back a service create; its node is offline, so its container was \
+                     left there and recorded as orphaned"
+                );
+                if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+                    error!(service_id, error = %error, "failed to audit the rolled-back service deletion");
+                }
+            }
+            internal_server_error()
+                .detail(format!(
+                    "Service creation was rolled back because {reason}"
+                ))
+                .build()
+        }
         Err(cleanup_error) => internal_server_error()
             .detail(format!(
                 "Service {service_id} was created, but {reason}; automatic cleanup also failed: {cleanup_error}"
@@ -1186,6 +1394,8 @@ async fn update_service(
             let mut updated_parameter_names =
                 request.parameters.keys().cloned().collect::<Vec<_>>();
             updated_parameter_names.sort();
+            let (env_override_names, env_overrides_cleared) =
+                ExternalServiceUpdatedAudit::env_override_changes(&request.parameters);
 
             // Create audit log with metadata
             let audit = ExternalServiceUpdatedAudit {
@@ -1198,6 +1408,8 @@ async fn update_service(
                 name: service.name.clone(),
                 service_type: service.service_type.to_string(),
                 updated_parameter_names,
+                env_override_names,
+                env_overrides_cleared,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1210,7 +1422,10 @@ async fn update_service(
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
-            if e.to_string().contains("validation failed") {
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 Err(bad_request().detail(e.to_string()).build())
             } else {
                 Err(external_service_problem(
@@ -1426,7 +1641,7 @@ async fn authorize_service_link_source(
 }
 
 fn require_reveal_audit(
-    result: std::result::Result<(), temps_core::anyhow::Error>,
+    result: temps_core::AuditResult<()>,
     detail: &'static str,
 ) -> Result<(), Problem> {
     result.map_err(|_| internal_server_error().detail(detail).build())
@@ -1437,9 +1652,10 @@ fn require_reveal_audit(
 /// so the same condition can't map to different status codes across handlers
 /// (notably `UpgradeInProgress` must be 409 everywhere, not 500 on some).
 /// Returns `None` for variants each handler should classify itself.
-fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -> Option<Problem> {
+pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -> Option<Problem> {
     use crate::services::ExternalServiceError as E;
     match e {
+        E::Engine { .. } => engine_problem(e),
         E::UpgradeRejected { .. } => Some(bad_request().detail(e.to_string()).build()),
         E::ServiceNotFound { .. } => Some(not_found().detail(e.to_string()).build()),
         E::UpgradeInProgress { .. } => Some(conflict().detail(e.to_string()).build()),
@@ -1496,6 +1712,8 @@ async fn upgrade_service(
                 name: service.name.clone(),
                 service_type: service.service_type.to_string(),
                 updated_parameter_names: vec!["docker_image".to_string()],
+                env_override_names: Vec::new(),
+                env_overrides_cleared: false,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -1510,14 +1728,10 @@ async fn upgrade_service(
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
-            if e.to_string().contains("Upgrade not implemented") {
-                Err(bad_request().detail(e.to_string()).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to upgrade service: {}", e),
-                ))
-            }
+            Err(external_service_problem(
+                &e,
+                format!("Failed to upgrade service: {}", e),
+            ))
         }
     }
 }
@@ -1630,78 +1844,242 @@ async fn migrate_s3_service(
     Ok((StatusCode::OK, Json(report)))
 }
 
+/// Query of `DELETE /external-services/{id}`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteServiceQuery {
+    /// Also unlink the service from every project it is linked to, in the
+    /// same transaction. Needs `external_services:write` on each of those
+    /// projects (what unlinking one requires). Without it a linked service
+    /// is refused with 400.
+    #[serde(default)]
+    pub unlink: bool,
+}
+
 /// Delete external service
+///
+/// A linked service is refused unless `unlink=true`, which removes its
+/// project links in the same transaction as the service and needs
+/// `external_services:write` on every linked project.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}",
     tag = "External Services",
     responses(
         (status = 204, description = "Service deleted successfully"),
-        (status = 400, description = "Cannot delete: service is still linked to projects"),
+        (status = 400, description = "Cannot delete: service is still linked to projects (pass unlink=true)"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Insufficient permission to delete this service, or to unlink it from a linked project"),
         (status = 409, description = "An active restore uses this service, or duplicate service names prevent safe resource control"),
         (status = 404, description = "Service not found"),
         (status = 500, description = "Internal server error")
     ),
     params(
-        ("id" = i32, Path, description = "External service ID")
+        ("id" = i32, Path, description = "External service ID"),
+        DeleteServiceQuery
     )
 )]
 async fn delete_service(
     State(app_state): State<Arc<AppState>>,
     Path(id): Path<i32>,
+    Query(query): Query<DeleteServiceQuery>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesDelete);
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
-    match app_state
+
+    // Unlinking a project as part of the delete is authorized exactly like
+    // `DELETE /external-services/{id}/projects/{project_id}`, for every
+    // linked project: access to one of them is not enough.
+    let unlinked_projects = if query.unlink {
+        let project_ids = app_state
+            .external_service_manager
+            .linked_project_ids(id)
+            .await
+            .map_err(|e| {
+                external_service_problem(
+                    &e,
+                    format!("Failed to list the projects of service {}: {}", id, e),
+                )
+            })?;
+        for project_id in &project_ids {
+            let project_id = *project_id;
+            project_permission_guard!(
+                auth,
+                ExternalServicesWrite,
+                project_id,
+                app_state.project_access_checker
+            );
+            project_scope_guard!(auth, project_id);
+        }
+        project_ids
+    } else {
+        Vec::new()
+    };
+
+    let service_details = app_state
         .external_service_manager
         .get_service_details(id)
         .await
-    {
-        Ok(service_details) => {
-            match app_state.external_service_manager.delete_service(id).await {
-                Ok(_) => {
-                    // Create audit log with metadata
-                    let audit = ExternalServiceDeletedAudit {
-                        context: AuditContext {
-                            user_id: auth.user_id(),
-                            ip_address: Some(metadata.ip_address.clone()),
-                            user_agent: metadata.user_agent.clone(),
-                        },
-                        service_id: id,
-                        name: service_details.service.name,
-                        service_type: service_details.service.service_type.to_string(),
-                    };
+        .map_err(|e| {
+            external_service_problem(&e, format!("Failed to get service details: {}", e))
+        })?;
+    let user_id = auth.user_id();
+    run_to_completion(
+        "delete a service",
+        id,
+        delete_and_reconcile(
+            app_state,
+            service_details.service,
+            query.unlink,
+            unlinked_projects,
+            user_id,
+            metadata,
+        ),
+    )
+    .await
+}
 
-                    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
-                        error!("Failed to create audit log: {}", e);
-                    }
+/// The answer to a deletion refused because the service's open down alarms
+/// could not record it first: nothing was deleted, and a retry may succeed.
+fn deletion_not_prepared(service_id: i32) -> Problem {
+    ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+        .title("Service Deletion Not Prepared")
+        .detail(format!(
+            "Could not record service {service_id} in its open down alarms before deleting it, \
+             so they could not be closed once it is gone. Nothing was deleted; retry the deletion."
+        ))
+        .build()
+}
 
-                    Ok(StatusCode::NO_CONTENT)
-                }
-                Err(e) => {
-                    // Check for specific error types
-                    let error_str = e.to_string();
-                    if error_str.contains("Service not found") {
-                        Err(not_found().detail("Service not found").build())
-                    } else if error_str.contains("still linked to") {
-                        // Return 400 Bad Request with detailed message about linked projects
-                        Err(bad_request().detail(error_str).build())
-                    } else {
-                        Err(external_service_problem(
-                            &e,
-                            format!("Failed to delete service: {}", e),
-                        ))
-                    }
-                }
-            }
+/// Delete the service (and its links, if `unlink`), audit it and take it off
+/// the networks of the projects it was linked to.
+async fn delete_and_reconcile(
+    app_state: Arc<AppState>,
+    service: crate::services::ExternalServiceInfo,
+    unlink: bool,
+    unlinked_projects: Vec<i32>,
+    user_id: i32,
+    metadata: RequestMetadata,
+) -> Result<StatusCode, Problem> {
+    let id = service.id;
+    // So its down alarms can be matched to it after the deletion clears
+    // their `service_id` (see `resolve_deleted_service_alarms`). Refused,
+    // with nothing deleted, when that fails: an alarm left without it would
+    // stay open with no service to close it.
+    if let Some(monitor) = app_state.health_monitor.as_ref() {
+        if !monitor.prepare_service_deletion(id).await {
+            return Err(deletion_not_prepared(id));
         }
-        Err(e) => Err(external_service_problem(
-            &e,
-            format!("Failed to get service details: {}", e),
-        )),
     }
+    let deleted = if unlink {
+        app_state
+            .external_service_manager
+            .delete_service_and_links(id, &unlinked_projects)
+            .await
+    } else {
+        app_state.external_service_manager.delete_service(id).await
+    };
+    let deletion = match deleted {
+        Ok(deletion) => deletion,
+        Err(e @ crate::services::ExternalServiceError::ServiceHasLinkedProjects { .. }) => {
+            let hint = if unlink {
+                ""
+            } else {
+                "; pass unlink=true to unlink it from them in the same call"
+            };
+            return Err(bad_request().detail(format!("{e}{hint}")).build());
+        }
+        Err(e) => {
+            return Err(external_service_problem(
+                &e,
+                format!("Failed to delete service: {}", e),
+            ))
+        }
+    };
+    let context = AuditContext {
+        user_id,
+        ip_address: Some(metadata.ip_address.clone()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    let audit = service_deleted_audit(
+        context.clone(),
+        id,
+        service.name.clone(),
+        service.service_type.to_string(),
+        &deletion,
+        None,
+    );
+    if !audit.orphaned_containers.is_empty() {
+        warn!(
+            service_id = id,
+            orphaned = %audit.orphaned_containers.join("; "),
+            "Service deleted; containers on offline nodes were left in place and recorded as \
+             orphaned. If those hosts still exist, remove them there with `docker rm -f`"
+        );
+    }
+
+    for project_id in &unlinked_projects {
+        let audit = ExternalServiceProjectUnlinkedAudit {
+            context: context.clone(),
+            service_id: id,
+            service_name: service.name.clone(),
+            project_id: *project_id,
+        };
+        if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(service_id = id, project_id, error = %error, "failed to audit service unlink");
+        }
+    }
+    if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+        error!("Failed to create audit log: {}", e);
+    }
+    // Its down alarms (a lost-node one tells the operator to delete it)
+    // describe a service that no longer exists, and no probe will close
+    // them now. Only after the deletion succeeded; a failure is logged.
+    if let Some(monitor) = app_state.health_monitor.as_ref() {
+        monitor.resolve_deleted_service_alarms(id).await;
+    }
+
+    // As after an unlink: the projects' application networks lose the service.
+    // Every project is reconciled even when an earlier one fails: the service
+    // and its links are already gone, so a retried delete answers 404 and
+    // could never reach the projects skipped here.
+    reconcile_unlinked_projects(
+        app_state.application_network_reconciler.as_ref(),
+        id,
+        &unlinked_projects,
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Reconcile the application network of every project service `service_id`
+/// was unlinked from, attempting each one. Each project fails closed on its
+/// own (its workspaces are stopped when revocation cannot be confirmed); the
+/// error names every project whose reconciliation failed.
+async fn reconcile_unlinked_projects(
+    reconciler: Option<&Arc<dyn temps_core::ApplicationDataNetworkReconciler>>,
+    service_id: i32,
+    unlinked_projects: &[i32],
+) -> Result<(), Problem> {
+    let mut failures = Vec::new();
+    for project_id in unlinked_projects {
+        if let Err(error) = reconcile_application_network(reconciler, *project_id).await {
+            failures.push(format!("project {project_id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(internal_server_error()
+        .detail(format!(
+            "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
+            if failures.len() == 1 { "one project" } else { "several projects" },
+            failures.join("; ")
+        ))
+        .build())
 }
 
 /// Check service health
@@ -1732,12 +2110,7 @@ async fn check_health(
         .await
     {
         Ok(health) => Ok((StatusCode::OK, Json(health))),
-        Err(e) => match e.to_string().as_str() {
-            "Service not found" => Err(not_found().detail("Service not found").build()),
-            _ => Err(internal_server_error()
-                .detail(format!("Health check failed: {}", e))
-                .build()),
-        },
+        Err(e) => Err(service_health_problem(e)),
     }
 }
 
@@ -1807,7 +2180,12 @@ async fn get_cluster_health(
         .external_service_manager
         .cluster_health(&service)
         .await;
-    let body: ClusterHealthReportResponse = report.into();
+    let mut body: ClusterHealthReportResponse = report.into();
+    let (switchover, fenced_members) = app_state
+        .external_service_manager
+        .switchover_status(service.id);
+    body.switchover = switchover;
+    body.fenced_members = fenced_members;
     Ok((StatusCode::OK, Json(body)))
 }
 
@@ -1984,6 +2362,9 @@ async fn trigger_service_health_check(
     }
 }
 
+/// Problem type of a `/wal-health` 404 whose last check could not run.
+pub const WAL_HEALTH_NOT_CHECKED_TYPE: &str = "https://temps.sh/probs/wal-health-not-checked";
+
 /// Postgres WAL & archive health snapshot
 ///
 /// Returns the latest WAL/archive health snapshot recorded by the background
@@ -1992,7 +2373,10 @@ async fn trigger_service_health_check(
 /// replication slots, archive backlog, or misconfigured `archive_command`.
 ///
 /// Returns 404 when no snapshot exists yet (probe hasn't run, or the service
-/// isn't Postgres).
+/// isn't Postgres). When the last check could not run (a database on a
+/// worker whose agent predates the WAL probe, or cannot be reached), the 404
+/// has type `https://temps.sh/probs/wal-health-not-checked` and carries
+/// `reason` and `checked_at`, so the page can say the check is not happening.
 #[utoipa::path(
     get,
     path = "/external-services/{id}/wal-health",
@@ -2000,7 +2384,7 @@ async fn trigger_service_health_check(
     tag = "External Services",
     responses(
         (status = 200, description = "Latest WAL health snapshot", body = crate::externalsvc::postgres_wal_health::PostgresWalHealth),
-        (status = 404, description = "Service not found, or no WAL snapshot available"),
+        (status = 404, description = "Service not found, or no WAL snapshot available. Type `https://temps.sh/probs/wal-health-not-checked` with `reason` and `checked_at` when the last check could not run"),
         (status = 500, description = "Internal server error"),
     ),
     params(
@@ -2017,11 +2401,22 @@ async fn get_postgres_wal_health(
 
     match app_state
         .external_service_manager
-        .get_postgres_wal_health(id)
+        .get_postgres_wal_health_reading(id)
         .await
     {
-        Ok(Some(snapshot)) => Ok((StatusCode::OK, Json(snapshot))),
-        Ok(None) => Err(not_found()
+        Ok(crate::services::WalHealthReading::Snapshot(snapshot)) => {
+            Ok((StatusCode::OK, Json(snapshot)))
+        }
+        Ok(crate::services::WalHealthReading::Unchecked(unchecked)) => {
+            Err(ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_(WAL_HEALTH_NOT_CHECKED_TYPE)
+                .title("WAL Health Not Checked")
+                .detail(unchecked.reason.clone())
+                .value("reason", &unchecked.reason)
+                .value("checked_at", unchecked.checked_at)
+                .build())
+        }
+        Ok(crate::services::WalHealthReading::Missing) => Err(not_found()
             .detail(format!(
                 "No WAL health snapshot available for service {}",
                 id
@@ -2255,6 +2650,7 @@ async fn list_service_health_statuses(
     tag = "External Services",
     responses(
         (status = 200, description = "Service started successfully", body = ExternalServiceInfo),
+        (status = 400, description = "The service's stored configuration cannot be used to start it"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "A Postgres major upgrade is in progress, duplicate service names prevent safe resource control, another cluster action is in progress, the cluster or one of its members is still being provisioned, or the cluster's provisioning failed"),
         (status = 500, description = "Internal server error")
@@ -2388,19 +2784,7 @@ async fn retry_cluster(
         }
         Err(e) => {
             error!("Failed to retry cluster service {}: {}", id, e);
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                Err(not_found()
-                    .detail(format!("Service {} not found", id))
-                    .build())
-            } else if msg.contains("only valid for") || msg.contains("must be in") {
-                Err(bad_request().detail(msg).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to retry cluster: {}", e),
-                ))
-            }
+            Err(cluster_operation_problem(&e, "retry cluster"))
         }
     }
 }
@@ -2422,7 +2806,8 @@ async fn retry_cluster(
         (status = 202, description = "Cluster member provisioning started", body = ServiceMemberInfo),
         (status = 400, description = "Validation failed (wrong topology, status, or role)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
-        (status = 404, description = "Service not found"),
+        (status = 404, description = "Service or requested node not found"),
+        (status = 409, description = "The member cannot be placed as requested, or this process has no local Docker daemon"),
         (status = 500, description = "Internal server error")
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -2478,24 +2863,7 @@ async fn add_cluster_member(
         }
         Err(e) => {
             error!("Failed to add cluster member to service {}: {}", id, e);
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                Err(not_found()
-                    .detail(format!("Service {} not found", id))
-                    .build())
-            } else if msg.contains("only valid for")
-                || msg.contains("must be in")
-                || msg.contains("only 'replica'")
-                || msg.contains("only supported for Postgres")
-                || msg.contains("Only 'replica'")
-            {
-                Err(bad_request().detail(msg).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to add cluster member: {}", e),
-                ))
-            }
+            Err(cluster_operation_problem(&e, "add cluster member"))
         }
     }
 }
@@ -2539,17 +2907,7 @@ async fn get_cluster_member(
             let wire: ServiceMemberInfo = member.into();
             Ok((StatusCode::OK, Json(wire)))
         }
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                Err(not_found().detail(msg).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to load cluster member: {}", e),
-                ))
-            }
-        }
+        Err(e) => Err(cluster_operation_problem(&e, "load cluster member")),
     }
 }
 
@@ -2568,6 +2926,7 @@ async fn get_cluster_member(
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),
+        (status = 409, description = "The member is still being provisioned"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2594,7 +2953,7 @@ async fn remove_cluster_member(
         .remove_cluster_member(id, member_id)
         .await
     {
-        Ok(()) => {
+        Ok(removal) => {
             let service_name = match app_state.external_service_manager.get_service(id).await {
                 Ok(s) => s.name,
                 Err(_) => String::new(),
@@ -2609,6 +2968,7 @@ async fn remove_cluster_member(
                 service_id: id,
                 service_name,
                 member_id,
+                orphaned_container: removal.orphaned_container.map(|c| c.to_string()),
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -2621,50 +2981,31 @@ async fn remove_cluster_member(
                 "Failed to remove cluster member {} from service {}: {}",
                 member_id, id, e
             );
-            // Classified before the message matching below, whose "Cannot
-            // remove" would turn this conflict into a 400.
-            if matches!(
-                e,
-                crate::services::ExternalServiceError::ClusterMemberProvisioning { .. }
-            ) {
-                return Err(external_service_problem(
-                    &e,
-                    format!("Failed to remove cluster member: {}", e),
-                ));
-            }
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                Err(not_found().detail(msg).build())
-            } else if msg.contains("only valid for")
-                || msg.contains("does not belong")
-                || msg.contains("Cannot remove")
-                || msg.contains("Refusing to remove")
-            {
-                Err(bad_request().detail(msg).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to remove cluster member: {}", e),
-                ))
-            }
+            Err(cluster_operation_problem(&e, "remove cluster member"))
         }
     }
 }
 
-/// Promote a replica to primary by triggering a pg_auto_failover
-/// failover. The monitor demotes the current primary and the chosen
-/// replica transitions to primary; the role reconciler then refreshes
-/// the role-aliased VIPs (≤30s).
+/// Promote a replica to primary: a planned switchover that keeps every
+/// acknowledged write. Refused unless the failover monitor shows the primary
+/// replicating synchronously and the member a healthy, caught-up standby.
+/// The primary is then made read-only, the member waits until it has flushed
+/// the primary's last write, and the monitor is asked to promote it. Answers
+/// once the promotion was requested (within seconds, never a minute): if the
+/// monitor's answer was lost, `detail` says so. The switchover runs on if
+/// the client disconnects; its outcome shows in the cluster health report's
+/// `switchover`.
 #[utoipa::path(
     post,
     path = "/external-services/{id}/members/{member_id}/promote",
     tag = "External Services",
     responses(
-        (status = 202, description = "Promotion initiated"),
+        (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),
-        (status = 500, description = "pg_autoctl perform promotion failed")
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"),
+        (status = 500, description = "Internal error")
     ),
     params(
         ("id" = i32, Path, description = "External service ID"),
@@ -2690,7 +3031,7 @@ async fn promote_cluster_member(
         .promote_cluster_member(id, member_id)
         .await
     {
-        Ok(()) => {
+        Ok(status) => {
             // Pull the member name for the audit log; failure here is
             // non-fatal (we already promoted, the audit row just won't
             // include the container name).
@@ -2720,30 +3061,14 @@ async fn promote_cluster_member(
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok(StatusCode::ACCEPTED)
+            Ok((StatusCode::ACCEPTED, Json(status)))
         }
         Err(e) => {
             error!(
                 "Failed to promote cluster member {} on service {}: {}",
                 member_id, id, e
             );
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                Err(not_found().detail(msg).build())
-            } else if msg.contains("only valid for")
-                || msg.contains("only supported for")
-                || msg.contains("does not belong")
-                || msg.contains("Cannot promote")
-                || msg.contains("already the primary")
-                || msg.contains("not running")
-            {
-                Err(bad_request().detail(msg).build())
-            } else {
-                Err(external_service_problem(
-                    &e,
-                    format!("Failed to promote cluster member: {}", e),
-                ))
-            }
+            Err(cluster_operation_problem(&e, "promote cluster member"))
         }
     }
 }
@@ -2755,6 +3080,7 @@ async fn promote_cluster_member(
     tag = "External Services",
     responses(
         (status = 200, description = "Service stopped successfully", body = ExternalServiceInfo),
+        (status = 400, description = "The service's stored configuration cannot be used to stop it"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "Duplicate service names prevent safe resource control, another cluster action is in progress, or the cluster or one of its members is still being provisioned"),
         (status = 500, description = "Internal server error")
@@ -2878,6 +3204,15 @@ async fn link_service_to_project(
             .await?
     };
 
+    crate::services::validate_env_aliases(id, request.project_id, &request.env_aliases).map_err(
+        |error| {
+            bad_request()
+                .title("Invalid Variable Aliases")
+                .detail(error.to_string())
+                .build()
+        },
+    )?;
+
     match app_state
         .external_service_manager
         .link_service_to_project_with_provisioning(
@@ -2888,6 +3223,7 @@ async fn link_service_to_project(
                 mode: request.database_provisioning_mode,
                 custom_database_name: request.custom_database_name,
             },
+            request.env_aliases.clone(),
         )
         .await
     {
@@ -2909,6 +3245,7 @@ async fn link_service_to_project(
                 project_id: request.project_id,
                 database_provisioning_mode: info.database_provisioning_mode,
                 custom_database_name: info.custom_database_name.clone(),
+                env_aliases: request.env_aliases.clone(),
             };
             if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
                 error!(service_id = id, project_id = request.project_id, error = %error, "failed to audit service link");
@@ -2981,6 +3318,23 @@ async fn unlink_service_from_project(
     );
     project_scope_guard!(auth, project_id);
 
+    let user_id = auth.user_id();
+    run_to_completion(
+        "unlink a service from a project",
+        id,
+        unlink_and_reconcile(app_state, id, project_id, user_id, metadata),
+    )
+    .await
+}
+
+/// Unlink the service, audit it and take it off the project's networks.
+async fn unlink_and_reconcile(
+    app_state: Arc<AppState>,
+    id: i32,
+    project_id: i32,
+    user_id: i32,
+    metadata: RequestMetadata,
+) -> Result<StatusCode, Problem> {
     match app_state
         .external_service_manager
         .unlink_service_from_project(id, project_id)
@@ -2995,7 +3349,7 @@ async fn unlink_service_from_project(
                 .unwrap_or_default();
             let audit = ExternalServiceProjectUnlinkedAudit {
                 context: AuditContext {
-                    user_id: auth.user_id(),
+                    user_id,
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent,
                 },
@@ -3031,6 +3385,25 @@ async fn unlink_service_from_project(
             )),
         },
     }
+}
+
+/// Run `work` on service `service_id` in a task of its own, so it ends even
+/// when the request does not wait for it. Revoking access follows a committed
+/// change that a retried request could not make again, so a client that
+/// disconnects must not cancel it.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    service_id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(work).await.map_err(|error| {
+        error!(service_id, operation, error = %error, "service operation stopped unexpectedly");
+        internal_server_error()
+            .detail(format!(
+                "Could not finish to {operation} (service {service_id}): {error}"
+            ))
+            .build()
+    })?
 }
 
 async fn reconcile_application_network(
@@ -3073,7 +3446,7 @@ async fn list_service_projects(
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
 
     let (page, page_size) = pagination.normalize();
-    let hidden_project_ids = if auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin) {
+    let hidden_project_ids = if auth.bypasses_project_membership() {
         Vec::new()
     } else if let Some(checker) = app_state.project_access_checker.as_ref() {
         checker
@@ -3141,13 +3514,10 @@ async fn list_project_services(
         .await
     {
         Ok(services) => Ok((StatusCode::OK, Json(services))),
-        Err(e) => match e.to_string().as_str() {
-            "Project not found" => Err(not_found().detail("Project not found").build()),
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to list services: {}", e),
-            )),
-        },
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to list services: {}", e),
+        )),
     }
 }
 
@@ -3158,6 +3528,7 @@ async fn list_project_services(
     tag = "External Services",
     responses(
         (status = 200, description = "Environment variable value", body = EnvironmentVariableInfo),
+        (status = 400, description = "The service's stored configuration cannot be used to build its variables"),
         (status = 403, description = "Plaintext secret access is not permitted"),
         (status = 404, description = "Service, project, or variable not found"),
         (status = 500, description = "Internal server error")
@@ -3215,18 +3586,16 @@ async fn get_service_environment_variable(
                 Json(var_info),
             ))
         }
-        Err(e) => match e.to_string().as_str() {
-            "Service not found" | "Project not found" | "Variable not found" => {
-                Err(not_found().detail(e.to_string()).build())
-            }
-            "Access denied for encrypted variable" => {
-                Err(forbidden().detail(e.to_string()).build())
-            }
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to get environment variable: {}", e),
-            )),
-        },
+        Err(e @ crate::services::ExternalServiceError::EncryptedVariableAccessDenied { .. }) => {
+            Err(forbidden().detail(e.to_string()).build())
+        }
+        Err(e @ crate::services::ExternalServiceError::EnvironmentVariableNotFound { .. }) => {
+            Err(not_found().detail(e.to_string()).build())
+        }
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to get environment variable: {e}"),
+        )),
     }
 }
 
@@ -3252,6 +3621,7 @@ async fn get_service_environment_variable(
     tag = "External Services",
     responses(
         (status = 200, description = "Connection credentials issued", body = RuntimeCredentialsResponse),
+        (status = 400, description = "The service type or its stored configuration cannot issue connection credentials"),
         (status = 403, description = "Plaintext secret access is not permitted"),
         (status = 404, description = "Service, project, or environment not found"),
         (status = 409, description = "Service is not linked to the project"),
@@ -3343,12 +3713,18 @@ fn runtime_credentials_problem(e: crate::services::ExternalServiceError) -> Prob
 }
 
 /// Get all environment variables for a service-project pair
+///
+/// Returns an object mapping each variable name the service provides to the
+/// project to `***`: this bulk read never returns values. Read one value
+/// through `GET /external-services/{id}/projects/{project_id}/environment/{var_name}`,
+/// which is audit-logged and says whether the variable is sensitive.
 #[utoipa::path(
     get,
     path = "/external-services/{id}/projects/{project_id}/environment",
     tag = "External Services",
     responses(
-        (status = 200, description = "List of environment variables", body = Vec<EnvironmentVariableInfo>),
+        (status = 200, description = "Map of variable name to its masked value (`***`)", body = HashMap<String, String>, example = json!({"POSTGRES_HOST": "***", "POSTGRES_PASSWORD": "***"})),
+        (status = 400, description = "The service's stored configuration cannot be used to build its variables"),
         (status = 404, description = "Service or project not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -3382,15 +3758,10 @@ async fn get_service_environment_variables(
         .await
     {
         Ok(response) => Ok((StatusCode::OK, Json(response.variables))),
-        Err(e) => match e.to_string().as_str() {
-            "Service not found" | "Project not found" => {
-                Err(not_found().detail(e.to_string()).build())
-            }
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to get environment variables: {}", e),
-            )),
-        },
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to get environment variables: {}", e),
+        )),
     }
 }
 
@@ -3430,13 +3801,10 @@ async fn get_project_service_environment_variables(
             }
             Ok((StatusCode::OK, Json(variables)))
         }
-        Err(e) => match e.to_string().as_str() {
-            "Project not found" => Err(not_found().detail(e.to_string()).build()),
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to get environment variables: {}", e),
-            )),
-        },
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to get environment variables: {}", e),
+        )),
     }
 }
 
@@ -3499,6 +3867,7 @@ async fn get_service_by_slug(
     tag = "External Services",
     responses(
         (status = 200, description = "List of environment variable names that would be provided", body = Vec<String>),
+        (status = 400, description = "The service's stored configuration cannot be used to build its variables"),
         (status = 404, description = "Service not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -3514,23 +3883,12 @@ async fn get_service_preview_environment_variable_names(
     permission_guard!(auth, ExternalServicesRead);
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
 
-    let options = EnvironmentVariableOptions {
-        include_docker: false,
-        include_runtime: false,
-        // names_only, so values aren't returned regardless.
-        mask_sensitive: true,
-        names_only: true,
-    };
-
     match app_state
         .external_service_manager
-        .get_environment_variables(id, None, None, options)
+        .get_service_preview_environment_variable_names(id)
         .await
     {
-        Ok(response) => {
-            let variable_names: Vec<String> = response.variables.keys().cloned().collect();
-            Ok((StatusCode::OK, Json(variable_names)))
-        }
+        Ok(variable_names) => Ok((StatusCode::OK, Json(variable_names))),
         Err(e) => match e.to_string().as_str() {
             "Service not found" => Err(not_found().detail("Service not found").build()),
             _ => Err(external_service_problem(
@@ -3548,6 +3906,7 @@ async fn get_service_preview_environment_variable_names(
     tag = "External Services",
     responses(
         (status = 200, description = "Preview of environment variables with sensitive values masked as ***", body = HashMap<String, String>),
+        (status = 400, description = "The service's stored configuration cannot be used to build its variables"),
         (status = 404, description = "Service not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -3597,6 +3956,7 @@ async fn get_service_preview_environment_variables_masked(
     tag = "External Services",
     responses(
         (status = 200, description = "Service environment variables in plaintext", body = HashMap<String, String>),
+        (status = 400, description = "The service's stored configuration cannot be used to build its variables"),
         (status = 403, description = "Caller cannot access a project linked to this service"),
         (status = 404, description = "Service not found"),
         (status = 500, description = "Internal server error")
@@ -3818,6 +4178,8 @@ async fn update_service_resources(
                         "memory_swap_mb".to_string(),
                         "nano_cpus".to_string(),
                     ],
+                    env_override_names: Vec::new(),
+                    env_overrides_cleared: false,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log for resource update: {}", e);
@@ -4052,6 +4414,7 @@ async fn update_service_log_ingestion(
         super::metrics_handlers::get_cluster_metrics_latest,
         super::metrics_handlers::get_node_metrics_reporting,
         super::metrics_handlers::list_node_alert_rules,
+        super::metrics_handlers::get_node_alert_rule,
         super::metrics_handlers::create_node_alert_rule,
         super::metrics_handlers::update_node_alert_rule,
         super::metrics_handlers::delete_node_alert_rule,
@@ -4091,6 +4454,9 @@ async fn update_service_log_ingestion(
         ServiceHealthStatusEntryResponse,
         ClusterHealthReportResponse,
         ClusterMemberHealthResponse,
+        crate::services::SwitchoverStatus,
+        crate::services::SwitchoverPhase,
+        crate::services::FencedMemberStatus,
         super::types::ClusterProtectionResponse,
         crate::services::ClusterProtectionState,
         crate::externalsvc::ServiceResourceLimits,
@@ -4152,12 +4518,154 @@ pub struct ExternalServiceApiDoc;
 
 #[cfg(test)]
 mod tests {
+    /// The bulk environment read returns a name-to-value map; the published
+    /// schema used to declare an array of `{name, sensitive, value}`, so
+    /// clients generated from it failed to decode the response.
+    #[test]
+    fn service_environment_response_is_declared_as_a_map() {
+        use utoipa::OpenApi;
+        let doc = serde_json::to_value(ExternalServiceApiDoc::openapi()).expect("doc serializes");
+        let schema = &doc["paths"]["/external-services/{id}/projects/{project_id}/environment"]
+            ["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["type"], "object", "{schema}");
+        assert_eq!(schema["additionalProperties"]["type"], "string", "{schema}");
+    }
+
     use super::super::metrics_handlers::require_access_to_any_linked_project;
     use super::*;
     use axum::response::IntoResponse;
     use sea_orm::MockDatabase;
     use std::sync::Mutex;
     use temps_entities::{external_services, project_services};
+
+    /// CodeRabbit on #2287: a deletion on an offline node (including the
+    /// rollback of a failed create) audits what it left there: the orphaned
+    /// containers and the projects whose credentials were not revoked. A
+    /// clean deletion audits neither field.
+    #[test]
+    fn a_deletion_audit_names_what_an_offline_node_kept() {
+        let context = AuditContext {
+            user_id: 1,
+            ip_address: None,
+            user_agent: "test".to_string(),
+        };
+        let deletion = crate::services::ServiceDeletion {
+            orphaned_containers: vec![crate::services::OrphanedServiceContainer {
+                node_id: 4,
+                node_name: "worker-4".to_string(),
+                container_name: "s3-assets".to_string(),
+                legacy_container_name: None,
+            }],
+            unrevoked_credential_project_ids: vec![3],
+        };
+        let audit = service_deleted_audit(
+            context.clone(),
+            11,
+            "assets".to_string(),
+            "s3".to_string(),
+            &deletion,
+            Some("could not link it to project 3".to_string()),
+        );
+        let json = serde_json::to_value(&audit).expect("audit serializes");
+        assert_eq!(
+            json["orphaned_containers"][0],
+            "'s3-assets' on node 'worker-4' (id 4)"
+        );
+        assert_eq!(json["unrevoked_credential_project_ids"][0], 3);
+        assert_eq!(json["rollback_reason"], "could not link it to project 3");
+
+        let clean = service_deleted_audit(
+            context,
+            11,
+            "assets".to_string(),
+            "s3".to_string(),
+            &crate::services::ServiceDeletion::default(),
+            None,
+        );
+        let json = serde_json::to_value(&clean).expect("audit serializes");
+        for field in [
+            "orphaned_containers",
+            "unrevoked_credential_project_ids",
+            "rollback_reason",
+        ] {
+            assert!(json.get(field).is_none(), "{field} omitted: {json}");
+        }
+    }
+
+    /// A password the assistant passes in `parameters` is one the model typed;
+    /// it is refused by name, without the value, and Temps generates it.
+    #[test]
+    fn assistant_supplied_service_credentials_are_refused_by_name() {
+        let parameters = HashMap::from([
+            ("password".to_string(), serde_json::json!("typed-in-chat")),
+            ("database".to_string(), serde_json::json!("app")),
+        ]);
+        let problem = refuse_assistant_supplied_secrets(&parameters)
+            .expect_err("a supplied password is refused");
+        assert_eq!(problem.status_code, axum::http::StatusCode::BAD_REQUEST);
+        let body = serde_json::to_string(&problem.body).expect("problem body serializes");
+        assert!(body.contains("password"), "{body}");
+        assert!(!body.contains("typed-in-chat"), "{body}");
+        let without = HashMap::from([("database".to_string(), serde_json::json!("app"))]);
+        assert!(refuse_assistant_supplied_secrets(&without).is_ok());
+    }
+
+    /// These handlers reach an engine call whose bad-input or unsupported
+    /// error `external_service_problem` answers with a 400.
+    #[test]
+    fn handlers_that_can_answer_an_engine_400_declare_it() {
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        for (method, path) in [
+            ("post", "/external-services/{id}/start"),
+            ("post", "/external-services/{id}/stop"),
+            (
+                "get",
+                "/external-services/{id}/projects/{project_id}/environment/{var_name}",
+            ),
+            (
+                "get",
+                "/external-services/{id}/projects/{project_id}/environment",
+            ),
+            ("get", "/external-services/{id}/preview-environment-names"),
+            ("get", "/external-services/{id}/preview-environment-masked"),
+            ("get", "/external-services/{id}/environment"),
+            (
+                "post",
+                "/external-services/{id}/projects/{project_id}/environments/{environment_id}/runtime-credentials",
+            ),
+        ] {
+            let responses = &spec["paths"][path][method]["responses"];
+            assert!(
+                responses.is_object(),
+                "{method} {path} is not in the API document"
+            );
+            assert!(
+                responses.get("400").is_some(),
+                "{method} {path} does not declare a 400"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_project_or_service_is_a_404_whatever_the_caller_was_doing() {
+        use crate::services::ExternalServiceError as E;
+        for error in [
+            E::ProjectNotFound { id: 999 },
+            E::ServiceNotFound { id: 999 },
+            E::ServiceNotFoundByName {
+                name: "999".to_string(),
+            },
+            E::ServiceNotFoundBySlug {
+                slug: "999".to_string(),
+            },
+        ] {
+            let problem = external_service_problem(&error, "Failed to list services".to_string());
+            assert_eq!(problem.status_code, StatusCode::NOT_FOUND, "{error}");
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("999"), "{body}");
+        }
+    }
 
     #[derive(Clone, Default)]
     struct RecordingAuditLogger {
@@ -4169,7 +4677,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             operation: &dyn temps_core::AuditOperation,
-        ) -> Result<(), temps_core::anyhow::Error> {
+        ) -> temps_core::AuditResult<()> {
             self.operations
                 .lock()
                 .expect("recording audit mutex should not be poisoned")
@@ -4243,6 +4751,72 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// A delete that unlinked several projects reconciles every one of them,
+    /// even when an earlier one fails: the service is already gone, so a
+    /// retried delete could never reach a project skipped here.
+    #[tokio::test]
+    async fn a_failed_reconciliation_still_reconciles_every_other_unlinked_project() {
+        let recorder = Arc::new(RecordingNetworkReconciler {
+            project_ids: Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> = recorder.clone();
+
+        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100])
+            .await
+            .expect_err("a failed reconciliation is reported");
+
+        assert_eq!(
+            *recorder.project_ids.lock().unwrap(),
+            vec![99, 100],
+            "the second project is reconciled after the first failed"
+        );
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
+    }
+
+    /// An unlink revokes network access after its change is committed, and a
+    /// retry answers 404, so a client that disconnects must not cancel it.
+    #[tokio::test]
+    async fn a_revocation_ends_although_its_request_went_away() {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            super::run_to_completion("unlink a service from a project", 7, async move {
+                let _ = released.await;
+                let _ = done.send(());
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(request.is_err(), "the request gives up first");
+
+        release.send(()).expect("the work still waits");
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+            .await
+            .expect("the work ends without its request")
+            .expect("the work was not cancelled");
+    }
+
+    #[tokio::test]
+    async fn work_that_panics_is_a_500_naming_the_service() {
+        let problem =
+            super::run_to_completion::<()>("delete a service", 7, async { panic!("boom") })
+                .await
+                .expect_err("reported");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("delete a service") && detail.contains('7'),
+            "{detail}"
+        );
     }
 
     #[tokio::test]
@@ -4324,13 +4898,22 @@ mod tests {
             created_by_user_id: Some(1),
             continuous_archive_s3_source_id: None,
             continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let linked_service = project_services::Model {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             project_id: 99,
             service_id: 17,
             created_at: now,
@@ -4392,6 +4975,7 @@ mod tests {
                 project_id: 7,
                 database_provisioning_mode: Default::default(),
                 custom_database_name: None,
+                env_aliases: Default::default(),
             }),
         )
         .await;
@@ -4440,11 +5024,20 @@ mod tests {
             continuous_archive_pinned_at: None,
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
+            workload_mode: Default::default(),
         };
         let linked_service = project_services::Model {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             // `NarrowedServiceAccessChecker` grants only read in project 99.
             project_id: 99,
             service_id: 17,
@@ -4709,6 +5302,23 @@ mod tests {
         }
     }
 
+    /// A cluster operation whose node turned the exec away (nothing ran)
+    /// is a 409 "Node Busy" naming the node and why, never a 500.
+    #[test]
+    fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
+        let error = crate::services::ExternalServiceError::NodeBusy {
+            node: "worker-1".to_string(),
+            route: "/agent/services/exec".to_string(),
+            detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
+        };
+        let problem = cluster_operation_problem(&error, "promote cluster member");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["title"], "Node Busy");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("worker-1"), "{detail}");
+        assert!(detail.contains("already owns that container"), "{detail}");
+    }
+
     #[test]
     fn service_name_errors_return_actionable_conflict() {
         let error = crate::services::ExternalServiceError::ServiceNameConflict {
@@ -4721,6 +5331,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Choose a unique name"));
+    }
+
+    /// Reported: re-pointing an HA cluster's archive source answered 500.
+    #[test]
+    fn continuous_archiving_a_cluster_is_a_conflict_not_a_server_error() {
+        let error = crate::services::ExternalServiceError::ContinuousArchiveUnsupported {
+            service_id: 9,
+            name: "orders".to_string(),
+            reason: "it is an HA cluster".to_string(),
+        };
+        let problem = external_service_problem(&error, "fallback".to_string());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "CONTINUOUS_ARCHIVE_UNSUPPORTED");
+        assert_eq!(problem.body["service_id"], 9);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("'orders'"), "{detail}");
+        assert!(detail.contains("HA cluster"), "{detail}");
     }
 
     #[test]
@@ -4936,11 +5563,79 @@ mod tests {
         );
     }
 
+    fn engine_error(
+        source: crate::externalsvc::EngineError,
+    ) -> crate::services::ExternalServiceError {
+        crate::services::ExternalServiceError::Engine {
+            service_id: Some(7),
+            source: Box::new(source),
+        }
+    }
+
+    /// An engine's verdict reaches the client with its own status and the
+    /// service ID, not as the handler's generic 500.
+    #[test]
+    fn engine_errors_keep_their_status_through_the_shared_mapping() {
+        use crate::externalsvc::EngineError;
+        for (source, expected) in [
+            (
+                EngineError::invalid_input("orders", "Missing port parameter"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                EngineError::not_found("orders", "Imported container 'pg' not found"),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                EngineError::conflict("orders", "already exists"),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let problem =
+                external_service_problem(&engine_error(source), "generic detail".to_string());
+            assert_eq!(problem.status_code, expected);
+            assert_eq!(
+                problem.body.get("service_id").and_then(|v| v.as_i64()),
+                Some(7)
+            );
+            assert_ne!(
+                problem.body.get("detail").and_then(|v| v.as_str()),
+                Some("generic detail")
+            );
+        }
+    }
+
+    /// `upgrade_service` used to find this case by matching on the message.
+    #[test]
+    fn an_upgrade_the_engine_does_not_implement_is_a_400() {
+        let error = engine_error(crate::externalsvc::EngineError::unsupported(
+            "orders",
+            crate::ServiceType::Redis,
+            "Upgrade",
+        ));
+        let problem = upgrade_error_problem(&error).expect("mapped");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_health_check_on_a_missing_service_is_a_404() {
+        let problem =
+            service_health_problem(crate::services::ExternalServiceError::ServiceNotFound {
+                id: 7,
+            });
+        assert_eq!(problem.status_code, StatusCode::NOT_FOUND);
+        let problem =
+            service_health_problem(crate::services::ExternalServiceError::InternalError {
+                reason: "boom".to_string(),
+            });
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     /// Everything else keeps the caller's context and its 500.
     #[test]
     fn unrelated_errors_keep_their_context_and_status() {
-        let error = crate::services::ExternalServiceError::ServiceNotFoundByName {
-            name: "missing".to_string(),
+        let error = crate::services::ExternalServiceError::InternalError {
+            reason: "disk full".to_string(),
         };
         let problem = external_service_problem(&error, "Failed to load service".to_string());
         assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
@@ -4954,10 +5649,17 @@ mod tests {
     fn credential_reveal_fails_closed_when_audit_write_fails() {
         assert!(require_reveal_audit(Ok(()), "audit failed").is_ok());
         let problem = require_reveal_audit(
-            Err(temps_core::anyhow::anyhow!("database unavailable")),
+            Err(temps_core::AuditError::write(
+                "SERVICE_PARAMETER_REVEALED",
+                "database unavailable",
+            )),
             "audit failed",
         )
         .expect_err("reveal must fail when its audit cannot be written");
+        assert_eq!(problem.body["detail"], "audit failed");
+        assert!(!serde_json::to_string(&problem.body)
+            .unwrap()
+            .contains("database unavailable"));
         assert_eq!(
             problem.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
@@ -5117,8 +5819,16 @@ mod tests {
             created_by_user_id: None,
             continuous_archive_s3_source_id: None,
             continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -5288,19 +5998,440 @@ mod tests {
             created_by_user_id: None,
             continuous_archive_s3_source_id: None,
             continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let link = project_services::Model {
             id: 1,
             database_provisioning_mode: "project_environment".to_string(),
             custom_database_name: None,
+            env_aliases: serde_json::json!({}),
             project_id: 99,
             service_id: 17,
             created_at: now,
             updated_at: now,
         };
         (service, link)
+    }
+
+    /// A 404 in RFC 7807 shape, naming what was looked for.
+    fn assert_not_found_problem(problem: Problem, expected_detail: &str) {
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::NOT_FOUND,
+            "{problem:?}"
+        );
+        assert_eq!(
+            problem.body.get("detail").and_then(|v| v.as_str()),
+            Some(expected_detail)
+        );
+        assert!(problem.body.contains_key("title"), "{problem:?}");
+        let response = problem.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+    }
+
+    /// Query results in order: the ownership guard's two lookups for an
+    /// existing cluster service, then `rest`, which the route under test reads.
+    fn cluster_route_state<const N: usize>(rest: [Vec<sea_orm::MockRow>; N]) -> Arc<AppState> {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "cluster-route-not-found-test",
+        ));
+        let (mut service, link) = preview_service(&encryption_service);
+        service.topology = "cluster".to_string();
+        let mut mock = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service]])
+            .append_query_results([vec![link]]);
+        for rows in rest {
+            mock = mock.append_query_results([rows]);
+        }
+        preview_state(
+            Arc::new(mock.into_connection()),
+            encryption_service,
+            vec![99],
+        )
+    }
+
+    fn cluster_service_row() -> sea_orm::MockRow {
+        let encryption_service = temps_core::EncryptionService::new_from_password("row");
+        let (mut service, _) = preview_service(&encryption_service);
+        service.topology = "cluster".to_string();
+        sea_orm::IntoMockRow::into_mock_row(service)
+    }
+
+    fn admin() -> RequireAuth {
+        RequireAuth(test_auth_context_with_role(temps_auth::Role::Admin))
+    }
+
+    #[tokio::test]
+    async fn retry_cluster_on_a_missing_service_is_a_404_problem() {
+        let result = retry_cluster(
+            State(cluster_route_state([Vec::new()])),
+            Path(17),
+            admin(),
+            Extension(test_request_metadata()),
+            Json(RetryClusterRequest {
+                members: Vec::new(),
+            }),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing service cannot be retried");
+        };
+        assert_not_found_problem(problem, "Service 17 not found");
+    }
+
+    #[tokio::test]
+    async fn add_cluster_member_on_a_missing_service_is_a_404_problem() {
+        let result = add_cluster_member(
+            State(cluster_route_state([Vec::new()])),
+            Path(17),
+            admin(),
+            Extension(test_request_metadata()),
+            Json(AddClusterMemberRequest {
+                role: "replica".to_string(),
+                node_id: None,
+            }),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing service cannot gain a member");
+        };
+        assert_not_found_problem(problem, "Service 17 not found");
+    }
+
+    #[tokio::test]
+    async fn get_cluster_member_with_a_missing_member_is_a_404_problem() {
+        let result = get_cluster_member(
+            State(cluster_route_state([Vec::new()])),
+            Path((17, 404)),
+            admin(),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing member cannot be read");
+        };
+        assert_not_found_problem(problem, "Cluster member 404 not found in service 17");
+    }
+
+    #[tokio::test]
+    async fn remove_cluster_member_with_a_missing_member_is_a_404_problem() {
+        let result = remove_cluster_member(
+            State(cluster_route_state([
+                vec![cluster_service_row()],
+                Vec::new(),
+            ])),
+            Path((17, 404)),
+            admin(),
+            Extension(test_request_metadata()),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing member cannot be removed");
+        };
+        assert_not_found_problem(problem, "Cluster member 404 not found in service 17");
+    }
+
+    #[tokio::test]
+    async fn promote_cluster_member_with_a_missing_member_is_a_404_problem() {
+        let result = promote_cluster_member(
+            State(cluster_route_state([
+                vec![cluster_service_row()],
+                Vec::new(),
+            ])),
+            Path((17, 404)),
+            admin(),
+            Extension(test_request_metadata()),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing member cannot be promoted");
+        };
+        assert_not_found_problem(problem, "Cluster member 404 not found in service 17");
+    }
+
+    #[tokio::test]
+    async fn toggle_service_metrics_on_a_missing_service_is_a_404_problem() {
+        let result = super::super::metrics_handlers::toggle_service_metrics(
+            admin(),
+            State(cluster_route_state([Vec::new()])),
+            Path(17),
+            Json(super::super::metrics_handlers::ToggleServiceMetricsRequest { enabled: true }),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a missing service cannot have its metrics enabled");
+        };
+        assert_not_found_problem(problem, "Service 17 not found");
+    }
+
+    /// Query results in order: the ownership guard, `get_service_details`, then
+    /// `delete_service` up to the check that finds the link.
+    #[tokio::test]
+    async fn delete_service_with_linked_projects_is_a_400_problem() {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "delete-linked-service-test",
+        ));
+        let (service, link) = preview_service(&encryption_service);
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([vec![link.clone()]])
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([vec![service]])
+            .append_query_results([Vec::<external_services::Model>::new()])
+            .append_query_results([vec![link]])
+            .into_connection();
+        let state = preview_state(Arc::new(db), encryption_service, vec![99]);
+
+        let result = delete_service(
+            State(state),
+            Path(17),
+            Query(DeleteServiceQuery::default()),
+            admin(),
+            Extension(test_request_metadata()),
+        )
+        .await;
+        let Err(problem) = result else {
+            panic!("a service with linked projects cannot be deleted");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{problem:?}"
+        );
+        let detail = problem.body.get("detail").and_then(|v| v.as_str());
+        assert!(
+            detail.is_some_and(|detail| detail.contains("17") && detail.contains("unlink=true")),
+            "{problem:?}"
+        );
+    }
+
+    /// A custom key holding exactly what deleting and unlinking need.
+    fn service_deleter_key() -> temps_auth::AuthContext {
+        let user = match test_auth_context_with_role(temps_auth::Role::User).user {
+            Some(user) => user,
+            None => panic!("session context has a user"),
+        };
+        temps_auth::AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![
+                temps_auth::Permission::ExternalServicesRead,
+                temps_auth::Permission::ExternalServicesWrite,
+                temps_auth::Permission::ExternalServicesDelete,
+            ]),
+            "service-deleter".to_string(),
+            31,
+        )
+    }
+
+    /// The service of `preview_service`, linked to projects 99 and 100.
+    fn service_linked_to_two_projects() -> (
+        Arc<temps_core::EncryptionService>,
+        external_services::Model,
+        Vec<project_services::Model>,
+    ) {
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "delete-unlink-service-test",
+        ));
+        let (service, link) = preview_service(&encryption_service);
+        let mut other = link.clone();
+        other.id = 2;
+        other.project_id = 100;
+        (encryption_service, service, vec![link, other])
+    }
+
+    async fn delete_with_unlink(
+        state: Arc<AppState>,
+        auth: temps_auth::AuthContext,
+    ) -> Result<axum::response::Response, Problem> {
+        delete_service(
+            State(state),
+            Path(17),
+            Query(DeleteServiceQuery { unlink: true }),
+            RequireAuth(auth),
+            Extension(test_request_metadata()),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    }
+
+    /// Every statement the refused call sent: none may delete or unlink.
+    fn assert_nothing_deleted(db: Arc<sea_orm::DatabaseConnection>) {
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the handler state still holds the mock database");
+        };
+        let statements = format!("{:?}", db.into_transaction_log());
+        assert!(
+            !statements.to_ascii_uppercase().contains("DELETE"),
+            "a refused delete must not unlink or delete anything: {statements}"
+        );
+    }
+
+    /// Before: deleting needed zero links, so a linked service could only be
+    /// removed in two steps, the second reachable only by its creator or an
+    /// administrator. After: `unlink=true` does both, but only for a caller
+    /// allowed to unlink every linked project. Access to one is not enough,
+    /// and nothing is deleted or audited when refused.
+    #[tokio::test]
+    async fn delete_with_unlink_needs_write_on_every_linked_project() {
+        let (encryption_service, service, links) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // The ownership guard: the service and its links.
+            .append_query_results([vec![service]])
+            .append_query_results([links.clone()])
+            // The projects the delete would unlink.
+            .append_query_results([links])
+            .into_connection();
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99]);
+
+        let Err(problem) = delete_with_unlink(state, service_deleter_key()).await else {
+            panic!("a key without access to project 100 must not unlink it");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
+            "{problem:?}"
+        );
+        assert_nothing_deleted(db);
+    }
+
+    /// A key scoped to one project cannot unlink a service from another one,
+    /// even when its user could.
+    #[tokio::test]
+    async fn delete_with_unlink_refuses_a_key_scoped_to_one_of_the_projects() {
+        let (encryption_service, service, links) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // A scoped key's guard checks the link to its own project.
+            .append_query_results([vec![links[0].clone()]])
+            .append_query_results([links])
+            .append_query_results([vec![service]])
+            .into_connection();
+        let db = Arc::new(db);
+        let state = preview_state(db.clone(), encryption_service, vec![99, 100]);
+        let key = service_deleter_key().with_api_key_scope(Some(temps_auth::ApiKeyScope {
+            project_id: 99,
+            environment_id: None,
+        }));
+
+        let Err(problem) = delete_with_unlink(state, key).await else {
+            panic!("a key scoped to project 99 must not unlink project 100");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
+            "{problem:?}"
+        );
+        assert!(
+            problem
+                .body
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.ends_with("cross-project-access-denied")),
+            "{problem:?}"
+        );
+        assert_nothing_deleted(db);
+    }
+
+    /// A key without `external_services:delete` is refused before anything
+    /// is read, with or without `unlink`.
+    #[tokio::test]
+    async fn delete_service_refuses_a_key_without_external_services_delete() {
+        let (encryption_service, _, _) = service_linked_to_two_projects();
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let state = preview_state(Arc::new(db), encryption_service, vec![99, 100]);
+        let user = match test_auth_context_with_role(temps_auth::Role::User).user {
+            Some(user) => user,
+            None => panic!("session context has a user"),
+        };
+        let key = temps_auth::AuthContext::new_api_key(
+            user,
+            None,
+            Some(vec![temps_auth::Permission::ExternalServicesWrite]),
+            "no-delete".to_string(),
+            32,
+        );
+        let Err(problem) = delete_with_unlink(state, key).await else {
+            panic!("deleting needs external_services:delete");
+        };
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::FORBIDDEN,
+            "{problem:?}"
+        );
+    }
+
+    /// The bug class: the words in a message used to pick the status.
+    #[test]
+    fn cluster_routes_classify_by_variant_not_by_message() {
+        use crate::services::ExternalServiceError as E;
+
+        for (error, want) in [
+            // A refusal that happens to say "not found" is still a refusal.
+            (
+                E::ParameterValidationFailed {
+                    service_id: 1,
+                    reason: "replica not found in the monitor".to_string(),
+                },
+                axum::http::StatusCode::BAD_REQUEST,
+            ),
+            // A failure on our side that says "not found" is still a failure.
+            (
+                E::InternalError {
+                    reason: "Monitor's node 3 not found".to_string(),
+                },
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                E::ClusterMemberNotFound {
+                    service_id: 1,
+                    member_id: 2,
+                },
+                axum::http::StatusCode::NOT_FOUND,
+            ),
+            (
+                E::NodeNotFound {
+                    service_id: 1,
+                    node_id: 2,
+                },
+                axum::http::StatusCode::NOT_FOUND,
+            ),
+            (
+                E::ServiceNotFound { id: 1 },
+                axum::http::StatusCode::NOT_FOUND,
+            ),
+            // Its message says "Cannot remove", which used to be a 400.
+            (
+                E::ClusterMemberProvisioning {
+                    service_id: 1,
+                    action: "remove a member from",
+                    container_name: "postgres-ha-1".to_string(),
+                    status: "creating".to_string(),
+                },
+                axum::http::StatusCode::CONFLICT,
+            ),
+        ] {
+            assert_eq!(
+                cluster_operation_problem(&error, "do a thing").status_code,
+                want,
+                "{error}"
+            );
+        }
     }
 
     fn preview_state(
@@ -5350,6 +6481,47 @@ mod tests {
                 destinations: Some(0),
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn data_import_writes_require_a_write_grant_on_a_linked_project() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        // The same instance-level User can read both projects but only
+        // write project 7. An unconfirmed replacement must reach validation
+        // for that writer and be denied earlier for the viewer.
+        let start = "/external-services/17/data-imports";
+        let cancel = "/external-services/17/data-imports/42/cancel";
+        let replacement = r#"{"source_url":"postgres://db.example.invalid/app","target_database":"app","replace":true}"#;
+        for (project_id, path, body, expected) in [
+            (99, start, replacement, StatusCode::FORBIDDEN),
+            (99, cancel, "", StatusCode::FORBIDDEN),
+            (7, start, replacement, StatusCode::BAD_REQUEST),
+        ] {
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+                "data-import-project-role-test",
+            ));
+            let (service, mut link) = preview_service(&encryption);
+            link.project_id = project_id;
+            let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .append_query_results([vec![link]])
+                .into_connection();
+            let mut state = preview_state(Arc::new(db), encryption, vec![project_id]);
+            Arc::get_mut(&mut state)
+                .expect("fresh state")
+                .project_access_checker = Some(Arc::new(NarrowedServiceAccessChecker));
+            let app = crate::handlers::data_import_handlers::configure_routes().with_state(state);
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .extension(test_auth_context_with_role(temps_auth::Role::User))
+                .extension(test_request_metadata())
+                .body(Body::from(body))
+                .expect("data import request");
+            let response = app.oneshot(request).await.expect("data import response");
+            assert_eq!(response.status(), expected, "project {project_id}, {path}");
+        }
     }
 
     #[tokio::test]
@@ -5458,5 +6630,21 @@ mod tests {
                 "{handler_name} must verify the caller can access service {{id}}"
             );
         }
+    }
+
+    /// CodeRabbit on #2287: a deletion whose alarms could not record the
+    /// service answers 503, says nothing was deleted and names the service.
+    #[test]
+    fn an_unprepared_deletion_answers_503() {
+        let problem = super::deletion_not_prepared(42);
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("service 42") && detail.contains("Nothing was deleted"),
+            "{detail}"
+        );
     }
 }

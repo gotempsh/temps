@@ -43,6 +43,11 @@ const RELAY_COMMENT: &str = "temps-mesh-relay-v1";
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct OverlayForwardRule {
     physical_input: Option<String>,
+    /// `--physdev-is-bridged`: match only frames the bridge forwards, not
+    /// packets the host routes. Rules Temps writes now leave it off (see
+    /// [`OverlayForwardRule::ingress`]); a rule that has it is the previous
+    /// shape and is replaced.
+    bridged_only: bool,
     output: Option<String>,
     source: String,
     destination: String,
@@ -57,6 +62,13 @@ impl OverlayForwardRule {
             // hosts. physdev preserves the actual ingress bridge port and
             // lets us keep this exception restricted to trusted VXLAN input.
             physical_input: Some(config.vxlan_dev_name.clone()),
+            // Not only bridged: a peer addresses its frames to this node's
+            // bridge MAC and the host routes them on to the container
+            // (`crate::overlay_unicast`), so they reach FORWARD as routed
+            // packets that still carry the VXLAN port as their physical
+            // input. Frames from a peer on an older version, sent straight
+            // to a container's MAC, are bridged and match too.
+            bridged_only: false,
             output: None,
             source: peer.compute_cidr.to_string(),
             destination: alloc.compute_cidr.to_string(),
@@ -66,13 +78,11 @@ impl OverlayForwardRule {
     fn args(&self, operation: &str) -> Vec<String> {
         let mut args = vec![operation.to_string(), OVERLAY_FORWARD_CHAIN.to_string()];
         if let Some(input) = &self.physical_input {
-            args.extend([
-                "-m".to_string(),
-                "physdev".to_string(),
-                "--physdev-is-bridged".to_string(),
-                "--physdev-in".to_string(),
-                input.clone(),
-            ]);
+            args.extend(["-m".to_string(), "physdev".to_string()]);
+            if self.bridged_only {
+                args.push("--physdev-is-bridged".to_string());
+            }
+            args.extend(["--physdev-in".to_string(), input.clone()]);
         }
         args.extend([
             "-s".to_string(),
@@ -143,7 +153,7 @@ pub async fn baseline_is_current(
 /// Table owning the WireGuard mesh lockdown. Separate from [`TABLE`] so it
 /// can be in place before `temps-wg0` exists, independently of whether the
 /// overlay itself has bootstrapped.
-const MESH_TABLE: &str = "temps_mesh";
+const MESH_TABLE: &str = crate::mesh::MESH_TABLE;
 
 /// Whether the mesh lockdown this host should have is installed.
 pub async fn mesh_lockdown_state(lockdown: &MeshLockdown) -> crate::Result<LockdownState> {
@@ -185,76 +195,12 @@ pub async fn ensure_mesh_lockdown(lockdown: &MeshLockdown) -> crate::Result<bool
     Ok(true)
 }
 
-/// The mesh carries VXLAN between nodes, plus (on workers) the control
-/// plane's connections to published container ports. Without this table it
-/// would also be a path from every peer to anything the host binds on
-/// 0.0.0.0 (the control plane's database, agent APIs) and, since Docker
-/// enables forwarding, a route through the node into its own LAN — reachable
-/// even where a cloud firewall guards the public addresses. The icmp rule is
-/// IPv4-only on purpose: the mesh carries no IPv6.
 fn render_mesh_lockdown(lockdown: &MeshLockdown) -> String {
-    let wg = MESH_INTERFACE;
-    let vxlan_port = lockdown.vxlan_port;
-    let mesh = lockdown.mesh;
-    let marker = mesh_lockdown_marker(lockdown);
-    let node_api = lockdown
-        .node_api_port
-        .map(|port| {
-            format!(
-                "add rule inet {MESH_TABLE} input iifname \"{wg}\" ip saddr {mesh} tcp dport {port} accept\n"
-            )
-        })
-        .unwrap_or_default();
-    // A worker's agent API, for the control plane only (mutual TLS on top).
-    let agent_api = lockdown
-        .agent_api
-        .map(|api| {
-            format!(
-                "add rule inet {MESH_TABLE} input iifname \"{wg}\" ip saddr {} tcp dport {} accept\n",
-                api.from, api.port
-            )
-        })
-        .unwrap_or_default();
-    // A hub forwards between members (ADR 048 D4): in from the tunnel and
-    // straight back into it, mesh address to mesh address. Each member's own
-    // input rules still decide what it accepts.
-    let relay = if lockdown.relay {
-        format!(
-            "add rule inet {MESH_TABLE} forward iifname \"{wg}\" oifname \"{wg}\" ip saddr {mesh} ip daddr {mesh} accept\n"
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "
-add table inet {MESH_TABLE}
-delete table inet {MESH_TABLE}
-add table inet {MESH_TABLE}
-
-# Ahead of temps_network (-100) and Docker's chains.
-add chain inet {MESH_TABLE} input {{ type filter hook input priority -110; policy accept; }}
-add rule inet {MESH_TABLE} input counter comment \"{marker}\"
-add rule inet {MESH_TABLE} input iifname \"{wg}\" ct state established,related accept
-add rule inet {MESH_TABLE} input iifname \"{wg}\" udp dport {vxlan_port} accept
-add rule inet {MESH_TABLE} input iifname \"{wg}\" icmp type echo-request accept
-{node_api}{agent_api}add rule inet {MESH_TABLE} input iifname \"{wg}\" counter drop
-
-add chain inet {MESH_TABLE} forward {{ type filter hook forward priority -110; policy accept; }}
-add rule inet {MESH_TABLE} forward oifname \"{wg}\" ct state established,related accept
-{relay}add rule inet {MESH_TABLE} forward iifname \"{wg}\" ip saddr {mesh} ct status dnat accept
-add rule inet {MESH_TABLE} forward iifname \"{wg}\" counter drop
-add rule inet {MESH_TABLE} forward oifname \"{wg}\" counter drop
-"
-    )
+    crate::mesh::render_lockdown(lockdown)
 }
 
 fn mesh_lockdown_marker(lockdown: &MeshLockdown) -> String {
-    const MESH_LOCKDOWN_VERSION: &str = "v1";
-    let signature = format!("{MESH_LOCKDOWN_VERSION}|{lockdown:?}");
-    format!(
-        "temps-mesh-{MESH_LOCKDOWN_VERSION}-{}",
-        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, signature.as_bytes())
-    )
+    crate::mesh::lockdown_marker(lockdown)
 }
 
 /// Make this host relay mesh traffic between members (ADR 048 D4), or stop.
@@ -445,11 +391,11 @@ fn settle_mesh_forwarding(
 /// used the other backend (its own binary choice, or a host switched
 /// between them), and a rule added through the wrong one lands in a table
 /// Docker's drop does not consult.
-const IPTABLES_BACKENDS: [&str; 3] = ["iptables", "iptables-nft", "iptables-legacy"];
+pub(crate) const IPTABLES_BACKENDS: [&str; 3] = ["iptables", "iptables-nft", "iptables-legacy"];
 
 /// What `<backend> -S DOCKER-USER` said.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ChainProbe {
+pub(crate) enum ChainProbe {
     Present,
     /// The chain, or the whole table, does not exist on this backend.
     Absent,
@@ -477,7 +423,7 @@ async fn probe_docker_user(backend: &'static str) -> ChainProbe {
     }
 }
 
-fn classify_chain_probe(code: Option<i32>, stderr: &str) -> ChainProbe {
+pub(crate) fn classify_chain_probe(code: Option<i32>, stderr: &str) -> ChainProbe {
     if code == Some(0) {
         return ChainProbe::Present;
     }
@@ -973,6 +919,7 @@ fn parse_legacy_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
     }
     Some(OverlayForwardRule {
         physical_input: input,
+        bridged_only: false,
         output: None,
         source: source?,
         destination: destination?,
@@ -1040,7 +987,6 @@ fn parse_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
         index += 2;
     }
     if !physdev_module
-        || !physdev_is_bridged
         || physical_input.is_none()
         || !comment_module
         || comment.as_deref() != Some(RULE_COMMENT)
@@ -1050,6 +996,7 @@ fn parse_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
     }
     Some(OverlayForwardRule {
         physical_input,
+        bridged_only: physdev_is_bridged,
         output,
         source: source?,
         destination: destination?,
@@ -1212,19 +1159,13 @@ fn render_baseline(config: &NetworkConfig, alloc: &NodeAlloc, peers: &[Peer]) ->
         Transport::Vxlan { vni, port } => render_vxlan_ingress(config, alloc, peers, vni, port),
         Transport::Native => String::new(),
     };
-    // A service may already be attached to `temps-app-network` before it is
-    // attached to the overlay. Linux then keeps that first network as the
-    // container's default route, so replies to a remote overlay CIDR leave via
-    // the wrong interface and never traverse VXLAN. SNAT remote-node traffic
-    // to this node's overlay gateway. Conntrack reverses it on return, while
-    // local same-node traffic keeps its original source address.
-    let mut cross_node_snat = String::new();
-    for peer in peers {
-        cross_node_snat.push_str(&format!(
-            "add rule inet {TABLE} postrouting ip saddr {} ip daddr {cidr} snat to {}\n",
-            peer.compute_cidr, alloc.bridge_address
-        ));
-    }
+    // Cross-node traffic keeps its source address: a workload's overlay
+    // address is its identity to the receiving node's network policy (and
+    // the client address its logs show). The return path that address needs
+    // comes from the per-peer routes injected into every overlay-attached
+    // container on both workers and the control plane
+    // (`overlay_routes::sweep_container_routes`), not from SNAT to the local
+    // bridge, which would make every remote client look like this node.
     let marker = baseline_marker(config, alloc, peers);
     format!(
         "
@@ -1252,20 +1193,18 @@ add chain inet {table} input {{ type filter hook input priority -100; policy acc
 add rule inet {table} input counter comment \"{marker}\"
 
 add chain inet {table} postrouting {{ type nat hook postrouting priority 100; policy accept; }}
-{cross_node_snat}
 add rule inet {table} postrouting ip saddr {cidr} oifname != \"{bridge}\" masquerade
 ",
         table = TABLE,
         bridge = bridge,
         cidr = cidr,
         vxlan_ingress = vxlan_ingress,
-        cross_node_snat = cross_node_snat,
         marker = marker,
     )
 }
 
 fn baseline_marker(config: &NetworkConfig, alloc: &NodeAlloc, peers: &[Peer]) -> String {
-    const BASELINE_SCHEMA_VERSION: &str = "v7";
+    const BASELINE_SCHEMA_VERSION: &str = "v8";
 
     let mut peers = peers.to_vec();
     peers.sort_by_key(|peer| (peer.compute_cidr, peer.underlay_address, peer.node_id));
@@ -1982,11 +1921,11 @@ mod tests {
             baseline_marker(&cfg, &alloc, &[a.clone(), b.clone()]),
             baseline_marker(&cfg, &alloc, &[b, a])
         );
-        assert!(baseline_marker(&cfg, &alloc, &[]).starts_with("temps-baseline-v7-"));
+        assert!(baseline_marker(&cfg, &alloc, &[]).starts_with("temps-baseline-v8-"));
     }
 
     #[test]
-    fn baseline_snat_gives_dual_network_services_a_symmetric_return_path() {
+    fn baseline_keeps_the_source_address_of_cross_node_traffic() {
         let cfg = NetworkConfig::default();
         let alloc = NodeAlloc {
             node_id: Uuid::nil(),
@@ -2001,9 +1940,12 @@ mod tests {
         };
 
         let script = render_baseline(&cfg, &alloc, &[peer]);
-        assert!(script.contains(
-            "postrouting ip saddr 172.20.0.0/24 ip daddr 172.20.255.0/24 snat to 172.20.255.1"
-        ));
+        assert!(
+            !script.contains("snat"),
+            "a remote workload must reach local ones under its own address: {script}"
+        );
+        assert!(script
+            .contains("postrouting ip saddr 172.20.255.0/24 oifname != \"br-temps0\" masquerade"));
     }
 
     #[test]
@@ -2023,6 +1965,7 @@ mod tests {
         let rules = desired_overlay_rules(&cfg, &alloc, &[peer]);
         assert!(rules.contains(&OverlayForwardRule {
             physical_input: Some("vxlan-temps0".into()),
+            bridged_only: false,
             output: None,
             source: "172.20.0.0/24".into(),
             destination: "172.20.255.0/24".into(),
@@ -2032,19 +1975,51 @@ mod tests {
 
     #[test]
     fn parses_owned_iptables_rule_semantically() {
-        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-is-bridged --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
+        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
             .split_ascii_whitespace()
             .map(str::to_string)
             .collect::<Vec<_>>();
+        let parsed = parse_overlay_rule(&tokens);
         assert_eq!(
-            parse_overlay_rule(&tokens),
+            parsed.as_ref().map(|rule| rule.args("-A")),
+            Some(tokens.clone()),
+            "the parsed rule renders back to the same command"
+        );
+        assert_eq!(
+            parsed,
             Some(OverlayForwardRule {
                 physical_input: Some("vxlan-temps0".into()),
+                bridged_only: false,
                 output: None,
                 source: "172.20.0.0/24".into(),
                 destination: "172.20.255.0/24".into(),
             })
         );
+    }
+
+    #[test]
+    fn the_bridged_only_rule_is_recognised_as_owned_but_replaced() {
+        let cfg = NetworkConfig::default();
+        let alloc = NodeAlloc {
+            node_id: Uuid::nil(),
+            compute_cidr: "172.20.255.0/24".parse().unwrap(),
+            bridge_address: "172.20.255.1".parse().unwrap(),
+            underlay_address: "10.200.4.1".parse().unwrap(),
+        };
+        let peer = Peer {
+            node_id: Uuid::from_u128(1),
+            compute_cidr: "172.20.0.0/24".parse().unwrap(),
+            underlay_address: "10.200.4.2".parse().unwrap(),
+        };
+        // Routed ingress never matched this one: it must be swapped out, not
+        // kept, and not rejected as foreign.
+        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-is-bridged --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
+            .split_ascii_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let parsed = parse_overlay_rule(&tokens).expect("an owned rule");
+        assert!(parsed.bridged_only);
+        assert!(!desired_overlay_rules(&cfg, &alloc, &[peer]).contains(&parsed));
     }
 
     #[test]
@@ -2057,6 +2032,7 @@ mod tests {
             parse_legacy_overlay_rule(&tokens),
             Some(OverlayForwardRule {
                 physical_input: Some("vxlan-temps0".into()),
+                bridged_only: false,
                 output: None,
                 source: "172.20.0.0/24".into(),
                 destination: "172.20.255.0/24".into(),

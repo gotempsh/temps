@@ -61,8 +61,8 @@ pub trait LogStorage: Send + Sync + 'static {
 /// §1) — this is retained so the legacy key layout stays documented and
 /// tested for existing production objects the v1 read path in
 /// [`crate::store::chunk_store::ChunkStore`] still decodes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub fn build_storage_key(
     project_id: i32,
     external_service_id: Option<i32>,
@@ -92,7 +92,7 @@ pub fn build_storage_key(
 /// Build the storage key for a v2 (ADR-046) log chunk object.
 ///
 /// Layout: `logs/{scope}/{env}/{service}/{YYYY-MM-DD}/{HH}/{container_id[..12]}-{first_ts_nanos}[-{suffix}].zst`,
-/// where `scope` follows the same rule as [`build_storage_key`]. The key is
+/// where `scope` follows the same rule as `build_storage_key`. The key is
 /// deterministic from `(container_id, first_ts, suffix)`. The writer passes
 /// the SHA256 of the encoded generation as suffix, so exact WAL replay re-PUTs
 /// identical bytes while different generations sharing a timestamp cannot
@@ -124,6 +124,35 @@ pub fn build_storage_key_v2(
         date = date.format("%Y-%m-%d"),
         ext = crate::chunk::V2_EXTENSION,
     )
+}
+
+/// Tag a compaction's merged chunk carries in its key: [`build_storage_key_v2`]
+/// with the suffix `c-<manifest id>`.
+pub const MERGED_KEY_TAG: &str = "c";
+
+/// Whether `key` names a compaction's merged chunk (`…-<first ts>-c-<id>.zst`,
+/// or a bare `…-<first ts>-c.zst`) rather than a chunk the writer stored,
+/// whose suffix is a content hash with no dash in it.
+pub fn is_merged_chunk_key(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let ext = format!(".{}", crate::chunk::V2_EXTENSION);
+    let Some(stem) = name.strip_suffix(ext.as_str()) else {
+        return false;
+    };
+    // The tag sits right after the first line's timestamp, all digits.
+    let tag = format!("-{MERGED_KEY_TAG}");
+    let after_first_ts = |head: &str| {
+        head.strip_suffix(tag.as_str()).is_some_and(|rest| {
+            rest.rsplit_once('-')
+                .is_some_and(|(_, ts)| !ts.is_empty() && ts.chars().all(|c| c.is_ascii_digit()))
+        })
+    };
+    if after_first_ts(stem) {
+        return true;
+    }
+    stem.rsplit_once('-').is_some_and(|(head, id)| {
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()) && after_first_ts(head)
+    })
 }
 
 #[cfg(test)]
@@ -187,6 +216,37 @@ mod tests {
         let compacted = build_storage_key_v2(2, None, "3", "web", ts, "abc123def456", Some("c"));
         assert_ne!(plain, compacted);
         assert!(compacted.ends_with("-c.zst"));
+    }
+
+    #[test]
+    fn merged_chunk_keys_are_told_from_written_ones() {
+        let ts: chrono::DateTime<chrono::Utc> = "2026-02-25T14:05:00Z".parse().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let merged = build_storage_key_v2(
+            2,
+            None,
+            "3",
+            "web",
+            ts,
+            "abc123def456",
+            Some(&format!("{MERGED_KEY_TAG}-{}", id.simple())),
+        );
+        assert!(is_merged_chunk_key(&merged), "{merged}");
+        let bare = build_storage_key_v2(2, None, "3", "web", ts, "abc123def456", Some("c"));
+        assert!(is_merged_chunk_key(&bare), "{bare}");
+
+        // What the writer stores: a content hash, or no suffix at all, even
+        // for a container whose id has `-c-` in it.
+        let hash = "c".repeat(64);
+        for container in ["abc123def456", "pg-c-1234567", "x-c"] {
+            for suffix in [Some(hash.as_str()), Some("cafe"), None] {
+                let written = build_storage_key_v2(2, None, "3", "web", ts, container, suffix);
+                assert!(!is_merged_chunk_key(&written), "{written}");
+            }
+        }
+        assert!(!is_merged_chunk_key(
+            "logs/2/3/web/2026-02-25/14/a-1-c.ndjson.zst"
+        ));
     }
 
     #[test]

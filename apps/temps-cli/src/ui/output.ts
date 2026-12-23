@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import chalk from 'chalk'
+import { sanitizeTerminalText } from './terminal.js'
 import { isQuietMode } from './spinner.js'
+import { EXIT_FAILURE, markFailed } from '../utils/exit-status.js'
 
 // In `--json` mode (quietMode === true) any stdout chrome corrupts the
 // machine-readable payload. Every stdout-writing helper below short-circuits
@@ -45,8 +47,30 @@ export function success(message: string): void {
   console.log(`${icons.success} ${colors.success(message)}`)
 }
 
-export function error(message: string): void {
+/**
+ * Print a failure on stderr and make the command exit non-zero. Use it, then
+ * `return`, wherever a command gives up: an invalid flag, a missing resource,
+ * a rejected request. A `warning()` leaves the exit status alone, so it is for
+ * what the command carries on despite.
+ */
+export function failure(message: string): void {
   console.error(`${icons.error} ${colors.error(message)}`)
+  markFailed(EXIT_FAILURE)
+}
+
+/** {@link failure} under its older name; both make the command exit non-zero. */
+export function error(message: string): void {
+  failure(message)
+}
+
+/**
+ * The user declined a confirmation or chose to cancel: say so and exit 1, so
+ * a caller can tell the change asked for did not happen. (Ctrl+C at a prompt
+ * exits 130 instead, through `handleError`.)
+ */
+export function cancelled(message = 'Cancelled'): void {
+  info(message)
+  markFailed(EXIT_FAILURE)
 }
 
 export function warning(message: string): void {
@@ -71,19 +95,22 @@ export function newline(): void {
 export function header(title: string): void {
   if (isQuietMode()) return
   console.log()
-  console.log(colors.bold(title))
-  console.log(colors.muted('─'.repeat(Math.min(title.length + 4, 60))))
+  const safeTitle = sanitizeTerminalText(title)
+  console.log(colors.bold(safeTitle))
+  console.log(colors.muted('─'.repeat(Math.min(safeTitle.length + 4, 60))))
 }
 
 export function keyValue(key: string, value: string | number | boolean | null | undefined): void {
   if (isQuietMode()) return
-  const displayValue = value === null || value === undefined ? colors.muted('not set') : String(value)
-  console.log(`  ${colors.muted(key + ':')} ${displayValue}`)
+  const displayValue = value === null || value === undefined
+    ? colors.muted('not set')
+    : sanitizeTerminalText(value)
+  console.log(`  ${colors.muted(sanitizeTerminalText(key) + ':')} ${displayValue}`)
 }
 
 export function list(items: string[], prefix = icons.bullet): void {
   if (isQuietMode()) return
-  items.forEach((item) => console.log(`  ${prefix} ${item}`))
+  items.forEach((item) => console.log(`  ${prefix} ${sanitizeTerminalText(item)}`))
 }
 
 export function box(content: string, title?: string): void {

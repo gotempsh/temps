@@ -191,9 +191,16 @@ impl From<CreatableServiceTypeRoute> for crate::externalsvc::ServiceType {
     }
 }
 
+/// A route segment that names no service type.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid service type: {service_type}")]
+pub struct InvalidServiceTypeRoute {
+    pub service_type: String,
+}
+
 impl ServiceTypeRoute {
     #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> anyhow::Result<Self> {
+    pub fn from_str(s: &str) -> Result<Self, InvalidServiceTypeRoute> {
         match s.to_lowercase().as_str() {
             "mariadb" => Ok(ServiceTypeRoute::Mariadb),
             "mongodb" => Ok(ServiceTypeRoute::Mongodb),
@@ -204,7 +211,9 @@ impl ServiceTypeRoute {
             "blob" => Ok(ServiceTypeRoute::Blob),
             "rustfs" => Ok(ServiceTypeRoute::Rustfs),
             "minio" => Ok(ServiceTypeRoute::Minio),
-            _ => Err(anyhow::anyhow!("Invalid service type: {}", s)),
+            _ => Err(InvalidServiceTypeRoute {
+                service_type: s.to_string(),
+            }),
         }
     }
 
@@ -774,6 +783,10 @@ pub struct LinkServiceRequest {
     /// Exact database name used when `database_provisioning_mode` is `custom`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_database_name: Option<String>,
+    /// Extra names for injected variables: app name → injected name, such as
+    /// `{"DATABASE_URL": "POSTGRES_URL"}`. The link injects both.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// Available Docker container that can be imported as a service
@@ -1080,6 +1093,15 @@ pub struct ClusterHealthReportResponse {
     /// cluster accepts SQL before its first standby is `secondary`; until
     /// then this is `not_protected`.
     pub protection: ClusterProtectionResponse,
+    /// The cluster's last planned switchover (Promote), while this process
+    /// remembers it: its phase and what it left the old primary as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switchover: Option<crate::services::SwitchoverStatus>,
+    /// Members Temps made read-only because the failover monitor is demoting
+    /// them while they still reported a writable state, so they could take
+    /// no write the new primary would lose.
+    #[serde(default)]
+    pub fenced_members: Vec<crate::services::FencedMemberStatus>,
 }
 
 /// Failover protection of a cluster, part of [`ClusterHealthReportResponse`].
@@ -1109,6 +1131,8 @@ impl From<crate::services::ClusterHealthReport> for ClusterHealthReportResponse 
                 state: protection.state,
                 detail: protection.detail,
             },
+            switchover: None,
+            fenced_members: Vec::new(),
         }
     }
 }

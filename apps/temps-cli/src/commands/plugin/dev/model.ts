@@ -20,6 +20,8 @@ export class DevError extends Error {
   constructor(
     message: string,
     readonly code = "invalid_params",
+    /** Which step of the authorization refused a call, as Temps names it. */
+    readonly reason?: string,
   ) {
     super(message);
     this.name = "PluginDevError";
@@ -72,7 +74,31 @@ export function manifest(value: unknown): PluginManifest {
       `Plugin ${value.name} requires a database; the development runner does not provision one.`,
     );
   grants(value.host_permissions ?? []);
-  return value as unknown as PluginManifest;
+  const asked = value.api_permissions ?? [];
+  if (
+    !Array.isArray(asked) ||
+    asked.some(
+      (entry) =>
+        !record(entry) ||
+        typeof entry.permission !== "string" ||
+        !["string", "undefined"].includes(typeof entry.reason),
+    )
+  )
+    throw new DevError(
+      "Plugin hello has invalid api_permissions: each needs a permission, and a reason that is text.",
+    );
+  // A missing reason is an empty one, as the platform reads it.
+  return {
+    ...value,
+    ...(value.api_permissions === undefined
+      ? {}
+      : {
+          api_permissions: asked.map((entry: Record<string, unknown>) => ({
+            permission: entry.permission,
+            reason: entry.reason ?? "",
+          })),
+        }),
+  } as unknown as PluginManifest;
 }
 export async function readJsonFile(path: string): Promise<unknown> {
   const file = Bun.file(path);

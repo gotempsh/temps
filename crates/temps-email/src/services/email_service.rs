@@ -76,12 +76,19 @@ pub struct ListEmailsOptions {
     pub from_address: Option<String>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
+    /// Projects whose emails the caller may not see. Emails with no project
+    /// stay listed.
+    pub hidden_project_ids: Vec<i32>,
 }
 
 enum IdempotencyDecision {
     New,
     Return(SendEmailResponse),
-    Resume(Box<emails::Model>),
+    /// The email to resume, and the lease this attempt took on its claim.
+    Resume {
+        email: Box<emails::Model>,
+        lease: chrono::DateTime<Utc>,
+    },
 }
 
 enum DeliveryClaim {
@@ -113,6 +120,12 @@ fn classify_provider_result(
         Ok(response) => ProviderDeliveryOutcome::Accepted(response),
         Err(EmailError::ProviderDeliveryUnknown(reason)) => {
             ProviderDeliveryOutcome::Unknown(reason)
+        }
+        // A deadline that fired after the payload left this process cannot
+        // prove the provider refused it, so it is ambiguous in exactly the
+        // same way and must never be retried either.
+        Err(error @ EmailError::ProviderTimeout { .. }) => {
+            ProviderDeliveryOutcome::Unknown(error.to_string())
         }
         Err(error) => ProviderDeliveryOutcome::Rejected(error),
     }
@@ -180,6 +193,10 @@ async fn send_with_retry(
             Err(EmailError::ProviderDeliveryUnknown(reason)) => {
                 // Ambiguous outcome — never retry.
                 return (ProviderDeliveryOutcome::Unknown(reason), 1u32);
+            }
+            Err(error @ EmailError::ProviderTimeout { .. }) => {
+                // The provider's own deadline fired: equally ambiguous.
+                return (ProviderDeliveryOutcome::Unknown(error.to_string()), 1u32);
             }
             Err(ref err)
                 if matches!(
@@ -280,6 +297,143 @@ fn validate_custom_headers(
     Ok(())
 }
 
+/// Strict bare email syntax check: rejects leading/trailing whitespace and
+/// delegates to the shared validator behind `/api/emails/validate`.
+fn is_valid_strict_email_address(address: &str) -> bool {
+    !address.is_empty()
+        && address == address.trim()
+        && crate::services::validation::is_valid_email_syntax(address)
+}
+
+/// A recipient as the providers take it: a bare address, or a mailbox with a
+/// display name (`Some One <someone@example.net>`), parsed the way the SMTP
+/// provider parses it. The address inside must pass the same strict check as
+/// a bare one, and the whole value must have no surrounding whitespace.
+fn is_valid_recipient(value: &str) -> bool {
+    if value.is_empty() || value != value.trim() {
+        return false;
+    }
+    if !value.contains('<') {
+        return is_valid_strict_email_address(value);
+    }
+    value
+        .parse::<lettre::message::Mailbox>()
+        .is_ok_and(|mailbox| is_valid_strict_email_address(mailbox.email.as_ref()))
+}
+
+/// Validate every recipient (`to`, `cc`, `bcc`) and optional `reply_to` address
+/// before writing audit records, storing the email, or attempting delivery.
+///
+/// The error names the field and the 1-based position, never the address:
+/// a resend validates addresses stored earlier, and its error must not hand
+/// them back to whoever asked for the resend.
+pub(crate) fn validate_email_recipients(
+    to: &[String],
+    cc: Option<&[String]>,
+    bcc: Option<&[String]>,
+    reply_to: Option<&str>,
+) -> Result<(), EmailError> {
+    if to.is_empty() {
+        return Err(EmailError::Validation(
+            "At least one recipient is required".to_string(),
+        ));
+    }
+
+    for (field, addresses) in [("to", Some(to)), ("cc", cc), ("bcc", bcc)] {
+        if let Some(addresses) = addresses {
+            for (index, address) in addresses.iter().enumerate() {
+                if !is_valid_recipient(address) {
+                    return Err(EmailError::Validation(format!(
+                        "Invalid {field} recipient address at position {}: use an address \
+                         like name@example.com or Name <name@example.com>, without \
+                         surrounding spaces",
+                        index + 1
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(reply_to) = reply_to {
+        if !is_valid_recipient(reply_to) {
+            return Err(EmailError::Validation(
+                "Invalid reply_to address: use an address like name@example.com or \
+                 Name <name@example.com>, without surrounding spaces"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod recipient_validation_tests {
+    use super::*;
+
+    fn message(result: Result<(), EmailError>) -> String {
+        match result {
+            Err(EmailError::Validation(message)) => message,
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn display_name_mailboxes_are_accepted_in_every_field() {
+        let named = vec!["Some One <someone@example.net>".to_string()];
+        assert!(validate_email_recipients(
+            &named,
+            Some(&["\"Ops, Team\" <ops@example.net>".to_string()]),
+            Some(&["<hidden@example.net>".to_string()]),
+            Some("Support <support@example.net>"),
+        )
+        .is_ok());
+        assert!(
+            validate_email_recipients(&["plain@example.net".to_string()], None, None, None).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_display_name_does_not_excuse_a_malformed_address() {
+        for bad in [
+            "Some One <not-an-email>",
+            "Some One <a@b@example.net>",
+            "Some One <someone@example.net",
+            " Some One <someone@example.net>",
+        ] {
+            assert!(
+                validate_email_recipients(&[bad.to_string()], None, None, None).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_error_names_the_field_and_position_but_never_the_address() {
+        let hidden = "private@example.net ";
+        let text = message(validate_email_recipients(
+            &["ok@example.net".to_string()],
+            None,
+            Some(&["fine@example.net".to_string(), hidden.to_string()]),
+            None,
+        ));
+        assert!(
+            text.contains("bcc recipient address at position 2"),
+            "{text}"
+        );
+        assert!(!text.contains("private"), "{text}");
+
+        let text = message(validate_email_recipients(
+            &["ok@example.net".to_string()],
+            None,
+            None,
+            Some("secret-reply"),
+        ));
+        assert!(text.contains("reply_to"), "{text}");
+        assert!(!text.contains("secret-reply"), "{text}");
+    }
+}
+
 impl EmailService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -313,7 +467,25 @@ impl EmailService {
     /// 4. If domain is configured and verified, send via provider and mark as "sent"
     /// 5. If domain is not configured or not verified, mark as "captured" (Mailhog-like behavior)
     pub async fn send(&self, request: SendEmailRequest) -> Result<SendEmailResponse, EmailError> {
-        self.send_with_context(request, None, None).await
+        self.send_with_context(request, None, None, History::Full)
+            .await
+    }
+
+    /// Send an email whose stored copy keeps no recipient and no content.
+    ///
+    /// For mail that carries a recipient's personal capability links (a
+    /// confirmation or unsubscribe link) to someone whose address is personal
+    /// data: the message is delivered through the normal pipeline (domain,
+    /// suppression list, provider), but the history row that `GET /emails`
+    /// shows holds [`WITHHELD_RECIPIENT`] and [`WITHHELD_BODY`] instead, so
+    /// neither the address nor a link outlives the send. Such an email is
+    /// never tracked and can never be resent.
+    pub async fn send_without_history(
+        &self,
+        request: SendEmailRequest,
+    ) -> Result<SendEmailResponse, EmailError> {
+        self.send_with_context(request, None, None, History::Withheld)
+            .await
     }
 
     /// Send from a deployment token's project scope.
@@ -326,8 +498,13 @@ impl EmailService {
         project_id: i32,
         idempotency_key: String,
     ) -> Result<SendEmailResponse, EmailError> {
-        self.send_with_context(request, Some((project_id, idempotency_key)), None)
-            .await
+        self.send_with_context(
+            request,
+            Some((project_id, idempotency_key)),
+            None,
+            History::Full,
+        )
+        .await
     }
 
     /// Deliver a captured email again, in place.
@@ -396,8 +573,13 @@ impl EmailService {
             });
         }
         info!(email_id = %email_id, project_id, "Resending captured project email");
-        self.send_with_context(request, Some((project_id, claim.idempotency_key)), None)
-            .await
+        self.send_with_context(
+            request,
+            Some((project_id, claim.idempotency_key)),
+            None,
+            History::Full,
+        )
+        .await
     }
 
     /// Claim and deliver an email that has no project, so no idempotency
@@ -477,7 +659,7 @@ impl EmailService {
             let result = match service.get(email_id).await {
                 Ok(queued) => {
                     service
-                        .send_with_context(request, None, Some((queued, &attempt)))
+                        .send_with_context(request, None, Some((queued, &attempt)), History::Full)
                         .await
                 }
                 Err(error) => Err(error),
@@ -648,6 +830,87 @@ impl EmailService {
         }
     }
 
+    /// Capture an email instead of handing it to the provider, and answer
+    /// with the state the email is left in. `active_model` carries the
+    /// capture: its status, and the reason where there is one.
+    ///
+    /// A project email is captured only while this attempt still holds
+    /// `project_lease` (see `capture_project_email`); any other email follows
+    /// its resend claim, if it has one.
+    async fn capture(
+        &self,
+        email_id: Uuid,
+        active_model: emails::ActiveModel,
+        resend_claim: Option<ResendClaim>,
+        project_lease: Option<chrono::DateTime<Utc>>,
+    ) -> Result<SendEmailResponse, EmailError> {
+        if let Some(lease) = project_lease {
+            return self
+                .capture_project_email(email_id, lease, active_model)
+                .await;
+        }
+        self.save_capture(email_id, active_model, resend_claim)
+            .await?;
+        Ok(SendEmailResponse {
+            id: email_id,
+            status: "captured".to_string(),
+            provider_message_id: None,
+        })
+    }
+
+    /// Capture a project email only while this attempt still holds the lease
+    /// it took on the email's idempotency claim, and the email is still
+    /// waiting for a delivery.
+    ///
+    /// A retry with the same Idempotency-Key takes the email over once the
+    /// lease lapses, and renews it. An attempt that stalled past its lease
+    /// would otherwise write `captured` over the retry's `sent`, and a
+    /// captured email can be delivered again. Such an attempt writes nothing
+    /// and answers with what the row says now, as a fenced-out delivery does.
+    async fn capture_project_email(
+        &self,
+        email_id: Uuid,
+        lease: chrono::DateTime<Utc>,
+        active_model: emails::ActiveModel,
+    ) -> Result<SendEmailResponse, EmailError> {
+        let transaction = self.db.begin().await?;
+        let claim = email_idempotency_keys::Entity::find()
+            .filter(email_idempotency_keys::Column::EmailId.eq(email_id))
+            .lock_exclusive()
+            .one(&transaction)
+            .await?
+            .ok_or_else(|| {
+                EmailError::EmailNotFound(format!("delivery claim for project email {email_id}"))
+            })?;
+        let current = emails::Entity::find_by_id(email_id)
+            .lock_exclusive()
+            .one(&transaction)
+            .await?
+            .ok_or_else(|| EmailError::EmailNotFound(email_id.to_string()))?;
+
+        if claim.lease_expires_at != lease || !email_delivery_is_retryable(&current) {
+            transaction.commit().await?;
+            warn!(
+                email_id = %email_id,
+                status = %current.status,
+                "Capture discarded; a newer delivery attempt owns the email"
+            );
+            return Ok(SendEmailResponse {
+                id: current.id,
+                status: current.status,
+                provider_message_id: current.provider_message_id,
+            });
+        }
+
+        active_model.update(&transaction).await?;
+        transaction.commit().await?;
+        Ok(SendEmailResponse {
+            id: email_id,
+            status: "captured".to_string(),
+            provider_message_id: None,
+        })
+    }
+
     /// `resend_of` resumes an existing, already-claimed email (see `resend`)
     /// instead of recording a new one; it is only used without a project
     /// context, since project emails resume through their idempotency claim.
@@ -656,6 +919,7 @@ impl EmailService {
         request: SendEmailRequest,
         project_context: Option<(i32, String)>,
         resend_of: Option<(emails::Model, &ResendAttempt)>,
+        history: History,
     ) -> Result<SendEmailResponse, EmailError> {
         let (resend_of, resend_attempt) = match resend_of {
             Some((email, attempt)) => (Some(email), Some(attempt)),
@@ -665,39 +929,71 @@ impl EmailService {
         debug!("Sending email from {} to {:?}", request.from, request.to);
 
         validate_custom_headers(request.headers.as_ref())?;
+        validate_email_recipients(
+            &request.to,
+            request.cc.as_deref(),
+            request.bcc.as_deref(),
+            request.reply_to.as_deref(),
+        )?;
 
         // Extract domain from 'from' address
-        let from_domain = request
-            .from
-            .split('@')
-            .nth(1)
-            .ok_or_else(|| EmailError::Validation("Invalid from address".to_string()))?;
+        let from_domain = if is_valid_strict_email_address(&request.from) {
+            request.from.rsplit_once('@').map(|(_, domain)| domain)
+        } else {
+            None
+        }
+        .ok_or_else(|| EmailError::Validation("Invalid from address".to_string()))?;
 
         // Look up domain by extracted domain name
         let domain = self.domain_service.find_by_domain_name(from_domain).await?;
 
-        if let Some((project_id, _)) = project_context.as_ref() {
-            let Some(domain) = domain.as_ref() else {
-                return Err(EmailError::DomainNotAuthorized {
-                    domain: from_domain.to_string(),
-                    project_id: *project_id,
-                });
+        // A project may send only from a sender domain granted to it. With
+        // no email provider configured at all nothing can be delivered, so
+        // the email is captured instead of refused, as an unscoped send is:
+        // the application works before email is set up and its messages are
+        // readable in the email history. The capture is stored with no
+        // domain, and a resend runs this check again, so it can never be
+        // delivered from a domain the project has not been granted.
+        let mut capture_note = None;
+        let domain = if let Some((project_id, _)) = project_context.as_ref() {
+            let authorized = match domain.as_ref() {
+                Some(domain) => {
+                    self.domain_service
+                        .is_authorized_for_project(domain.id, *project_id)
+                        .await?
+                }
+                None => false,
             };
-            if !self
-                .domain_service
-                .is_authorized_for_project(domain.id, *project_id)
-                .await?
-            {
+            if authorized {
+                domain
+            } else if self.provider_service.list().await?.is_empty() {
+                info!(
+                    project_id,
+                    sender_domain = %from_domain,
+                    "No email provider is configured; capturing the project's email instead of refusing it"
+                );
+                capture_note = Some(NO_PROVIDER_CAPTURE_NOTE);
+                None
+            } else {
                 return Err(EmailError::DomainNotAuthorized {
-                    domain: domain.domain.clone(),
+                    domain: domain
+                        .map(|domain| domain.domain)
+                        .unwrap_or_else(|| from_domain.to_string()),
                     project_id: *project_id,
                 });
             }
-        }
+        } else {
+            domain
+        };
 
         let payload_hash = project_context
             .as_ref()
             .map(|_| email_payload_hash(&request));
+        // The lease this attempt holds on a project email's idempotency
+        // claim. It fences the capture writes below: a retry that takes the
+        // email over renews the lease, and an attempt that stalled past it
+        // must not write over what the retry recorded.
+        let mut project_lease = None;
         let resume_email = if let Some(email) = resend_of {
             Some(email)
         } else if let (Some((project_id, idempotency_key)), Some(payload_hash)) =
@@ -708,7 +1004,10 @@ impl EmailService {
                 .await?
             {
                 IdempotencyDecision::Return(existing) => return Ok(existing),
-                IdempotencyDecision::Resume(email) => Some(*email),
+                IdempotencyDecision::Resume { email, lease } => {
+                    project_lease = Some(lease);
+                    Some(*email)
+                }
                 IdempotencyDecision::New => None,
             }
         } else {
@@ -724,9 +1023,11 @@ impl EmailService {
             .map(|email| email.id)
             .unwrap_or_else(Uuid::new_v4);
 
-        // Apply tracking transformations if enabled
-        let track_opens = request.track_opens;
-        let track_clicks = request.track_clicks;
+        // Apply tracking transformations if enabled. A withheld email is
+        // never tracked: its links would be stored for the click redirects.
+        let withheld = history == History::Withheld;
+        let track_opens = request.track_opens && !withheld;
+        let track_clicks = request.track_clicks && !withheld;
         let mut tracked_html = request.html.clone();
         let mut extracted_links = Vec::new();
 
@@ -741,31 +1042,29 @@ impl EmailService {
             }
         }
 
-        // Create email record - always store for visualization
+        // Create email record - always store for visualization; a withheld
+        // email stores a placeholder instead of its recipients and content.
+        let stored = StoredCopy::of(&request, tracked_html.clone(), history);
         let email = emails::ActiveModel {
             id: Set(email_id),
             domain_id: Set(domain.as_ref().map(|d| d.id)),
             project_id: Set(project_context.as_ref().map(|(project_id, _)| *project_id)),
             from_address: Set(request.from.clone()),
             from_name: Set(request.from_name.clone()),
-            to_addresses: Set(serde_json::to_value(&request.to)?),
-            cc_addresses: Set(request.cc.as_ref().map(serde_json::to_value).transpose()?),
-            bcc_addresses: Set(request.bcc.as_ref().map(serde_json::to_value).transpose()?),
+            to_addresses: Set(serde_json::to_value(&stored.to)?),
+            cc_addresses: Set(stored.cc.as_ref().map(serde_json::to_value).transpose()?),
+            bcc_addresses: Set(stored.bcc.as_ref().map(serde_json::to_value).transpose()?),
             reply_to: Set(request.reply_to.clone()),
             subject: Set(request.subject.clone()),
-            html_body: Set(request.html.clone()),
-            tracked_html_body: Set(tracked_html.clone()),
-            text_body: Set(request.text.clone()),
-            headers: Set(request
+            html_body: Set(stored.html),
+            tracked_html_body: Set(stored.tracked_html),
+            text_body: Set(stored.text),
+            headers: Set(stored
                 .headers
                 .as_ref()
                 .map(serde_json::to_value)
                 .transpose()?),
-            tags: Set(request
-                .tags
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()?),
+            tags: Set(stored.tags.as_ref().map(serde_json::to_value).transpose()?),
             status: Set("queued".to_string()),
             track_opens: Set(track_opens),
             track_clicks: Set(track_clicks),
@@ -781,14 +1080,13 @@ impl EmailService {
         {
             let transaction = self.db.begin().await?;
             let email_model = email.insert(&transaction).await?;
+            let lease = fence_token(Utc::now() + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS));
             let claim = email_idempotency_keys::ActiveModel {
                 project_id: Set(*project_id),
                 idempotency_key: Set(idempotency_key.clone()),
                 payload_hash: Set(payload_hash.clone()),
                 email_id: Set(email_id),
-                lease_expires_at: Set(
-                    Utc::now() + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS)
-                ),
+                lease_expires_at: Set(lease),
                 ..Default::default()
             };
 
@@ -799,15 +1097,39 @@ impl EmailService {
                     .await?
                 {
                     IdempotencyDecision::Return(existing) => return Ok(existing),
-                    IdempotencyDecision::Resume(email) => *email,
+                    IdempotencyDecision::Resume { email, lease } => {
+                        project_lease = Some(lease);
+                        *email
+                    }
                     IdempotencyDecision::New => return Err(insert_error.into()),
                 }
             } else {
                 transaction.commit().await?;
+                project_lease = Some(lease);
                 email_model
             }
         } else {
             email.insert(self.db.as_ref()).await?
+        };
+
+        // A capture taken before the sender domain existed, or before the
+        // project was granted it, has no domain. A retry that resolves one
+        // attaches it, so the delivery counts towards that domain; `domain`
+        // is only set here for a project that is authorized to use it.
+        let email_model = match (email_model.domain_id, domain.as_ref()) {
+            (None, Some(domain)) => {
+                emails::Entity::update_many()
+                    .col_expr(emails::Column::DomainId, Expr::value(domain.id))
+                    .filter(emails::Column::Id.eq(email_id))
+                    .filter(emails::Column::DomainId.is_null())
+                    .exec(self.db.as_ref())
+                    .await?;
+                emails::Model {
+                    domain_id: Some(domain.id),
+                    ..email_model
+                }
+            }
+            _ => email_model,
         };
 
         // Store extracted links for click tracking
@@ -888,14 +1210,9 @@ impl EmailService {
             )));
             active_model.sent_at = Set(Some(Utc::now()));
 
-            self.save_capture(email_id, active_model, resend_claim)
-                .await?;
-
-            return Ok(SendEmailResponse {
-                id: email_id,
-                status: "captured".to_string(),
-                provider_message_id: None,
-            });
+            return self
+                .capture(email_id, active_model, resend_claim, project_lease)
+                .await;
         }
 
         // If no domain configured, capture email without sending (Mailhog-like behavior)
@@ -909,9 +1226,11 @@ impl EmailService {
 
                 let mut active_model: emails::ActiveModel = email_model.into();
                 active_model.status = Set("captured".to_string());
+                active_model.error_message = Set(capture_note.map(str::to_string));
                 active_model.sent_at = Set(Some(Utc::now()));
 
-                self.save_capture(email_id, active_model, resend_claim)
+                let response = self
+                    .capture(email_id, active_model, resend_claim, project_lease)
                     .await?;
 
                 info!(
@@ -919,11 +1238,7 @@ impl EmailService {
                     email_id, request.from, to
                 );
 
-                return Ok(SendEmailResponse {
-                    id: email_id,
-                    status: "captured".to_string(),
-                    provider_message_id: None,
-                });
+                return Ok(response);
             }
         };
 
@@ -942,14 +1257,9 @@ impl EmailService {
             )));
             active_model.sent_at = Set(Some(Utc::now()));
 
-            self.save_capture(email_id, active_model, resend_claim)
-                .await?;
-
-            return Ok(SendEmailResponse {
-                id: email_id,
-                status: "captured".to_string(),
-                provider_message_id: None,
-            });
+            return self
+                .capture(email_id, active_model, resend_claim, project_lease)
+                .await;
         }
 
         // Try to get provider - if not configured, capture email
@@ -966,12 +1276,13 @@ impl EmailService {
         };
 
         // If no provider, mark as captured and return success
-        if provider.is_none() {
+        let Some(provider) = provider else {
             let mut active_model: emails::ActiveModel = email_model.into();
             active_model.status = Set("captured".to_string());
             active_model.sent_at = Set(Some(Utc::now()));
 
-            self.save_capture(email_id, active_model, resend_claim)
+            let response = self
+                .capture(email_id, active_model, resend_claim, project_lease)
                 .await?;
 
             info!(
@@ -979,14 +1290,8 @@ impl EmailService {
                 email_id, request.from, to
             );
 
-            return Ok(SendEmailResponse {
-                id: email_id,
-                status: "captured".to_string(),
-                provider_message_id: None,
-            });
-        }
-
-        let provider = provider.unwrap();
+            return Ok(response);
+        };
 
         // An inactive provider must never be used for delivery.  Treat it
         // exactly like "no provider configured" so callers get a predictable
@@ -1001,14 +1306,9 @@ impl EmailService {
             active_model.error_message =
                 Set(Some(format!("Email provider {} is inactive", provider.id)));
             active_model.sent_at = Set(Some(Utc::now()));
-            self.save_capture(email_id, active_model, resend_claim)
-                .await?;
-
-            return Ok(SendEmailResponse {
-                id: email_id,
-                status: "captured".to_string(),
-                provider_message_id: None,
-            });
+            return self
+                .capture(email_id, active_model, resend_claim, project_lease)
+                .await;
         }
 
         let provider_instance = match self
@@ -1027,14 +1327,9 @@ impl EmailService {
                 active_model.status = Set("captured".to_string());
                 active_model.error_message = Set(Some(format!("Provider unavailable: {}", e)));
                 active_model.sent_at = Set(Some(Utc::now()));
-                self.save_capture(email_id, active_model, resend_claim)
-                    .await?;
-
-                return Ok(SendEmailResponse {
-                    id: email_id,
-                    status: "captured".to_string(),
-                    provider_message_id: None,
-                });
+                return self
+                    .capture(email_id, active_model, resend_claim, project_lease)
+                    .await;
             }
         };
 
@@ -1454,7 +1749,7 @@ impl EmailService {
             }));
         }
 
-        let new_lease = now + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS);
+        let new_lease = fence_token(now + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS));
         let transaction = self.db.begin().await?;
         let acquired = email_idempotency_keys::Entity::update_many()
             .col_expr(
@@ -1483,7 +1778,10 @@ impl EmailService {
                 }
             }
             transaction.commit().await?;
-            Ok(IdempotencyDecision::Resume(Box::new(email)))
+            Ok(IdempotencyDecision::Resume {
+                email: Box::new(email),
+                lease: new_lease,
+            })
         } else {
             transaction.commit().await?;
             Ok(IdempotencyDecision::Return(SendEmailResponse {
@@ -1508,7 +1806,7 @@ impl EmailService {
         options: ListEmailsOptions,
     ) -> Result<(Vec<emails::Model>, u64), EmailError> {
         let page = options.page.unwrap_or(1);
-        let page_size = std::cmp::min(options.page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(options.page_size);
 
         let mut query = emails::Entity::find().order_by_desc(emails::Column::CreatedAt);
 
@@ -1518,6 +1816,14 @@ impl EmailService {
 
         if let Some(project_id) = options.project_id {
             query = query.filter(emails::Column::ProjectId.eq(project_id));
+        }
+
+        if !options.hidden_project_ids.is_empty() {
+            query = query.filter(
+                Condition::any()
+                    .add(emails::Column::ProjectId.is_null())
+                    .add(emails::Column::ProjectId.is_not_in(options.hidden_project_ids)),
+            );
         }
 
         if let Some(status) = options.status {
@@ -1530,7 +1836,9 @@ impl EmailService {
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        let items = paginator.fetch_page(page - 1).await?;
+        let items = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         Ok((items, total))
     }
@@ -1597,7 +1905,72 @@ fn delivery_status_is_retryable(status: &str, error_message: Option<&str>) -> bo
 }
 
 /// Prefix of the error recorded when every recipient was suppressed.
-const SUPPRESSED_RECIPIENTS_ERROR: &str = "Recipient(s) suppressed";
+pub const SUPPRESSED_RECIPIENTS_ERROR: &str = "Recipient(s) suppressed";
+
+/// Recorded on a project email captured because no email provider is
+/// configured, so the history says why it was not delivered.
+const NO_PROVIDER_CAPTURE_NOTE: &str =
+    "No email provider is configured; the email was captured instead of sent";
+
+/// Tag on an email sent with [`EmailService::send_without_history`].
+pub const WITHHELD_TAG: &str = "content-withheld";
+/// What the history shows instead of a withheld email's recipients.
+pub const WITHHELD_RECIPIENT: &str = "[withheld]";
+/// What the history shows instead of a withheld email's content.
+pub const WITHHELD_BODY: &str =
+    "The content of this email was not kept: it carried the recipient's personal links.";
+
+/// What the history row of an email keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    /// Recipients, content and headers, as sent.
+    Full,
+    /// Placeholders only; see [`EmailService::send_without_history`].
+    Withheld,
+}
+
+/// The fields of an email's history row that a withheld email replaces.
+struct StoredCopy {
+    to: Vec<String>,
+    cc: Option<Vec<String>>,
+    bcc: Option<Vec<String>>,
+    html: Option<String>,
+    tracked_html: Option<String>,
+    text: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    tags: Option<Vec<String>>,
+}
+
+impl StoredCopy {
+    fn of(request: &SendEmailRequest, tracked_html: Option<String>, history: History) -> Self {
+        match history {
+            History::Full => Self {
+                to: request.to.clone(),
+                cc: request.cc.clone(),
+                bcc: request.bcc.clone(),
+                html: request.html.clone(),
+                tracked_html,
+                text: request.text.clone(),
+                headers: request.headers.clone(),
+                tags: request.tags.clone(),
+            },
+            History::Withheld => {
+                let mut tags = request.tags.clone().unwrap_or_default();
+                tags.push(WITHHELD_TAG.to_string());
+                Self {
+                    to: vec![WITHHELD_RECIPIENT.to_string()],
+                    cc: None,
+                    bcc: None,
+                    html: None,
+                    tracked_html: None,
+                    text: Some(WITHHELD_BODY.to_string()),
+                    headers: None,
+                    tags: Some(tags),
+                }
+            }
+        }
+    }
+}
 
 /// A non-project resend claim (`queued`, stamped with `sent_at`) older than
 /// this was abandoned by a crash, restart or stall and may be taken over.
@@ -1638,6 +2011,18 @@ fn fence_token(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
 }
 
 fn ensure_resendable(email: &emails::Model, now: chrono::DateTime<Utc>) -> Result<(), EmailError> {
+    let withheld = email.tags.as_ref().is_some_and(|tags| {
+        tags.as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(WITHHELD_TAG)))
+    });
+    if withheld {
+        return Err(EmailError::NotResendable {
+            email_id: email.id,
+            status: email.status.clone(),
+            reason: "its recipients and content were not kept, so it cannot be sent again"
+                .to_string(),
+        });
+    }
     let reason = match email.status.as_str() {
         // A first send left `queued` has no `sent_at`; only an abandoned
         // resend claim of an email without a project carries one.
@@ -1778,6 +2163,7 @@ fn filter_suppressed_recipients(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -1795,7 +2181,7 @@ mod tests {
     use crate::services::provider_service::{CreateProviderRequest, ProviderCredentials};
     use crate::services::TrackingService;
     use temps_core::EncryptionService;
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
 
     fn test_provider_send_request() -> ProviderSendRequest {
         ProviderSendRequest {
@@ -1928,8 +2314,7 @@ mod tests {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error) => {
-                if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string())
-                {
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) {
                     eprintln!("Skipping Docker-dependent email test: {error}");
                     return None;
                 }
@@ -1996,7 +2381,7 @@ mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()
@@ -2099,6 +2484,7 @@ mod tests {
             from_address: Some("sender@example.com".to_string()),
             page: Some(1),
             page_size: Some(20),
+            ..Default::default()
         };
 
         assert_eq!(options.domain_id, Some(1));
@@ -2207,6 +2593,22 @@ mod tests {
     }
 
     #[test]
+    fn filter_suppressed_recipients_drops_a_suppressed_address_written_with_a_display_name() {
+        let (to, cc, bcc) = filter_suppressed_recipients(
+            vec![
+                "Some One <Blocked@Example.net>".to_string(),
+                "good@example.com".to_string(),
+            ],
+            Some(vec!["Copy <blocked@example.net>".to_string()]),
+            Some(vec!["\"One, Some\" <blocked@example.net>".to_string()]),
+            &["blocked@example.net".to_string()],
+        );
+        assert_eq!(to, vec!["good@example.com"]);
+        assert_eq!(cc, Some(vec![]));
+        assert_eq!(bcc, Some(vec![]));
+    }
+
+    #[test]
     fn filter_suppressed_recipients_empties_to_when_all_suppressed() {
         let (to, _, _) = filter_suppressed_recipients(
             vec!["bad@example.com".to_string()],
@@ -2227,6 +2629,7 @@ mod tests {
             from_address: Some("sender@example.com".to_string()),
             page: Some(2),
             page_size: Some(50),
+            ..Default::default()
         };
 
         assert_eq!(options.domain_id, Some(1));
@@ -2271,6 +2674,7 @@ mod tests {
             from_address: None,
             page: Some(1),
             page_size: Some(200), // Exceeds max
+            ..Default::default()
         };
 
         // The clamping happens in the list() method, not here
@@ -2578,6 +2982,98 @@ mod tests {
         assert_eq!(response.status, "captured");
     }
 
+    /// With no email provider configured, a project's send is captured
+    /// instead of refused, and the capture records why. Once a provider
+    /// exists the grant is required again: neither a new send nor a resend of
+    /// the capture can deliver from a domain the project was not granted.
+    #[tokio::test]
+    async fn project_send_without_any_provider_is_captured_and_never_delivered() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let project_slug = format!("email-capture-{}", Uuid::new_v4());
+        let project_id: i32 = db
+            .db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "INSERT INTO projects \
+                     (name,repo_name,repo_owner,directory,main_branch,preset,created_at,updated_at,slug) \
+                     VALUES ('Email Capture','email-capture','tests','.','main','python',now(),now(),'{project_slug}') \
+                     RETURNING id"
+                ),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap();
+
+        let captured = email_service
+            .send_for_project(
+                test_send_request("before setup"),
+                project_id,
+                "capture-1".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(captured.status, "captured");
+        let stored = email_service.get(captured.id).await.unwrap();
+        assert_eq!(stored.project_id, Some(project_id));
+        assert_eq!(stored.domain_id, None);
+        assert_eq!(
+            stored.error_message.as_deref(),
+            Some(NO_PROVIDER_CAPTURE_NOTE)
+        );
+
+        // A provider and a verified sender domain now exist, but the project
+        // was never granted the domain.
+        let provider = create_test_provider(&provider_service).await;
+        let domain = create_test_domain(&db.db, provider.id, "test-pending.example.com").await;
+        temps_entities::email_domains::Entity::update_many()
+            .col_expr(
+                temps_entities::email_domains::Column::Status,
+                Expr::value("verified"),
+            )
+            .filter(temps_entities::email_domains::Column::Id.eq(domain.id))
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+
+        let refused = email_service
+            .send_for_project(
+                test_send_request("after setup"),
+                project_id,
+                "capture-2".into(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(EmailError::DomainNotAuthorized { project_id: id, .. }) if id == project_id),
+            "{refused:?}"
+        );
+
+        email_idempotency_keys::Entity::update_many()
+            .col_expr(
+                email_idempotency_keys::Column::LeaseExpiresAt,
+                Expr::value(Utc::now() - chrono::Duration::seconds(1)),
+            )
+            .filter(email_idempotency_keys::Column::EmailId.eq(captured.id))
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+        let resend = email_service.resend(captured.id).await;
+        assert!(
+            matches!(resend, Err(EmailError::DomainNotAuthorized { .. })),
+            "{resend:?}"
+        );
+        let after = email_service.get(captured.id).await.unwrap();
+        assert_eq!(after.status, "captured");
+        assert_eq!(after.provider_message_id, None);
+    }
+
     #[tokio::test]
     async fn deployment_send_requires_domain_grant_and_replays_without_a_second_email() {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -2667,6 +3163,263 @@ mod tests {
             conflict,
             Err(EmailError::IdempotencyConflict { .. })
         ));
+    }
+
+    /// A project row for a test that sends through the project path.
+    async fn insert_test_project(db: &TestDatabase, label: &str) -> i32 {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let slug = format!("{label}-{}", Uuid::new_v4());
+        db.db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "INSERT INTO projects \
+                     (name,repo_name,repo_owner,directory,main_branch,preset,created_at,updated_at,slug) \
+                     VALUES ('{label}','{label}','tests','.','main','python',now(),now(),'{slug}') \
+                     RETURNING id"
+                ),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap()
+    }
+
+    /// An attempt that stalls before it records its capture loses the email
+    /// to a retry with the same Idempotency-Key once its lease lapses. When
+    /// it resumes, its capture must not replace what the retry recorded:
+    /// `captured` over `sent` would let the email be delivered a second time.
+    #[tokio::test]
+    async fn a_capture_that_stalled_past_its_lease_leaves_the_newer_attempt_alone() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let project_id = insert_test_project(&db, "email-stalled-capture").await;
+
+        // The first attempt records the email, takes its lease and stalls.
+        let email_id = Uuid::new_v4();
+        let stalled_lease = fence_token(Utc::now() - chrono::Duration::seconds(1));
+        let queued = emails::ActiveModel {
+            id: Set(email_id),
+            domain_id: Set(None),
+            project_id: Set(Some(project_id)),
+            from_address: Set("sender@example.test".to_string()),
+            to_addresses: Set(serde_json::json!(["recipient@example.test"])),
+            subject: Set("stalled capture".to_string()),
+            status: Set("queued".to_string()),
+            track_opens: Set(false),
+            track_clicks: Set(false),
+            open_count: Set(0),
+            click_count: Set(0),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        email_idempotency_keys::ActiveModel {
+            project_id: Set(project_id),
+            idempotency_key: Set("stalled-capture".to_string()),
+            payload_hash: Set("fixture-payload-hash".to_string()),
+            email_id: Set(email_id),
+            lease_expires_at: Set(stalled_lease),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let stalled_capture = || {
+            let mut capture: emails::ActiveModel = queued.clone().into();
+            capture.status = Set("captured".to_string());
+            capture.error_message = Set(Some(NO_PROVIDER_CAPTURE_NOTE.to_string()));
+            capture.sent_at = Set(Some(Utc::now()));
+            capture
+        };
+
+        // A retry with the same key takes the email over and renews the lease.
+        let retry = email_service
+            .idempotency_decision(project_id, "stalled-capture", "fixture-payload-hash")
+            .await
+            .unwrap();
+        assert!(matches!(retry, IdempotencyDecision::Resume { .. }));
+
+        // The stalled attempt no longer holds the lease: nothing is written,
+        // and it answers with the retry's row.
+        let answered = email_service
+            .capture(email_id, stalled_capture(), None, Some(stalled_lease))
+            .await
+            .unwrap();
+        assert_eq!(answered.status, "queued");
+        let stored = email_service.get(email_id).await.unwrap();
+        assert_eq!(stored.status, "queued");
+        assert_eq!(stored.error_message, None);
+
+        // The retry delivers the email.
+        let attempt_token = match email_service
+            .claim_project_email_delivery(email_id)
+            .await
+            .unwrap()
+        {
+            DeliveryClaim::Acquired(token) => token,
+            DeliveryClaim::Return(_) => panic!("the retry must acquire the delivery"),
+        };
+        let delivered = email_service
+            .finalize_project_email_delivery(
+                email_id,
+                attempt_token,
+                ProviderDeliveryOutcome::Accepted(crate::providers::SendEmailResponse {
+                    message_id: "newer-delivery".to_string(),
+                }),
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered.status, "sent");
+
+        // The stalled attempt resumes only now. `sent` stays `sent`.
+        let answered = email_service
+            .capture(email_id, stalled_capture(), None, Some(stalled_lease))
+            .await
+            .unwrap();
+        assert_eq!(answered.status, "sent");
+        assert_eq!(
+            answered.provider_message_id.as_deref(),
+            Some("newer-delivery")
+        );
+        let stored = email_service.get(email_id).await.unwrap();
+        assert_eq!(stored.status, "sent");
+        assert_eq!(stored.error_message, None);
+        assert_eq!(
+            stored.provider_message_id.as_deref(),
+            Some("newer-delivery")
+        );
+
+        // So the same request is answered with that delivery, never resumed.
+        let replay = email_service
+            .idempotency_decision(project_id, "stalled-capture", "fixture-payload-hash")
+            .await
+            .unwrap();
+        assert!(
+            matches!(replay, IdempotencyDecision::Return(response) if response.status == "sent")
+        );
+    }
+
+    /// The attempt that holds the lease records its capture.
+    #[tokio::test]
+    async fn a_capture_by_the_attempt_that_holds_the_lease_is_recorded() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let project_id = insert_test_project(&db, "email-owned-capture").await;
+
+        let email_id = Uuid::new_v4();
+        let lease = fence_token(Utc::now() + chrono::Duration::seconds(DELIVERY_LEASE_SECONDS));
+        let queued = emails::ActiveModel {
+            id: Set(email_id),
+            domain_id: Set(None),
+            project_id: Set(Some(project_id)),
+            from_address: Set("sender@example.test".to_string()),
+            to_addresses: Set(serde_json::json!(["recipient@example.test"])),
+            subject: Set("owned capture".to_string()),
+            status: Set("queued".to_string()),
+            track_opens: Set(false),
+            track_clicks: Set(false),
+            open_count: Set(0),
+            click_count: Set(0),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        email_idempotency_keys::ActiveModel {
+            project_id: Set(project_id),
+            idempotency_key: Set("owned-capture".to_string()),
+            payload_hash: Set("fixture-payload-hash".to_string()),
+            email_id: Set(email_id),
+            lease_expires_at: Set(lease),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let mut capture: emails::ActiveModel = queued.into();
+        capture.status = Set("captured".to_string());
+        capture.error_message = Set(Some(NO_PROVIDER_CAPTURE_NOTE.to_string()));
+        capture.sent_at = Set(Some(Utc::now()));
+        let answered = email_service
+            .capture(email_id, capture, None, Some(lease))
+            .await
+            .unwrap();
+
+        assert_eq!(answered.status, "captured");
+        let stored = email_service.get(email_id).await.unwrap();
+        assert_eq!(stored.status, "captured");
+        assert_eq!(
+            stored.error_message.as_deref(),
+            Some(NO_PROVIDER_CAPTURE_NOTE)
+        );
+    }
+
+    /// A capture taken before the project had a sender domain is stored with
+    /// none. Retrying the same request once the domain exists and is granted
+    /// attaches it, so the email shows in that domain's history and counts.
+    #[tokio::test]
+    async fn a_retried_project_capture_takes_the_sender_domain_granted_since() {
+        let Some((db, email_service, provider_service, domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let project_id = insert_test_project(&db, "email-attach-domain").await;
+
+        let captured = email_service
+            .send_for_project(
+                test_send_request("before the domain"),
+                project_id,
+                "attach-1".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(captured.status, "captured");
+        assert_eq!(
+            email_service.get(captured.id).await.unwrap().domain_id,
+            None
+        );
+
+        let provider = create_test_provider(&provider_service).await;
+        let domain = create_test_domain(&db.db, provider.id, "test-pending.example.com").await;
+        domain_service
+            .authorize_project(domain.id, project_id)
+            .await
+            .unwrap();
+        email_idempotency_keys::Entity::update_many()
+            .col_expr(
+                email_idempotency_keys::Column::LeaseExpiresAt,
+                Expr::value(Utc::now() - chrono::Duration::seconds(1)),
+            )
+            .filter(email_idempotency_keys::Column::EmailId.eq(captured.id))
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+
+        let retried = email_service
+            .send_for_project(
+                test_send_request("before the domain"),
+                project_id,
+                "attach-1".into(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(retried.id, captured.id);
+        assert_eq!(
+            email_service.get(captured.id).await.unwrap().domain_id,
+            Some(domain.id)
+        );
     }
 
     #[tokio::test]
@@ -2968,6 +3721,58 @@ mod tests {
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.status, "captured");
+    }
+
+    #[tokio::test]
+    async fn an_email_sent_without_history_keeps_no_recipient_or_link_and_cannot_be_resent() {
+        let Some((_db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let link = "https://status.example.test/unsubscribe/0123456789abcdef";
+        let request = SendEmailRequest {
+            from: "status@unconfigured-domain.com".to_string(),
+            from_name: Some("Example status".to_string()),
+            to: vec!["subscriber@test.com".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "Incident update".to_string(),
+            html: Some(format!("<a href=\"{link}\">Unsubscribe</a>")),
+            text: Some(format!("Unsubscribe: {link}")),
+            headers: None,
+            tags: Some(vec!["status-page".to_string()]),
+            track_opens: true,
+            track_clicks: true,
+        };
+
+        let response = email_service
+            .send_without_history(request)
+            .await
+            .expect("send");
+        let stored = email_service.get(response.id).await.expect("history row");
+        let row = serde_json::to_string(&(
+            &stored.to_addresses,
+            &stored.html_body,
+            &stored.tracked_html_body,
+            &stored.text_body,
+        ))
+        .expect("row json");
+        assert!(!row.contains("subscriber@test.com"), "{row}");
+        assert!(!row.contains("unsubscribe/"), "{row}");
+        assert_eq!(stored.to_addresses, serde_json::json!([WITHHELD_RECIPIENT]));
+        assert_eq!(stored.text_body.as_deref(), Some(WITHHELD_BODY));
+        assert!(!stored.track_opens && !stored.track_clicks);
+        assert_eq!(
+            stored.tags,
+            Some(serde_json::json!(["status-page", WITHHELD_TAG]))
+        );
+
+        let resend = email_service.resend(response.id).await;
+        assert!(
+            matches!(resend, Err(EmailError::NotResendable { .. })),
+            "{resend:?}"
+        );
     }
 
     #[tokio::test]

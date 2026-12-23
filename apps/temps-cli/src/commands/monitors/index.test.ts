@@ -3,10 +3,16 @@
 
 import { test, expect, describe } from 'bun:test'
 import {
+  acceptedStatuses,
+  acceptedStatusesText,
+  failureThreshold,
+  failureThresholdText,
   historyTimeRange,
   isValidCheckInterval,
   isValidMonitorType,
   normalizeCheckPath,
+  statusReason,
+  statusText,
   uptimeColor,
 } from './index.js'
 import { colors } from '../../ui/output.js'
@@ -81,5 +87,77 @@ describe('historyTimeRange', () => {
     const now = new Date('2026-03-02T00:00:00.000Z')
     const { startTime } = historyTimeRange(5, now)
     expect(startTime).toBe('2026-02-25T00:00:00.000Z')
+  })
+})
+
+describe('acceptedStatuses', () => {
+  test('an absent flag leaves the default to the server', () => {
+    expect(acceptedStatuses(undefined)).toBeUndefined()
+  })
+
+  test('splits codes, classes and ranges', () => {
+    expect(acceptedStatuses('200')).toEqual(['200'])
+    expect(acceptedStatuses(' 2XX, 401,300-399 ')).toEqual(['2xx', '401', '300-399'])
+  })
+
+  test('refuses an empty list', () => {
+    expect(() => acceptedStatuses(' , ')).toThrow('--accepted-statuses')
+  })
+
+  test('names the default', () => {
+    expect(acceptedStatusesText([])).toBe('any response below 500 (default)')
+    expect(acceptedStatusesText(['200', '401'])).toBe('200, 401')
+  })
+})
+
+describe('statusText and statusReason', () => {
+  test('a healthy application that answers a 401 is up, with the code', () => {
+    const status = {
+      current_status: 'operational',
+      last_check_message: 'Returning HTTP 401',
+      last_check_http_status: 401,
+    }
+    expect(statusText(status)).toBe('UP, returning HTTP 401')
+    expect(statusReason(status)).toBeNull()
+    expect(statusText({ current_status: 'operational', last_check_http_status: 200 })).toBe('UP')
+  })
+
+  test('every other status is named, with why', () => {
+    expect(statusText({ current_status: 'major_outage' })).toBe('DOWN')
+    expect(statusText({ current_status: 'degraded' })).toBe('DEGRADED')
+    expect(statusText({ current_status: 'no_address' })).toBe('NO ADDRESS')
+    expect(statusText({})).toBe('UNKNOWN')
+    const unverified = { current_status: 'unknown', last_check_message: 'Temps answered HTTP 403 itself' }
+    expect(statusText(unverified)).toBe('UNVERIFIED')
+    expect(statusReason(unverified)).toBe('Temps answered HTTP 403 itself')
+  })
+})
+
+describe('failureThreshold', () => {
+  test('is left out when the flag is not passed', () => {
+    expect(failureThreshold(undefined)).toBeUndefined()
+  })
+
+  test('takes a whole number from 1 to 10', () => {
+    expect(failureThreshold('1')).toBe(1)
+    expect(failureThreshold(' 3 ')).toBe(3)
+    expect(failureThreshold('10')).toBe(10)
+  })
+
+  test('refuses anything else before a request is sent', () => {
+    for (const value of ['0', '11', '-2', '2.5', 'three', '']) {
+      expect(() => failureThreshold(value)).toThrow('--failure-threshold takes a whole number from 1 to 10')
+    }
+  })
+})
+
+describe('failureThresholdText', () => {
+  test('names the default, including a server that does not report the setting', () => {
+    expect(failureThresholdText(1)).toBe('1 failed check (default)')
+    expect(failureThresholdText(undefined)).toBe('1 failed check (default)')
+  })
+
+  test('says how many failures in a row open an outage', () => {
+    expect(failureThresholdText(3)).toBe('3 failed checks in a row')
   })
 })

@@ -17,6 +17,8 @@ pub struct Model {
     pub key_hash: String,
     pub key_prefix: String, // First 8 characters for identification
     pub user_id: i32,
+    /// Creator of a key issued for another user. Absent for self-issued and legacy keys.
+    pub created_by_user_id: Option<i32>,
     pub role_type: String,           // Role enum as string
     pub permissions: Option<String>, // JSON array of permission strings for custom roles
     pub is_active: bool,
@@ -25,6 +27,12 @@ pub struct Model {
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
     pub service_id: Option<i32>,
+    /// Immutable resource confinement; absent on legacy account-wide keys.
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
+    /// Vault bundle an agent key (`tkv_`, role `vault_launcher`) may start
+    /// access sessions from (ADR-132). Exclusive with every other scope.
+    pub bundle_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

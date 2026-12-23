@@ -10,6 +10,7 @@
 
 mod misc;
 mod mx;
+pub use mx::{lookup_mx, MxRecords};
 mod smtp;
 mod syntax;
 
@@ -17,6 +18,12 @@ mod syntax;
 /// validation service, without performing DNS or SMTP checks.
 pub fn is_valid_email_syntax(email: &str) -> bool {
     syntax::parse_email(email).is_some()
+}
+
+/// Whether `domain` is a conventional DNS host name with at least one dot,
+/// using the same rule as the address syntax check.
+pub(crate) fn is_valid_domain_name(domain: &str) -> bool {
+    syntax::is_valid_domain(domain)
 }
 
 use std::time::Duration;

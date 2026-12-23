@@ -36,6 +36,16 @@
 // Runtime
 export { runPlugin } from "./runtime.js";
 
+// Running as a Temps service
+export {
+  serviceEnvironment,
+  PLUGIN_HELLO_PATH,
+  PLUGIN_SECRET_ENV,
+  DEFAULT_SERVICE_PORT,
+  DEFAULT_SERVICE_DATA_DIR,
+} from "./service.js";
+export type { ServiceEnvironment } from "./service.js";
+
 // Manifest builder
 export { ManifestBuilder, createManifest } from "./manifest-builder.js";
 
@@ -55,6 +65,7 @@ export {
   HEADER_USER_ROLE,
   HEADER_REQUEST_ID,
   HEADER_AUTH_SIGNATURE,
+  HEADER_ACTOR_TOKEN,
   PLUGIN_CHANNEL_PATH,
 } from "./protocol.js";
 
@@ -76,6 +87,10 @@ export {
 
 // Types
 export type {
+  ApiAnswer,
+  ApiPermissionGrant,
+  ApiPermissionRequest,
+  DenialReason,
   PluginHostPermission,
   PluginActor,
   PluginHostCapabilities,
@@ -114,3 +129,6 @@ export type {
   // CLI
   PluginArgs,
 } from "./types.js";
+
+export { createToolPlugin } from "./tools.js";
+export type { PluginToolOptions } from "./tools.js";

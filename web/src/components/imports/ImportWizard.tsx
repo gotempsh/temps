@@ -16,6 +16,12 @@ import type {
   CreatePlanResponse,
   RepositoryResponse,
 } from '@/api/client/types.gen'
+import { LeftOut, StartChoice } from '@/components/imports/ImportPlanScope'
+import { ImportResult } from '@/components/imports/ImportResult'
+import {
+  canImportAsChosen,
+  importOutcome,
+} from '@/components/imports/import-outcome'
 import { SourceLogo } from '@/components/imports/SourceLogo'
 import { BranchSelector } from '@/components/deployments/BranchSelector'
 import { RepositorySelector } from '@/components/repository/RepositorySelector'
@@ -125,7 +131,7 @@ const SOURCE_CREDENTIALS: Record<
   kamal: {
     fields: ['deploy_yml'],
     tokenHelp:
-      'Paste your config/deploy.yml. Kamal has no server to connect to — the file is the source of truth. Secrets listed under env.secret import as empty placeholders (their values live in .kamal/secrets), and ERB templating must be resolved first with "kamal config".',
+      'Paste your config/deploy.yml. Kamal has no server to connect to — the file is the source of truth. Secrets listed under env.secret are not created (their values live in .kamal/secrets), and ERB templating must be resolved first with "kamal config".',
   },
   kubernetes: {
     fields: ['kubeconfig'],
@@ -141,33 +147,33 @@ const SOURCE_CREDENTIALS: Record<
 
 const STEP_CONFIG = {
   'select-source': {
-    title: 'Select Import Source',
+    title: 'Select import source',
     description: 'Choose where to import your workload from',
     icon: Server,
   },
   'discover-workloads': {
-    title: 'Discover Workloads',
+    title: 'Discover workloads',
     description: 'Find and select a workload to import',
     icon: Container,
   },
   'select-repository': {
-    title: 'Select Repository',
+    title: 'Select repository',
     description: 'Link to an existing repository (optional)',
     icon: GitBranch,
   },
   'configure-project': {
-    title: 'Configure Service',
+    title: 'Configure service',
     description: 'Set up service name, framework, and deployment settings',
     icon: FileCode,
   },
   'review-plan': {
-    title: 'Review Import Plan',
+    title: 'Review import plan',
     description: 'Review the import configuration',
     icon: FileCode,
   },
   execute: {
-    title: 'Executing Import',
-    description: 'Creating your service',
+    title: 'Import result',
+    description: 'How the import ended',
     icon: Package,
   },
 }
@@ -203,6 +209,9 @@ export function ImportWizard({
   const [projectName, setProjectName] = useState<string>('')
   const [importPlan, setImportPlan] = useState<CreatePlanResponse | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
+  // Whether executing the import starts the application. Kept when a plan is
+  // rebuilt: having asked not to start it must not be undone by going back.
+  const [startApplication, setStartApplication] = useState(true)
 
   // Workload filtering state
   const [workloadSearchTerm, setWorkloadSearchTerm] = useState('')
@@ -412,6 +421,21 @@ export function ImportWizard({
     },
   })
 
+  const openProject = async (projectId: number) => {
+    try {
+      // Fetch the project to get the slug
+      const { data: project } = await getProject({ path: { id: projectId } })
+      navigate(project ? `/projects/${project.slug}` : '/projects')
+    } catch {
+      toast.error('Failed to fetch service details', {
+        description: 'Redirecting to projects list...',
+      })
+      setTimeout(() => {
+        navigate('/projects')
+      }, 1500)
+    }
+  }
+
   // Execute import mutation - synchronous execution
   const executeImportMut = useMutation({
     ...executeImportMutation(),
@@ -419,32 +443,20 @@ export function ImportWizard({
       errorTitle: 'Failed to execute import',
     },
     onSuccess: async (data) => {
-      // Import is synchronous, so we get the result immediately
-      if (data.project_id) {
-        toast.success('Import completed successfully!', {
-          description: 'Navigating to your new service...',
+      // Import is synchronous, so this is the final result. Only a running
+      // application is a finished migration: the others stay on the result,
+      // which says what to do next.
+      setCurrentStep('execute')
+      const outcome = importOutcome(data.status)
+      if (outcome === 'running' && data.project_id) {
+        toast.success('Import completed', {
+          description: 'Opening your new service...',
         })
-
-        try {
-          // Fetch the project to get the slug
-          const { data: project } = await getProject({
-            path: { id: data.project_id },
-          })
-
-          if (project) {
-            navigate(`/projects/${project.slug}`)
-          } else {
-            navigate('/projects')
-          }
-        } catch {
-          toast.error('Failed to fetch service details', {
-            description: 'Redirecting to projects list...',
-          })
-          // Fallback: navigate to projects list if we can't get the project
-          setTimeout(() => {
-            navigate('/projects')
-          }, 1500)
-        }
+        await openProject(data.project_id)
+      } else if (outcome === 'not-started') {
+        toast.success('Imported, not started')
+      } else {
+        toast.error('Import failed')
       }
     },
     onError: (error: any) => {
@@ -546,7 +558,8 @@ export function ImportWizard({
       !sessionId ||
       !selectedPreset ||
       !selectedBranch ||
-      !projectName
+      !projectName ||
+      !canImportAsChosen(startApplication, importPlan?.plan.start_notice)
     )
       return
 
@@ -563,6 +576,7 @@ export function ImportWizard({
         main_branch: selectedBranch,
         project_name: projectName,
         dry_run: false,
+        start: startApplication,
       },
     })
   }
@@ -893,7 +907,7 @@ export function ImportWizard({
                     <Card>
                       <CardHeader>
                         <CardTitle className="text-base">
-                          Advanced Filters
+                          Advanced filters
                         </CardTitle>
                       </CardHeader>
                       <CardContent className="space-y-3">
@@ -909,7 +923,7 @@ export function ImportWizard({
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="all">
-                                  All Statuses
+                                  All statuses
                                 </SelectItem>
                                 {workloadFilters.statuses.map((status) => (
                                   <SelectItem key={status} value={status}>
@@ -954,7 +968,7 @@ export function ImportWizard({
                             className="w-full"
                           >
                             <X className="h-4 w-4 mr-2" />
-                            Clear Advanced Filters
+                            Clear advanced filters
                           </Button>
                         )}
                       </CardContent>
@@ -1072,7 +1086,7 @@ export function ImportWizard({
                 {/* Project Name */}
                 <div className="space-y-2">
                   <Label className="text-base font-semibold">
-                    Service Name
+                    Service name
                   </Label>
                   <p className="text-sm text-muted-foreground">
                     Enter a name for your service
@@ -1114,7 +1128,7 @@ export function ImportWizard({
                 {/* Framework Preset */}
                 <div className="space-y-2">
                   <Label className="text-base font-semibold">
-                    Framework Preset
+                    Framework preset
                   </Label>
                   <p className="text-sm text-muted-foreground">
                     Configure the service type based on the detected framework
@@ -1137,7 +1151,7 @@ export function ImportWizard({
                       />
 
                       <div>
-                        <Label>Root Directory</Label>
+                        <Label>Root directory</Label>
                         <Input
                           value={rootDirectory}
                           onChange={(e) => setRootDirectory(e.target.value)}
@@ -1181,9 +1195,19 @@ export function ImportWizard({
                   </Alert>
                 )}
 
+                <StartChoice
+                  notice={importPlan.plan.start_notice}
+                  start={startApplication}
+                  onStartChange={setStartApplication}
+                  disabled={executeImportMut.isPending}
+                />
+
                 <Card>
                   <CardHeader>
-                    <CardTitle>Service Configuration</CardTitle>
+                    <CardTitle>Service configuration</CardTitle>
+                    <CardDescription>
+                      {importPlan.plan.summary.headline}
+                    </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <div className="grid grid-cols-2 gap-2 text-sm">
@@ -1210,7 +1234,7 @@ export function ImportWizard({
                       </div>
 
                       <div className="text-muted-foreground">
-                        Root Directory:
+                        Root directory:
                       </div>
                       <div className="font-medium">
                         <code className="px-2 py-1 bg-muted rounded text-xs">
@@ -1244,12 +1268,14 @@ export function ImportWizard({
                   </CardContent>
                 </Card>
 
+                <LeftOut plan={importPlan.plan} />
+
                 {importPlan.plan.deployment.env_vars &&
                   Object.keys(importPlan.plan.deployment.env_vars).length >
                     0 && (
                     <Card>
                       <CardHeader>
-                        <CardTitle>Environment Variables</CardTitle>
+                        <CardTitle>Environment variables</CardTitle>
                         <CardDescription>
                           {
                             Object.keys(importPlan.plan.deployment.env_vars)
@@ -1315,83 +1341,10 @@ export function ImportWizard({
 
       case 'execute':
         return (
-          <div className="space-y-4">
-            <div className="flex flex-col items-center justify-center py-12">
-              {executeImportMut.isPending ? (
-                <>
-                  <Loader2 className="h-12 w-12 animate-spin text-primary mb-4" />
-                  <p className="text-lg font-medium">Executing Import...</p>
-                  <p className="text-sm text-muted-foreground">
-                    Please wait while we create your service...
-                  </p>
-                </>
-              ) : executeImportMut.isSuccess ? (
-                <>
-                  <CheckCircle2 className="h-12 w-12 text-green-500 mb-4" />
-                  <p className="text-lg font-medium">Import Completed!</p>
-                  <p className="text-sm text-muted-foreground">
-                    Redirecting to your service...
-                  </p>
-                </>
-              ) : executeImportMut.isError ? (
-                <>
-                  <AlertCircle className="h-12 w-12 text-destructive mb-4" />
-                  <p className="text-lg font-medium">Import Failed</p>
-                  <p className="text-sm text-muted-foreground">
-                    {(executeImportMut.error as any)?.detail ||
-                      'An error occurred'}
-                  </p>
-                </>
-              ) : null}
-            </div>
-
-            {executeImportMut.data && (
-              <Card>
-                <CardHeader>
-                  <CardTitle>Import Results</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-2">
-                  <div className="grid grid-cols-2 gap-2 text-sm">
-                    <div className="text-muted-foreground">Status:</div>
-                    <div>
-                      <Badge variant="default">Completed</Badge>
-                    </div>
-
-                    {executeImportMut.data.project_id && (
-                      <>
-                        <div className="text-muted-foreground">Service ID:</div>
-                        <div className="font-medium">
-                          {executeImportMut.data.project_id}
-                        </div>
-                      </>
-                    )}
-
-                    {executeImportMut.data.deployment_id && (
-                      <>
-                        <div className="text-muted-foreground">
-                          Deployment ID:
-                        </div>
-                        <div className="font-medium">
-                          {executeImportMut.data.deployment_id}
-                        </div>
-                      </>
-                    )}
-
-                    {executeImportMut.data.environment_id && (
-                      <>
-                        <div className="text-muted-foreground">
-                          Environment ID:
-                        </div>
-                        <div className="font-medium">
-                          {executeImportMut.data.environment_id}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-            )}
-          </div>
+          <ImportResult
+            result={executeImportMut.data}
+            onOpenProject={openProject}
+          />
         )
 
       default:
@@ -1452,7 +1405,11 @@ export function ImportWizard({
       <div className="flex justify-between gap-3">
         <div>
           {currentStep !== 'select-source' && currentStep !== 'execute' && (
-            <Button variant="outline" onClick={handleBack}>
+            <Button
+              variant="outline"
+              onClick={handleBack}
+              disabled={executeImportMut.isPending}
+            >
               <ArrowLeft className="h-4 w-4 mr-2" />
               Back
             </Button>
@@ -1471,6 +1428,11 @@ export function ImportWizard({
               onClick={handleNext}
               disabled={
                 !canGoNext() ||
+                (currentStep === 'review-plan' &&
+                  !canImportAsChosen(
+                    startApplication,
+                    importPlan?.plan.start_notice
+                  )) ||
                 discoverMutation.isPending ||
                 createPlanMut.isPending ||
                 executeImportMut.isPending
@@ -1480,7 +1442,12 @@ export function ImportWizard({
               {currentStep === 'discover-workloads' && 'Continue'}
               {currentStep === 'select-repository' && 'Configure Service'}
               {currentStep === 'configure-project' && 'Create Plan'}
-              {currentStep === 'review-plan' && 'Execute Import'}
+              {currentStep === 'review-plan' &&
+                (executeImportMut.isPending
+                  ? 'Importing...'
+                  : startApplication
+                    ? 'Import and start'
+                    : 'Import only')}
               <ArrowRight className="h-4 w-4 ml-2" />
             </Button>
           )}

@@ -21,16 +21,17 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { sanitizeTerminalText } from '../../ui/terminal.js'
+import { dataCommandHint } from './hints.js'
 import {
   newline,
   header,
   icons,
   json,
   colors,
-  success,
   info,
   warning,
   keyValue,
+  failure,
 } from '../../ui/output.js'
 
 /**
@@ -69,6 +70,7 @@ export function registerDataCommands(program: Command): void {
     .description('List tables, collections, keys or objects in a container')
     .requiredOption('--path <path>', 'Container path, slash-separated (e.g. mydb/public)')
     .option('--limit <n>', 'Maximum entities to return (default: 100)')
+    .option('--next-token <token>', 'Continue from the next_token of a previous page')
     .option('--json', 'Output in JSON format')
     .action(tablesCmd)
 
@@ -172,7 +174,7 @@ export function validateFilter(raw: string | undefined, service: string): string
   } catch {
     throw new Error(
       `--filter must be valid JSON. Received: ${sanitizeTerminalText(raw)}. ` +
-        `Run "temps data info ${sanitizeTerminalText(service)}" to see this backend's filter schema.`,
+        `Run "${dataCommandHint('info', service)}" to see this backend's filter schema.`,
     )
   }
 }
@@ -211,7 +213,7 @@ async function infoCmd(
   newline()
 
   if (!support?.supported) {
-    warning('This service does not support data browsing.')
+    failure('This service does not support data browsing.')
     if (support?.reason) info(support.reason)
     newline()
     return
@@ -239,7 +241,7 @@ async function infoCmd(
     newline()
   }
 
-  info(`Next: temps data containers ${sanitizeTerminalText(service.name)}`)
+  info(`Next: ${dataCommandHint('containers', service.name)}`)
   newline()
 }
 
@@ -309,14 +311,11 @@ async function containersCmd(
   // common thing to get wrong, so show a real one rather than a placeholder.
   const first = rows[0]
   if (first) {
-    const nextPath = sanitizeTerminalText(
-      options.path ? `${options.path}/${first.name}` : first.name,
-    )
-    const safeServiceName = sanitizeTerminalText(service.name)
+    const nextPath = options.path ? `${options.path}/${first.name}` : first.name
     if (first.can_contain_entities) {
-      info(`Next: temps data tables ${safeServiceName} --path ${nextPath}`)
+      info(`Next: ${dataCommandHint('tables', service.name, nextPath)}`)
     } else if (first.can_contain_containers) {
-      info(`Next: temps data containers ${safeServiceName} --path ${nextPath}`)
+      info(`Next: ${dataCommandHint('containers', service.name, nextPath)}`)
     }
   }
   newline()
@@ -324,7 +323,7 @@ async function containersCmd(
 
 async function tablesCmd(
   serviceRef: string,
-  options: { path: string; limit?: string; json?: boolean },
+  options: { path: string; limit?: string; nextToken?: string; json?: boolean },
 ): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -335,7 +334,10 @@ async function tablesCmd(
     const { data, error } = await listEntities({
       client,
       path: { service_id: service.id, path: options.path },
-      query: options.limit ? { limit: Number(options.limit) } : undefined,
+      query: {
+        ...(options.limit && { limit: Number(options.limit) }),
+        ...(options.nextToken && { token: options.nextToken }),
+      },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
@@ -354,10 +356,7 @@ async function tablesCmd(
   )
 
   if (entities.length === 0) {
-    info(
-      'No entities found. Check the path with: temps data containers ' +
-        sanitizeTerminalText(service.name),
-    )
+    info(`No entities found. Check the path with: ${dataCommandHint('containers', service.name)}`)
     newline()
     return
   }
@@ -379,9 +378,7 @@ async function tablesCmd(
   }
   const firstEntity = entities[0]
   if (firstEntity) {
-    info(
-      `Next: temps data rows ${sanitizeTerminalText(service.name)} ${sanitizeTerminalText(firstEntity.name)} --path ${sanitizeTerminalText(options.path)}`,
-    )
+    info(`Next: ${dataCommandHint('rows', service.name, options.path, firstEntity.name)}`)
   }
   newline()
 }

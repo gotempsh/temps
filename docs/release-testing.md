@@ -21,11 +21,13 @@ Conventions used below:
 Tracking: [#1195](https://github.com/gotempsh/temps/issues/1195),
 [#1214](https://github.com/gotempsh/temps/issues/1214), and
 [#1215](https://github.com/gotempsh/temps/issues/1215). This checklist is a runbook,
-not evidence of completion. **RC publication and stable promotion remain blocked
-until the gates below have actual, reviewed results.** Do not infer qualification
-from merged fixes, a green unit test, a maturity badge, or a short idle soak.
+not evidence of completion. **v0.1.0 is released directly, without a release
+candidate: tagging it remains blocked until the gates below have actual, reviewed
+results.** The candidate is the nightly built from the exact commit being tagged.
+Do not infer qualification from merged fixes, a green unit test, a maturity badge,
+or a short idle soak.
 
-Record the exact source commit, candidate tag, binary/image digests, platform,
+Record the exact source commit, candidate nightly tag, binary/image digests, platform,
 database version, fixture identities, test commands, UTC start/end times,
 expected/actual results, and reviewer for each run. Keep raw reports, credentials,
 logs and user feedback private; link sanitized evidence from the release record.
@@ -33,7 +35,7 @@ Use `untested`, `passed`, `failed`, `blocked`, or `inconclusive`, and give every
 blocked/inconclusive result a reason and owner. A new candidate invalidates prior
 candidate results unless the reviewer explicitly documents why evidence applies.
 
-### Before publishing rc.1 (or a replacement RC)
+### Before tagging v0.1.0
 
 | Gate | Required evidence | Current qualification state |
 | --- | --- | --- |
@@ -42,19 +44,25 @@ candidate results unless the reviewer explicitly documents why evidence applies.
 | Seeded upgrade from v0.0.8 | Previous released binary and candidate digests; migrations, pre-migration backup, projects/environments/secrets/services/deployments preserved; app served through proxy | Untested |
 | Actual rollback to v0.0.8 | Restore pre-migration database and matching data directory with the old binary, read back seeded data and app response; verify schema-ahead refusal without data mutation | Untested |
 | Healthy 24-hour workload soak | Continuous workload health, deployed app requests, service checks, deploy/error/upgrade metrics, bounded memory/disk/log growth, no unexplained restart or stuck jobs; log report and UTC window | Untested; no 24-hour run claimed |
-| Security | GA-scope findings reviewed, external penetration test report and remediation/retest, authorization/SSRF/secret masking/defaults reviewed independently of labels | External assessment and sign-off pending (#1210, #1216) |
+| Security | GA-scope findings reviewed, authorization/SSRF/secret masking/defaults reviewed independently of labels. An external penetration test is not a v0.1.0 gate (#1216) | Sign-off pending (#1210) |
 | Release packaging | Required architecture binaries/images, checksums, signatures, SBOM and provenance verified for candidate artifacts; installer channel behavior and upgrade policy reviewed | Candidate artifact verification pending (#1207, #1208, #1213) |
 | Maturity and actual defaults | Maintainer approves scope; source registry, UI/API/CLI consistency and each experimental capability's actual enablement, prerequisites and authorization checked | Decision and defaults audit pending (#1214) |
 
 Use the existing `scripts/first-run/run-first-run.sh` and
 `scripts/test-upgrade-from-release.sh` as executable starting points; inspect their
-prerequisites before running. The upgrade harness expects the previous binary
-to expose `migrate`; the checksum-verified macOS arm64 v0.0.8 binary does **not**
-(`temps migrate --help` rejects the subcommand). Therefore this harness cannot
-qualify v0.0.8 unchanged. Adapt its old-version bootstrap/seeding path, or define
-and verify an explicit supported intermediate upgrade route, before using it as
-evidence for #1195. Set `OLD_BIN` to the verified previous binary and `NEW_BIN`
-to the candidate only after establishing command/API compatibility. Use a
+prerequisites before running. v0.0.8 does **not** expose `migrate` (`temps
+migrate --help` rejects the subcommand), has no `/readyz`, and its service
+import endpoint fails. The upgrade harness detects such a previous binary and
+seeds it the way its operators did: `temps setup` creates the schema and the
+admin, and the seeded service is a managed Redis that release creates itself,
+whose container must keep running with the same ID and data through the
+upgrade. The seven steps that follow are the same as for any other release. Set
+`OLD_BIN` to the verified previous binary and `NEW_BIN` to the candidate. On
+Linux amd64, `gh workflow run upgrade-tests.yml -f previous-version=v0.0.8 -f
+candidate-version=<candidate tag>` runs it against the published archives. The
+v0.0.8 Linux binary needs glibc 2.38 or newer (Ubuntu 24.04), so it does not
+start on Debian 12 or Ubuntu 22.04. A run is evidence for #1195 only when the
+candidate is the nightly built from the commit being tagged. Use a
 dedicated test database container/engine and unused database names. Never stop,
 remove or mutate operator-owned Docker resources. Additional feature-specific scenarios below remain required
 for shipped scope; automation definitions alone do not count as successful runs.
@@ -72,28 +80,34 @@ request/deploy/error counts, resource usage and restart history throughout the
 window. Twenty minutes in CI cannot establish 24-hour reliability. The full run
 needs a supervised dedicated host; keep the workload and evidence isolated.
 
-### After RC publication, before stable promotion
-
-- Freeze the candidate scope and document exceptions. A maintainer publishes
-  the qualified RC; this checklist and its checker never publish anything.
-- Invite beta users to upgrade through the approved communication channel.
-  Observe **5–7 actual days** of tester feedback after publication, recording
-  upgraded versions, upgrade outcomes, deploy success, error summaries and
-  unresolved regressions. No responses is not affirmative compatibility evidence.
-- If a blocker requires rc.2, document the fix and repeat affected qualification;
-  the reviewer decides and records whether the feedback window must restart.
-- Reverify the published artifact digests, signatures/SBOM/provenance, supported
-  architecture downloads, and stable installer selection. Verify that stable
-  selection excludes prereleases and pinned upgrades select the requested version.
-- Publish reviewed release notes (generated changelog plus verified limitations),
-  final GA/Beta/Experimental list, and a link to the supported compatibility and
-  upgrade/rollback policy. Never hand-edit `CHANGELOG.md`.
+- Freeze the candidate scope and document exceptions. A commit merged after the
+  candidate is a new candidate: repeat the affected qualification.
+- Prepare reviewed release notes (generated changelog plus verified limitations),
+  the final GA/Beta/Experimental list, and a link to the supported compatibility and
+  upgrade/rollback policy. Never hand-edit `CHANGELOG.md`. The hand-written part
+  lives in `docs/release-notes/<tag>.md`: `release.yml` publishes it above the
+  generated changelog and refuses a tag whose file still carries the
+  `release-notes: draft` marker. Removing the marker is the review sign-off.
 - Name the patch owner, security reporting route, and **30-day patch window**
-  starting at the actual stable publication time, with an explicit end date.
-  Regressions must have severity, reproduction, mitigation and patch/retest plan.
-- Require a named maintainer's promotion approval after reviewing all evidence.
-  Do not publish automatically, merge the qualification PR, or close operational
-  issues merely because the checklist is present. beta.57 is optional.
+  starting at the actual stable publication time. Regressions must have severity,
+  reproduction, mitigation and patch/retest plan.
+- Require a named maintainer's approval after reviewing all evidence. A maintainer
+  tags the release; this checklist and its checker never publish anything.
+
+### After publishing v0.1.0
+
+No candidate is published to testers first, so there is no pre-release feedback
+window: these checks and the patch window are what catch a regression.
+
+- Verify the published artifact digests, signatures/SBOM/provenance and supported
+  architecture downloads.
+- Verify that the stable installer and `temps upgrade` select v0.1.0, that stable
+  selection excludes prereleases, and that pinned upgrades select the requested
+  version. Upgrade one existing v0.0.8 installation through the stable channel.
+- Record the patch window's explicit end date, and track reported upgrade outcomes
+  and unresolved regressions during it. No reports is not affirmative compatibility
+  evidence.
+- Do not close operational issues merely because the checklist is present.
 
 ### Private evidence ledger
 
@@ -103,17 +117,17 @@ the checkout so raw operational evidence cannot enter a commit:
 ```bash
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json --init
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json \
-  --phase rc --commit "$(git rev-parse HEAD)"
-# After RC feedback and the remaining promotion gates:
+  --phase candidate --commit "$(git rev-parse HEAD)"
+# After publishing, with the published release verified:
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json \
-  --phase stable --commit "$(git rev-parse HEAD)"
+  --phase published --commit "$(git rev-parse HEAD)"
 ```
 
 Initialization marks every gate untested. Fill `candidate_commit`,
 `candidate_version`, and each gate's `status`, `reviewer`, and `evidence` list.
 Each evidence item contains a path relative to the ledger directory and the
-file's lowercase SHA-256 (`sha256sum` or `shasum -a 256`). For `workload-soak` and
-`tester-feedback`, also record timezone-qualified `started_at` and `ended_at`.
+file's lowercase SHA-256 (`sha256sum` or `shasum -a 256`). For `workload-soak`, also
+record timezone-qualified `started_at` and `ended_at`.
 The checker rejects missing gates, missing/changed files, stale source commits,
 short windows and future end times. It cannot authenticate reports or determine
 whether a workload was healthy; a reviewer must inspect the evidence and verify
@@ -444,6 +458,14 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
   - Without preview password set: anonymous access works
   - With preview password set: 401 challenge until correct password entered
   - With session expired: 409 NotConfigured page (not 404)
+  - `docker rm -f temps-preview-gateway temps-preview-gateway-ingress`: the
+    preview URL shows the "Preview Unavailable" page (not "check that your
+    deployment is running"), and the gateway is back within about a minute
+    without a restart
+  - Hold its host port (`python3 -m http.server 8090 --bind 127.0.0.1`) and
+    remove it again: **Sandboxes → Settings → Preview gateway** shows "Temps could
+    not set the gateway up" with Docker's "address already in use" and the
+    next retry time; freeing the port brings it back at that retry
 
 ### 5.4 Sandbox preview routing
 
@@ -699,7 +721,7 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
     permissions, project scope, bounded expiry, and completion/cancellation
     revocation; it must never receive `FullAccess` by default.
 - **Existing regression coverage**: `crates/temps-error-tracking/src/handlers/handler.rs`
-  tests audit emission; `crates/temps-agents/src/services/executor.rs` tests
+  tests audit emission; `crates/temps-ai-agents/src/services/executor.rs` tests
   minimal run permissions, absent issuance, and token cleanup.
 
 ### 10.8 Metrics injection and alert capacity (#1210)
@@ -721,7 +743,7 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
   has SQL binding and real-DB hostile-value tests;
   `crates/temps-providers/src/handlers/metrics_handlers.rs` covers concurrent
   creation, built-in capacity and rollback;
-  `crates/temps-monitoring/src/evaluator.rs` tests the built-in rule catalog.
+  `crates/temps-alarms/src/default_rules.rs` tests the built-in rule catalog.
 
 ### 10.9 Dependency exception review and HA boundary (#1210)
 
@@ -758,10 +780,10 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
 
 ### 10.10 External penetration test (#1216)
 
-**Pending external evidence.** No assessor engagement, budget approval, test
-report, or independent retest is recorded by this checklist. If budgeted,
-arrange the engagement during hardening and leave time to fix findings before
-RC; automated regression tests do not fulfill this external assessment.
+**Not a v0.1.0 gate.** The maintainers deferred the external assessment past
+v0.1.0, and the v0.1.0 release notes say that no external penetration test has
+been done. Automated regression tests do not fulfill it. When it is arranged,
+use the scope below.
 
 - **Before testing**: Record the authorized assessor, exact candidate commit
   and artifact digests, dates, staging hosts, permitted techniques, request
@@ -1034,3 +1056,426 @@ releases:
 4. **Add a new scenario** at the bottom of the relevant section in this file
    in the same PR that fixes any regression that bit you in production.
    The scenarios should grow with every "we should have caught this" lesson.
+
+## SDK publication in the server release lifecycle
+
+`scripts/sdk_release.py` reads `.github/releases/packages.json` (the SDK catalog)
+and `.github/releases/prepared.json` (explicit upcoming server-tag selections).
+The catalog covers Node/TypeScript libraries, the Python plugin and workflow
+SDKs, Go workflows, the Rust protocol/plugin/workflow crates, and the TypeScript
+CLI (`cli` / `@temps-sdk/cli`). The CLI uses the same prepared-version selection,
+OIDC publisher, verification, retries, and package tags as the npm SDKs.
+
+### Preparing SDK releases for a server tag
+
+Nobody picks SDK versions by hand. `python3 scripts/sdk_release.py prepare --tag
+<server-tag>` (logic in `scripts/sdk_prepare.py`) decides, for every catalog
+package, whether it ships with that tag and at which version, then bumps the
+manifests, the lockfiles (`sdks/node/bun.lock`, `sdks/python/uv.lock`,
+`Cargo.lock`) and in-catalog dependency pins, and writes the selection to
+`prepared.json`. It reads git and the public registries only; it never
+publishes, pushes or tags. It is deterministic and idempotent: the same history
+and registry contents produce the same files, and a second run changes nothing.
+
+- **SDKs follow the server version.** Every catalog package releases with every
+  beta and stable server tag, at the tag's version, whether or not it changed:
+  `v0.1.0-beta.64` releases `0.1.0-beta.64` (Python `0.1.0b64`), and `v0.1.0`
+  releases `0.1.0`. A user matches SDKs to a server by version alone. The
+  commits since each package's last release are still listed in the prep PR. A
+  server version already published, or below a version the registry or package
+  tags already have, stops preparation. Registry and package-tag versions are
+  compared by the registry's own ordering (SemVer for npm, crates.io and Go, so
+  an npm `-canary.1` counts and `+build` metadata makes no new version; PEP 440
+  for PyPI, so a `.devN` counts), and one that cannot be ordered stops
+  preparation too. A server tag outside
+  `X.Y.Z[-(alpha|beta|rc).N]` cannot version SDKs and is refused.
+- **Own version lines.** A catalog entry's `versioning` overrides that:
+  `independent` keeps the package on its own line, bumped from its commits by
+  the rules below, and `until-server-passes` does the same until the server
+  version is above every version the package has published or tagged, then
+  follows the server. The CLI uses `until-server-passes`: it shipped `0.1.38`
+  and `0.2.0-beta.1` before SDKs followed the server, both above
+  `0.1.0-beta.N`, and npm never takes a version back. The rules below apply only
+  to packages on their own line.
+- **Baseline.** The highest package tag (`sdk/<key>/v*`, or
+  `sdks/go/workflows/v*`). Packages released before package tags existed use the
+  commit that set their manifest to the newest version the registry has. A
+  package the registry has never seen is a first release of its manifest
+  version.
+- **Changes.** Non-merge commits since the baseline that touched the package
+  path or a declared `sources` entry in `packages.json` (`@temps-sdk/api` is
+  generated from `apps/temps-cli/openapi.json`; `build` runs its `generate`
+  script before testing and packing, as its `prepublishOnly` would, so it ships
+  the client for the tag's spec). A catalog package nested inside
+  another's path (`sdks/python/workflows` in `sdks/python`) counts only for the
+  inner one. A commit that touches no package selects nothing.
+- **Bump.** From Conventional Commit subjects and bodies: `fix`/`perf` patch,
+  `feat` minor, `!` or a `BREAKING CHANGE:` footer major; other types release
+  nothing. Before 1.0.0 everything shifts down one level (breaking minor, feature
+  patch). Prereleases increment like node-semver, so `1.3.0-beta.2` plus a
+  feature stays core `1.3.0`. An unpublished manifest version already ahead of
+  the computed one (a deliberate `1.0.0`) is kept.
+- **Channel.** A stable server tag selects stable versions and also graduates a
+  package whose last release is a prerelease. A prerelease server tag selects
+  `-beta.N` (Python `bN`), with N one above every beta of that core on the
+  registry or in package tags. Nightly tags are refused.
+- **Cascade.** A selected package re-releases its in-catalog dependents
+  (npm `workspace:` ranges, Cargo path dependencies, uv path sources, Go
+  `replace` directives) with at least a patch, transitively, and rewrites their
+  exact pins (the plugin SDK's `=` requirement on the protocol).
+- **Stamped files.** A catalog entry's `stamped` list names committed files
+  generated from the package that record `<name>@<version>`, such as the CLI
+  command reference `skills/temps-cli/references/COMMANDS.md`. A bump rewrites
+  that stamp; a stamp that no longer matches the manifest stops preparation.
+- **Channel pins.** A catalog entry's `channel_pinned` globs name files that run
+  the package by dist-tag, such as `bunx @temps-sdk/cli@latest` in the skills
+  and the READMEs.
+  When a bump changes the channel (a stable version to a beta, or back), every
+  `<name>@latest` moves to `<name>@beta` or the reverse, so the documented
+  commands exist in the CLI the skills run; finding no pin stops preparation.
+- **Guards, failing closed.** A version already published or tagged, a registry
+  stable release ahead of the computed version, a stable package depending on a
+  prerelease sibling, a Go v2+ version, or a target tag that already exists.
+  The result must round-trip through `plan()`, which keeps its ordering
+  (analytics core before consumers, protocol before the plugin SDK).
+
+`prepared.json` holds only the upcoming tag; the tag's own commit retains its
+selection for release retries. It looks like:
+
+```json
+{
+  "v1.2.0": {
+    "workflows": "0.2.0",
+    "python-workflows": "0.2.0",
+    "go-workflows": "0.2.0",
+    "temps-workflows-sdk": "0.2.0"
+  }
+}
+```
+
+**The SDK Release Prep workflow** (`.github/workflows/sdk-release-prep.yml`)
+runs `prepare`, `validate` and `build --tag <server-tag>` as a dry check, then
+opens or updates the signed-off PR `chore(release): prepare SDKs for
+<server-tag>` from branch `sdk-release-prep/<server-tag>`, with a per-package
+table of previous and next versions and the commits behind each bump. The job
+that builds packages has a read-only token; the job that pushes and opens the PR
+runs no package code and re-derives the change, refusing to continue if the
+bytes differ from what was dry-built. Neither has registry credentials or
+`id-token`. It only ever force-updates its own commits on its branch.
+
+It fits how beta and stable tags are cut today. `scripts/release.sh` makes the
+version-bump commit; it reaches main through a `release/v<version>` PR (the
+branch is pushed by hand, and every recent release PR used that name), and the
+tag goes on that PR's merge commit. Pushing a `release/v*` branch runs the
+workflow for `v<version>`. Preparation reads main, so it fails when the release
+branch changes SDK files main lacks (they would merge into the tag unversioned),
+whether in a commit, a merge resolution, a package added only on the branch or
+`.github/releases`: land those changes on main first. For any other path,
+dispatch it:
+`gh workflow run sdk-release-prep.yml -f tag=v<version>`. Merge the SDK PR into
+main **before** the release PR so the tag contains it.
+
+`release.sh` runs `prepare --check` before its bump commit. `--check` exits 1
+when files would change and 2 when the check itself failed (a registry lookup,
+an invalid manifest); a failed check stops the release. If the tag already has a
+selection that is now stale, it stops: publishing it would ship newer code under
+the selected versions. If nothing is selected yet, it asks before releasing the
+server without those SDK changes. Nightlies never publish SDKs, so
+`nightly-release.yml` does not run it.
+
+Commits can still land on main between `release.sh` and the tag. When a tag has
+a selection, `release.yml`'s validation job re-derives it on the tagged commit
+(`prepare --tag <tag> --check --at-tag`, read-only) and fails before anything
+publishes if the versions no longer match, because a published version cannot
+be replaced. Delete the tag, re-run the prep workflow for it, merge its PR and
+tag again. A re-run after part of the selection was published still verifies
+every package, and so does a fresh run at an older tag: the check hides this
+release's own package tags and registry versions, and those of later releases
+(package tags not on the tagged commit's history), so it re-derives from the
+state before the release.
+
+`release.yml` plans in its existing validation job and tests/packages in its
+existing web-assets job. A single isolated `publish-sdks` job waits for the test
+gate and GitHub Release, uploads to npm/PyPI/crates.io, verifies registry hashes,
+and creates immutable package tags. npm versions are **staged**, not published
+(see [Approving staged npm versions](#approving-staged-npm-versions)), so the
+tags wait for a maintainer's approval and a rerun. Go uses the required subdirectory tag
+`sdks/go/workflows/v<version>`; other packages use `sdk/<catalog-key>/v<version>`.
+The tags point to the tested release commit and are never moved. They are output,
+not workflow triggers. This works for the existing tag-targeted dispatch path
+used by automated releases, including tags created with `GITHUB_TOKEN`.
+
+The existing **Workflows SDK** CI job now tests/packages all Node, Python and Go
+SDKs without a new matrix; the existing release-contract job tests the planner
+and retry rules. Rust packaging batches selected crates so unpublished sibling
+dependencies can be verified together. No registry credentials are given to
+these build/check jobs. The only extra release runner isolates publication
+permissions (`id-token: write`, package-tag `contents: write`) from builds.
+
+### Libraries-only releases
+
+A libraries-only release publishes the SDKs and the CLI without building or
+releasing the server: no web or server build, no daemon, sandbox,
+preview-gateway, database or server images, no GitHub Release. It exists to ship
+a CLI or SDK beta in the time the SDK tests and packaging take.
+
+- **Tag.** `libraries/vX.Y.Z-beta.N`. GitHub tag filters' `*` never matches
+  `/`, so none of the server patterns (`v*.*.*`, `v*.*.*-*`) and none of the
+  server tag validators match it, and `cliff.toml`'s anchored `^v[0-9]` keeps it
+  (and the `sdk/*` package tags) out of `CHANGELOG.md`.
+- **Number.** It reserves a server beta number: `libraries/v0.1.0-beta.64`
+  publishes every server-versioned package at `0.1.0-beta.64` (Python
+  `0.1.0b64`), and the next server release is `v0.1.0-beta.65`. Packages on
+  their own line keep it (the CLI's `until-server-passes` line, so a CLI fix
+  ships as `0.2.0-beta.N+1`). `python3 scripts/sdk_release.py next-beta` prints
+  the next free number across both kinds of tag. `prepare`, `release.sh` and
+  `check-release-tag` refuse a server tag and a libraries tag of the same
+  version, and, before a tag is created, a libraries tag at or below any
+  release or a server tag at or below a libraries release. `release.yml`
+  repeats the same-number check at the tag (`check-release-tag --at-tag`).
+  Only betas can be reserved; the rules live in `release_tag_problems` and
+  `LIBRARIES_TAG` in `scripts/sdk_release.py`.
+- **Workflow.** It runs in `release.yml`, because each registry's trusted
+  publisher names that file and its `sdk` environment; a second workflow would
+  need a second trusted publisher on every package. The mode comes from the
+  tag alone (`validate-release-ref.sh` sets `server=false`): every server job
+  carries `if: needs.validate-release-ref.outputs.server == 'true'` or depends
+  on one that does, the web steps of the web-assets job are skipped, and that
+  job still tests and packages the selected SDKs. `publish-sdks` accepts the
+  skipped `create-release` only in this mode. The `rust-tests.yml` gate and the
+  at-tag re-derivation of the selection still run.
+- **Cutting one** (a CLI beta, say):
+
+  ```sh
+  python3 scripts/sdk_release.py next-beta            # e.g. v0.1.0-beta.64
+  gh workflow run sdk-release-prep.yml -f tag=libraries/v0.1.0-beta.64
+  # review and merge the "chore(release): prepare SDKs for libraries/v0.1.0-beta.64" PR
+  git switch main && git pull
+  scripts/release.sh --libraries                     # checks, tags, offers to push
+  ```
+
+  Then approve the staged npm versions and rerun `publish-sdks`, as below.
+  Nothing is committed: there is no `Cargo.toml` bump and no changelog
+  section, and the commits appear in the next server release's notes.
+
+### Approving staged npm versions
+
+The npm trusted publishers allow only `npm stage publish`, so the workflow never
+makes an npm version installable by itself: a maintainer approves each one with
+2FA. A stolen workflow token can at most stage a version nobody approves. Staging
+needs npm 11.16.0 or later; the job pins a Node whose bundled npm has it and
+checks the version before any upload.
+
+On a tag that selects npm packages, `publish-sdks` stages each one with its
+channel's dist-tag (`beta` or `latest`), publishes PyPI and crates.io as before,
+then fails at **Create immutable package tags** with the list of npm versions
+still waiting. That failure is expected. Then:
+
+1. Approve the staged versions in the order the job lists them (dependencies
+   first, such as `analytics-core` before `react-analytics`), on npmjs.com or
+   from a terminal logged in to an account with publish rights:
+
+   ```sh
+   npm stage list @temps-sdk/analytics-core   # find the stage id
+   npm stage approve <stage-id>               # asks for 2FA
+   ```
+
+   `npm stage reject <stage-id>` discards a version that should not ship.
+2. Rerun the job. It finds the approved versions public with the tested bytes,
+   skips every upload and creates the package tags:
+
+   ```sh
+   RUN=$(gh run list --workflow release.yml --branch "$TAG" --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run rerun "$RUN" --failed
+   ```
+
+Rerunning before approving is harmless but fails again: npm refuses to stage a
+version that is already staged, and the job names it. One refusal does not stop
+the others from being staged. Approve or reject staged versions before the next
+release, since an unapproved version still holds its number.
+
+### Dry runs and recovery
+
+```sh
+python3 scripts/sdk_release.py validate
+python3 scripts/test_sdk_release.py
+python3 scripts/sdk_release.py prepare --tag v1.2.0 --check   # print the selection, change nothing
+python3 scripts/sdk_release.py prepare --tag v1.2.0           # write manifests, lockfiles, prepared.json
+python3 scripts/sdk_release.py plan --tag v1.2.0
+python3 scripts/sdk_release.py build --all --kind npm --output sdk-artifacts/npm
+python3 scripts/sdk_release.py build --all --kind pypi --output sdk-artifacts/python
+python3 scripts/sdk_release.py build --all --kind go --output sdk-artifacts/go
+python3 scripts/sdk_release.py build --all --kind crate --output sdk-artifacts/rust
+```
+
+Run Rust packaging from a clean committed checkout. `build` runs tests and real
+package verification; it never invokes a publication command. A manual
+`release.yml` dispatch with `dry_run=true` on a branch validates every catalog
+package; on a release tag it validates that tag's explicit selection. Neither
+creates tags nor requests registry credentials. A non-dry dispatch still requires
+an existing server version (or libraries-only) tag and the normal release test gate.
+
+On an interrupted publication, rerun the **failed job**, retaining the successful
+build's `sdk-packages` artifact (30-day retention). Do not rebuild to recover a
+partial upload: artifacts carry the release SHA, plan and file hashes, and the
+publisher accepts only identical existing registry bytes. A partial PyPI upload
+sends only missing files. Auth failures, timeouts and registry errors never mean
+"version absent"; transient metadata reads retry with a bounded delay. Registry
+visibility is checked after upload (npm: after approval, when the job is rerun),
+and a timeout fails the job for reconciliation on rerun. A conflicting/yanked version requires a new version and release commit.
+An existing npm channel ahead of a new upload is rejected rather than downgraded.
+
+Publication is serialized across server releases. GitHub concurrency can replace
+a queued pending run when another arrives: finish/reconcile the current release
+before starting another, and rerun a displaced release if it still needs SDKs.
+If SDK publication fails after the server release, the server assets remain
+published and the overall workflow is failed; the prepared-version table in the
+release notes records intent, not proof that registries succeeded. Expired build
+artifacts require a fresh validated run; changed bytes cannot overwrite an
+already uploaded version.
+
+### Operator checklist: one-time registry setup
+
+The workflows cannot do these steps: they need registry accounts, 2FA and
+repository admin rights. Do them before the first server tag whose prepared
+selection publishes to that registry. A read-only check on 2026-11-19 found:
+
+- **Never published** (no package on the registry): `@temps-sdk/sandbox`,
+  `@temps-sdk/workflows`, `@temps-sdk/api`; PyPI `temps-plugin-sdk` and
+  `temps-workflows`; crates `temps-plugin-protocol`, `temps-plugin-sdk` and
+  `temps-workflows-sdk`.
+- **Published, but none of their latest versions carries npm provenance**, so
+  none was published by trusted publishing: `@temps-sdk/analytics-browser`,
+  `analytics-core`, `blob`, `kv`, `node-sdk`, `plugin`, `react-analytics`,
+  `svelte-analytics`, `vue-analytics` and `cli`. Publisher configuration is
+  private, so check each package's settings.
+- **No `sdk` environment** exists. The repository does not let GitHub Actions
+  open pull requests.
+
+Re-check registry state before acting:
+
+```sh
+curl -s https://registry.npmjs.org/@temps-sdk%2Fsandbox | head -c 200
+curl -s -o /dev/null -w '%{http_code}\n' https://pypi.org/pypi/temps-workflows/json
+curl -s -o /dev/null -w '%{http_code}\n' -A 'temps-sdk-release' https://crates.io/api/v1/crates/temps-plugin-protocol
+```
+
+1. **Let the prep workflow open its PR** (or open it by hand from the pushed
+   branch each time):
+
+   ```sh
+   gh api --method PUT repos/gotempsh/temps/actions/permissions/workflow \
+     -f default_workflow_permissions=read -F can_approve_pull_request_reviews=true
+   ```
+
+   CI runs for a PR the workflow token opens or updates wait for approval: a
+   maintainer with write access selects **Approve workflows to run** in the
+   PR's merge box before merging it.
+
+2. **Create the environment.** The publish job runs in the `sdk` environment
+   for both channels, so every registry trusts a single environment name.
+   GitHub would otherwise create it on first use without protection. Allow
+   only server version tags (`v*.*.*` also matches `v1.2.0-beta.3`):
+
+   ```sh
+   gh api --method PUT repos/gotempsh/temps/environments/sdk \
+     -F 'deployment_branch_policy[protected_branches]=false' \
+     -F 'deployment_branch_policy[custom_branch_policies]=true'
+   gh api --method POST repos/gotempsh/temps/environments/sdk/deployment-branch-policies \
+     -f name='v*.*.*' -f type=tag
+   ```
+
+   **Optional:** add required reviewers to `sdk` (Settings → Environments →
+   `sdk`), so a person approves each publication. This applies to beta and
+   stable alike. npm versions already wait for a maintainer's approval; PyPI
+   and crates.io uploads do not.
+
+3. **PyPI pending publishers** (allowed before the first upload; a pending
+   publisher does not reserve the name, so do it shortly before the tag). In
+   PyPI, open **Your account → Publishing** and add a GitHub publisher for each of
+   `temps-plugin-sdk` and `temps-workflows`: owner `gotempsh`, repository
+   `temps`, workflow `release.yml`, environment `sdk`. The first `release.yml`
+   upload creates the project.
+
+4. **npm and crates.io trusted publishers for existing packages.** For each
+   package, open **Settings → Trusted publishing** on npmjs.com (or **Settings →
+   Trusted Publishing** on crates.io), choose GitHub Actions and enter owner
+   `gotempsh`, repository `temps`, workflow `release.yml` and environment
+   `sdk`. On npm, leave **Allow npm publish** and **Allow npm dist-tag**
+   unticked: `npm stage publish` is always allowed, and the workflow uses only
+   that. From a terminal, the same entry is:
+
+   ```sh
+   npm trust github @temps-sdk/<package> --file release.yml --repo gotempsh/temps \
+     --env sdk --allow-stage-publish --yes
+   ```
+
+   To replace an existing entry, such as one for an older environment, find
+   its id and revoke it, naming the package (outside its directory npm would
+   otherwise pick the current folder's `package.json`):
+
+   ```sh
+   npm trust list @temps-sdk/<package> --json
+   npm trust revoke @temps-sdk/<package> --id <id>
+   ```
+
+   Entries added on npmjs.com sit alongside the CLI's, so check that only the
+   `sdk` one is left. An npm
+   configuration expires unless it publishes within 2 days. Add it no more than
+   2 days before the first tag that publishes, and recreate it if it expired.
+
+5. **First publishes of never-published npm packages and crates.** npm and
+   crates.io allow trusted publishing only on a package that already exists, so
+   each needs one token-based upload. Publish the release run's own tested
+   artifacts, never a local build, so the registry bytes match what
+   `publish-sdks` verifies. On the first tag that selects them, npm refuses to
+   stage each package without a publisher (the others are still staged) and
+   crates.io stops at the first crate without one. That failure is expected.
+   Then:
+
+   ```sh
+   TAG=v0.1.0-beta.63        # the server tag being released
+   RUN=$(gh run list --workflow release.yml --branch "$TAG" --limit 1 --json databaseId --jq '.[0].databaseId')
+   git fetch --tags origin && git switch --detach "$TAG"
+   gh run download "$RUN" -n sdk-packages -D sdk-artifacts
+   python3 scripts/sdk_release.py plan --tag "$TAG"     # selected keys, versions and channels
+
+   # npm, as an account with 2FA and publish rights on @temps-sdk.
+   # Use --tag latest instead of --tag beta for a stable server tag.
+   npm login
+   for key in sandbox workflows api; do
+     npm publish "sdk-artifacts/$key/package.tgz" --access public --tag beta --ignore-scripts
+   done
+
+   # crates.io, with a token scoped to publish-new for the three crates. Run it
+   # on Linux with the pinned toolchain: it repackages, refuses bytes that differ
+   # from the tested archive, publishes in dependency order and verifies them.
+   CARGO_REGISTRY_TOKEN=<token> python3 scripts/sdk_release.py publish --tag "$TAG" --kind crate --output sdk-artifacts
+   ```
+
+   Only packages in that tag's selection have artifacts, so publish each one with
+   the first tag that selects it. Then configure their trusted publishers (step 4),
+   approve the npm versions the run staged ([Approving staged npm
+   versions](#approving-staged-npm-versions)), and resume the release, which
+   skips the byte-identical uploads and creates the package tags:
+
+   ```sh
+   gh run rerun "$RUN" --failed
+   ```
+
+   These token-published versions have no npm provenance; every later version
+   gets it from trusted publishing. Revoke the crates.io token afterwards.
+
+6. **Go.** No registry account is needed. The workflow token creates
+   `sdks/go/workflows/v<version>`; check repository rulesets do not block it.
+
+Rust package verification also reported existing locked yanked dependencies
+(`chacha20 0.10.0`, `spin 0.9.8`); remediating them is separate from this
+lifecycle.
+
+Integrate the independent workflow security fixes before preparing the next
+workflow SDK versions in all four languages. This lifecycle change does not
+contain one-shot invocation admission. Re-run SDK conformance and packaging on
+the combined commit, bump each affected SDK version, and select those versions
+in the next appropriate server release; publishing this branch alone would not
+roll out the security fix.

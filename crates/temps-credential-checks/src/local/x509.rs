@@ -113,7 +113,7 @@ pub(super) mod tests {
             .push(rcgen::DnType::CommonName, name);
         params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
         params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         params.self_signed(&key).unwrap()
     }
     pub(in crate::local) fn certificate_pem(
@@ -229,7 +229,9 @@ pub(super) mod tests {
 
     #[test]
     fn bundled_private_keys_are_ignored_and_never_echoed() {
-        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem();
         // A legacy encrypted key carries RFC 1421 headers inside its block.
         let legacy = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0011223344556677\n\nbm90IHJlYWw=\n-----END RSA PRIVATE KEY-----\n";
         let bundle = format!("{}{key}{legacy}", valid_until((2027, 1, 1)));
@@ -258,7 +260,9 @@ pub(super) mod tests {
             ),
             (valid_until((2027, 1, 1)).repeat(17), "too_many_items"),
             (
-                rcgen::KeyPair::generate().unwrap().serialize_pem(),
+                rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                    .unwrap()
+                    .serialize_pem(),
                 "credential_not_inspectable",
             ),
         ] {

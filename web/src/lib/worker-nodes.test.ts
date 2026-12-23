@@ -5,6 +5,10 @@ import { describe, expect, test } from 'bun:test'
 import type { NodeCapabilityResponse as NodeCapability } from '@/api/client/types.gen'
 import {
   canAddWorkerNode,
+  CLUSTER_DNS_URL,
+  goneHostRetirement,
+  hostsManagedServicesRefusal,
+  nodesAdvancedSection,
   isWorkerNodeRequiredProblem,
   NODE_CAPABILITY_POLL_MS,
   NODE_HEARTBEAT_STALE_SECS,
@@ -20,6 +24,8 @@ import {
   shouldShowWorkerNodeBanner,
   unremovedNodeContainers,
   WORKER_NODES_URL,
+  macWorkerHost,
+  nodeStatusLabel,
 } from './worker-nodes'
 
 function capability(overrides: Partial<NodeCapability> = {}): NodeCapability {
@@ -391,9 +397,193 @@ describe('nodeRemoval', () => {
     }
   })
 
+  describe('managed services draining does not move (F-node-2)', () => {
+    const replica = {
+      service_id: 4,
+      member: 'orders-node-2',
+      member_role: 'replica',
+      description: "postgres 'orders' (id 4) member 'orders-node-2' (replica)",
+    }
+    const monitor = {
+      service_id: 4,
+      member: 'orders-monitor',
+      member_role: 'monitor',
+      description: "postgres 'orders' (id 4) member 'orders-monitor' (monitor)",
+    }
+    const standalone = {
+      service_id: 9,
+      member: null,
+      member_role: null,
+      description: "redis 'cache' (id 9)",
+    }
+
+    test('a drained node hosting a cluster member is not removable, and names it', () => {
+      const removal = nodeRemoval(
+        worker({ status: 'drained', hosted_services: [replica] }),
+        now
+      )
+      expect(removal).toEqual({ kind: 'services', services: [replica] })
+      expect(nodeRemovalBlocker(removal)).toBe(
+        "Hosts postgres 'orders' (id 4) member 'orders-node-2' (replica) — move or delete it first (draining does not move managed services)"
+      )
+    })
+
+    test('the blocker counts the rest', () => {
+      expect(
+        nodeRemovalBlocker({
+          kind: 'services',
+          services: [replica, standalone],
+        })
+      ).toBe(
+        "Hosts postgres 'orders' (id 4) member 'orders-node-2' (replica) and 1 more — move or delete them first (draining does not move managed services)"
+      )
+    })
+
+    test('containers still to drain come first', () => {
+      expect(
+        nodeRemoval(
+          worker({ serving_containers: 2, hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ kind: 'drain-first', containers: 2, draining: false })
+    })
+
+    test('a gone host retires its data members, but not its monitor or standalone services', () => {
+      expect(
+        nodeRemoval(
+          worker({ last_heartbeat: stale, hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ kind: 'remove' })
+      expect(
+        nodeRemoval(
+          worker({
+            status: 'offline',
+            hosted_services: [replica, monitor, standalone],
+          }),
+          now
+        )
+      ).toEqual({ kind: 'services', services: [monitor, standalone] })
+    })
+
+    test('a forced removal of a gone host retires its data members, with its serving count', () => {
+      expect(
+        goneHostRetirement(
+          worker({
+            last_heartbeat: stale,
+            serving_containers: 2,
+            hosted_services: [replica, monitor, standalone],
+          }),
+          now
+        )
+      ).toEqual({ members: [replica], servingContainers: 2 })
+      expect(
+        goneHostRetirement(
+          worker({ status: 'offline', hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ members: [replica], servingContainers: 0 })
+    })
+
+    test('a reachable node, or one without data members, retires nothing', () => {
+      expect(
+        goneHostRetirement(worker({ hosted_services: [replica] }), now)
+      ).toBeNull()
+      expect(
+        goneHostRetirement(
+          worker({ last_heartbeat: stale, hosted_services: [monitor] }),
+          now
+        )
+      ).toBeNull()
+      expect(
+        goneHostRetirement(
+          worker({ last_heartbeat: stale, hosted_services: null }),
+          now
+        )
+      ).toBeNull()
+    })
+
+    test('the managed-services refusal is told from the others', () => {
+      expect(
+        hostsManagedServicesRefusal({
+          title: 'Node Hosts Managed Services',
+          status: 409,
+        })
+      ).toBe(true)
+      expect(
+        hostsManagedServicesRefusal({ title: 'Node Has Active Containers' })
+      ).toBe(false)
+      expect(hostsManagedServicesRefusal(null)).toBe(false)
+      expect(hostsManagedServicesRefusal('Node Hosts Managed Services')).toBe(
+        false
+      )
+    })
+
+    test('a server that does not report them changes nothing', () => {
+      expect(
+        nodeRemoval(worker({ status: 'drained', hosted_services: null }), now)
+      ).toEqual({ kind: 'remove' })
+    })
+  })
+
   test('only blocked removals have a blocker line', () => {
     expect(nodeRemovalBlocker({ kind: 'remove' })).toBeNull()
     expect(nodeRemovalBlocker({ kind: 'none' })).toBeNull()
     expect(nodeRemovalBlocker({ kind: 'unknown' })).toBeNull()
+  })
+})
+
+describe('nodesAdvancedSection', () => {
+  test('names the advanced card a hash links to', () => {
+    expect(nodesAdvancedSection('#cluster-dns')).toBe('cluster-dns')
+    expect(nodesAdvancedSection('cluster-trust')).toBe('cluster-trust')
+    expect(nodesAdvancedSection('#mesh-turn-off')).toBe('mesh-turn-off')
+    expect(CLUSTER_DNS_URL).toBe('/settings/nodes#cluster-dns')
+  })
+
+  test('ignores hashes that are not an advanced card', () => {
+    expect(nodesAdvancedSection('')).toBeNull()
+    expect(nodesAdvancedSection('#ci-builder')).toBeNull()
+    expect(nodesAdvancedSection('#cluster-dns-x')).toBeNull()
+  })
+})
+
+describe('macWorkerHost', () => {
+  test('recognises the heartbeat of a Mac worker and names its Docker app', () => {
+    expect(
+      macWorkerHost({ host: { os: 'macos', docker_app: 'colima' }, cpu: 3 })
+    ).toEqual({ dockerApp: 'colima' })
+    expect(
+      macWorkerHost({ host: { os: 'macos', docker_app: 'orb_stack' } })
+    ).toEqual({ dockerApp: 'OrbStack' })
+    expect(macWorkerHost({ host: { os: 'macos' } })).toEqual({
+      dockerApp: null,
+    })
+  })
+
+  test('is null for Linux workers and malformed capacity', () => {
+    expect(macWorkerHost({ cpu_percent: 2 })).toBeNull()
+    expect(macWorkerHost({ host: { os: 'linux' } })).toBeNull()
+    expect(macWorkerHost(null)).toBeNull()
+    expect(macWorkerHost('macos')).toBeNull()
+  })
+})
+
+describe('nodeStatusLabel', () => {
+  test('an offline Mac worker reads as asleep, with why', () => {
+    const shown = nodeStatusLabel('offline', { dockerApp: 'colima' })
+    expect(shown.label).toBe('Asleep or offline')
+    expect(shown.hint).toContain('reconnects on its own')
+  })
+
+  test('other statuses and other workers keep their status', () => {
+    expect(nodeStatusLabel('active', { dockerApp: null })).toEqual({
+      label: 'active',
+      hint: null,
+    })
+    expect(nodeStatusLabel('offline', null)).toEqual({
+      label: 'offline',
+      hint: null,
+    })
   })
 })

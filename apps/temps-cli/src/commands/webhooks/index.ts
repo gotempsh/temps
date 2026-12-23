@@ -19,7 +19,10 @@ import type { WebhookResponse, WebhookDeliveryResponse } from '../../api/types.g
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
+import { addCredentialSources } from '../../lib/value-source.js'
+import { fieldFlags } from '../../lib/endpoint.js'
+import type { ListWebhooksData } from '../../api/types.gen.js'
 
 interface ListOptions {
   projectId: string
@@ -142,15 +145,16 @@ export function registerWebhooksCommands(program: Command): void {
     .alias('hooks')
     .description('Manage webhooks for project events')
 
-  webhooks
-    .command('list')
-    .alias('ls')
-    .description('List all webhooks for a project')
-    .requiredOption('--project-id <id>', 'Project ID')
-    .option('--json', 'Output in JSON format')
-    .action(listWebhooksAction)
+  WEBHOOK_LIST_QUERY.addTo(
+    webhooks
+      .command('list')
+      .alias('ls')
+      .description('List all webhooks for a project')
+      .requiredOption('--project-id <id>', 'Project ID')
+      .option('--json', 'Output in JSON format'),
+  ).action(listWebhooksAction)
 
-  webhooks
+  const createCommand = webhooks
     .command('create')
     .alias('add')
     .description('Create a new webhook for a project')
@@ -160,6 +164,7 @@ export function registerWebhooksCommands(program: Command): void {
     .option('-s, --secret <secret>', 'Webhook secret for signature verification')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createWebhookAction)
+  addCredentialSources(createCommand, [{ flag: 'secret', what: 'the webhook signing secret' }])
 
   webhooks
     .command('show')
@@ -169,7 +174,7 @@ export function registerWebhooksCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(showWebhook)
 
-  webhooks
+  const updateCommand = webhooks
     .command('update')
     .description('Update a webhook')
     .requiredOption('--project-id <id>', 'Project ID')
@@ -178,6 +183,7 @@ export function registerWebhooksCommands(program: Command): void {
     .option('-e, --events <events>', 'Comma-separated event types (or "all" for all events)')
     .option('-s, --secret <secret>', 'New webhook secret for signature verification')
     .action(updateWebhookAction)
+  addCredentialSources(updateCommand, [{ flag: 'secret', what: 'the webhook signing secret' }])
 
   webhooks
     .command('remove')
@@ -242,13 +248,24 @@ export function registerWebhooksCommands(program: Command): void {
     .action(retryDeliveryAction)
 }
 
+const WEBHOOK_LIST_QUERY = fieldFlags<NonNullable<ListWebhooksData['query']>>(
+  {
+    page: 'int',
+    page_size: { kind: 'int', help: 'Webhooks per page (max 100)' },
+    sort_by: { kind: 'string', help: 'Sort column (default created_at)' },
+    sort_order: { kind: 'string', help: 'Sort direction', values: ['asc', 'desc'] },
+  },
+  'query',
+)
+
 async function listWebhooksAction(options: ListOptions): Promise<void> {
+  const query = await WEBHOOK_LIST_QUERY.read(options)
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.projectId, 10)
   if (isNaN(id)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -256,6 +273,7 @@ async function listWebhooksAction(options: ListOptions): Promise<void> {
     const { data, error } = await listWebhooks({
       client,
       path: { project_id: id },
+      query,
     })
     if (error) {
       throw new Error(getErrorMessage(error))
@@ -296,7 +314,7 @@ async function createWebhookAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -308,7 +326,7 @@ async function createWebhookAction(options: CreateOptions): Promise<void> {
   const { data: eventTypesData } = await listEventTypes({ client })
 
   if (!eventTypesData || eventTypesData.length === 0) {
-    warning('No event types available')
+    failure('No event types available')
     return
   }
 
@@ -325,7 +343,7 @@ async function createWebhookAction(options: CreateOptions): Promise<void> {
     // Parse events
     const resolved = resolveCreateEvents(options.events!, eventTypeStrings)
     if ('invalidEvent' in resolved) {
-      warning(`Invalid event type: ${resolved.invalidEvent}`)
+      failure(`Invalid event type: ${resolved.invalidEvent}`)
       info(`Available events: ${eventTypeStrings.join(', ')}`)
       return
     }
@@ -353,7 +371,7 @@ async function createWebhookAction(options: CreateOptions): Promise<void> {
     }
 
     if (selectedEvents.length === 0) {
-      warning('No events selected')
+      failure('No events selected')
       return
     }
 
@@ -392,7 +410,7 @@ async function showWebhook(options: ShowOptions): Promise<void> {
   const projId = parseInt(options.projectId, 10)
   const hookId = parseInt(options.webhookId, 10)
   if (isNaN(projId) || isNaN(hookId)) {
-    warning('Invalid project or webhook ID')
+    failure('Invalid project or webhook ID')
     return
   }
 
@@ -436,7 +454,7 @@ async function updateWebhookAction(options: UpdateOptions): Promise<void> {
   const projId = parseInt(options.projectId, 10)
   const hookId = parseInt(options.webhookId, 10)
   if (isNaN(projId) || isNaN(hookId)) {
-    warning('Invalid project or webhook ID')
+    failure('Invalid project or webhook ID')
     return
   }
 
@@ -452,7 +470,7 @@ async function updateWebhookAction(options: UpdateOptions): Promise<void> {
       // Fetch available event types to resolve "all"
       const { data: eventTypesData } = await listEventTypes({ client })
       if (!eventTypesData || eventTypesData.length === 0) {
-        warning('No event types available')
+        failure('No event types available')
         return
       }
       allEventTypes = eventTypesData.map(e => e.event_type)
@@ -465,7 +483,7 @@ async function updateWebhookAction(options: UpdateOptions): Promise<void> {
   }
 
   if (Object.keys(body).length === 0) {
-    warning('No fields to update. Provide at least one of --url, --events, or --secret')
+    failure('No fields to update. Provide at least one of --url, --events, or --secret')
     return
   }
 
@@ -501,7 +519,7 @@ async function removeWebhook(options: RemoveOptions): Promise<void> {
   const projId = parseInt(options.projectId, 10)
   const hookId = parseInt(options.webhookId, 10)
   if (isNaN(projId) || isNaN(hookId)) {
-    warning('Invalid project or webhook ID')
+    failure('Invalid project or webhook ID')
     return
   }
 
@@ -513,7 +531,7 @@ async function removeWebhook(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -538,7 +556,7 @@ async function toggleWebhook(options: EnableDisableOptions, enabled: boolean): P
   const projId = parseInt(options.projectId, 10)
   const hookId = parseInt(options.webhookId, 10)
   if (isNaN(projId) || isNaN(hookId)) {
-    warning('Invalid project or webhook ID')
+    failure('Invalid project or webhook ID')
     return
   }
 
@@ -603,7 +621,7 @@ async function listDeliveriesAction(options: DeliveriesListOptions): Promise<voi
   const projId = parseInt(options.projectId, 10)
   const hookId = parseInt(options.webhookId, 10)
   if (isNaN(projId) || isNaN(hookId)) {
-    warning('Invalid project or webhook ID')
+    failure('Invalid project or webhook ID')
     return
   }
 
@@ -658,7 +676,7 @@ async function showDeliveryAction(options: DeliveriesShowOptions): Promise<void>
   const hookId = parseInt(options.webhookId, 10)
   const delId = parseInt(options.deliveryId, 10)
   if (isNaN(projId) || isNaN(hookId) || isNaN(delId)) {
-    warning('Invalid project, webhook, or delivery ID')
+    failure('Invalid project, webhook, or delivery ID')
     return
   }
 
@@ -709,7 +727,7 @@ async function retryDeliveryAction(options: DeliveriesRetryOptions): Promise<voi
   const hookId = parseInt(options.webhookId, 10)
   const delId = parseInt(options.deliveryId, 10)
   if (isNaN(projId) || isNaN(hookId) || isNaN(delId)) {
-    warning('Invalid project, webhook, or delivery ID')
+    failure('Invalid project, webhook, or delivery ID')
     return
   }
 

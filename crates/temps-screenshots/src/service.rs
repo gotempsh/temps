@@ -18,7 +18,7 @@ use temps_file_store::s3_config::StaticStorageBackend;
 use temps_file_store::{s3_store::S3FileStore, FileStore};
 
 use crate::error::{ScreenshotError, ScreenshotResult};
-use crate::local_provider::LocalScreenshotProvider;
+use crate::local_provider::{start_chromium_install, LocalScreenshotProvider};
 use crate::noop_provider::NoopScreenshotProvider;
 use crate::provider::ScreenshotProvider;
 use crate::remote_provider::RemoteScreenshotProvider;
@@ -35,8 +35,8 @@ pub struct ScreenshotService {
 
 /// The active provider and the settings it was built from.
 ///
-/// `source` is `None` when the provider is pinned (by `TEMPS_SCREENSHOT_PROVIDER`
-/// or an embedder) and must never be replaced. Otherwise the provider is rebuilt
+/// `source` is `None` when the provider is pinned by an embedder (see
+/// [`ScreenshotService::with_provider`]) and must never be replaced. Otherwise the provider is rebuilt
 /// whenever Settings → Screenshots selects a different one, so an operator who
 /// follows a "provider unavailable" error to Settings does not also need to
 /// restart the server.
@@ -48,14 +48,65 @@ struct ProviderSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderSource {
     Local,
-    Remote { url: String },
+    Remote {
+        url: String,
+    },
+    /// Screenshots switched off (`noop`), e.g. on a host without Chrome.
+    Disabled,
+}
+
+/// `screenshots.provider` values that select the no-op provider.
+const DISABLED_PROVIDER_VALUES: [&str; 3] = ["noop", "disabled", "none"];
+
+/// Deprecated environment variable replaced by `screenshots.provider`.
+const SCREENSHOT_PROVIDER_ENV: &str = "TEMPS_SCREENSHOT_PROVIDER";
+const SCREENSHOT_PROVIDER_SETTING: &str = "screenshots.provider";
+
+/// One-release shim: read the deprecated variable once, when the service is
+/// built at startup. `temps serve --screenshot-provider` still sets it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "one-release deprecation shim: read once at startup and persisted into \
+              screenshots.provider; never read again at runtime"
+)]
+fn screenshot_provider_env_value() -> Option<String> {
+    std::env::var(SCREENSHOT_PROVIDER_ENV).ok()
+}
+
+/// What `TEMPS_SCREENSHOT_PROVIDER` means for the stored `screenshots.provider`.
+/// Pure, so the shim's decision is testable without process environment.
+fn plan_screenshot_provider_env_migration(
+    env_value: Option<&str>,
+    stored: &temps_config::ScreenshotSettings,
+) -> temps_config::EnvSettingMigration<String> {
+    let unset = temps_config::ScreenshotSettings::default().provider;
+    temps_config::decide_env_setting_migration(env_value, &stored.provider, &unset, |raw| {
+        let normalized = raw.to_ascii_lowercase();
+        if DISABLED_PROVIDER_VALUES.contains(&normalized.as_str()) {
+            Ok("noop".to_string())
+        } else if normalized == "local" || normalized == "remote" {
+            Ok(normalized)
+        } else {
+            Err(format!(
+                "unknown provider '{raw}'; expected local, remote, noop, disabled or none"
+            ))
+        }
+    })
 }
 
 impl ProviderSource {
-    fn from_settings(settings: &temps_core::AppSettings) -> Self {
-        if !settings.screenshots.url.is_empty() && settings.screenshots.provider == "remote" {
+    fn from_settings(settings: &temps_config::AppSettings) -> Self {
+        Self::from_screenshots(&settings.screenshots)
+    }
+
+    fn from_screenshots(screenshots: &temps_config::ScreenshotSettings) -> Self {
+        let provider = screenshots.provider.to_ascii_lowercase();
+        if DISABLED_PROVIDER_VALUES.contains(&provider.as_str()) {
+            return Self::Disabled;
+        }
+        if !screenshots.url.is_empty() && screenshots.provider == "remote" {
             Self::Remote {
-                url: settings.screenshots.url.clone(),
+                url: screenshots.url.clone(),
             }
         } else {
             Self::Local
@@ -80,6 +131,13 @@ impl ProviderSource {
                 info!("Using local headless Chrome screenshot provider");
                 Ok(Arc::new(LocalScreenshotProvider::new()))
             }
+            Self::Disabled => {
+                info!(
+                    "Screenshots are disabled (screenshots.provider = noop); using the noop \
+                     provider"
+                );
+                Ok(Arc::new(NoopScreenshotProvider::new()))
+            }
         }
     }
 }
@@ -94,67 +152,32 @@ impl ProviderSlot {
 }
 
 impl ScreenshotService {
-    /// Create a new screenshot service
+    /// Create a new screenshot service.
     ///
-    /// Provider selection priority:
-    /// 1. Environment variable `TEMPS_SCREENSHOT_PROVIDER` (values: "noop", "local", "remote")
-    /// 2. Settings in database (screenshots.provider)
-    /// 3. Default to "local" (headless Chrome)
+    /// The provider follows `screenshots.provider` (`local` — headless Chrome,
+    /// the default; `remote` with `screenshots.url`; or `noop`), and is
+    /// rebuilt whenever that setting changes. A value left in the deprecated
+    /// `TEMPS_SCREENSHOT_PROVIDER` is persisted into the setting once at
+    /// startup (see [`Self::migrate_provider_env`]).
     pub async fn new(config_service: Arc<ConfigService>) -> ScreenshotResult<Self> {
-        let settings = config_service
+        Self::new_with_audit(config_service, None).await
+    }
+
+    /// [`Self::new`], audit-logging the one-time migration of
+    /// `TEMPS_SCREENSHOT_PROVIDER` the way every other migrated variable is.
+    /// The plugin passes the server's audit logger; tests pass `None`.
+    pub async fn new_with_audit(
+        config_service: Arc<ConfigService>,
+        audit: Option<&dyn temps_core::AuditLogger>,
+    ) -> ScreenshotResult<Self> {
+        let mut settings = config_service
             .get_settings()
             .await
             .map_err(|e| ScreenshotError::ConfigError(format!("Failed to get settings: {}", e)))?;
 
-        // Check environment variable first (highest priority)
-        let env_provider = std::env::var("TEMPS_SCREENSHOT_PROVIDER").ok();
-
-        // Determine which provider to use
-        let slot = match env_provider.as_deref() {
-            Some("noop") | Some("disabled") | Some("none") => {
-                info!(
-                    "Using noop screenshot provider (TEMPS_SCREENSHOT_PROVIDER={}). \
-                    Screenshots are disabled.",
-                    env_provider.as_deref().unwrap_or("noop")
-                );
-                ProviderSlot::pinned(Arc::new(NoopScreenshotProvider::new()))
-            }
-            Some("remote") => {
-                if settings.screenshots.url.is_empty() {
-                    return Err(ScreenshotError::ConfigError(
-                        "TEMPS_SCREENSHOT_PROVIDER=remote but screenshots.url is not configured"
-                            .to_string(),
-                    ));
-                }
-                info!(
-                    "Using remote screenshot provider at {} (from TEMPS_SCREENSHOT_PROVIDER)",
-                    settings.screenshots.url
-                );
-                ProviderSlot::pinned(Arc::new(
-                    RemoteScreenshotProvider::new(settings.screenshots.url.clone(), None).map_err(
-                        |e| {
-                            error!("Failed to create remote screenshot provider: {}", e);
-                            e
-                        },
-                    )?,
-                ))
-            }
-            Some("local") => {
-                info!("Using local headless Chrome screenshot provider (from TEMPS_SCREENSHOT_PROVIDER)");
-                ProviderSlot::pinned(Arc::new(LocalScreenshotProvider::new()))
-            }
-            Some(unknown) => {
-                warn!(
-                    "Unknown TEMPS_SCREENSHOT_PROVIDER value '{}', falling back to settings or default",
-                    unknown
-                );
-                Self::slot_from_settings(&settings)?
-            }
-            None => {
-                // No env var, use settings or default
-                Self::slot_from_settings(&settings)?
-            }
-        };
+        settings.screenshots =
+            Self::migrate_provider_env(&config_service, settings.screenshots, audit).await;
+        let slot = Self::slot_from_settings(&settings)?;
         let provider = Arc::clone(&slot.provider);
 
         // Spawn a background task so the availability check never blocks plugin
@@ -164,7 +187,12 @@ impl ScreenshotService {
         // stalls `initialize_plugins()` (and therefore the proxy's ready signal)
         // when the check is slow (e.g. headless Chrome is absent and the 10 s
         // launch timeout fires).
-        {
+        //
+        // Only when screenshots are enabled: for the local provider the check
+        // downloads and unpacks Chromium (about 170 MB fetched, 450 MB on disk)
+        // and launches it, and a server that never takes a screenshot should
+        // not pay for that, in disk or in page cache charged to its memory.
+        if Self::should_probe_at_startup(&settings.screenshots) {
             let provider_check = Arc::clone(&provider);
             tokio::spawn(async move {
                 if let Err(e) = provider_check.check_availability().await {
@@ -176,6 +204,8 @@ impl ScreenshotService {
                 }
             });
         }
+
+        Self::install_chromium_when_switched_on(config_service.subscribe_screenshots());
 
         let instance_id = config_service
             .stateless_instance_id()
@@ -213,8 +243,116 @@ impl ScreenshotService {
         })
     }
 
+    /// Whether startup checks the provider. A disabled feature is not probed:
+    /// the local provider's check downloads and launches Chromium.
+    fn should_probe_at_startup(screenshots: &temps_config::ScreenshotSettings) -> bool {
+        screenshots.enabled
+    }
+
+    /// Start the Chromium download as soon as local screenshots are switched
+    /// on, in this process or another one, so the first capture after that
+    /// does not wait for it. Startup already covers screenshots that were on
+    /// before the server started (see [`Self::should_probe_at_startup`]).
+    ///
+    /// The task ends when the config service, and with it the sender, is
+    /// dropped.
+    fn install_chromium_when_switched_on(
+        mut screenshots: tokio::sync::watch::Receiver<Option<temps_config::ScreenshotSettings>>,
+    ) {
+        let mut before = screenshots.borrow_and_update().clone();
+        tokio::spawn(async move {
+            while screenshots.changed().await.is_ok() {
+                let after = screenshots.borrow_and_update().clone();
+                if Self::switches_local_screenshots_on(before.as_ref(), after.as_ref()) {
+                    info!("Local screenshots were switched on; downloading Chromium now");
+                    start_chromium_install();
+                }
+                before = after;
+            }
+        });
+    }
+
+    /// Whether a settings change turns on screenshots taken with the local
+    /// provider, which needs Chromium installed.
+    fn switches_local_screenshots_on(
+        before: Option<&temps_config::ScreenshotSettings>,
+        after: Option<&temps_config::ScreenshotSettings>,
+    ) -> bool {
+        let uses_local_chromium = |screenshots: Option<&temps_config::ScreenshotSettings>| {
+            screenshots.is_some_and(|s| {
+                s.enabled && ProviderSource::from_screenshots(s) == ProviderSource::Local
+            })
+        };
+        uses_local_chromium(after) && !uses_local_chromium(before)
+    }
+
+    /// One-release shim for `TEMPS_SCREENSHOT_PROVIDER`: persist it into
+    /// `screenshots.provider` when that setting was never changed from its
+    /// default, otherwise warn that it is ignored. Returns the settings to
+    /// use. If the write fails, the value is honoured for this boot only.
+    async fn migrate_provider_env(
+        config_service: &ConfigService,
+        stored: temps_config::ScreenshotSettings,
+        audit: Option<&dyn temps_core::AuditLogger>,
+    ) -> temps_config::ScreenshotSettings {
+        Self::migrate_provider_value(
+            screenshot_provider_env_value(),
+            config_service,
+            stored,
+            audit,
+        )
+        .await
+    }
+
+    /// [`Self::migrate_provider_env`] with the variable's value passed in, so
+    /// tests can run it start after start without touching process environment.
+    async fn migrate_provider_value(
+        env_value: Option<String>,
+        config_service: &ConfigService,
+        stored: temps_config::ScreenshotSettings,
+        audit: Option<&dyn temps_core::AuditLogger>,
+    ) -> temps_config::ScreenshotSettings {
+        let ledger = config_service.env_migration_ledger_or_empty().await;
+        let plan = plan_screenshot_provider_env_migration(env_value.as_deref(), &stored)
+            .unless_handled(&ledger, SCREENSHOT_PROVIDER_ENV);
+        plan.log(SCREENSHOT_PROVIDER_ENV, SCREENSHOT_PROVIDER_SETTING);
+        if plan.is_settled_without_write() {
+            config_service
+                .mark_env_migrations_handled(&[SCREENSHOT_PROVIDER_ENV])
+                .await;
+        }
+        let Some(provider) = plan.into_persist() else {
+            return stored;
+        };
+        let persisted = provider.clone();
+        match config_service
+            .update_screenshot_settings(move |screenshots| screenshots.provider = persisted)
+            .await
+        {
+            Ok(saved) => {
+                config_service
+                    .mark_env_migrations_handled(&[SCREENSHOT_PROVIDER_ENV])
+                    .await;
+                temps_config::record_env_setting_persisted(
+                    audit,
+                    SCREENSHOT_PROVIDER_ENV,
+                    SCREENSHOT_PROVIDER_SETTING,
+                )
+                .await;
+                saved
+            }
+            Err(e) => {
+                error!(
+                    "Failed to persist {} into {}; honouring it for this boot only: {}",
+                    SCREENSHOT_PROVIDER_ENV, SCREENSHOT_PROVIDER_SETTING, e
+                );
+                temps_config::ScreenshotSettings { provider, ..stored }
+            }
+        }
+    }
+
     /// Build a provider that follows database settings (no env var override).
-    fn slot_from_settings(settings: &temps_core::AppSettings) -> ScreenshotResult<ProviderSlot> {
+    fn slot_from_settings(settings: &temps_config::AppSettings) -> ScreenshotResult<ProviderSlot> {
         let source = ProviderSource::from_settings(settings);
         Ok(ProviderSlot {
             provider: source.build()?,
@@ -656,7 +794,14 @@ mod provider_selection_tests {
     }
 
     fn config_service(db: MockDatabase) -> Arc<ConfigService> {
-        let server_config = Arc::new(temps_config::ServerConfig {
+        Arc::new(ConfigService::new(
+            test_server_config(),
+            Arc::new(db.into_connection()),
+        ))
+    }
+
+    fn test_server_config() -> Arc<temps_config::ServerConfig> {
+        Arc::new(temps_config::ServerConfig {
             address: "127.0.0.1:3000".to_string(),
             database_url: "postgres://test".to_string(),
             tls_address: None,
@@ -681,16 +826,79 @@ mod provider_selection_tests {
             clickhouse_database: None,
             clickhouse_user: None,
             clickhouse_password: None,
-        });
-        Arc::new(ConfigService::new(
-            server_config,
-            Arc::new(db.into_connection()),
-        ))
+        })
+    }
+
+    #[derive(Default)]
+    struct RecordingAudit {
+        operations: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for RecordingAudit {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.operations
+                .lock()
+                .unwrap()
+                .push(operation.operation_type());
+            Ok(())
+        }
+    }
+
+    /// The provider variable is persisted once, audited like every other
+    /// migrated variable, and never re-applied over an admin's later choice
+    /// of the default provider.
+    #[tokio::test]
+    async fn provider_env_is_migrated_once_with_an_audit_record() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!(
+                    "Docker unavailable; skipping screenshot provider migration test: {error}"
+                );
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let config = ConfigService::new(test_server_config(), test_db.db.clone());
+        let audit = RecordingAudit::default();
+        let start = |stored: temps_config::ScreenshotSettings| {
+            ScreenshotService::migrate_provider_value(
+                Some("noop".to_string()),
+                &config,
+                stored,
+                Some(&audit),
+            )
+        };
+        let stored = || async { config.get_settings().await.expect("settings").screenshots };
+
+        let first = start(stored().await).await;
+        assert_eq!(first.provider, "noop");
+        assert_eq!(stored().await.provider, "noop");
+        assert_eq!(
+            *audit.operations.lock().unwrap(),
+            vec!["SETTING_MIGRATED_FROM_ENV".to_string()]
+        );
+
+        // The admin picks the default provider again; later starts keep it.
+        config
+            .update_screenshot_settings(|screenshots| screenshots.provider = "local".to_string())
+            .await
+            .expect("admin chooses local");
+        let later = start(stored().await).await;
+        assert_eq!(later.provider, "local");
+        assert_eq!(stored().await.provider, "local");
+        assert_eq!(audit.operations.lock().unwrap().len(), 1);
     }
 
     fn settings_driven(
         config_service: Arc<ConfigService>,
-        initial: &temps_core::AppSettings,
+        initial: &temps_config::AppSettings,
     ) -> ScreenshotService {
         ScreenshotService {
             config_service,
@@ -703,8 +911,60 @@ mod provider_selection_tests {
     }
 
     #[test]
+    fn noop_provider_setting_disables_screenshots() {
+        let mut settings = temps_config::AppSettings::default();
+        for value in ["noop", "disabled", "none", "NOOP"] {
+            settings.screenshots.provider = value.to_string();
+            assert_eq!(
+                ProviderSource::from_settings(&settings),
+                ProviderSource::Disabled
+            );
+        }
+        let provider = ProviderSource::Disabled.build().expect("noop builds");
+        assert_eq!(
+            provider.provider_name(),
+            NoopScreenshotProvider::new().provider_name()
+        );
+    }
+
+    #[test]
+    fn screenshot_provider_env_is_persisted_over_the_default_only() {
+        use temps_config::EnvSettingMigration;
+        let default = temps_config::ScreenshotSettings::default();
+        assert_eq!(
+            plan_screenshot_provider_env_migration(Some("disabled"), &default),
+            EnvSettingMigration::Persist("noop".to_string())
+        );
+        assert_eq!(
+            plan_screenshot_provider_env_migration(Some("remote"), &default),
+            EnvSettingMigration::Persist("remote".to_string())
+        );
+        assert_eq!(
+            plan_screenshot_provider_env_migration(Some("local"), &default),
+            EnvSettingMigration::AlreadyPersisted
+        );
+        assert!(matches!(
+            plan_screenshot_provider_env_migration(Some("chrome"), &default),
+            EnvSettingMigration::Invalid { .. }
+        ));
+        assert_eq!(
+            plan_screenshot_provider_env_migration(None, &default),
+            EnvSettingMigration::EnvUnset
+        );
+
+        let remote = temps_config::ScreenshotSettings {
+            provider: "remote".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_screenshot_provider_env_migration(Some("noop"), &remote),
+            EnvSettingMigration::SettingAlreadySet
+        );
+    }
+
+    #[test]
     fn remote_needs_both_the_provider_and_a_url() {
-        let mut settings = temps_core::AppSettings::default();
+        let mut settings = temps_config::AppSettings::default();
         settings.screenshots.provider = "remote".to_string();
         assert_eq!(
             ProviderSource::from_settings(&settings),
@@ -732,7 +992,7 @@ mod provider_selection_tests {
             .append_query_results(vec![vec![settings_row("remote", "http://127.0.0.1:9")]])
             .append_query_results(vec![vec![settings_row("local", "")]]);
         let config = config_service(db);
-        let service = settings_driven(config.clone(), &temps_core::AppSettings::default());
+        let service = settings_driven(config.clone(), &temps_config::AppSettings::default());
         assert_eq!(service.provider_name(), "local-headless-chrome");
 
         // The operator switched to a remote provider in Settings.
@@ -750,7 +1010,7 @@ mod provider_selection_tests {
     async fn unchanged_settings_keep_the_same_provider_instance() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![settings_row("remote", "http://127.0.0.1:9")]]);
-        let mut initial = temps_core::AppSettings::default();
+        let mut initial = temps_config::AppSettings::default();
         initial.screenshots.provider = "remote".to_string();
         initial.screenshots.url = "http://127.0.0.1:9".to_string();
         let service = settings_driven(config_service(db), &initial);
@@ -823,5 +1083,61 @@ mod provider_selection_tests {
         let provider = service.current_provider().await.expect("pinned provider");
 
         assert_eq!(provider.provider_name(), "noop");
+    }
+}
+
+#[cfg(test)]
+mod startup_probe_tests {
+    use super::*;
+
+    #[test]
+    fn chromium_is_installed_when_local_screenshots_are_switched_on() {
+        let settings =
+            |enabled: bool, provider: &str, url: &str| temps_config::ScreenshotSettings {
+                enabled,
+                provider: provider.to_string(),
+                url: url.to_string(),
+            };
+        let switches_on =
+            |before: Option<temps_config::ScreenshotSettings>,
+             after: Option<temps_config::ScreenshotSettings>| {
+                ScreenshotService::switches_local_screenshots_on(before.as_ref(), after.as_ref())
+            };
+        let off = settings(false, "local", "");
+        let local = settings(true, "local", "");
+        let remote = settings(true, "remote", "https://shots.example.com");
+
+        assert!(switches_on(Some(off.clone()), Some(local.clone())));
+        assert!(
+            switches_on(Some(remote.clone()), Some(local.clone())),
+            "moving from the remote provider to the local one needs Chromium"
+        );
+        assert!(
+            switches_on(None, Some(local.clone())),
+            "settings read for the first time after startup"
+        );
+        assert!(
+            !switches_on(Some(local.clone()), Some(local.clone())),
+            "already on: startup or an earlier switch started the install"
+        );
+        assert!(!switches_on(Some(off.clone()), Some(remote)));
+        assert!(!switches_on(
+            Some(off.clone()),
+            Some(settings(true, "noop", ""))
+        ));
+        assert!(!switches_on(Some(local), Some(off)));
+    }
+
+    #[test]
+    fn startup_probes_the_provider_only_when_screenshots_are_enabled() {
+        let mut screenshots = temps_config::ScreenshotSettings::default();
+        assert!(
+            !screenshots.enabled,
+            "screenshots are off on a new server, so startup downloads nothing"
+        );
+        assert!(!ScreenshotService::should_probe_at_startup(&screenshots));
+
+        screenshots.enabled = true;
+        assert!(ScreenshotService::should_probe_at_startup(&screenshots));
     }
 }

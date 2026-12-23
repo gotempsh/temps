@@ -21,6 +21,8 @@ interface FunnelVisualizationProps {
   conversionRate: number
   averageCompletionTime: number
   stepValue?: number // Value per step completion in dollars
+  /** Opens the explanation of the drop-off after a step (from 1). */
+  onExplainDropOff?: (step: number) => void
 }
 
 interface CumulativeDataItem extends StepConversionResponse {
@@ -40,6 +42,7 @@ interface ViewProps {
   stepValue: number
   maxValue: number
   cumulativeData: CumulativeDataItem[]
+  onExplainDropOff?: (step: number) => void
 }
 
 // Modern Funnel View (Default)
@@ -51,6 +54,7 @@ function FunnelView({
   maxValue,
   cumulativeData,
   averageCompletionTime,
+  onExplainDropOff,
 }: ViewProps) {
   return (
     <div className="relative">
@@ -60,7 +64,7 @@ function FunnelView({
           <div className="flex items-center justify-center gap-2 text-muted-foreground mb-1">
             <Users className="h-4 w-4" />
             <span className="text-xs uppercase tracking-wider">
-              Total Entries
+              Total entries
             </span>
           </div>
           <div className="text-2xl font-bold">
@@ -94,7 +98,7 @@ function FunnelView({
             <div className="flex items-center justify-center gap-2 text-muted-foreground mb-1">
               <DollarSign className="h-4 w-4" />
               <span className="text-xs uppercase tracking-wider">
-                Total Value
+                Total value
               </span>
             </div>
             <div className="text-2xl font-bold">
@@ -130,7 +134,7 @@ function FunnelView({
             : performanceColor
 
           return (
-            <div key={step.step_id} className="relative">
+            <div key={step.step_order} className="relative">
               {/* Connector with drop-off - only show after first step */}
               {!isFirstStep && (
                 <div className="relative h-8 flex items-center justify-center">
@@ -142,6 +146,15 @@ function FunnelView({
                         {step.dropoffRate.toFixed(1)}%)
                       </span>
                     </div>
+                    {onExplainDropOff ? (
+                      <button
+                        type="button"
+                        onClick={() => onExplainDropOff(index)}
+                        className="text-xs font-medium text-primary hover:text-primary/80"
+                      >
+                        Explain drop-off
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               )}
@@ -212,7 +225,7 @@ function FunnelView({
                     <div className="mt-4 pt-4 border-t border-white/20 grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                       <div>
                         <div className="text-xs opacity-75">
-                          From Previous Step
+                          From previous step
                         </div>
                         <div className="font-semibold">
                           {step.conversionFromPrevious.toFixed(1)}%
@@ -249,7 +262,7 @@ function FunnelView({
           </div>
           <div>
             <div className="text-sm text-muted-foreground mb-1">
-              Average Step Conversion
+              Average step conversion
             </div>
             <div className="text-xl font-bold">
               {(() => {
@@ -305,7 +318,7 @@ function HorizontalView({ totalEntries, cumulativeData }: ViewProps) {
 
           {/* Steps */}
           {cumulativeData.map((step, _index) => (
-            <React.Fragment key={step.step_id}>
+            <React.Fragment key={step.step_order}>
               {/* Connector */}
               <div className="flex-shrink-0 flex flex-col items-center">
                 <ChevronRight className="h-6 w-6 text-muted-foreground" />
@@ -355,6 +368,7 @@ export function FunnelVisualization({
   conversionRate,
   averageCompletionTime,
   stepValue = 0,
+  onExplainDropOff,
 }: FunnelVisualizationProps) {
   const [viewMode, setViewMode] = React.useState<'funnel' | 'horizontal'>(
     'funnel'
@@ -401,6 +415,7 @@ export function FunnelVisualization({
     stepValue,
     maxValue,
     cumulativeData,
+    onExplainDropOff,
   }
 
   return (
@@ -416,7 +431,7 @@ export function FunnelVisualization({
               : 'bg-muted hover:bg-muted/80'
           )}
         >
-          Funnel View
+          Funnel view
         </button>
         <button
           onClick={() => setViewMode('horizontal')}
@@ -427,7 +442,7 @@ export function FunnelVisualization({
               : 'bg-muted hover:bg-muted/80'
           )}
         >
-          Pipeline View
+          Pipeline view
         </button>
       </div>
 

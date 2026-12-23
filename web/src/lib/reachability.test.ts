@@ -10,12 +10,16 @@ import type {
   SetupField,
 } from '@/api/client'
 import {
+  addressAccessLabel,
   applyValues,
   idList,
+  isInternalAddress,
   textList,
   toggleId,
   canResumeRun,
   canUndoRun,
+  undoResultsByOutcome,
+  undoneMessage,
   conflictChoices,
   conflictSubject,
   conflictsToDecide,
@@ -27,12 +31,16 @@ import {
   missingAnswers,
   planIsCurrent,
   reachabilityHeadline,
+  stepsWithAnswers,
   audienceLabel,
   privateDnsWarning,
   parsePrincipals,
   wayInLabel,
   planGate,
   accessPolicyMissing,
+  dnsProviderSetupPath,
+  dnsProviderTypeLabel,
+  visitUrl,
 } from './reachability'
 
 const address = (
@@ -123,11 +131,72 @@ describe('reachability headline', () => {
   })
 })
 
+test('an unknown address with no way in on record is not said to have none', () => {
+  const address = {
+    audience: 'public',
+    network: null,
+    way_in: null,
+  } as const
+  expect(addressAccessLabel({ ...address, state: 'unknown' })).toBe('Anyone')
+  expect(addressAccessLabel({ ...address, state: 'not_reachable' })).toBe(
+    'Anyone · No way in yet'
+  )
+  expect(
+    addressAccessLabel({
+      ...address,
+      state: 'reachable',
+      way_in: 'cdn:cloudflare',
+    })
+  ).toBe('Anyone · Through Cloudflare')
+})
+
+describe('an address whose DNS answers only private addresses', () => {
+  const internal = address({
+    address: 'app.internal.example.com',
+    state: 'unknown',
+    way_in: null,
+    network: null,
+    private_dns: { ranges: ['10.0.0.0/8'] },
+    reason:
+      "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can route there, on that network or over a VPN, can open it. Temps can't check it from here.",
+    action: { kind: 'make_reachable', label: 'Make it public' },
+  })
+
+  test('is internal, and says the network that reaches it, not "Anyone"', () => {
+    expect(isInternalAddress(internal)).toBe(true)
+    expect(audienceLabel(internal)).toBe('Private: 10.0.0.0/8 only')
+    expect(addressAccessLabel(internal)).toBe('Private: 10.0.0.0/8 only')
+    expect(
+      audienceLabel({
+        ...internal,
+        private_dns: { ranges: ['192.168.0.0/16', 'fc00::/7'] },
+      })
+    ).toBe('Private: 192.168.0.0/16, fc00::/7 only')
+  })
+
+  test('only when the backend says so: unknown stays unknown otherwise', () => {
+    const elsewhere = address({ state: 'unknown', way_in: null })
+    expect(isInternalAddress(elsewhere)).toBe(false)
+    expect(addressAccessLabel(elsewhere)).toBe('Anyone')
+    expect(isInternalAddress({ ...internal, private_dns: null })).toBe(false)
+    expect(
+      isInternalAddress({ ...internal, private_dns: { ranges: [] } })
+    ).toBe(false)
+    // A verdict Temps did reach is that verdict, whatever DNS answered.
+    expect(isInternalAddress({ ...internal, state: 'not_reachable' })).toBe(
+      false
+    )
+  })
+})
+
 test('ways in read as words', () => {
   expect(wayInLabel('tunnel:homelab')).toBe('Tunnel homelab')
   expect(wayInLabel('direct:edge-1')).toBe('Straight to edge-1')
   expect(wayInLabel('direct:control-plane')).toBe('This server')
   expect(wayInLabel(null)).toBe('No way in yet')
+  expect(wayInLabel('cdn:cloudflare')).toBe('Through Cloudflare')
+  expect(wayInLabel('cdn:bunny')).toBe('Through bunny.net')
+  expect(wayInLabel('forwarded')).toBe('Through a proxy')
 })
 
 describe('runs', () => {
@@ -143,6 +212,149 @@ describe('runs', () => {
     created_at: '',
     updated_at: '',
     ...overrides,
+  })
+
+  test('undo results split into removed, kept on purpose, and failed', () => {
+    const certificate = {
+      type: 'certificate' as const,
+      domain: 'app.example.com',
+    }
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
+    // Undo removed some, kept one on purpose, and failed on one: the run
+    // keeps its state until a retry settles the rest.
+    const partly = run({
+      state: 'failed',
+      created: [],
+      undo: [
+        { resource: domain, label: 'Detached app.example.com', ok: true },
+        {
+          resource: certificate,
+          label: 'Kept the certificate record for app.example.com',
+          ok: true,
+          kept: 'recorded before ids were kept',
+        },
+        {
+          resource: record,
+          label: 'Removed the record',
+          ok: false,
+          error: 'the provider is down',
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(partly)
+    expect(removed.map((u) => u.label)).toEqual(['Detached app.example.com'])
+    expect(kept.map((u) => u.kept)).toEqual(['recorded before ids were kept'])
+    expect(failed.map((u) => u.error)).toEqual(['the provider is down'])
+    // A run undone with a record kept on purpose offers no second undo.
+    const undone = run({
+      state: 'undone',
+      created: [],
+      undo: partly.undo.filter((u) => u.ok),
+    })
+    expect(undoResultsByOutcome(undone).kept).toHaveLength(1)
+    expect(canUndoRun(undone)).toBe(false)
+  })
+
+  test('an undone run shows no failure an earlier attempt reported', () => {
+    const record = {
+      type: 'dns_record' as const,
+      hostname: 'app.example.com',
+      label: 'app',
+      record_type: 'A',
+      content: '203.0.113.5',
+    }
+    const failedFirst = {
+      resource: record,
+      label: 'Removed the record',
+      ok: false,
+      error: 'the provider timed out',
+    }
+    const stillFailing = run({
+      state: 'failed',
+      created: [],
+      undo: [failedFirst],
+    })
+    expect(undoResultsByOutcome(stillFailing).failed).toHaveLength(1)
+    const undone = run({ state: 'undone', created: [], undo: [failedFirst] })
+    expect(undoResultsByOutcome(undone).failed).toEqual([])
+  })
+
+  test('the undone toast says when something was kept on purpose', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const removed = {
+      resource: domain,
+      label: 'Detached app.example.com',
+      ok: true,
+    }
+    expect(
+      undoneMessage(run({ state: 'undone', created: [], undo: [removed] }))
+    ).toBe('Undone: everything it created is removed')
+    const kept = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        removed,
+        {
+          resource: {
+            type: 'custom_domain' as const,
+            id: 5,
+            domain: 'api.example.com',
+          },
+          label: 'Kept api.example.com',
+          ok: true,
+          kept: 'another setup still serves it',
+        },
+      ],
+    })
+    expect(undoneMessage(kept)).toBe(
+      'Undone. Some items were kept on purpose: see below'
+    )
+  })
+
+  test('a removal that failed and then succeeded shows only as removed', () => {
+    const domain = {
+      type: 'custom_domain' as const,
+      id: 4,
+      domain: 'app.example.com',
+    }
+    const retried = run({
+      state: 'undone',
+      created: [],
+      undo: [
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: false,
+          error: 'the database is down',
+        },
+        {
+          resource: domain,
+          label: 'Removed custom domain app.example.com',
+          ok: true,
+        },
+      ],
+    })
+    const { removed, kept, failed } = undoResultsByOutcome(retried)
+    expect(removed.map((u) => u.label)).toEqual([
+      'Removed custom domain app.example.com',
+    ])
+    expect(kept).toEqual([])
+    expect(failed).toEqual([])
   })
 
   test('undo is offered while something it created is left', () => {
@@ -345,14 +557,15 @@ describe('certificate choices', () => {
       })
     ).toEqual({ showHttp01: true, recommended: 'http-01', http01Note: null })
     // Port forwarding can bring port 80 to a server Temps sees listening
-    // elsewhere: still listed, not recommended, and the note says why.
+    // elsewhere: HTTP-01 is still listed, DNS-01 is the recommendation, and
+    // the note says why.
     const noPort80 = certificateChoices({
       coveringTunnels: 0,
       wildcard: false,
       http01Available: false,
     })
     expect(noPort80.showHttp01).toBe(true)
-    expect(noPort80.recommended).toBeNull()
+    expect(noPort80.recommended).toBe('dns-01')
     expect(noPort80.http01Note).toContain('port 80')
   })
 
@@ -456,6 +669,25 @@ describe('conflicts (ADR 064 D4)', () => {
     expect(conflictChoices(record, false).map((c) => c.decision)).toEqual([
       'keep',
       'overwrite',
+    ])
+  })
+
+  test('an edited Cloudflare rule is kept unless they say delete it (ADR 070 D2)', () => {
+    const rule = entry({
+      key: 'run-1/edge_rule/app.example.com/https_redirect',
+      intent: {
+        type: 'edge_rule',
+        hostname: 'app.example.com',
+        purpose: 'https_redirect',
+      },
+      conflict: 'it is now `(http.host eq "app.example.com")`',
+    })
+    expect(conflictSubject(rule)).toBe(
+      'The Cloudflare redirect rule for app.example.com'
+    )
+    expect(conflictChoices(rule, true)).toEqual([
+      { decision: 'keep', label: 'Keep the rule' },
+      { decision: 'overwrite', label: 'Delete it anyway' },
     ])
   })
 
@@ -702,5 +934,148 @@ describe('tailnet users (ADR 065 D6)', () => {
     expect(audienceLabel({ audience: 'tailnet_users', network: null })).toBe(
       'Listed tailnet users'
     )
+  })
+})
+
+describe('DNS provider setup', () => {
+  test('names the account type that is missing', () => {
+    expect(dnsProviderTypeLabel('cloudflare')).toBe('Cloudflare')
+    expect(dnsProviderTypeLabel('Route53')).toBe('Route 53')
+    expect(dnsProviderTypeLabel('unknown-kind')).toBe('unknown-kind')
+    expect(dnsProviderTypeLabel(null)).toBe('')
+  })
+
+  test('links to adding one and comes back', () => {
+    const back = '/projects/shop/environments/4/reachability?audience=public'
+    const path = dnsProviderSetupPath('cloudflare', back)
+    const url = new URL(path, 'http://console.test')
+    expect(url.pathname).toBe('/dns-providers/add')
+    expect(url.searchParams.get('provider')).toBe('cloudflare')
+    expect(url.searchParams.get('return')).toBe(back)
+    expect(
+      new URL(
+        dnsProviderSetupPath(null, back),
+        'http://console.test'
+      ).searchParams.has('provider')
+    ).toBe(false)
+  })
+})
+
+describe('Visit button', () => {
+  const generated = 'http://hello-temps-production.localho.st'
+
+  test('opens the reachable custom domain, not the generated address', () => {
+    const url = visitUrl(
+      environment({
+        state: 'reachable',
+        addresses: [
+          address({
+            address: 'hello-temps-production.localho.st',
+            source: 'generated',
+            state: 'reachable',
+          }),
+          address({
+            address: 'app12.autoship.so',
+            state: 'reachable',
+            way_in: 'tunnel:autoship-so',
+          }),
+        ],
+      }),
+      generated
+    )
+    expect(url).toBe('https://app12.autoship.so')
+  })
+
+  test('opens a configured domain even before it reaches the app', () => {
+    const url = visitUrl(
+      environment({
+        addresses: [
+          address({
+            address: 'hello-temps-production.localho.st',
+            source: 'generated',
+          }),
+          address({ address: 'app12.autoship.so' }),
+        ],
+      }),
+      generated
+    )
+    expect(url).toBe('https://app12.autoship.so')
+  })
+
+  test('offers no Visit when nothing reaches it and no domain is set', () => {
+    const url = visitUrl(
+      environment({
+        addresses: [
+          address({
+            address: 'hello-temps-production.localho.st',
+            source: 'generated',
+          }),
+        ],
+      }),
+      generated
+    )
+    expect(url).toBeUndefined()
+  })
+
+  test('uses the environment URL until the check answers', () => {
+    expect(visitUrl(undefined, generated)).toBe(generated)
+    expect(
+      visitUrl(environment({ state: 'checking', addresses: [] }), generated)
+    ).toBe(generated)
+  })
+})
+
+describe('what Temps will do, as answered', () => {
+  const option = {
+    kind: 'direct_managed_dns' as const,
+    title: 'Straight to control-plane',
+    description: '',
+    actions: 1,
+    recommended: true,
+    way_in: 'direct:control-plane',
+    steps: [
+      { kind: 'attach_domain' as const, label: 'Attach myapp.example.com' },
+      {
+        kind: 'set_dns_record' as const,
+        label:
+          "Point myapp.example.com at 203.0.113.10 in example.com (proxied by Cloudflare, as the zone's default)",
+      },
+    ],
+    fields: [
+      {
+        key: 'dns_proxy',
+        label: 'How the record is served',
+        required: false,
+        placeholder: 'proxied',
+        kind: {
+          type: 'choice' as const,
+          choices: [
+            { value: 'proxied', label: 'Proxied through Cloudflare' },
+            { value: 'dns_only', label: 'DNS only' },
+          ],
+        },
+      },
+    ],
+    warnings: [],
+    required_permissions: [],
+  }
+
+  test('choosing DNS only changes the record step the preview shows', () => {
+    const steps = stepsWithAnswers(option, { dns_proxy: 'dns_only' })
+    expect(steps[1]?.label).toBe(
+      'Point myapp.example.com at 203.0.113.10 in example.com (DNS only)'
+    )
+    expect(steps[0]).toEqual(option.steps[0])
+  })
+
+  test("no answer, or the default, keeps the plan's own wording", () => {
+    for (const answers of [
+      undefined,
+      {},
+      { dns_proxy: '' },
+      { dns_proxy: 'proxied' },
+    ]) {
+      expect(stepsWithAnswers(option, answers)).toBe(option.steps)
+    }
   })
 })

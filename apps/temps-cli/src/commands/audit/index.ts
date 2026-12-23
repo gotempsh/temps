@@ -11,7 +11,7 @@ import {
 import type { AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, keyValue, formatRelativeTime, failure } from '../../ui/output.js'
 
 interface ListOptions {
   json?: boolean
@@ -19,6 +19,7 @@ interface ListOptions {
   offset?: string
   operationType?: string
   userId?: string
+  resourceId?: string
   from?: string
   to?: string
 }
@@ -42,6 +43,7 @@ export function registerAuditCommands(program: Command): void {
     .option('--offset <n>', 'Number of logs to skip')
     .option('--operation-type <type>', 'Filter by operation type')
     .option('--user-id <id>', 'Filter by user ID')
+    .option('--resource-id <id>', 'Filter by the ID of the resource acted on')
     .option('--from <timestamp>', 'Start timestamp (ISO 8601 or epoch ms)')
     .option('--to <timestamp>', 'End timestamp (ISO 8601 or epoch ms)')
     .action(listAuditLogsAction)
@@ -113,6 +115,7 @@ async function listAuditLogsAction(options: ListOptions): Promise<void> {
         offset,
         operation_type: options.operationType ?? undefined,
         user_id: userId ?? undefined,
+        resource_id: options.resourceId ?? undefined,
         from: options.from ?? undefined,
         to: options.to ?? undefined,
       },
@@ -156,7 +159,7 @@ async function showAuditLogAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid audit log ID')
+    failure('Invalid audit log ID')
     return
   }
 

@@ -354,6 +354,17 @@ pub struct CreateEmailDomainRequest {
     pub domain: String,
 }
 
+/// Request body for registering a new sender domain for one project.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateProjectEmailDomainRequest {
+    /// Domain name, registered for this project only (e.g., "updates.example.com")
+    #[schema(example = "updates.example.com")]
+    pub domain: String,
+    /// Provider that registers the domain. Optional when exactly one active
+    /// provider is configured.
+    pub provider_id: Option<i32>,
+}
+
 /// Request body for importing an already-provisioned email domain.
 ///
 /// Use this when the domain identity was created directly in the email

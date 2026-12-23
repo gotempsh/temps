@@ -291,6 +291,7 @@ source "$HOME/.temps-dev/slot-<N>.env"
 cd "$TEMPS_ROOT/crates/temps-cli" && \
   RUST_BACKTRACE=full \
   TEMPS_LOG_FORMAT=full \
+  TEMPS_DATABASE_URL="$TEMPS_DATABASE_URL" \
   TEMPS_DATA_DIR="$TEMPS_DATA_DIR" \
   TEMPS_ADMIN_EMAIL="$TEMPS_ADMIN_EMAIL" \
   TEMPS_ADMIN_PASSWORD_FILE="$TEMPS_ADMIN_PASSWORD_FILE" \
@@ -300,7 +301,6 @@ cd "$TEMPS_ROOT/crates/temps-cli" && \
   nohup cargo run --profile fast --bin temps --package temps-cli -- \
     serve \
     --disable-https-redirect \
-    --database-url="$TEMPS_DATABASE_URL" \
     --address=127.0.0.1:$TEMPS_HTTP_PORT \
     --tls-address=127.0.0.1:$TEMPS_TLS_PORT \
     --console-address=127.0.0.1:$TEMPS_CONSOLE_PORT \

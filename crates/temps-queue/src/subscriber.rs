@@ -28,9 +28,11 @@ mod tests {
             commit: "abc123".to_string(),
             project_id: 123,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 
@@ -85,9 +87,11 @@ mod tests {
             commit: "def456".to_string(),
             project_id: 999,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 
@@ -128,9 +132,11 @@ mod tests {
             commit: "xyz789".to_string(),
             project_id: 42,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
         queue.send(Job::GitPushEvent(git_push_job)).await.unwrap();
 

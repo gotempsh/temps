@@ -58,8 +58,6 @@ struct DomainResponse {
 #[derive(Debug, Deserialize)]
 struct DoDomain {
     name: String,
-    #[allow(dead_code)]
-    ttl: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,7 +179,7 @@ struct DoErrorResponse {
 impl DigitalOceanProvider {
     /// Create a new DigitalOcean provider with the given credentials
     pub fn new(credentials: DigitalOceanCredentials) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;
@@ -200,7 +198,7 @@ impl DigitalOceanProvider {
         credentials: DigitalOceanCredentials,
         base_url: String,
     ) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;

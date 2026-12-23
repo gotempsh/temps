@@ -8,13 +8,25 @@
 //! - Generating appropriate Dockerfiles for different frameworks
 //! - Managing build system configurations
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests read fixture configuration (database/service URLs) from the environment"
+    )
+)]
 pub use mod_rs::*;
+
+pub mod templates;
 
 mod mod_rs {
     include!("mod.rs");
 }
 
 // Re-export main types for easy access
+pub use mod_rs::build_secrets::{
+    generate_dockerfile, mount_build_secrets, mounted_secret_ids, SECRET_MOUNT_SYNTAX,
+};
 pub use mod_rs::docker_compose::{
     list_compose_services, list_compose_services_with_override, render_effective_compose_preview,
     render_effective_compose_preview_with_policy, ComposeParseError, ComposeServicePreview,
@@ -26,6 +38,10 @@ pub use mod_rs::env_example::{
     EnvExampleVariable, ENV_EXAMPLE_FILE_NAMES,
 };
 pub use mod_rs::registry_prefix::apply_registry_prefix;
+pub use mod_rs::service_needs::{
+    can_generate, env_aliases, kind_from_image, looks_secret, provided_by, suggest_services,
+    DatabaseKind, RepoFile, SuggestedService, MANIFEST_FILES,
+};
 pub use {
     all_presets, detect_all_presets_from_files, detect_node_framework,
     detect_node_framework_from_package_json, detect_preset_from_files, get_preset_by_slug,
@@ -473,14 +489,14 @@ mod tests {
     fn template_validation_accepts_exactly_the_catalog_presets() {
         let mut catalog: Vec<String> = all_presets().iter().map(|p| p.slug()).collect();
         catalog.sort();
-        let mut templates: Vec<String> = temps_core::templates::VALID_PRESETS
+        let mut templates: Vec<String> = crate::templates::VALID_PRESETS
             .iter()
             .map(|slug| slug.to_string())
             .collect();
         templates.sort();
         assert_eq!(
             templates, catalog,
-            "temps_core::templates::VALID_PRESETS must list the slugs of temps_presets::all_presets()"
+            "temps_presets::templates::VALID_PRESETS must list the slugs of temps_presets::all_presets()"
         );
     }
 
@@ -671,6 +687,7 @@ mod tests {
                     build_command: Some("npm run build"),
                     output_dir: Some("dist"),
                     build_vars: None,
+                    build_secrets: None,
                     project_slug: "test-project",
                 })
                 .await;

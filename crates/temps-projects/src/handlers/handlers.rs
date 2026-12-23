@@ -34,14 +34,13 @@ use super::types::{
     UpdateDeploymentConfigRequest, UpdateGitSettingsRequest, UpdateProjectSettingsRequest,
     UpdateServiceTemplateRuntimeRequest, UpgradeServiceTemplateRequest,
 };
-use crate::services::project::GroupFilter;
+use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility};
 use crate::template_creation::{
     canonicalize_template_upgrade_environment_variables, missing_required_template_configuration,
     require_template_creation_permissions, resolve_image_template_runtime,
     upgrade_needs_generated_app_url, validate_template_service_selection, TemplateEnvironmentError,
     TemplateRuntimeOverrides, TemplateServiceSelectionError,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -225,7 +224,7 @@ fn push_template_change(
     });
 }
 
-fn template_input_summary(input: &temps_core::templates::EnvVarTemplate) -> String {
+fn template_input_summary(input: &temps_presets::templates::EnvVarTemplate) -> String {
     let mut parts = vec![if input.required {
         "required"
     } else {
@@ -242,8 +241,8 @@ fn template_input_summary(input: &temps_core::templates::EnvVarTemplate) -> Stri
 
 /// The definition of the service a release snapshot belongs to.
 fn release_spec(
-    instance: &temps_core::templates::ServiceTemplateInstance,
-) -> &temps_core::templates::TemplateServiceSpec {
+    instance: &temps_presets::templates::ServiceTemplateInstance,
+) -> &temps_presets::templates::TemplateServiceSpec {
     instance
         .spec()
         .unwrap_or_else(|| instance.template.primary())
@@ -251,9 +250,9 @@ fn release_spec(
 
 /// A catalog release, pointed at the same service of the app as `applied`.
 fn same_service_release(
-    release: temps_core::templates::ServiceTemplateInstance,
-    applied: &temps_core::templates::ServiceTemplateInstance,
-) -> temps_core::templates::ServiceTemplateInstance {
+    release: temps_presets::templates::ServiceTemplateInstance,
+    applied: &temps_presets::templates::ServiceTemplateInstance,
+) -> temps_presets::templates::ServiceTemplateInstance {
     match applied.service.clone() {
         Some(service) => release.for_service(service),
         None => release,
@@ -264,7 +263,7 @@ fn same_service_release(
 /// services through the single-service upgrade.
 fn single_to_multi_service_upgrade_detail(
     project_id: i32,
-    target: &temps_core::templates::ServiceTemplateInstance,
+    target: &temps_presets::templates::ServiceTemplateInstance,
 ) -> String {
     format!(
         "Project {project_id} runs a single service of '{}', but release {}@{} has {} services that must be created together. It cannot be upgraded one service at a time: deploy {} as a whole app from the template catalog instead.",
@@ -278,11 +277,11 @@ fn single_to_multi_service_upgrade_detail(
 
 /// What changes between two releases of the same service, comparing the
 /// variables each release actually configures the service with
-/// ([`temps_core::templates::ServiceTemplateInstance::service_variables`]):
+/// ([`temps_presets::templates::ServiceTemplateInstance::service_variables`]):
 /// a single-service template's shared variables are part of its service.
 fn service_release_changes(
-    applied: &temps_core::templates::ServiceTemplateInstance,
-    target: &temps_core::templates::ServiceTemplateInstance,
+    applied: &temps_presets::templates::ServiceTemplateInstance,
+    target: &temps_presets::templates::ServiceTemplateInstance,
 ) -> Vec<ServiceTemplateUpgradeChange> {
     template_spec_changes(
         release_spec(applied),
@@ -292,19 +291,62 @@ fn service_release_changes(
     )
 }
 
+/// A worker being unreachable is a state the operator can act on, not a failure
+/// of Temps: the delete changed nothing that a retry won't finish.
+fn container_cleanup_status(error: &temps_core::ContainerCleanupError) -> StatusCode {
+    use temps_core::ContainerCleanupError as E;
+    match error {
+        E::NodeUnreachable { .. } => StatusCode::CONFLICT,
+        E::Discovery { .. } | E::Prepare { .. } | E::Removal { .. } | E::Finalize { .. } => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+#[cfg(test)]
+mod container_cleanup_status_tests {
+    use super::*;
+    use temps_core::ContainerCleanupError as E;
+
+    #[test]
+    fn an_unreachable_node_is_a_conflict_naming_the_node_and_anything_else_a_500() {
+        let unreachable = E::NodeUnreachable {
+            project_id: 9,
+            environment_id: 3,
+            container_id: "abc".to_string(),
+            node_id: Some(2),
+            reason: "Network error".to_string(),
+        };
+        assert_eq!(container_cleanup_status(&unreachable), StatusCode::CONFLICT);
+        assert!(unreachable.to_string().contains("Some(2)"), "{unreachable}");
+
+        let failed = E::Removal {
+            project_id: 9,
+            environment_id: 3,
+            container_id: "abc".to_string(),
+            node_id: Some(2),
+            reason: "denied".to_string(),
+        };
+        assert_eq!(
+            container_cleanup_status(&failed),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}
+
 #[cfg(test)]
 fn service_template_changes(
-    applied: &temps_core::templates::TemplateServiceSpec,
-    target: &temps_core::templates::TemplateServiceSpec,
+    applied: &temps_presets::templates::TemplateServiceSpec,
+    target: &temps_presets::templates::TemplateServiceSpec,
 ) -> Vec<ServiceTemplateUpgradeChange> {
     template_spec_changes(applied, &applied.env_vars, target, &target.env_vars)
 }
 
 fn template_spec_changes(
-    applied: &temps_core::templates::TemplateServiceSpec,
-    applied_variables: &[temps_core::templates::EnvVarTemplate],
-    target: &temps_core::templates::TemplateServiceSpec,
-    target_variables: &[temps_core::templates::EnvVarTemplate],
+    applied: &temps_presets::templates::TemplateServiceSpec,
+    applied_variables: &[temps_presets::templates::EnvVarTemplate],
+    target: &temps_presets::templates::TemplateServiceSpec,
+    target_variables: &[temps_presets::templates::EnvVarTemplate],
 ) -> Vec<ServiceTemplateUpgradeChange> {
     let mut changes = Vec::new();
     push_template_change(
@@ -469,6 +511,11 @@ async fn canonical_template_app_url(
     paths(
         super::compose_security::get_compose_security,
         super::compose_security::update_compose_security,
+        super::container_security::get_container_security,
+        super::container_security::update_container_security,
+        super::container_security::update_read_only_root,
+        super::identical_builds::get_identical_builds,
+        super::identical_builds::update_identical_builds,
         create_project,
         get_cloudflare_project_capability,
         inspect_drop_archive,
@@ -498,11 +545,14 @@ async fn canonical_template_app_url(
         list_project_template_tags,
         create_project_from_template,
         super::operations::list_operations,
+        super::ingest_setup::get_project_ingest_setup,
     ),
     components(
         schemas(
             temps_core::repo_config::HealthCheckConfig,
             CreateProjectRequest,
+            super::types::CreateProjectManagedService,
+            temps_providers::handlers::types::CreatableServiceTypeRoute,
             super::types::ProjectEnvVarInput,
             DropInspectionResponse,
             DropPresetCandidate,
@@ -516,6 +566,8 @@ async fn canonical_template_app_url(
             super::types::CloudflareProjectCapability,
             temps_core::docker_socket_grant::DockerSocketCapability,
             PaginatedProjectList,
+            ProjectOrder,
+            crate::services::project::EnvironmentLiveStatus,
             PaginationParams,
             UpdateProjectSettingsRequest,
             UpdateGitSettingsRequest,
@@ -545,6 +597,13 @@ async fn canonical_template_app_url(
             crate::services::operations::OperationKind,
             crate::services::operations::OperationStatus,
             crate::services::operations::OperationStatusFilter,
+            crate::services::ingest_setup::ProjectIngestSetup,
+            crate::services::ingest_setup::IngestSignalSetup,
+            crate::services::ingest_setup::IngestSignal,
+            crate::services::ingest_setup::IngestEndpoint,
+            crate::services::ingest_setup::IngestAuth,
+            crate::services::ingest_setup::IngestAuthKind,
+            crate::services::ingest_setup::IngestHeader,
         )
     ),
     tags(
@@ -1036,6 +1095,62 @@ pub async fn get_cloudflare_project_capability(
     ))
 }
 
+/// What creating a project needs, checked before anything is created: each
+/// part of the request needs what it would need on its own. Variables need
+/// `environments:create`, as on `POST /projects/{id}/env-vars`; creating
+/// managed services needs `external_services:create` and, to link them,
+/// `external_services:write`, as on `POST /external-services` with a
+/// `project_id`. Linking existing services (`external_services:write` and
+/// access to each one) is checked by the handler itself.
+fn require_project_creation_permissions(
+    auth: &temps_auth::AuthContext,
+    project: &CreateProjectRequest,
+    assistant_call: bool,
+) -> Result<(), Problem> {
+    permission_guard!(auth, ProjectsCreate);
+    if project
+        .environment_variables
+        .as_ref()
+        .is_some_and(|variables| !variables.is_empty())
+    {
+        permission_guard!(auth, EnvironmentsCreate);
+    }
+    if !project.managed_services.is_empty() {
+        permission_guard!(auth, ExternalServicesCreate);
+        permission_guard!(auth, ExternalServicesWrite);
+        if assistant_call {
+            for service in &project.managed_services {
+                refuse_assistant_supplied_service_secrets(&service.name, &service.parameters)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The assistant may not type a managed service's credentials: the same rule
+/// as `POST /external-services`, so creating the service through a project
+/// does not get around it. Names the parameters, never their values.
+fn refuse_assistant_supplied_service_secrets(
+    service_name: &str,
+    parameters: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<(), Problem> {
+    let supplied =
+        temps_providers::ExternalServiceManager::supplied_sensitive_parameters(parameters);
+    if supplied.is_empty() {
+        return Ok(());
+    }
+    Err(temps_core::error_builder::bad_request()
+        .title("Credentials Are Generated")
+        .detail(format!(
+            "Leave out {} for managed service '{service_name}': Temps generates a service's \
+             credentials, and a value the assistant passes would go through the chat. The user \
+             can change them in the console afterwards.",
+            supplied.join(", ")
+        ))
+        .value("parameters", supplied)
+        .build())
+}
+
 /// Create a new project
 #[utoipa::path(
     post,
@@ -1043,12 +1158,12 @@ pub async fn get_cloudflare_project_capability(
     tag = "Projects",
     request_body = CreateProjectRequest,
     responses(
-        (status = 200, description = "Project created successfully", body = ProjectResponse),
-        (status = 400, description = "Invalid input"),
-        (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
-        (status = 409, description = "Expected project slug is already in use"),
+        (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
+        (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"),
+        (status = 409, description = "Expected project slug, or a managed service name, is already in use"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
     security(
         ("bearer_auth" = [])
@@ -1058,10 +1173,11 @@ pub async fn create_project(
     State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(project): Json<CreateProjectRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
-    permission_guard!(auth, ProjectsCreate);
+    require_project_creation_permissions(&auth, &project, ai_call.is_some())?;
     let storage_service_claim_ids = if !project.storage_service_ids.is_empty() {
         permission_guard!(auth, ExternalServicesWrite);
         require_storage_services_access(state.as_ref(), &auth, &project.storage_service_ids).await?
@@ -1091,13 +1207,22 @@ pub async fn create_project(
         repo_owner: project.repo_owner,
         directory: project.directory,
         main_branch: project.main_branch,
+        preset_config: crate::services::fold_top_level_build_settings(
+            &project.preset,
+            project.preset_config,
+            crate::services::TopLevelBuildSettings {
+                build_command: project.build_command,
+                install_command: project.install_command,
+                output_dir: project.output_dir,
+            },
+        )?,
         preset: project.preset,
-        preset_config: project.preset_config,
         environment_variables: project.environment_variables,
         // Temps never deploys a project whose app runs elsewhere.
         automatic_deploy: project.hosting == temps_entities::types::Hosting::Hosted
             && project.automatic_deploy.unwrap_or(false),
         storage_service_ids: project.storage_service_ids,
+        storage_service_env_aliases: project.storage_service_env_aliases,
         storage_service_claim_ids,
         storage_service_claim_user_id: Some(auth.user_id()),
         is_public_repo: project.is_public_repo,
@@ -1112,29 +1237,123 @@ pub async fn create_project(
         template_slug: None,
         hosting: project.hosting,
     };
+    let managed_services = crate::services::types::NewManagedServices {
+        services: project
+            .managed_services
+            .into_iter()
+            .map(|service| crate::services::types::NewManagedService {
+                request: temps_providers::CreateExternalServiceRequest {
+                    name: service.name,
+                    service_type: service.service_type.into(),
+                    version: service.version,
+                    parameters: service.parameters,
+                    node_id: None,
+                    topology: "standalone".to_string(),
+                    members: Vec::new(),
+                },
+                env_aliases: service.env_aliases,
+            })
+            .collect(),
+        created_by_user_id: Some(auth.user_id()),
+    };
 
-    let new_project = state
-        .project_service
-        // ADR 045: only an instance admin may claim a slug this host grants
-        // host Docker access to — including one derived from the name — and
-        // only with a recently MFA-verified session.
-        .create_project_as(
-            project_req,
-            &crate::services::types::SlugClaimCaller::from_request(
-                &auth,
-                state.sensitive_action_authorizer.as_ref(),
-            ),
-        )
-        .await
-        .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), None))
-        .map_err(Problem::from)?;
-
-    // Create audit event
     let audit_context = AuditContext {
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.to_string()),
         user_agent: metadata.user_agent,
     };
+
+    // Run the creation and its audit in their own task: services start
+    // containers, and a client that disconnects midway would otherwise drop
+    // the future between creating them and removing them on failure, or
+    // after creating everything but before recording it. The task always
+    // finishes: it undoes what it created, or it records what it created.
+    let creation = {
+        let project_service = state.project_service.clone();
+        let audit_service = state.audit_service.clone();
+        let authorizer = state.sensitive_action_authorizer.clone();
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            let created = project_service
+                // ADR 045: only an instance admin may claim a slug this host
+                // grants host Docker access to — including one derived from
+                // the name — and only with a recently MFA-verified session.
+                .create_project_with_services_as(
+                    project_req,
+                    managed_services,
+                    &crate::services::types::SlugClaimCaller::from_request(
+                        &auth,
+                        authorizer.as_ref(),
+                    ),
+                )
+                .await;
+            if let Ok((new_project, created_services)) = &created {
+                audit_project_creation(
+                    audit_service.as_ref(),
+                    audit_context,
+                    new_project,
+                    created_services,
+                )
+                .await;
+            }
+            created
+        })
+    };
+    let (new_project, _created_services) = creation
+        .await
+        .map_err(|error| {
+            temps_core::error_builder::internal_server_error()
+                .title("Project Creation Failed")
+                .detail(format!(
+                    "The project creation task stopped unexpectedly: {error}"
+                ))
+                .build()
+        })?
+        .inspect_err(|error| log_reserved_slug_refusal(error, auth.user_id(), None))
+        .map_err(Problem::from)?;
+
+    state.telemetry.report(
+        temps_core::telemetry::TelemetryEvent::new(
+            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
+        )
+        .with("source_type", new_project.source_type.to_string())
+        .with_opt("preset", new_project.preset.clone()),
+    );
+
+    Ok(Json(ProjectResponse::map_from_project(new_project)))
+}
+
+/// Audit a project created by `POST /projects` and every managed service it
+/// created. A failed audit write is logged and the creation still stands.
+async fn audit_project_creation(
+    audit_service: &dyn temps_core::AuditLogger,
+    audit_context: AuditContext,
+    new_project: &crate::services::types::Project,
+    created_services: &[temps_providers::ExternalServiceInfo],
+) {
+    for service in created_services {
+        let audit = temps_providers::handlers::ExternalServiceCreatedAudit {
+            context: temps_core::AuditContext {
+                user_id: audit_context.user_id,
+                ip_address: audit_context.ip_address.clone(),
+                user_agent: audit_context.user_agent.clone(),
+            },
+            service_id: service.id,
+            name: service.name.clone(),
+            service_type: service.service_type.to_string(),
+            version: service.version.clone(),
+        };
+        if let Err(e) = audit_service.create_audit_log(&audit).await {
+            error!(
+                project_id = new_project.id,
+                service_id = service.id,
+                "Failed to create audit log for managed service {} created with project {}: {:?}",
+                service.id,
+                new_project.id,
+                e
+            );
+        }
+    }
 
     let audit_event = ProjectCreatedAudit {
         context: audit_context,
@@ -1148,21 +1367,12 @@ pub async fn create_project(
         preset: new_project.preset.clone(),
         automatic_deploy: new_project.automatic_deploy,
     };
-
-    if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
-        error!("Failed to create audit log: {:?}", e);
-        // Continue with the operation even if audit logging fails
+    if let Err(e) = audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = new_project.id,
+            "Failed to create audit log for project {} creation: {:?}", new_project.id, e
+        );
     }
-
-    state.telemetry.report(
-        temps_core::telemetry::TelemetryEvent::new(
-            temps_core::telemetry::TelemetryEventKind::ProjectCreated,
-        )
-        .with("source_type", new_project.source_type.to_string())
-        .with_opt("preset", new_project.preset.clone()),
-    );
-
-    Ok(Json(ProjectResponse::map_from_project(new_project)))
 }
 
 /// Project ids to exclude from a listing for this caller.
@@ -1189,10 +1399,7 @@ pub(crate) async fn hidden_project_ids_for_caller(
     project_access_checker: Option<&Arc<dyn temps_core::ProjectAccessChecker>>,
     auth: &temps_auth::context::AuthContext,
 ) -> Result<Vec<i32>, Problem> {
-    if auth.is_deployment_token()
-        || auth.is_admin()
-        || auth.has_role(&temps_auth::permissions::Role::PlatformAdmin)
-    {
+    if auth.is_deployment_token() || auth.bypasses_project_membership() {
         return Ok(Vec::new());
     }
     let Some(checker) = project_access_checker else {
@@ -1263,7 +1470,8 @@ fn build_group_filter(
         ("per_page" = Option<i64>, Query, description = "Number of items per page (1-100)"),
         ("search" = Option<String>, Query, description = "Case-insensitive project name or slug filter"),
         ("ungrouped" = Option<bool>, Query, description = "When true, return only services that are not a member of any project group. Mutually exclusive with project_group_id."),
-        ("project_group_id" = Option<i32>, Query, description = "Return only services that are members of this project group. Mutually exclusive with ungrouped.")
+        ("project_group_id" = Option<i32>, Query, description = "Return only services that are members of this project group. Mutually exclusive with ungrouped."),
+        ("sort" = Option<ProjectOrder>, Query, description = "last_deployed (the default): most recently deployed first, never-deployed last. created: newest first, deployed or not.")
     ),
     responses(
         (status = 200, description = "List of projects", body = PaginatedProjectList),
@@ -1296,17 +1504,43 @@ pub async fn get_projects(
     // keeps its name out of the list in the first place. Instance
     // administrators are exempt, matching `project_access_guard!`.
     let hidden = resolve_hidden_projects(&state, &auth).await?;
+    // A plugin granted some projects sees those and counts only those.
+    let only = auth.delegated_project_filter(&Permission::ProjectsRead);
 
     let (projects, total) = state
         .project_service
-        .get_projects_paginated_filtered(page, per_page, &hidden, search, group_filter)
+        .get_projects_paginated_filtered(
+            page,
+            per_page,
+            ProjectVisibility {
+                hidden: &hidden,
+                only: only.as_deref(),
+            },
+            search,
+            group_filter,
+            params.sort.unwrap_or_default(),
+        )
+        .await
+        .map_err(Problem::from)?;
+    // A plugin's read is recorded with the projects it was given.
+    auth.record_delegated_listing(projects.iter().map(|project| project.id));
+
+    // Which of the page's projects are online: two queries for the page.
+    let project_ids: Vec<i32> = projects.iter().map(|project| project.id).collect();
+    let mut live_status = state
+        .project_service
+        .environment_live_status(&project_ids)
         .await
         .map_err(Problem::from)?;
 
     let response = PaginatedProjectList {
         projects: projects
             .into_iter()
-            .map(super::types::ProjectResponse::map_from_project)
+            .map(|project| {
+                let status = live_status.remove(&project.id).unwrap_or_default();
+                super::types::ProjectResponse::map_from_project(project)
+                    .with_environment_status(status)
+            })
             .collect(),
         total,
         page,
@@ -1424,6 +1658,7 @@ pub async fn get_project_by_slug(
     request_body = CreateProjectRequest,
     responses(
         (status = 200, description = "Project updated successfully", body = ProjectResponse),
+        (status = 400, description = "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
@@ -1444,6 +1679,17 @@ pub async fn update_project(
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
     project_permission_guard!(auth, ProjectsWrite, id, state.project_access_checker);
     project_scope_guard!(auth, id);
+    if !project.managed_services.is_empty() {
+        // Refused rather than ignored: an update answering success without
+        // creating them would look like it had.
+        return Err(temps_core::error_builder::bad_request()
+            .title("Managed Services Are Created With A Project")
+            .detail(format!(
+                "Updating project {id} does not create managed services. Create each with \
+                 `POST /external-services` and `project_id` {id} to create and link it in one call."
+            ))
+            .build());
+    }
 
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
@@ -1459,6 +1705,8 @@ pub async fn update_project(
         environment_variables: project.environment_variables.clone(),
         automatic_deploy: project.automatic_deploy.unwrap_or(false),
         storage_service_ids: project.storage_service_ids.clone(),
+        // Refused by the service when set: an update keeps the links.
+        storage_service_env_aliases: project.storage_service_env_aliases.clone(),
         storage_service_claim_ids: Vec::new(),
         storage_service_claim_user_id: None,
         is_public_repo: None,               // Keep existing setting
@@ -1475,9 +1723,14 @@ pub async fn update_project(
     };
     let updated_project = state
         .project_service
-        .update_project(
+        .update_project_with_build_settings(
             id,
             project_req,
+            crate::services::TopLevelBuildSettings {
+                build_command: project.build_command.clone(),
+                install_command: project.install_command.clone(),
+                output_dir: project.output_dir.clone(),
+            },
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
                 auth.is_instance_admin(),
             ),
@@ -1661,6 +1914,16 @@ pub async fn set_project_hosting(
     Ok(Json(ProjectResponse::map_from_project(updated)).into_response())
 }
 
+async fn require_alternate_source_write(
+    auth: &AuthContext,
+    id: i32,
+    checker: Option<&dyn temps_core::ProjectAccessChecker>,
+) -> Result<(), Problem> {
+    project_permission_guard!(auth, ProjectsWrite, id, checker);
+    project_scope_guard!(auth, id);
+    Ok(())
+}
+
 /// Opt a project in or out of accepting deployments from a source other than
 /// its configured `source_type`.
 ///
@@ -1691,9 +1954,7 @@ pub async fn set_alternate_sources(
     Extension(metadata): Extension<RequestMetadata>,
     Json(req): Json<SetAlternateSourcesRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, ProjectsWrite);
-    project_scope_guard!(auth, id);
-    project_access_guard!(auth, id, state.project_access_checker);
+    require_alternate_source_write(&auth, id, state.project_access_checker.as_deref()).await?;
 
     let updated = state
         .project_service
@@ -1762,11 +2023,29 @@ async fn run_project_teardown(
             Problem::from(error)
         })?;
 
-    // Stop serving anything public for this project now: if cleanup below
-    // fails, the project stays fenced but `ProjectDeleted` is never emitted.
-    if let Some(hook) = &state.project_deletion_hook {
-        hook.project_deletion_started(id).await;
-    }
+    // Stop serving anything public for this project now, and retire what
+    // features run for it outside the deployment pipeline (functions): if
+    // cleanup below fails, the project stays fenced but `ProjectDeleted` is
+    // never emitted. A failing hook fails the deletion rather than letting
+    // the row delete cascade away the records it still needs to finish
+    // (a function's row is what names its workload and hostname); every
+    // hook is idempotent, so a retried delete runs them all again.
+    state
+        .project_deletion_hooks
+        .run(id)
+        .await
+        .map_err(|error| {
+            error!(
+                project_id = id,
+                %error,
+                "Project deletion hooks failed; project stays fenced, retry the delete to finish it"
+            );
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Project Deletion Cleanup Failed")
+                .with_detail(format!(
+                    "{error}. Project {id} stays marked deleted; retry the delete to finish it."
+                ))
+        })?;
 
     state
         .deployment_canceller
@@ -1787,7 +2066,7 @@ async fn run_project_teardown(
         .await
         .map_err(|error| {
             error!(project_id = id, %error, "Failed to clean up project containers");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            problemdetails::new(container_cleanup_status(&error))
                 .with_title("Project Container Cleanup Failed")
                 .with_detail(error.to_string())
         })?;
@@ -1805,6 +2084,26 @@ async fn run_project_teardown(
                 ))
         })?;
 
+    // Read which images the project's builds produced, and where they live,
+    // while those records still exist: they cascade away with the project
+    // row. Best-effort: without the plan the images are left labelled for
+    // the nightly sweep of images whose project no longer exists.
+    let image_plan = match state
+        .project_image_cleaner
+        .plan_project_image_cleanup(id)
+        .await
+    {
+        Ok(plan) => Ok(plan),
+        Err(error) => {
+            warn!(
+                project_id = id,
+                %error,
+                "Could not read the project's built images; they are left for the nightly sweep"
+            );
+            Err(error.to_string())
+        }
+    };
+
     state
         .project_service
         .delete_project(id, &project.name)
@@ -1819,13 +2118,43 @@ async fn run_project_teardown(
             Problem::from(error)
         })?;
 
-    info!(project_id = id, project_name = %project.name, "Project deleted");
+    // Only once the rows are gone, so nothing can deploy these images again.
+    // Cannot fail the deletion: every image kept or not removed is logged
+    // with its reason, and stays labelled for the nightly sweep.
+    // `None` with the reason when the images could not even be read, so the
+    // audit tells "nothing to remove" from "cleanup never ran".
+    let (images, image_plan_error) = match &image_plan {
+        Ok(plan) => (
+            Some(
+                state
+                    .project_image_cleaner
+                    .remove_project_images(plan)
+                    .await,
+            ),
+            None,
+        ),
+        Err(reason) => (None, Some(reason.clone())),
+    };
+    let counts = images.unwrap_or_default();
+
+    info!(
+        project_id = id,
+        project_name = %project.name,
+        image_cleanup_planned = image_plan_error.is_none(),
+        images_removed = counts.removed,
+        images_skipped = counts.skipped,
+        images_failed = counts.failed,
+        image_runtimes_unreachable = counts.unreachable_runtimes,
+        "Project deleted"
+    );
 
     let audit_event = ProjectDeletedAudit {
         context: audit_context,
         project_id: project.id,
         project_name: project.name,
         project_slug: project.slug,
+        images,
+        image_plan_error,
     };
 
     if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
@@ -1848,7 +2177,7 @@ async fn run_project_teardown(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "Project still has CDN delivery bindings; remove them first"),
+        (status = 409, description = "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -1864,8 +2193,9 @@ pub async fn delete_project(
     project_permission_guard!(auth, ProjectsDelete, id, state.project_access_checker);
     project_scope_guard!(auth, id);
 
-    // Get project details before deletion
-    let project = state.project_service.get_project(id).await?;
+    // Get project details before deletion. A project a previous delete
+    // left marked deleted is still found here, so deleting it again finishes.
+    let project = state.project_service.get_project_for_deletion(id).await?;
 
     let audit_context = AuditContext {
         user_id: auth.user_id(),
@@ -2008,6 +2338,9 @@ pub async fn update_project_settings(
         log_ingest_lines_per_sec: settings.log_ingest_lines_per_sec,
         log_ingest_kib_per_sec: settings.log_ingest_kib_per_sec,
         serves_own_temps_api: settings.serves_own_temps_api,
+        shield_mode: (settings.shield_mode.is_some() || settings.attack_mode.is_some())
+            .then(|| temps_shield::ShieldMode::parse(&update.project.shield_mode))
+            .flatten(),
     };
 
     let audit_event = ProjectSettingsUpdatedAudit {
@@ -2416,7 +2749,7 @@ pub async fn update_project_deployment_config(
             config.clone(),
             // An operator who can edit the instance-wide ceilings is not
             // meaningfully constrained by them.
-            temps_core::CeilingEnforcement::from_has_settings_write(
+            temps_config::CeilingEnforcement::from_has_settings_write(
                 auth.has_permission(&temps_auth::Permission::SettingsWrite),
             ),
             temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
@@ -2503,6 +2836,10 @@ pub async fn update_project_deployment_config(
             "updated".to_string(),
         );
     }
+    if config.load_balancing.is_some() {
+        updated_fields.insert("load_balancing".to_string(), "updated".to_string());
+    }
+
     if config.health.is_some() {
         updated_fields.insert("health".to_string(), "updated".to_string());
     }
@@ -2511,6 +2848,9 @@ pub async fn update_project_deployment_config(
             "health_check_timeout_seconds".to_string(),
             "updated".to_string(),
         );
+    }
+    if config.stop_timeout_seconds.is_some() {
+        updated_fields.insert("stop_timeout_seconds".to_string(), "updated".to_string());
     }
 
     let audit_event = super::audit::DeploymentConfigUpdatedAudit {
@@ -2577,7 +2917,7 @@ pub async fn get_project_service_template(
         .await
     {
         Ok(latest) => (Some(latest), None),
-        Err(temps_core::templates::TemplateConfigError::NotFound(_)) => (
+        Err(temps_presets::templates::TemplateConfigError::NotFound(_)) => (
             None,
             Some(
                 "This service family is no longer present in the active template catalog."
@@ -2645,7 +2985,7 @@ pub async fn get_project_service_template(
                 .iter()
                 .filter(|service| {
                     !linked_service_types.iter().any(|linked| {
-                        temps_core::templates::managed_service_types_compatible(service, linked)
+                        temps_presets::templates::managed_service_types_compatible(service, linked)
                     })
                 })
                 .cloned()
@@ -2708,15 +3048,15 @@ pub async fn upgrade_project_service_template(
         .get_service_template_instance(&applied.slug)
         .await
         .map_err(|error| match error {
-            temps_core::templates::TemplateConfigError::NotFound(_) => {
+            temps_presets::templates::TemplateConfigError::NotFound(_) => {
                 temps_core::error_builder::not_found()
                     .title("Service Template Not Found")
                     .detail(error.to_string())
                     .build()
             }
-            temps_core::templates::TemplateConfigError::IoError(_)
-            | temps_core::templates::TemplateConfigError::ParseError(_)
-            | temps_core::templates::TemplateConfigError::ValidationErrors(_) => {
+            temps_presets::templates::TemplateConfigError::IoError(_)
+            | temps_presets::templates::TemplateConfigError::ParseError(_)
+            | temps_presets::templates::TemplateConfigError::ValidationErrors(_) => {
                 temps_core::error_builder::internal_server_error()
                     .title("Service Template Catalog Invalid")
                     .detail(error.to_string())
@@ -2782,7 +3122,7 @@ pub async fn upgrade_project_service_template(
         .iter()
         .filter(|service| {
             !linked_service_types.iter().any(|linked| {
-                temps_core::templates::managed_service_types_compatible(service, linked)
+                temps_presets::templates::managed_service_types_compatible(service, linked)
             })
         })
         .cloned()
@@ -2845,7 +3185,7 @@ pub async fn upgrade_project_service_template(
             project_id,
             target,
             new_environment_variables,
-            temps_core::CeilingEnforcement::from_has_settings_write(
+            temps_config::CeilingEnforcement::from_has_settings_write(
                 auth.has_permission(&temps_auth::Permission::SettingsWrite),
             ),
             // ADR 045: see `update_service_template_runtime` — this is the
@@ -2949,7 +3289,7 @@ pub async fn update_service_template_runtime(
         .update_service_template_runtime(
             project_id,
             runtime,
-            temps_core::CeilingEnforcement::from_has_settings_write(
+            temps_config::CeilingEnforcement::from_has_settings_write(
                 auth.has_permission(&temps_auth::Permission::SettingsWrite),
             ),
             // ADR 045: the persisted command this writes becomes the default
@@ -3000,6 +3340,29 @@ pub async fn update_service_template_runtime(
     Ok(Json(ProjectResponse::map_from_project(updated_project)))
 }
 
+/// Constrain the typed pipeline body before any lookup or audit event.
+fn authorize_pipeline_scope(
+    auth: &AuthContext,
+    project_id: i32,
+    environment_id: Option<i32>,
+) -> Result<(), Problem> {
+    if let Some(scope) = auth.api_key_scope() {
+        if scope.project_id != project_id
+            || (scope.environment_id.is_some()
+                && !environment_id.is_some_and(|id| scope.allows_environment(project_id, id)))
+        {
+            return Err(temps_core::error_builder::forbidden()
+                .title("API Key Scope Denied")
+                .detail(format!(
+                    "API key pipeline request is outside project {} environment {:?}",
+                    scope.project_id, scope.environment_id
+                ))
+                .build());
+        }
+    }
+    Ok(())
+}
+
 /// Trigger pipeline for a specific project
 #[utoipa::path(
     post,
@@ -3009,6 +3372,8 @@ pub async fn update_service_template_runtime(
     ),
     request_body = TriggerPipelinePayload,
     responses(
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Deployment permission or scope denied"),
         (status = 200, description = "Pipeline triggered successfully", body = TriggerPipelineResponse),
         (status = 404, description = "Project not found"),
         (status = 400, description = "Invalid request"),
@@ -3023,9 +3388,10 @@ pub async fn trigger_project_pipeline(
     Extension(metadata): Extension<RequestMetadata>,
     Json(payload): Json<super::types::TriggerPipelinePayload>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, ProjectsWrite);
+    permission_guard!(auth, DeploymentsCreate);
     project_scope_guard!(auth, id);
-    project_access_guard!(auth, id, state.project_access_checker);
+    authorize_pipeline_scope(&auth, id, payload.environment_id)?;
+    project_permission_guard!(auth, DeploymentsCreate, id, state.project_access_checker);
 
     info!("Triggering pipeline for project with id: {}", id);
 
@@ -3051,21 +3417,10 @@ pub async fn trigger_project_pipeline(
     };
 
     // Get the environment for audit logging (only active environments)
-    let environment = temps_entities::environments::Entity::find_by_id(environment_id)
-        .filter(temps_entities::environments::Column::ProjectId.eq(id))
-        .filter(temps_entities::environments::Column::DeletedAt.is_null())
-        .one(state.project_service.db.as_ref())
-        .await
-        .map_err(|e| {
-            temps_core::error_builder::internal_server_error()
-                .detail(e.to_string())
-                .build()
-        })?
-        .ok_or_else(|| {
-            temps_core::error_builder::not_found()
-                .detail("Environment not found or doesn't belong to project")
-                .build()
-        })?;
+    let environment = state
+        .project_service
+        .get_pipeline_environment(id, environment_id)
+        .await?;
 
     // Create audit context
     let audit_context = super::audit::AuditContext {
@@ -3314,6 +3669,7 @@ pub async fn generate_preset_dockerfile(
         build_command: build_cmd_owned.as_deref(),
         output_dir: output_dir_owned.as_deref(),
         build_vars: Some(&build_vars),
+        build_secrets: None,
         project_slug: project_name,
         use_buildkit: request.use_buildkit,
     };
@@ -3342,7 +3698,7 @@ pub async fn generate_preset_dockerfile(
     params(
         ("tag" = Option<String>, Query, description = "Filter templates by tag"),
         ("featured" = Option<bool>, Query, description = "Only return featured templates"),
-        ("kind" = Option<temps_core::templates::TemplateKind>, Query, description = "Filter by gallery: starter or service")
+        ("kind" = Option<temps_presets::templates::TemplateKind>, Query, description = "Filter by gallery: starter or service")
     ),
     responses(
         (status = 200, description = "List of templates", body = super::templates::ListTemplatesResponse),
@@ -3504,7 +3860,7 @@ pub async fn create_project_from_template(
     let service = template.primary().clone();
     let source = service.source(&template.git);
     super::compose_security::reject_legacy_sandbox_grants(service.preset_config.as_ref())?;
-    let release = if template.kind == temps_core::templates::TemplateKind::App {
+    let release = if template.kind == temps_presets::templates::TemplateKind::App {
         Some(
             state
                 .template_service
@@ -3526,7 +3882,7 @@ pub async fn create_project_from_template(
     let template_provenance = release
         .as_ref()
         .map(|instance| instance.slug.clone())
-        .unwrap_or_else(|| temps_core::templates::template_provenance(&template).to_string());
+        .unwrap_or_else(|| temps_presets::templates::template_provenance(&template).to_string());
     let runtime_overrides = TemplateRuntimeOverrides::from(&request);
     resolve_image_template_runtime(&service, &runtime_overrides).map_err(|error| {
         temps_core::error_builder::bad_request()
@@ -3806,6 +4162,27 @@ mod tests {
     use axum::http::StatusCode;
     use chrono::Utc;
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// An update cannot set a link's aliases: the service refuses them, and
+    /// the client reads a 400 naming where they are set.
+    #[test]
+    fn a_refused_storage_alias_is_a_bad_request_naming_the_link() {
+        let problem: temps_core::problemdetails::Problem =
+            crate::services::types::ProjectError::StorageAliasesOnUpdate {
+                project_id: 4,
+                service_ids: vec![12],
+            }
+            .into();
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(detail.contains("[12]"), "{detail}");
+        assert!(detail.contains("temps services link"), "{detail}");
+    }
     use temps_auth::{AuthContext, Permission};
     use temps_entities::users;
     use temps_providers::ExternalServiceProjectScope;
@@ -3837,6 +4214,23 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_scope_refuses_missing_or_sibling_environment() {
+        let auth = custom_api_key(vec![Permission::DeploymentsCreate]).with_api_key_scope(Some(
+            temps_auth::context::ApiKeyScope {
+                project_id: 7,
+                environment_id: Some(9),
+            },
+        ));
+        assert!(super::authorize_pipeline_scope(&auth, 7, Some(9)).is_ok());
+        for (project, env) in [(7, None), (7, Some(8)), (8, Some(9))] {
+            let error = super::authorize_pipeline_scope(&auth, project, env).unwrap_err();
+            assert_eq!(error.status_code, StatusCode::FORBIDDEN);
+        }
+        assert!(auth.has_permission(&Permission::DeploymentsCreate));
+        assert!(!auth.has_permission(&Permission::ProjectsWrite));
+    }
+
+    #[test]
     fn template_service_selection_requires_exactly_one_matching_dependency() {
         let required = vec!["postgres".to_string()];
 
@@ -3860,7 +4254,7 @@ mod tests {
 
     #[test]
     fn service_template_change_preview_includes_bindings_and_input_defaults() {
-        let applied = temps_core::templates::bundled_template_by_slug("keycloak")
+        let applied = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -3894,8 +4288,8 @@ mod tests {
         name: &str,
         required: bool,
         generator: Option<&str>,
-    ) -> temps_core::templates::EnvVarTemplate {
-        temps_core::templates::EnvVarTemplate {
+    ) -> temps_presets::templates::EnvVarTemplate {
+        temps_presets::templates::EnvVarTemplate {
             name: name.to_string(),
             example: None,
             default: None,
@@ -3906,10 +4300,10 @@ mod tests {
         }
     }
 
-    fn keycloak_release() -> temps_core::templates::ServiceTemplateInstance {
-        temps_core::templates::ServiceTemplateInstance::new(
-            temps_core::templates::SERVICE_TEMPLATE_SCHEMA_VERSION,
-            temps_core::templates::bundled_template_by_slug("keycloak")
+    fn keycloak_release() -> temps_presets::templates::ServiceTemplateInstance {
+        temps_presets::templates::ServiceTemplateInstance::new(
+            temps_presets::templates::SERVICE_TEMPLATE_SCHEMA_VERSION,
+            temps_presets::templates::bundled_template_by_slug("keycloak")
                 .expect("Keycloak should be bundled"),
         )
     }
@@ -4044,9 +4438,184 @@ mod tests {
         assert!(require_template_creation_permissions(&authorized).is_ok());
     }
 
+    fn project_creation_request(extra: serde_json::Value) -> super::CreateProjectRequest {
+        let mut body = serde_json::json!({
+            "name": "shop",
+            "repo_name": "shop",
+            "repo_owner": "example",
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        serde_json::from_value(body).expect("a valid create-project body")
+    }
+
+    /// Creating a project with its variables and services needs what each
+    /// part needs on its own; a caller missing one is refused before the
+    /// handler calls the service, so nothing is created.
+    #[test]
+    fn creating_a_project_needs_the_permission_of_every_part_it_sets_up() {
+        use super::require_project_creation_permissions;
+
+        let bare = project_creation_request(serde_json::json!({}));
+        let variables = project_creation_request(serde_json::json!({
+            "environment_variables": [{"key": "API_URL", "value": "https://api.example.com"}],
+        }));
+        let managed = project_creation_request(serde_json::json!({
+            "managed_services": [{"name": "shop-db", "service_type": "postgres"}],
+        }));
+        let refused = |auth: &AuthContext, request: &super::CreateProjectRequest| {
+            let problem = require_project_creation_permissions(auth, request, false)
+                .expect_err("a missing permission refuses the request");
+            assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        };
+
+        let projects_only = custom_api_key(vec![Permission::ProjectsCreate]);
+        assert!(require_project_creation_permissions(&projects_only, &bare, false).is_ok());
+        refused(&projects_only, &variables);
+        refused(&projects_only, &managed);
+
+        // Creating a service and linking it are two permissions, as on
+        // `POST /external-services` with a `project_id`.
+        let create_only = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesCreate,
+        ]);
+        refused(&create_only, &managed);
+        let write_only = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        refused(&write_only, &managed);
+
+        let everything = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::EnvironmentsCreate,
+            Permission::ExternalServicesCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        for request in [&bare, &variables, &managed] {
+            assert!(require_project_creation_permissions(&everything, request, false).is_ok());
+        }
+    }
+
+    /// A caller refused any part of a one-call project setup is refused
+    /// before anything is written: every permission check runs before the
+    /// creation task starts, and the creation is the handler's only write.
+    /// Once it has run, the project and its services are audited inside the
+    /// same task, so a client that disconnects cannot skip the audit.
+    #[test]
+    fn one_call_setup_checks_every_permission_before_creating_and_audits_in_the_task() {
+        let source = include_str!("handlers.rs");
+        let start = source
+            .find("pub async fn create_project(")
+            .expect("create_project exists");
+        let tail = &source[start..];
+        let handler = &tail[..tail.find("\n}\n").expect("end of create_project")];
+
+        let permissions = handler
+            .find("require_project_creation_permissions(&auth, &project, ai_call.is_some())?;")
+            .expect("the handler checks the permission of every part");
+        let linked_access = handler
+            .find("require_storage_services_access(")
+            .expect("linked services are checked for access");
+        let spawn = handler
+            .find("tokio::spawn(")
+            .expect("the creation runs in its own task");
+        let create = handler
+            .find(".create_project_with_services_as(")
+            .expect("the creation");
+        let audit = handler
+            .find("audit_project_creation(")
+            .expect("the creation is audited");
+        let awaited = handler
+            .find("creation\n        .await")
+            .expect("the handler awaits the task");
+        assert!(permissions < linked_access && linked_access < spawn);
+        assert!(spawn < create && create < audit && audit < awaited);
+        assert_eq!(
+            handler.matches("state.project_service.").count(),
+            1,
+            "the creation task is the only use of the project service"
+        );
+    }
+
+    /// The assistant may not type a managed service's credentials through
+    /// project creation either; the refusal names the parameter, not its value.
+    #[test]
+    fn the_assistant_cannot_supply_a_managed_service_credential() {
+        let request = project_creation_request(serde_json::json!({
+            "managed_services": [{
+                "name": "shop-db",
+                "service_type": "postgres",
+                "parameters": {"password": "typed-in-chat"},
+            }],
+        }));
+        let auth = custom_api_key(vec![
+            Permission::ProjectsCreate,
+            Permission::ExternalServicesCreate,
+            Permission::ExternalServicesWrite,
+        ]);
+        assert!(super::require_project_creation_permissions(&auth, &request, false).is_ok());
+        let problem = super::require_project_creation_permissions(&auth, &request, true)
+            .expect_err("an assistant-supplied password is refused");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|detail| detail.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(detail.contains("password"), "{detail}");
+        assert!(detail.contains("shop-db"), "{detail}");
+        assert!(!detail.contains("typed-in-chat"), "{detail}");
+    }
+
+    /// The new failure kinds map to the status a caller can act on.
+    #[test]
+    fn managed_service_failures_map_to_actionable_statuses() {
+        use crate::services::types::ProjectError;
+        let status = |error: ProjectError| {
+            let problem: temps_core::problemdetails::Problem = error.into();
+            problem.status_code
+        };
+        assert_eq!(
+            status(ProjectError::ManagedServiceInvalid {
+                project_name: "shop".into(),
+                service_name: "shop-db".into(),
+                reason: "bad".into(),
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(ProjectError::ManagedServiceNameTaken {
+                project_name: "shop".into(),
+                service_name: "shop-db".into(),
+                existing_service_id: 9,
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(ProjectError::ManagedServiceCreationFailed {
+                project_id: 4,
+                service_name: "shop-db".into(),
+                reason: "image not found".into(),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(ProjectError::CreationRollbackIncomplete {
+                project_id: 4,
+                cause: Box::new(ProjectError::InvalidInput("x".into())),
+                leftovers: "managed service 9 ('shop-db')".into(),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     #[test]
     fn browserless_environment_is_complete_and_protects_its_token_server_side() {
-        let template = temps_core::templates::bundled_template_by_slug("browserless")
+        let template = temps_presets::templates::bundled_template_by_slug("browserless")
             .expect("Browserless should be bundled")
             .primary()
             .clone();
@@ -4081,7 +4650,7 @@ mod tests {
 
     #[test]
     fn client_cannot_downgrade_a_template_password_to_regular_storage() {
-        let template = temps_core::templates::bundled_template_by_slug("keycloak")
+        let template = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -4104,7 +4673,7 @@ mod tests {
 
     #[test]
     fn template_environment_rejects_duplicates_and_missing_required_values() {
-        let template = temps_core::templates::bundled_template_by_slug("browserless")
+        let template = temps_presets::templates::bundled_template_by_slug("browserless")
             .expect("Browserless should be bundled")
             .primary()
             .clone();
@@ -4153,7 +4722,7 @@ mod tests {
 
     #[test]
     fn image_template_runtime_uses_curated_defaults() {
-        let template = temps_core::templates::bundled_template_by_slug("keycloak")
+        let template = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -4187,7 +4756,7 @@ mod tests {
 
     #[test]
     fn image_template_runtime_applies_user_overrides_and_can_clear_command() {
-        let template = temps_core::templates::bundled_template_by_slug("keycloak")
+        let template = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -4219,7 +4788,7 @@ mod tests {
 
     #[test]
     fn image_template_runtime_rejects_unsafe_health_paths() {
-        let template = temps_core::templates::bundled_template_by_slug("keycloak")
+        let template = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -4234,7 +4803,7 @@ mod tests {
 
     #[test]
     fn image_template_runtime_rejects_mutable_image_tags() {
-        let template = temps_core::templates::bundled_template_by_slug("keycloak")
+        let template = temps_presets::templates::bundled_template_by_slug("keycloak")
             .expect("Keycloak should be bundled")
             .primary()
             .clone();
@@ -4301,6 +4870,14 @@ mod tests {
                 .collect())
         }
 
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(self.permissions.get(&project_id).cloned().flatten())
+        }
+
         async fn effective_project_permissions_batch(
             &self,
             _user_id: i32,
@@ -4317,6 +4894,32 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    #[tokio::test]
+    async fn alternate_sources_require_write_on_the_selected_project() {
+        // Both projects are accessible, but only project 8 grants write.
+        let checker = StorageAccessChecker {
+            permissions: BTreeMap::from([
+                (7, Some(vec![Permission::ProjectsRead.to_string()])),
+                (8, Some(vec![Permission::ProjectsWrite.to_string()])),
+            ]),
+            coarse_access: BTreeMap::from([(7, true), (8, true)]),
+        };
+        let writer = custom_api_key(vec![Permission::ProjectsWrite]);
+        let denied = super::require_alternate_source_write(&writer, 7, Some(&checker))
+            .await
+            .expect_err("membership and a global write grant cannot override a viewer role");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+        super::require_alternate_source_write(&writer, 8, Some(&checker))
+            .await
+            .expect("project writer");
+
+        let reader = custom_api_key(vec![Permission::ProjectsRead]);
+        let denied = super::require_alternate_source_write(&reader, 8, Some(&checker))
+            .await
+            .expect_err("a project role cannot expand the key's grants");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
     }
 
     fn service_scope(service_id: i32, project_ids: Vec<i32>) -> ExternalServiceProjectScope {
@@ -4974,13 +5577,13 @@ mod tests {
 
     #[test]
     fn template_upgrade_only_accepts_new_declared_configuration() {
-        let mut template = temps_core::templates::bundled_template_by_slug("browserless")
+        let mut template = temps_presets::templates::bundled_template_by_slug("browserless")
             .expect("browserless template must be bundled")
             .primary()
             .clone();
         template
             .env_vars
-            .push(temps_core::templates::EnvVarTemplate {
+            .push(temps_presets::templates::EnvVarTemplate {
                 name: "NEW_API_KEY".to_string(),
                 example: None,
                 default: None,
@@ -5058,7 +5661,7 @@ mod tests {
 
     #[test]
     fn template_upgrade_cannot_overwrite_existing_or_inject_unknown_configuration() {
-        let template = temps_core::templates::bundled_template_by_slug("browserless")
+        let template = temps_presets::templates::bundled_template_by_slug("browserless")
             .expect("browserless template must be bundled")
             .primary()
             .clone();
@@ -5275,6 +5878,99 @@ mod tests {
                 "`{step}` must run inside run_project_teardown, not in the request future"
             );
         }
+    }
+
+    /// Project hooks (functions retiring their workloads, status pages going
+    /// down) must run before the rows are deleted, because the row delete
+    /// cascades away the records that say what to retire; and a failing hook
+    /// must stop the teardown instead of being skipped.
+    #[test]
+    fn teardown_runs_deletion_hooks_before_deleting_rows_and_stops_on_failure() {
+        let source = include_str!("handlers.rs");
+        let start = source
+            .find("async fn run_project_teardown(")
+            .expect("run_project_teardown exists");
+        let tail = &source[start..];
+        let end = tail
+            .find("pub async fn delete_project(")
+            .expect("end of run_project_teardown");
+        let teardown = &tail[..end];
+
+        let fence = teardown
+            .find("begin_project_deletion")
+            .expect("the teardown fences the project");
+        let hooks = teardown
+            .find(".project_deletion_hooks")
+            .expect("the teardown runs the project deletion hooks");
+        let rows = teardown
+            .find(".delete_project(")
+            .expect("the teardown deletes the project rows");
+        assert!(fence < hooks, "hooks run after the fence commits");
+        assert!(hooks < rows, "hooks run before the rows are deleted");
+        let hook_call = &teardown[hooks..rows];
+        let propagated = hook_call
+            .find("})?;")
+            .expect("a failing hook is propagated with `?`");
+        assert!(
+            hook_call[..propagated].contains(".run(id)"),
+            "the hook result is what is propagated"
+        );
+    }
+
+    /// The project's built images are read while their build records exist
+    /// (before the row delete cascades them away) and removed only after
+    /// the rows are deleted, and their removal cannot fail the deletion.
+    #[test]
+    fn teardown_plans_images_before_deleting_rows_and_removes_them_after() {
+        let source = include_str!("handlers.rs");
+        let start = source
+            .find("async fn run_project_teardown(")
+            .expect("run_project_teardown exists");
+        let tail = &source[start..];
+        let end = tail
+            .find("pub async fn delete_project(")
+            .expect("end of run_project_teardown");
+        let teardown = &tail[..end];
+
+        let containers = teardown
+            .find("cleanup_project_containers")
+            .expect("the teardown removes containers");
+        let plan = teardown
+            .find(".plan_project_image_cleanup(id)")
+            .expect("the teardown reads the project's images");
+        let rows = teardown
+            .find(".delete_project(")
+            .expect("the teardown deletes the project rows");
+        let removal = teardown
+            .find(".remove_project_images(plan)")
+            .expect("the teardown removes the project's images");
+        let audit = teardown
+            .find("ProjectDeletedAudit {")
+            .expect("the teardown audits the deletion");
+        assert!(
+            containers < plan,
+            "images are planned after containers are removed"
+        );
+        assert!(plan < rows, "images are read before the rows cascade away");
+        assert!(
+            rows < removal,
+            "images are removed only after the rows are deleted"
+        );
+        assert!(removal < audit, "the audit records what the removal did");
+
+        let plan_call = &teardown[plan..rows];
+        assert!(
+            !plan_call[..plan_call.find(";").expect("end of the plan statement")].contains('?'),
+            "a failure to read the images must not fail the deletion"
+        );
+        assert!(
+            teardown[removal..audit].contains("images_removed = counts.removed"),
+            "the deletion log carries the image counts"
+        );
+        assert!(
+            teardown[audit..].contains("image_plan_error,"),
+            "the audit records when the images could not be read"
+        );
     }
 
     #[tokio::test]

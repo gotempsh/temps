@@ -13,7 +13,14 @@
 //!
 //! Durations come from BuildKit's own timestamps, not from when the status
 //! message reached Temps, so they are unaffected by log streaming latency.
+//!
+//! BuildKit names a step with its build arguments expanded, so a step name
+//! can hold a secret value. A timer built with [`BuildStepTimer::redacting`]
+//! masks each name as it first sees it, before the summary flattens and cuts
+//! it: a cut through the middle of a value would leave a prefix no mask
+//! matches.
 
+use crate::build_log_redaction::BuildLogRedactor;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -61,11 +68,21 @@ struct StepRecord {
 pub struct BuildStepTimer {
     steps: Vec<StepRecord>,
     index: HashMap<String, usize>,
+    /// Masks the secret values in step names.
+    redactor: BuildLogRedactor,
 }
 
 impl BuildStepTimer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A timer that masks the values `redactor` knows in every step name.
+    pub fn redacting(redactor: BuildLogRedactor) -> Self {
+        Self {
+            redactor,
+            ..Self::default()
+        }
     }
 
     /// Record one vertex update. BuildKit sends the same vertex several times
@@ -89,7 +106,7 @@ impl BuildStepTimer {
                     return;
                 }
                 self.steps.push(StepRecord {
-                    name: name.to_string(),
+                    name: self.redactor.redact(name).into_owned(),
                     ..StepRecord::default()
                 });
                 self.index.insert(digest.to_string(), self.steps.len() - 1);
@@ -348,6 +365,23 @@ mod tests {
     #[test]
     fn clock_going_backwards_yields_zero_not_a_panic() {
         assert_eq!(elapsed((10, 0), (9, 0)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_secret_in_a_step_name_is_masked_before_the_name_is_cut() {
+        let secret = "s3cr3t-value-0123456789";
+        let redactor = BuildLogRedactor::new([secret.to_string()]);
+        let mut timer = BuildStepTimer::redacting(redactor);
+        // Long enough that the summary cuts the name inside the value.
+        let name = format!(
+            "[builder 3/4] RUN printf '%s' \\\n    \"{}\" \"{secret}\"",
+            "x".repeat(SUMMARY_NAME_MAX_CHARS - 50)
+        );
+        timer.observe("d1", &name, false, ts(0, 0), ts(2, 0), "");
+        let summary = timer.summary(Duration::from_secs(3)).unwrap();
+        assert!(!summary.contains(&secret[..6]), "{summary}");
+        assert!(summary.contains("***"), "{summary}");
+        assert!(!timer.steps()[0].name.contains(secret));
     }
 
     #[test]

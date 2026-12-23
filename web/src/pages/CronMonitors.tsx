@@ -14,7 +14,7 @@ import {
   useSearchParams,
 } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Clock3, RefreshCw } from 'lucide-react'
+import { CalendarCheck, Clock3 } from 'lucide-react'
 import {
   Button,
   Callout,
@@ -22,7 +22,8 @@ import {
   Detail,
   Field,
   FormErrors,
-  Ledger,
+  PageContainer,
+  PageHeader,
   PageState,
   RecordLink,
   Settings,
@@ -40,28 +41,36 @@ import {
 import type {
   CronMonitorView,
   MonitorConfig,
+  MonitorConfigPatch,
   ProjectResponse,
 } from '@/api/client'
 import {
   createCronMonitor,
   deleteCronMonitor,
+  getCronMonitor,
   updateCronMonitor,
 } from '@/api/client'
 import {
   getCronMonitorOptions,
+  getCronMonitorQueryKey,
   getNotificationDeliveryCoverageOptions,
   getEnvironmentsOptions,
   listCronMonitorsOptions,
+  listCronMonitorsQueryKey,
   listCronMonitorRunsOptions,
+  listCronMonitorRunsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
+import { RefreshButton } from '@/components/ui/refresh-button'
+import { queryKeyPrefix } from '@/lib/refresh'
 import { CodeBlock } from '@/components/ui/code-block'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
+import { problemStatus } from '@/lib/cloud-telemetry-activation'
 import { readFailureServerDetail } from '@/lib/read-failure'
 
 const stamp = (value?: string | null) =>
   value ? new Date(value).toLocaleString() : '—'
 const basePath = (project: ProjectResponse) =>
-  `/projects/${project.slug}/cron-jobs`
+  `/projects/${project.slug}/check-ins`
 function failure(error: unknown) {
   return (
     readFailureServerDetail(error) ??
@@ -113,15 +122,16 @@ function Setup({
   project: ProjectResponse
   monitor?: CronMonitorView
 }) {
+  // Routes filter by severity, so check the one this monitor's alarm uses.
   const coverage = useQuery({
     ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'warning' },
+      query: { severity: monitor?.config?.severity ?? 'warning' },
     }),
     retry: false,
   })
   const slug = monitor?.slug ?? 'daily-summary'
   return (
-    <section className="space-y-3" aria-label="Cron SDK setup">
+    <section className="space-y-3" aria-label="Check-in setup">
       <h2 className="text-base font-semibold">Send check-ins from your job</h2>
       {coverage.data && !coverage.data.configured && (
         <Callout tone="warning" title="Notifications need configuration">
@@ -177,6 +187,11 @@ function Setup({
     </section>
   )
 }
+/**
+ * Monitoring › Check-ins: jobs scheduled outside Temps report each run through
+ * the Sentry SDK, and Temps alerts when one fails, starts late or runs too
+ * long. Jobs Temps runs itself are listed under Cron jobs.
+ */
 function CronList({ project }: { project: ProjectResponse }) {
   const { page, setPage } = usePage()
   const query = useQuery({
@@ -186,81 +201,42 @@ function CronList({ project }: { project: ProjectResponse }) {
     }),
     refetchInterval: 15000,
   })
+  const rows = query.data?.items ?? []
+  const empty = !query.isPending && rows.length === 0
   return (
-    <Ledger<CronMonitorView>
-      title="Cron jobs"
-      description="Detect scheduled jobs that fail, start late, or run too long."
-      actions={
-        <>
-          <Button
-            variant="outline"
-            busy={query.isFetching}
-            busyLabel="Refreshing…"
-            onClick={() => void query.refetch()}
-          >
-            <RefreshCw className="size-4" />
-            Refresh
-          </Button>
-          <Button asChild>
-            <Link to={`${basePath(project)}/new`}>Create monitor</Link>
-          </Button>
-        </>
-      }
-      toolbar={
-        query.isError ? (
-          <Callout tone="error" title="Could not load cron jobs">
-            {failure(query.error)}
-          </Callout>
-        ) : undefined
-      }
-      rows={query.data?.items ?? []}
-      rowKey={(m) => m.id}
-      isLoading={query.isPending}
-      columns={[
-        {
-          key: 'slug',
-          header: 'Job',
-          render: (m) => (
-            <RecordLink to={`${basePath(project)}/${m.id}`}>
-              {m.slug}
-            </RecordLink>
-          ),
-        },
-        {
-          key: 'status',
-          header: 'Health',
-          render: (m) => <Health value={m.status} />,
-        },
-        {
-          key: 'scope',
-          header: 'Scope',
-          render: (m) =>
-            m.environment_id ? `Environment #${m.environment_id}` : 'Project',
-        },
-        {
-          key: 'schedule',
-          header: 'Schedule',
-          render: (m) => schedule(m.config),
-        },
-        {
-          key: 'last',
-          header: 'Last check-in',
-          render: (m) =>
-            m.last_check_in_at ? stamp(m.last_check_in_at) : 'Never received',
-        },
-        {
-          key: 'next',
-          header: 'Next expected',
-          render: (m) => stamp(m.next_expected_at),
-        },
-      ]}
-      empty={
+    <PageContainer>
+      <PageHeader
+        title="Check-ins"
+        description="Get alerted when a job you schedule outside Temps fails, starts late or runs too long. The job reports each run through the Sentry SDK."
+        actions={
+          rows.length > 0 ? (
+            <>
+              <RefreshButton
+                queryKeys={[
+                  queryKeyPrefix(listCronMonitorsQueryKey, {
+                    path: { project_id: project.id },
+                  }),
+                ]}
+              />
+              <Button asChild>
+                <Link to={`${basePath(project)}/new`}>Create monitor</Link>
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
+      {query.isError && rows.length > 0 && (
+        <Callout tone="error" title="Could not refresh check-in monitors">
+          {failure(query.error)}
+        </Callout>
+      )}
+      {empty ? (
         query.isError ? (
           <PageState
             variant="failed"
             size="compact"
             icon={Clock3}
-            title="Cron jobs unavailable"
+            title="Could not load check-in monitors"
             description={failure(query.error)}
             action={<Button onClick={() => void query.refetch()}>Retry</Button>}
           />
@@ -269,37 +245,87 @@ function CronList({ project }: { project: ProjectResponse }) {
             variant="empty"
             size="compact"
             icon={Clock3}
-            title="No jobs on this page"
+            title="No monitors on this page"
             action={<Button onClick={() => setPage(1)}>First page</Button>}
           />
         ) : (
           <>
             <PageState
-              variant="not-set-up"
+              variant="empty"
               size="compact"
-              icon={Clock3}
-              title="Monitor your scheduled jobs"
-              requirement="No cron monitors are configured for this project."
-              example="Alert when a daily summary never starts, fails, or runs longer than 30 minutes."
-              settingsHref={`${basePath(project)}/new`}
-              settingsLabel="Create monitor"
+              icon={CalendarCheck}
+              title="No check-in monitors yet"
+              description="Wrap the job in Sentry.withMonitor and its first check-in creates the monitor, or create it now to catch a job that never starts."
+              action={
+                <Button asChild>
+                  <Link to={`${basePath(project)}/new`}>Create monitor</Link>
+                </Button>
+              }
             />
             <Setup project={project} />
           </>
         )
-      }
-      pagination={
-        query.data
-          ? {
-              page,
-              pageSize: 20,
-              total: query.data.total,
-              totalPages: Math.max(1, Math.ceil(query.data.total / 20)),
-              onPageChange: setPage,
-            }
-          : undefined
-      }
-    />
+      ) : (
+        <DataTable<CronMonitorView>
+          rows={rows}
+          rowKey={(m) => m.id}
+          isLoading={query.isPending}
+          columns={[
+            {
+              key: 'slug',
+              header: 'Job',
+              render: (m) => (
+                <RecordLink to={`${basePath(project)}/${m.id}`}>
+                  {m.slug}
+                </RecordLink>
+              ),
+            },
+            {
+              key: 'status',
+              header: 'Health',
+              render: (m) => <Health value={m.status} />,
+            },
+            {
+              key: 'scope',
+              header: 'Scope',
+              render: (m) =>
+                m.environment_id
+                  ? `Environment #${m.environment_id}`
+                  : 'Project',
+            },
+            {
+              key: 'schedule',
+              header: 'Schedule',
+              render: (m) => schedule(m.config),
+            },
+            {
+              key: 'last',
+              header: 'Last check-in',
+              render: (m) =>
+                m.last_check_in_at
+                  ? stamp(m.last_check_in_at)
+                  : 'Never received',
+            },
+            {
+              key: 'next',
+              header: 'Next expected',
+              render: (m) => stamp(m.next_expected_at),
+            },
+          ]}
+          pagination={
+            query.data
+              ? {
+                  page,
+                  pageSize: 20,
+                  total: query.data.total,
+                  totalPages: Math.max(1, Math.ceil(query.data.total / 20)),
+                  onPageChange: setPage,
+                }
+              : undefined
+          }
+        />
+      )}
+    </PageContainer>
   )
 }
 function CronRecord({ project }: { project: ProjectResponse }) {
@@ -348,12 +374,12 @@ function CronRecord({ project }: { project: ProjectResponse }) {
         variant="failed"
         size="compact"
         icon={Clock3}
-        title="Could not load cron monitor"
+        title="Could not load check-in monitor"
         description={failure(query.error)}
         action={<Button onClick={() => void query.refetch()}>Retry</Button>}
       />
     ) : (
-      <p role="status">Loading cron monitor…</p>
+      <p role="status">Loading check-in monitor…</p>
     )
   const monitor = query.data
   return (
@@ -363,11 +389,17 @@ function CronRecord({ project }: { project: ProjectResponse }) {
         verdict={<Health value={monitor.status} />}
         description={
           <Link className="underline underline-offset-4" to={basePath(project)}>
-            All cron jobs
+            All check-ins
           </Link>
         }
         actions={
           <>
+            <RefreshButton
+              queryKeys={[
+                getCronMonitorQueryKey({ path }),
+                queryKeyPrefix(listCronMonitorRunsQueryKey, { path }),
+              ]}
+            />
             <Button asChild variant="outline">
               <Link to={`${basePath(project)}/${id}/edit`}>
                 Edit configuration
@@ -603,7 +635,7 @@ function CronRecord({ project }: { project: ProjectResponse }) {
       <ConfirmDeleteDialog
         open={deleting}
         onOpenChange={setDeleting}
-        resourceType="cron monitor"
+        resourceType="check-in monitor"
         resourceName={monitor.slug}
         consequences="This removes the monitor and all its run history. Future SDK check-ins can recreate it. Stop sending them first to remove it permanently."
         requireTypedName
@@ -663,6 +695,7 @@ const cronFormSchema = z
     runtime: positiveInteger(40320),
     failures: positiveInteger(100),
     recoveries: positiveInteger(100),
+    severity: z.enum(['info', 'warning', 'critical']),
   })
   .superRefine((values, context) => {
     if (values.kind === 'interval') {
@@ -687,6 +720,86 @@ const cronFormSchema = z
   })
 type CronFormValues = z.infer<typeof cronFormSchema>
 
+/** The form's values for `config`, or its defaults for a monitor without one. */
+function configValues(config?: MonitorConfig | null) {
+  const schedule = config?.schedule
+  return {
+    kind: schedule?.type ?? 'crontab',
+    cron: schedule?.type === 'crontab' ? schedule.value : '0 * * * *',
+    interval: schedule?.type === 'interval' ? String(schedule.value) : '1',
+    unit:
+      schedule?.type === 'interval'
+        ? (schedule.unit as CronFormValues['unit'])
+        : 'hour',
+    timezone: config?.timezone ?? 'UTC',
+    margin: String(config?.checkin_margin ?? 1),
+    runtime: String(config?.max_runtime ?? 30),
+    failures: String(config?.failure_issue_threshold ?? 1),
+    recoveries: String(config?.recovery_threshold ?? 1),
+    severity: config?.severity ?? 'warning',
+  } satisfies Partial<CronFormValues>
+}
+
+/** The configuration `values` describe. Only the fields of the chosen
+ * schedule type count: the other type's keep whatever was typed in them. */
+function formConfig(values: ReturnType<typeof configValues>) {
+  return {
+    schedule:
+      values.kind === 'crontab'
+        ? { type: 'crontab', value: values.cron }
+        : {
+            type: 'interval',
+            value: Number(values.interval),
+            unit: values.unit,
+          },
+    timezone: values.timezone,
+    checkin_margin: Number(values.margin),
+    max_runtime: Number(values.runtime),
+    failure_issue_threshold: Number(values.failures),
+    recovery_threshold: Number(values.recoveries),
+    severity: values.severity,
+  } satisfies MonitorConfig
+}
+
+/** The form fields behind each part of the configuration. */
+const configFields = {
+  schedule: ['kind', 'cron', 'interval', 'unit'],
+  timezone: ['timezone'],
+  checkin_margin: ['margin'],
+  max_runtime: ['runtime'],
+  failure_issue_threshold: ['failures'],
+  recovery_threshold: ['recoveries'],
+  severity: ['severity'],
+} as const satisfies Record<keyof MonitorConfig, (keyof CronFormValues)[]>
+
+/** The parts of the configuration whose value in the form differs from
+ * `loaded`, the one the form was filled from. */
+function editedParts(
+  values: CronFormValues,
+  loaded: MonitorConfig | null
+): (keyof MonitorConfig)[] {
+  const now = formConfig(values)
+  const before = formConfig(configValues(loaded))
+  return (Object.keys(configFields) as (keyof MonitorConfig)[]).filter(
+    (part) => JSON.stringify(now[part]) !== JSON.stringify(before[part])
+  )
+}
+
+/**
+ * What an edit sends: only the parts changed in the form. A value loaded in
+ * an older tab must not undo a change saved since in another, and the server
+ * keeps what is not sent.
+ */
+function changedConfig(
+  values: CronFormValues,
+  loaded: MonitorConfig | null
+): MonitorConfigPatch {
+  const config = formConfig(values)
+  return Object.fromEntries(
+    editedParts(values, loaded).map((part) => [part, config[part]])
+  )
+}
+
 function CronForm({
   project,
   monitor,
@@ -699,58 +812,61 @@ function CronForm({
   const environments = useQuery(
     getEnvironmentsOptions({ path: { project_id: project.id } })
   )
-  const existing = monitor?.config
+  // The configuration the form was filled from. A refresh of `monitor` does
+  // not refill it, so what to send is decided against this one.
+  const [loaded, setLoaded] = useState(monitor?.config ?? null)
   const form = useForm<CronFormValues>({
     resolver: zodResolver(cronFormSchema),
     defaultValues: {
       slug: monitor?.slug ?? '',
       environment: String(monitor?.environment_id ?? 'project'),
-      kind: existing?.schedule.type ?? 'crontab',
-      cron:
-        existing?.schedule.type === 'crontab'
-          ? existing.schedule.value
-          : '0 * * * *',
-      interval:
-        existing?.schedule.type === 'interval'
-          ? String(existing.schedule.value)
-          : '1',
-      unit:
-        existing?.schedule.type === 'interval'
-          ? (existing.schedule.unit as CronFormValues['unit'])
-          : 'hour',
-      timezone: existing?.timezone ?? 'UTC',
-      margin: String(existing?.checkin_margin ?? 1),
-      runtime: String(existing?.max_runtime ?? 30),
-      failures: String(existing?.failure_issue_threshold ?? 1),
-      recoveries: String(existing?.recovery_threshold ?? 1),
+      ...configValues(loaded),
     },
   })
-  const [kind, environment, unit] = useWatch({
+  const [kind, environment, unit, severity] = useWatch({
     control: form.control,
-    name: ['kind', 'environment', 'unit'],
+    name: ['kind', 'environment', 'unit', 'severity'],
   })
   const error = form.formState.errors.root?.server?.message
+  const configured = form.formState.errors.root?.server?.type === 'configured'
+  // An SDK check-in configured the monitor while this form was open on it
+  // unconfigured: show that configuration, with the edits made here on top.
+  const review = async (monitorId: number) => {
+    const { data: current } = await getCronMonitor({
+      path: { project_id: project.id, monitor_id: monitorId },
+      throwOnError: true,
+    })
+    const values = form.getValues()
+    const kept = editedParts(values, loaded).flatMap((part) =>
+      configFields[part].map((name) => [name, values[name]])
+    )
+    setLoaded(current.config ?? null)
+    form.reset({
+      ...values,
+      ...configValues(current.config),
+      ...Object.fromEntries(kept),
+    })
+    cache.setQueryData(
+      getCronMonitorOptions({
+        path: { project_id: project.id, monitor_id: monitorId },
+      }).queryKey,
+      current
+    )
+  }
   const save = useMutation({
     mutationFn: async (values: CronFormValues) => {
-      const config: MonitorConfig = {
-        schedule:
-          values.kind === 'crontab'
-            ? { type: 'crontab', value: values.cron }
-            : {
-                type: 'interval',
-                value: Number(values.interval),
-                unit: values.unit,
-              },
-        timezone: values.timezone,
-        checkin_margin: Number(values.margin),
-        max_runtime: Number(values.runtime),
-        failure_issue_threshold: Number(values.failures),
-        recovery_threshold: Number(values.recoveries),
-      }
+      const config = formConfig(values)
       if (monitor) {
         const result = await updateCronMonitor({
           path: { project_id: project.id, monitor_id: monitor.id },
-          body: { config },
+          // A monitor its check-ins never configured has nothing to keep: its
+          // first save sends everything the form shows, and is refused if a
+          // check-in configured it meanwhile.
+          body: loaded
+            ? {
+                config: changedConfig(values, loaded),
+              }
+            : { config, expect_unconfigured: true },
           throwOnError: true,
         })
         return result.data
@@ -782,7 +898,26 @@ function CronForm({
       )
       navigate(`${basePath(project)}/${data.id}`)
     },
-    onError: (e) => form.setError('root.server', { message: failure(e) }),
+    onError: async (e) => {
+      if (monitor && !loaded && problemStatus(e) === 409) {
+        try {
+          await review(monitor.id)
+          form.setError('root.server', {
+            type: 'configured',
+            message:
+              'The form now shows its current configuration with your changes. Review it, then save again.',
+          })
+          return
+        } catch (refresh) {
+          form.setError('root.server', {
+            type: 'configured',
+            message: `Its current configuration could not be loaded: ${failure(refresh)} Save again to retry.`,
+          })
+          return
+        }
+      }
+      form.setError('root.server', { message: failure(e) })
+    },
   })
   const submit = form.handleSubmit((values) => {
     form.clearErrors('root')
@@ -809,7 +944,7 @@ function CronForm({
   )
   return (
     <Settings
-      title={monitor ? `Configure ${monitor.slug}` : 'Create cron monitor'}
+      title={monitor ? `Configure ${monitor.slug}` : 'Create check-in monitor'}
       description="Configure the schedule before the first run to detect a job that never starts."
       onSubmit={submit}
       saving={save.isPending}
@@ -820,7 +955,14 @@ function CronForm({
       }
     >
       {error && (
-        <Callout tone="error" title="Could not save monitor">
+        <Callout
+          tone={configured ? 'warning' : 'error'}
+          title={
+            configured
+              ? 'This monitor was configured while you were editing'
+              : 'Could not save monitor'
+          }
+        >
           {error}
         </Callout>
       )}
@@ -971,11 +1113,33 @@ function CronForm({
         {numeric('Maximum runtime (minutes)', 'runtime', 40320)}
         {numeric('Failures before alert', 'failures', 100)}
         {numeric('Successes before recovery', 'recoveries', 100)}
+        <Field
+          label="Alarm severity"
+          description="Notification routes filter alarms by severity. Applies from the next failure. An alarm that is already open keeps its severity."
+        >
+          {(props) => (
+            <Select
+              value={severity}
+              onValueChange={(value) =>
+                form.setValue('severity', value as CronFormValues['severity'])
+              }
+            >
+              <SelectTrigger {...props}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="info">Info</SelectItem>
+                <SelectItem value="warning">Warning</SelectItem>
+                <SelectItem value="critical">Critical</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
       </div>
       <Callout tone="info" title="Managed in Temps">
-        Saving makes this configuration authoritative over SDK settings and
-        resets the health counters. Paused monitors stay paused. Configure
-        notification destinations in{' '}
+        Saving makes this configuration authoritative over SDK settings. Any
+        change but the severity resets the health counters. Paused monitors stay
+        paused. Configure notification destinations in{' '}
         <Link className="underline" to="/settings/notifications">
           Settings → Notifications
         </Link>{' '}

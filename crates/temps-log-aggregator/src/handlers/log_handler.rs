@@ -12,13 +12,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use utoipa::{OpenApi, ToSchema};
 
 use axum::Extension;
-use temps_auth::{permission_guard, project_access_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, RequireAuth};
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
@@ -37,6 +37,7 @@ use crate::services::global_search::{
     GlobalLogFacetsRequest, GlobalLogFacetsResponse, GlobalLogLine, GlobalLogSearchRequest,
     GlobalLogSearchResponse,
 };
+use crate::services::search::resolve_search_window;
 use crate::store::{
     resolve_log_access_scope, FacetField, FacetValue, LogAccessScope, LogSourceKind,
 };
@@ -55,6 +56,11 @@ impl From<LogAggregatorError> for Problem {
             LogAggregatorError::OperationTimedOut { .. } => {
                 problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
                     .with_title("Log Operation Timed Out")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::CompactionLockLost { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("Log Compaction Lock Lost")
                     .with_detail(error.to_string())
             }
             LogAggregatorError::ChunkNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
@@ -93,6 +99,63 @@ impl From<LogAggregatorError> for Problem {
             LogAggregatorError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(error.to_string()),
+            // ── Saved searches and log ingest (ADR 108 D1) ──────────────
+            LogAggregatorError::SavedSearchNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Saved Log Search Not Found")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::SavedSearchNameTaken { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Saved Log Search Name Taken")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::SavedSearchInUse { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Saved Log Search In Use")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::SavedSearchLimitReached { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Saved Log Search Limit Reached")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::IngestKeyNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Log Ingest Key Not Found")
+                    .with_detail(error.to_string())
+            }
+            // The presented key is not usable. Deliberately carries no hint
+            // about which part was wrong: a collector operator reads their
+            // own key from their own configuration.
+            LogAggregatorError::IngestKeyRejected => problemdetails::new(StatusCode::UNAUTHORIZED)
+                .with_title("Log Ingest Key Rejected")
+                .with_detail(error.to_string()),
+            LogAggregatorError::IngestKeyEnvironmentNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Environment Not Found")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::ProjectNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Project Not Found")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::IngestBudgetExceeded { .. } => {
+                problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
+                    .with_title("Log Ingestion Budget Exceeded")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::IngestLineInvalid { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Log Ingest Line")
+                    .with_detail(error.to_string())
+            }
+            LogAggregatorError::IngestBodyTooLarge { .. } => {
+                problemdetails::new(StatusCode::PAYLOAD_TOO_LARGE)
+                    .with_title("Log Ingest Body Too Large")
+                    .with_detail(error.to_string())
+            }
             LogAggregatorError::Database(_) => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Database Error")
@@ -197,7 +260,7 @@ impl From<LogAggregatorError> for Problem {
 /// tokens require a link to their bound project. With no `ProjectAccessChecker`,
 /// session/API-key access follows the unrestricted OSS database access policy.
 async fn guard_external_service_access(
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     external_service_id: i32,
     project_ids: &[i32],
     created_by_user_id: Option<i32>,
@@ -219,7 +282,7 @@ async fn guard_external_service_access(
         };
     }
     // Instance administrators are never restricted by team membership.
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
     // Match database access: creators retain access to their standalone services.
@@ -299,8 +362,8 @@ impl temps_core::AuditOperation for LogsPurgedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> temps_core::anyhow::Result<String> {
-        Ok(serde_json::to_string(self)?)
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -314,9 +377,11 @@ pub struct SearchLogsRequest {
     /// of a project's. `project_id` is ignored in this mode.
     #[serde(default)]
     pub external_service_id: Option<i32>,
-    /// Start of time range (ISO 8601). Defaults to 1 hour ago.
+    /// Start of time range (ISO 8601). Defaults to 1 hour ago, or, with a
+    /// `cursor`, to the start of the window that cursor was issued for.
     pub start_time: Option<String>,
-    /// End of time range (ISO 8601). Defaults to now.
+    /// End of time range (ISO 8601). Defaults to now, or, with a `cursor`,
+    /// to the end of the window that cursor was issued for.
     pub end_time: Option<String>,
     /// Filter by log levels
     #[serde(default)]
@@ -340,7 +405,9 @@ pub struct SearchLogsRequest {
     pub deploy_id: Option<i32>,
     /// Full text search query
     pub text: Option<String>,
-    /// Pagination cursor
+    /// Pagination cursor from a previous reply's `next_cursor`. It remembers
+    /// the window it was issued for, so a continuation may omit
+    /// `start_time`/`end_time`; every other filter must be repeated unchanged.
     pub cursor: Option<String>,
     /// Page size (default: 100, max: 500)
     pub page_size: Option<u32>,
@@ -427,7 +494,17 @@ pub struct PurgeLogsRequest {
         search_logs,
         get_log_context,
         tail_logs,
-        purge_project_logs
+        purge_project_logs,
+        super::saved_searches::list_saved_searches,
+        super::saved_searches::create_saved_search,
+        super::saved_searches::get_saved_search,
+        super::saved_searches::update_saved_search,
+        super::saved_searches::delete_saved_search,
+        super::saved_searches::saved_search_series,
+        super::ingest::ingest_logs,
+        super::ingest::list_log_ingest_keys,
+        super::ingest::create_log_ingest_key,
+        super::ingest::revoke_log_ingest_key
     ),
     components(
         schemas(
@@ -469,6 +546,19 @@ pub struct PurgeLogsRequest {
             LineContext,
             LogLevel,
             LogStream,
+            super::saved_searches::CreateSavedSearchRequest,
+            super::saved_searches::UpdateSavedSearchRequest,
+            super::saved_searches::SavedSearchResponse,
+            super::saved_searches::SavedSearchesResponse,
+            crate::services::SavedSearchQuery,
+            crate::services::LogSeries,
+            crate::services::LogSeriesPoint,
+            crate::services::LogSeriesMethod,
+            super::ingest::LogIngestResponse,
+            super::ingest::CreateLogIngestKeyRequest,
+            super::ingest::LogIngestKeyResponse,
+            super::ingest::CreatedLogIngestKeyResponse,
+            super::ingest::LogIngestKeysResponse,
         )
     ),
     info(
@@ -498,6 +588,66 @@ pub fn configure_routes() -> Router<Arc<LogAggregatorAppState>> {
         .route("/logs/context", get(get_log_context))
         .route("/logs/tail", get(tail_logs))
         .route("/projects/{project_id}/logs", delete(purge_project_logs))
+        .merge(super::saved_searches::configure_routes())
+        .merge(super::ingest::configure_routes())
+}
+
+// ── Request parsing ─────────────────────────────────────────────────────
+
+/// The canonical level names, for the error message when a caller sends
+/// something else. [`LogLevel::parse`] also accepts the aliases documented on
+/// it (`WARNING`, `ERR`, `FATAL`, `CRIT`, …); the message names the canonical
+/// five because those are what the API returns and what the CLI offers.
+const LEVEL_NAMES: &str = "TRACE, DEBUG, INFO, WARN, ERROR";
+
+/// Parse one optional RFC 3339 window bound.
+///
+/// A value that does not parse is a 400 naming the field and the value, not a
+/// silent fallback to the default. It used to be dropped with `.ok()`, so a
+/// malformed `start_time` searched the default last hour instead of the window
+/// the caller asked for — and an empty result read as "nothing happened" rather
+/// than "your timestamp was rejected".
+fn parse_window_bound(raw: Option<&str>, field: &str) -> Result<Option<DateTime<Utc>>, Problem> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => Ok(Some(dt.with_timezone(&Utc))),
+        Err(e) => Err(temps_core::error_builder::bad_request()
+            .type_("https://temps.sh/probs/invalid-timestamp")
+            .title("Invalid Timestamp")
+            .detail(format!(
+                "{field} {raw:?} is not an RFC 3339 timestamp ({e}); expected a value like \
+                 2026-11-29T21:36:00Z"
+            ))
+            .value("field", field)
+            .value("value", raw)
+            .build()),
+    }
+}
+
+/// Parse the requested level filter.
+///
+/// An unrecognised level is a 400 naming it. They used to be dropped by
+/// `filter_map`, which turned `levels: ["WARNN"]` into an empty filter — and an
+/// empty filter means *every* level, so a typo silently widened the search and
+/// the caller read the result as "no warnings found".
+fn parse_levels(raw: &[String]) -> Result<Vec<LogLevel>, Problem> {
+    raw.iter()
+        .map(|level| {
+            LogLevel::parse(level).ok_or_else(|| {
+                temps_core::error_builder::bad_request()
+                    .type_("https://temps.sh/probs/invalid-log-level")
+                    .title("Invalid Log Level")
+                    .detail(format!(
+                        "{level:?} is not a log level; expected one of {LEVEL_NAMES}"
+                    ))
+                    .value("value", level)
+                    .value("expected", LEVEL_NAMES)
+                    .build()
+            })
+        })
+        .collect()
 }
 
 // ── Handlers ────────────────────────────────────────────────────────────
@@ -563,25 +713,19 @@ async fn search_logs(
         }
     };
 
-    let now = Utc::now();
-    let start_time = request
-        .start_time
-        .as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now - Duration::hours(1));
-    let end_time = request
-        .end_time
-        .as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now);
+    // An omitted bound defaults to the last hour on a first page and to the
+    // cursor's own window on a continuation (see `resolve_search_window`).
+    // An inverted or empty window is already a typed validation error from
+    // `LogQuery::validate`, which every store caller shares; it is not
+    // re-checked here.
+    let (start_time, end_time) = resolve_search_window(
+        parse_window_bound(request.start_time.as_deref(), "start_time")?,
+        parse_window_bound(request.end_time.as_deref(), "end_time")?,
+        request.cursor.as_deref(),
+        Utc::now(),
+    )?;
 
-    let levels: Vec<LogLevel> = request
-        .levels
-        .iter()
-        .filter_map(|l| LogLevel::parse(l))
-        .collect();
+    let levels = parse_levels(&request.levels)?;
 
     let filter = LogSearchFilter {
         project_id: request.project_id,
@@ -682,6 +826,7 @@ async fn get_log_context(
     ),
     responses(
         (status = 200, description = "SSE stream of log lines"),
+        (status = 400, description = "Invalid level filter", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -721,11 +866,7 @@ async fn tail_logs(
         }
     }
 
-    let levels: Vec<LogLevel> = request
-        .levels
-        .iter()
-        .filter_map(|l| LogLevel::parse(l))
-        .collect();
+    let levels = parse_levels(&request.levels)?;
 
     let filter = TailFilter {
         project_id: request.project_id,
@@ -873,6 +1014,115 @@ mod tests {
         assert!(detail["detail"].as_str().unwrap().contains("project 7"));
     }
 
+    // ── Request parsing: loud rejection, not a silent default ──────────
+    //
+    // These run without a database: validation happens before any service
+    // call, which is the point — a bad filter must never reach the store and
+    // come back as "no matches".
+
+    async fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {
+        use axum::response::IntoResponse;
+        let response = problem.into_response();
+        let status = response.status();
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_window_bound_is_a_400_naming_the_value() {
+        let err = parse_window_bound(Some("2026-11-29 21:36"), "start_time")
+            .expect_err("a non-RFC-3339 timestamp must be rejected");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("start_time"), "{detail}");
+        assert!(detail.contains("2026-11-29 21:36"), "{detail}");
+        assert_eq!(body["value"], "2026-11-29 21:36");
+        assert_eq!(body["field"], "start_time");
+
+        let err = parse_window_bound(Some("yesterday"), "end_time")
+            .expect_err("a relative phrase must be rejected");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["detail"].as_str().unwrap().contains("end_time"));
+    }
+
+    #[tokio::test]
+    async fn a_valid_window_bound_parses_and_absence_means_default() {
+        let parsed = parse_window_bound(Some("2026-11-29T21:36:00Z"), "start_time").unwrap();
+        assert_eq!(
+            parsed,
+            Some("2026-11-29T21:36:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // An offset is normalised to UTC rather than rejected.
+        let parsed = parse_window_bound(Some("2026-11-29T22:36:00+01:00"), "start_time").unwrap();
+        assert_eq!(
+            parsed,
+            Some("2026-11-29T21:36:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // Absent is the caller opting into the handler's documented default.
+        assert_eq!(parse_window_bound(None, "start_time").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_level_is_a_400_and_never_widens_the_search() {
+        let err = parse_levels(&["WARNN".to_string()])
+            .expect_err("a misspelled level must be rejected, not dropped");
+        let (status, body) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("WARNN"),
+            "names the rejected value: {detail}"
+        );
+        assert!(
+            detail.contains(LEVEL_NAMES),
+            "lists what is accepted: {detail}"
+        );
+        assert_eq!(body["value"], "WARNN");
+        assert_eq!(body["expected"], LEVEL_NAMES);
+
+        // One bad value among good ones still fails: dropping it would turn
+        // the filter into "every level" and report that as the answer.
+        let err = parse_levels(&["ERROR".to_string(), "WARNN".to_string(), "INFO".to_string()])
+            .expect_err("one bad level fails the request");
+        let (status, _) = problem_parts(err).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn known_levels_and_their_aliases_parse() {
+        assert_eq!(parse_levels(&[]).unwrap(), Vec::<LogLevel>::new());
+        assert_eq!(
+            parse_levels(&[
+                "error".to_string(),
+                "WARN".to_string(),
+                "Info".to_string(),
+                "DEBUG".to_string(),
+                "trace".to_string(),
+            ])
+            .unwrap(),
+            vec![
+                LogLevel::Error,
+                LogLevel::Warn,
+                LogLevel::Info,
+                LogLevel::Debug,
+                LogLevel::Trace,
+            ]
+        );
+        // Aliases documented on `LogLevel::parse` keep working.
+        assert_eq!(
+            parse_levels(&["WARNING".to_string(), "FATAL".to_string()]).unwrap(),
+            vec![LogLevel::Warn, LogLevel::Error]
+        );
+    }
+
     use super::*;
     use async_trait::async_trait;
     use axum::extract::Request;
@@ -881,7 +1131,7 @@ mod tests {
     use chrono::{Duration, Utc};
     use sea_orm::ConnectionTrait;
     use std::sync::Arc;
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
     use uuid::Uuid;
 
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -913,7 +1163,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn temps_core::AuditOperation,
-        ) -> Result<(), temps_core::anyhow::Error> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -923,7 +1173,7 @@ mod tests {
     struct TestContext {
         app_state: Arc<LogAggregatorAppState>,
         chunk_writer: Arc<ChunkWriterService>,
-        tail_tx: tokio::sync::broadcast::Sender<LogLine>,
+        tail_tx: crate::services::tail::TailSender,
         _db: TestDatabase,
         _tmp_dir: tempfile::TempDir,
     }
@@ -962,7 +1212,7 @@ mod tests {
             store.clone(),
             metadata_service.clone(),
         ));
-        let (tail_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1024);
+        let tail_tx = crate::services::tail::TailSender::new(1024);
         let tail_service = Arc::new(TailService::new(tail_tx.clone()));
         let retention_service = Arc::new(
             RetentionService::new(
@@ -973,6 +1223,17 @@ mod tests {
         );
         let audit_service = Arc::new(MockAuditLogger) as Arc<dyn temps_core::AuditLogger>;
 
+        let ingest_keys = Arc::new(crate::ingest::LogIngestKeyService::new(db.connection_arc()));
+        let saved_searches = Arc::new(crate::services::LogSavedSearchService::new(
+            db.connection_arc(),
+        ));
+        let log_series_service = Arc::new(crate::services::LogSeriesService::new(
+            saved_searches.clone(),
+            store.clone(),
+            Arc::new(crate::index::NoLineIndex::new("test")),
+            Arc::new(crate::store::ManifestRepo::new(db.connection_arc())),
+            db.connection_arc(),
+        ));
         let app_state = Arc::new(LogAggregatorAppState {
             search_service,
             metadata_service: metadata_service.clone(),
@@ -990,6 +1251,18 @@ mod tests {
             ingest_budget: Arc::new(crate::services::IngestBudget::new(
                 crate::services::IngestLimits::UNLIMITED,
             )),
+            saved_search_service: saved_searches,
+            log_series_service,
+            // One key service for both paths, as the plugin wires it, so a
+            // revoke reaches the ingest path's cache.
+            ingest_service: Arc::new(crate::ingest::LogIngestService::new(
+                ingest_keys.clone(),
+                Arc::new(chunk_writer.clone()),
+                Arc::new(crate::services::IngestBudget::new(
+                    crate::services::IngestLimits::UNLIMITED,
+                )),
+            )),
+            ingest_key_service: ingest_keys,
         });
 
         TestContext {
@@ -1002,7 +1275,7 @@ mod tests {
     }
 
     /// Helper to create a mock AuthContext for testing
-    fn create_test_auth_context() -> temps_auth::AuthContext {
+    fn create_test_auth_context() -> temps_authz::AuthContext {
         let user = temps_entities::users::Model {
             id: 1,
             name: "Test User".to_string(),
@@ -1023,18 +1296,18 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        temps_auth::AuthContext::new_session(user, temps_auth::Role::Admin)
+        temps_authz::AuthContext::new_session(user, temps_authz::Role::Admin)
     }
 
     /// Build a TestServer with auth middleware that injects AuthContext and RequestMetadata.
     fn build_test_server(app_state: Arc<LogAggregatorAppState>) -> TestServer {
-        build_test_server_with_role(app_state, temps_auth::Role::Admin)
+        build_test_server_with_role(app_state, temps_authz::Role::Admin)
     }
 
     /// Build a TestServer with a specific role for permission testing.
     fn build_test_server_with_role(
         app_state: Arc<LogAggregatorAppState>,
-        role: temps_auth::Role,
+        role: temps_authz::Role,
     ) -> TestServer {
         let auth_middleware =
             middleware::from_fn(move |mut req: Request, next: axum::middleware::Next| {
@@ -1060,7 +1333,7 @@ mod tests {
                         created_at: Utc::now(),
                         updated_at: Utc::now(),
                     };
-                    let auth_context = temps_auth::AuthContext::new_session(user, role);
+                    let auth_context = temps_authz::AuthContext::new_session(user, role);
                     req.extensions_mut().insert(auth_context);
                     req.extensions_mut().insert(temps_core::RequestMetadata {
                         ip_address: "127.0.0.1".to_string(),
@@ -1138,6 +1411,216 @@ mod tests {
     }
 
     // ── Tests ───────────────────────────────────────────────────────────
+
+    // ── HTTP log ingest (ADR 108 D1) ────────────────────────────────────
+
+    async fn seed_project(db: &sea_orm::DatabaseConnection) -> i32 {
+        use sea_orm::{ActiveModelTrait, Set};
+        temps_entities::projects::ActiveModel {
+            name: Set("Ingest project".to_string()),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            slug: Set(format!("ingest-{}", Uuid::new_v4())),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed project")
+        .id
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_collector_sends_ndjson_with_a_key_and_the_lines_are_searchable() {
+        let ctx = create_test_context().await;
+        let project_id = seed_project(ctx._db.db.as_ref()).await;
+        // The test session is user 1; the key records who created it.
+        {
+            use sea_orm::{ActiveModelTrait, Set};
+            temps_entities::users::ActiveModel {
+                id: Set(1),
+                name: Set("Test User".to_string()),
+                email: Set(format!("ingest-{}@example.com", Uuid::new_v4())),
+                password_hash: Set(None),
+                email_verified: Set(true),
+                mfa_enabled: Set(false),
+                ..Default::default()
+            }
+            .insert(ctx._db.db.as_ref())
+            .await
+            .expect("seed user 1");
+        }
+        let admin = build_test_server(ctx.app_state.clone());
+
+        let created = admin
+            .post(&format!("/projects/{project_id}/logs/ingest-keys"))
+            .json(&serde_json::json!({ "name": "edge collector", "default_service": "edge" }))
+            .await;
+        assert_eq!(
+            created.status_code(),
+            StatusCode::CREATED,
+            "{}",
+            created.text()
+        );
+        assert_eq!(
+            created.header("cache-control").to_str().ok(),
+            Some("no-store"),
+            "a response carrying a secret is never cached"
+        );
+        let created: serde_json::Value = created.json();
+        let key = created["key"].as_str().expect("plaintext key").to_string();
+        let key_id = created["id"].as_i64().expect("key id");
+        assert!(key.starts_with("tlk_"));
+        assert_eq!(
+            created["key_prefix"].as_str(),
+            Some(&key[..12]),
+            "the prefix is the start of the key"
+        );
+
+        // The list never carries the plaintext.
+        let listed = admin
+            .get(&format!("/projects/{project_id}/logs/ingest-keys"))
+            .await;
+        assert_eq!(listed.status_code(), StatusCode::OK);
+        assert!(
+            !listed.text().contains(&key[12..]),
+            "plaintext leaked into the list"
+        );
+
+        // No key, a wrong key, a compressed body.
+        // The receiver is on the public router, not the admin one.
+        let on_admin = admin.post("/logs/ingest").text("{\"msg\":\"x\"}").await;
+        assert!(
+            matches!(
+                on_admin.status_code(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "ingest must not be mounted behind the admin gate: {}",
+            on_admin.status_code()
+        );
+        let collector = TestServer::new(
+            super::super::configure_public_routes()
+                .with_state(ctx.app_state.ingest_service.clone()),
+        );
+        let missing = collector.post("/logs/ingest").text("{\"msg\":\"x\"}").await;
+        assert_eq!(missing.status_code(), StatusCode::UNAUTHORIZED);
+        let wrong = collector
+            .post("/logs/ingest")
+            .add_header("authorization", format!("Bearer tlk_{}", "0".repeat(64)))
+            .text("{\"msg\":\"x\"}")
+            .await;
+        assert_eq!(wrong.status_code(), StatusCode::UNAUTHORIZED);
+        let gzip = collector
+            .post("/logs/ingest")
+            .add_header("authorization", format!("Bearer {key}"))
+            .add_header("content-encoding", "gzip")
+            .text("{\"msg\":\"x\"}")
+            .await;
+        assert_eq!(gzip.status_code(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let bad_line = collector
+            .post("/logs/ingest")
+            .add_header("x-temps-log-key", key.clone())
+            .text("{\"msg\":\"x\"}\nnot json")
+            .await;
+        assert_eq!(bad_line.status_code(), StatusCode::BAD_REQUEST);
+
+        // Every slot taken: refused at once with a retry hint, body unread.
+        {
+            let service = ctx.app_state.ingest_service.clone();
+            let held: Vec<_> = (0..crate::ingest::service::MAX_CONCURRENT_INGEST_REQUESTS)
+                .map(|_| service.try_admit_request().expect("a free slot"))
+                .collect();
+            let busy = collector
+                .post("/logs/ingest")
+                .add_header("authorization", format!("Bearer {key}"))
+                .text("{\"msg\":\"x\"}")
+                .await;
+            assert_eq!(busy.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(busy.header("retry-after").to_str().ok(), Some("1"));
+            drop(held);
+        }
+
+        let now = Utc::now();
+        let body = format!(
+            "{{\"timestamp\":\"{}\",\"level\":\"error\",\"message\":\"payment failed\",\"service\":\"checkout\"}}\n\
+             {{\"message\":\"cache warmed\"}}\n",
+            (now - Duration::seconds(10)).to_rfc3339()
+        );
+        let ingested = collector
+            .post("/logs/ingest")
+            .add_header("authorization", format!("Bearer {key}"))
+            .text(body)
+            .await;
+        assert_eq!(ingested.status_code(), StatusCode::ACCEPTED);
+        assert_eq!(ingested.json::<serde_json::Value>()["accepted"], 2);
+
+        let found = admin
+            .post("/logs/search")
+            .json(&serde_json::json!({
+                "project_id": project_id,
+                "start_time": (now - Duration::hours(1)).to_rfc3339(),
+                "end_time": (now + Duration::hours(1)).to_rfc3339(),
+            }))
+            .await;
+        assert_eq!(found.status_code(), StatusCode::OK);
+        let found: serde_json::Value = found.json();
+        let lines = found["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 2, "both lines are searchable: {found}");
+        let payment = lines
+            .iter()
+            .find(|line| line["message"] == "payment failed")
+            .expect("the error line is found");
+        assert_eq!(payment["service"], "checkout");
+        assert_eq!(payment["level"], "ERROR");
+        assert!(lines.iter().any(|line| line["service"] == "edge"));
+
+        // Revoking stops the key at once.
+        let revoked = admin
+            .post(&format!(
+                "/projects/{project_id}/logs/ingest-keys/{key_id}/revoke"
+            ))
+            .await;
+        assert_eq!(revoked.status_code(), StatusCode::OK);
+        assert_eq!(revoked.json::<serde_json::Value>()["is_active"], false);
+        let after = collector
+            .post("/logs/ingest")
+            .add_header("authorization", format!("Bearer {key}"))
+            .text("{\"msg\":\"x\"}")
+            .await;
+        assert_eq!(after.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn log_ingest_keys_need_a_session_and_logs_write() {
+        let ctx = create_test_context().await;
+        let unauthenticated = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let list = unauthenticated.get("/projects/1/logs/ingest-keys").await;
+        assert_eq!(list.status_code(), StatusCode::UNAUTHORIZED);
+        let create = unauthenticated
+            .post("/projects/1/logs/ingest-keys")
+            .json(&serde_json::json!({ "name": "x" }))
+            .await;
+        assert_eq!(create.status_code(), StatusCode::UNAUTHORIZED);
+        let revoke = unauthenticated
+            .post("/projects/1/logs/ingest-keys/1/revoke")
+            .await;
+        assert_eq!(revoke.status_code(), StatusCode::UNAUTHORIZED);
+
+        let reader = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
+        let refused = reader
+            .post("/projects/1/logs/ingest-keys")
+            .json(&serde_json::json!({ "name": "x" }))
+            .await;
+        assert_eq!(refused.status_code(), StatusCode::FORBIDDEN);
+        let refused = reader.post("/projects/1/logs/ingest-keys/1/revoke").await;
+        assert_eq!(refused.status_code(), StatusCode::FORBIDDEN);
+    }
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1782,7 +2265,7 @@ mod tests {
             project_id,
         );
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(&url)
             .timeout(std::time::Duration::from_secs(5))
@@ -1813,11 +2296,8 @@ mod tests {
             Utc::now(),
             "container-tail",
         );
-        let send_result = tail_tx.send(log_line);
-        assert!(
-            send_result.is_ok(),
-            "Failed to send log line to broadcast channel"
-        );
+        assert!(tail_tx.has_subscribers(), "the tail is not subscribed");
+        tail_tx.publish(&log_line);
 
         // Read the first chunk of the SSE response body with a timeout
         let body = tokio::time::timeout(std::time::Duration::from_secs(3), response.text()).await;
@@ -1833,6 +2313,79 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_search_logs_paginates_a_defaulted_window() {
+        // A search that omits start_time/end_time gets "the last hour",
+        // resolved from the clock. The continuation must search the same
+        // hour: the cursor carries the window, so page 2 (also without
+        // bounds) is accepted and walks into older lines. Before, the window
+        // was re-resolved on every request and page 2 was rejected as "a
+        // different log search".
+        let ctx = create_test_context().await;
+        let project_id = next_test_project_id();
+        let now = Utc::now();
+
+        let lines = (0..10)
+            .map(|i| {
+                make_log_line(
+                    project_id,
+                    "api",
+                    "prod",
+                    LogLevel::Info,
+                    &format!("Defaulted window event {}", i),
+                    now - Duration::seconds(30 - i),
+                    "container-default-window",
+                )
+            })
+            .collect();
+        seed_logs(&ctx, lines).await;
+
+        let server = build_test_server(ctx.app_state.clone());
+        let page1 = server
+            .post("/logs/search")
+            .json(&serde_json::json!({ "project_id": project_id, "page_size": 5 }))
+            .await;
+        assert_eq!(page1.status_code(), StatusCode::OK);
+        let page1_body: serde_json::Value = page1.json();
+        assert_eq!(page1_body["lines"].as_array().unwrap().len(), 5);
+        let cursor = page1_body["next_cursor"]
+            .as_str()
+            .expect("10 matches at 5 per page must leave a cursor");
+
+        // Let the clock move so a re-resolved default would differ.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let page2 = server
+            .post("/logs/search")
+            .json(&serde_json::json!({
+                "project_id": project_id,
+                "page_size": 5,
+                "cursor": cursor,
+            }))
+            .await;
+        assert_eq!(
+            page2.status_code(),
+            StatusCode::OK,
+            "a continuation without bounds must reuse the cursor's window: {}",
+            page2.text()
+        );
+        let page2_body: serde_json::Value = page2.json();
+        assert_eq!(page2_body["lines"].as_array().unwrap().len(), 5);
+
+        // A different explicit window is a different search and is refused.
+        let moved = server
+            .post("/logs/search")
+            .json(&serde_json::json!({
+                "project_id": project_id,
+                "page_size": 5,
+                "start_time": (now - Duration::hours(2)).to_rfc3339(),
+                "cursor": cursor,
+            }))
+            .await;
+        assert_eq!(moved.status_code(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -2097,7 +2650,7 @@ mod tests {
         seed_logs(&ctx, lines).await;
 
         // Build server with Reader role (has LogsRead but NOT LogsDelete)
-        let server = build_test_server_with_role(ctx.app_state.clone(), temps_auth::Role::Reader);
+        let server = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
 
         let response = server
             .delete(&format!("/projects/{}/logs", project_id))
@@ -2207,15 +2760,21 @@ mod tests {
             manifests: base_state.manifests.clone(),
             chunk_writer: base_state.chunk_writer.clone(),
             ingest_budget: base_state.ingest_budget.clone(),
+            saved_search_service: base_state.saved_search_service.clone(),
+            log_series_service: base_state.log_series_service.clone(),
+            ingest_service: base_state.ingest_service.clone(),
+            ingest_key_service: base_state.ingest_key_service.clone(),
         });
-        build_test_server_with_role(app_state, temps_auth::Role::User)
+        build_test_server_with_role(app_state, temps_authz::Role::User)
     }
 
     #[tokio::test]
     async fn test_external_service_access_standalone_policy() {
         let admin = create_test_auth_context();
-        let user =
-            temps_auth::AuthContext::new_session(admin.require_user().unwrap().clone(), Role::User);
+        let user = temps_authz::AuthContext::new_session(
+            admin.require_user().unwrap().clone(),
+            temps_authz::Role::User,
+        );
         let checker: Option<Arc<dyn temps_core::ProjectAccessChecker>> =
             Some(Arc::new(MockProjectAccessChecker { allowed: vec![7] }));
         // Administrators can aggregate logs from services without a creator/link.
@@ -2259,7 +2818,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_external_service_access_deployment_token_requires_link() {
-        let token = temps_auth::AuthContext::new_deployment_token(
+        let token = temps_authz::AuthContext::new_deployment_token(
             7,
             None,
             None,
@@ -2493,7 +3052,7 @@ mod tests {
         seed_logs(&ctx, lines).await;
 
         // Build server with Reader role (has LogsRead)
-        let server = build_test_server_with_role(ctx.app_state.clone(), temps_auth::Role::Reader);
+        let server = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
 
         let response = server
             .post("/logs/search")
@@ -2854,7 +3413,7 @@ mod tests {
             "other-tenant",
         );
 
-        let member = build_test_server_with_role(ctx.app_state.clone(), Role::Reader);
+        let member = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
         let response = member.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),
@@ -2873,7 +3432,8 @@ mod tests {
     #[tokio::test]
     async fn ingest_budget_requires_logs_read() {
         let ctx = create_test_context().await;
-        let server = build_test_server_with_role(ctx.app_state.clone(), Role::MetricsIngest);
+        let server =
+            build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::MetricsIngest);
         let response = server.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),

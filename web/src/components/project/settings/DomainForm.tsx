@@ -31,6 +31,8 @@ import {
 } from '@/components/ui/select'
 import { useSettings } from '@/hooks/useSettings'
 import { reservedHostnameReason } from '@/lib/reservedHostnames'
+import { initialEnvironment } from './domainFormEnvironment'
+import { buildDomainUpdateBody } from './domainUpdateBody'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
@@ -55,6 +57,8 @@ interface DomainFormProps {
   onSuccess: () => void
   onCancel: () => void
   initialData?: CustomDomainResponse
+  /** The environment a new domain starts on; the first one when not given. */
+  defaultEnvironmentId?: number
   /** Project preset — when docker-compose, shows service selector */
   preset?: string | null
 }
@@ -85,6 +89,7 @@ export function DomainForm({
   onSuccess,
   onCancel,
   initialData,
+  defaultEnvironmentId,
   preset,
 }: DomainFormProps) {
   const isDockerCompose =
@@ -151,12 +156,11 @@ export function DomainForm({
     resolver: zodResolver(domainFormSchema),
     defaultValues: {
       domain: initialData?.domain ?? '',
-      environment:
-        (
-          initialData?.environment as unknown as DomainEnvironmentResponse
-        )?.id.toString() ??
-        environments?.[0]?.id.toString() ??
-        '',
+      environment: initialEnvironment(
+        (initialData?.environment as unknown as DomainEnvironmentResponse)?.id,
+        defaultEnvironmentId,
+        environments
+      ),
       redirectTo: initialData?.redirect_to ?? '',
       statusCode: initialData?.status_code ?? 301,
       serviceName: (initialData as any)?.service_name ?? '',
@@ -178,7 +182,7 @@ export function DomainForm({
           project_id,
           domain_id: initialData.id,
         },
-        body: payload,
+        body: buildDomainUpdateBody(data),
       })
     } else {
       createDomain.mutate({
@@ -318,7 +322,7 @@ export function DomainForm({
             name="serviceName"
             render={({ field }) => (
               <FormItem>
-                <FormLabel>Compose Service</FormLabel>
+                <FormLabel>Compose service</FormLabel>
                 <Select
                   onValueChange={(val) =>
                     field.onChange(val === '_all_' ? '' : val)
@@ -412,8 +416,8 @@ export function DomainForm({
                 )}
               </div>
               <FormDescription>
-                Visitors keep the page they asked for: /pricing?plan=pro on
-                this domain goes to /pricing?plan=pro on the target.
+                Visitors keep the page they asked for: /pricing?plan=pro on this
+                domain goes to /pricing?plan=pro on the target.
               </FormDescription>
             </FormItem>
           )}
@@ -425,7 +429,7 @@ export function DomainForm({
             name="statusCode"
             render={({ field }) => (
               <FormItem>
-                <FormLabel>Redirect Status Code</FormLabel>
+                <FormLabel>Redirect status code</FormLabel>
                 <Select
                   onValueChange={(value) => field.onChange(parseInt(value))}
                   defaultValue={field.value?.toString()}

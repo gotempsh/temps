@@ -18,7 +18,7 @@ import { runtimeLogs } from '../runtime-logs.js'
 export function registerDeployCommands(program: Command): void {
   program
     .command('drop <path>')
-    .description('Detect and deploy a local source directory or ZIP without Git')
+    .description('Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)')
     .option('--name <name>', 'Name for the new project (slugified automatically)')
     .option('--project <project>', 'Deploy into an existing project (slug or ID) instead of creating one')
     .option('--environment <env>', 'Target environment (requires --project, default: production)')
@@ -71,7 +71,9 @@ export function registerDeployCommands(program: Command): void {
     .command('deploy:image')
     .alias('deploy-image')
     .description('Deploy a pre-built Docker image')
-    .requiredOption('--image <image>', 'Docker image reference (e.g., ghcr.io/org/app:v1.0)')
+    .option('--image <image>', 'Docker image reference (e.g., ghcr.io/org/app:v1.0)')
+    .option('--external-image-id <id>', 'Deploy an image already registered with Temps instead of --image')
+    .option('--claim-local', "--image is on the platform host's Docker daemon, not in a registry: claim it")
     .option('-p, --project <project>', 'Project slug or ID')
     .option('-e, --environment <env>', 'Target environment name', 'production')
     .option('--environment-id <id>', 'Target environment ID')
@@ -94,6 +96,9 @@ export function registerDeployCommands(program: Command): void {
     .option('-f, --dockerfile <path>', 'Path to Dockerfile', 'Dockerfile')
     .option('-c, --context <path>', 'Build context directory', '.')
     .option('--build-arg <arg...>', 'Build arguments (can be specified multiple times)')
+    .option('--build-command <cmd>', "With no Dockerfile: the build command in the one generated from the project's preset")
+    .option('--install-command <cmd>', 'With no Dockerfile: the install command in the generated one')
+    .option('--output-dir <dir>', 'With no Dockerfile: the static output directory in the generated one')
     .option('--no-build', 'Skip building, requires --image')
     .option('-p, --project <project>', 'Project slug or ID')
     .option('-e, --environment <env>', 'Target environment name', 'production')
@@ -142,6 +147,7 @@ export function registerDeployCommands(program: Command): void {
     .option('-p, --project <project>', 'Project slug or ID (defaults to the linked project)')
     .option('-e, --environment <env>', 'Target environment', 'production')
     .option('--to <deployment>', 'Rollback to specific deployment ID')
+    .option('-y, --yes', 'Skip confirmation')
     .action(rollback)
 
   deployments

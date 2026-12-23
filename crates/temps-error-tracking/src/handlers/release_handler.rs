@@ -10,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::Problem;
 use utoipa::{IntoParams, OpenApi};
 
@@ -56,7 +56,7 @@ pub async fn list_telemetry_releases(
                 query.release,
                 query.days.unwrap_or(7),
                 query.page.unwrap_or(1),
-                query.page_size.unwrap_or(20),
+                temps_core::pagination::clamp_page_size(query.page_size),
             )
             .await?,
     ))

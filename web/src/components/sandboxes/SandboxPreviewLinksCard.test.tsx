@@ -17,8 +17,9 @@ const READY = {
   hasPassword: true,
   running: true,
   destroyed: false,
+  canWrite: true,
+  shared: false,
   configured: true,
-  onWorkerNode: false,
 }
 
 function renderCard(props: Partial<typeof READY> = {}) {
@@ -78,7 +79,30 @@ test('without a preview password it explains and links to the fix', () => {
   api.restore()
 })
 
-test('says when preview URLs are not configured or the sandbox is on a worker', () => {
+test('a project viewer sees why they cannot share, with the form disabled', () => {
+  const api = mockApi({})
+  const view = renderCard({ canWrite: false })
+
+  expect(view.getByText(/needs write access/)).toBeTruthy()
+  // Nothing to fix on the preview access card: the role is what blocks.
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
+  expect(
+    (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
+      .disabled
+  ).toBe(true)
+  api.restore()
+})
+
+test('a collaborator with write access is not sent to settings only the creator can change', () => {
+  const api = mockApi({})
+  const view = renderCard({ shared: true, hasPassword: false })
+
+  expect(view.getByText(/not behind a password/)).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
+  api.restore()
+})
+
+test('says when preview URLs are not configured', () => {
   const api = mockApi({})
   const unconfigured = renderCard({ configured: false })
   expect(unconfigured.getByText(/not configured on this install/)).toBeTruthy()
@@ -87,9 +111,6 @@ test('says when preview URLs are not configured or the sandbox is on a worker', 
     name: 'Open platform settings',
   })
   expect(fix.getAttribute('href')).toBe('/settings')
-  cleanup()
-  const worker = renderCard({ onWorkerNode: true })
-  expect(worker.getByText(/worker nodes/)).toBeTruthy()
   api.restore()
 })
 

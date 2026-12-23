@@ -56,6 +56,7 @@ pub mod migrations;
 pub mod read_limits;
 
 use migrations::WriteTable;
+use temps_core::escape::escape_like;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -67,6 +68,8 @@ use tracing::debug;
 use temps_metrics::validate_metric_name;
 
 use crate::error::{OtelError, StorageErrorKind};
+use crate::storage::histogram_window;
+use crate::storage::label_aliases::label_alias;
 use crate::storage::timescaledb::TimescaleDbStorage;
 use crate::storage::{
     merge_trace_ref_projects, BaselinePoint, DeployEvent, MinuteAggregate, OtelStorage,
@@ -685,7 +688,7 @@ pub struct ChMetricRow {
 /// sentinel. The [`ChMetricRow`] struct must have exactly this many domain
 /// fields, in the same order. Bump together with the DDL when the schema
 /// changes. Used by the field-order guard test.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const CH_METRIC_ROW_FIELD_COUNT: usize = 32;
 
 impl From<&MetricPoint> for ChMetricRow {
@@ -793,6 +796,17 @@ struct ChMetricBucketRow {
 /// concrete element type explicitly.
 const EMPTY_STRING_ARRAY_SQL: &str = "CAST([], 'Array(String)')";
 
+/// The value of label `key` (bound as `?`), falling back to the name the HTTP
+/// semantic conventions renamed it from or to. A missing map key reads as
+/// `''`, so an empty value also falls through to the alias. The alias is a
+/// compile-time constant inside the label-key allowlist.
+fn ch_label_expr(key: &str) -> String {
+    match label_alias(key) {
+        Some(alias) => format!("coalesce(nullIf(attributes[?], ''), attributes['{alias}'])"),
+        None => "attributes[?]".to_string(),
+    }
+}
+
 /// Row of the temporality-aware histogram sub-aggregation (one per
 /// bucket × grouped-series). Matched back to [`ChMetricBucketRow`] by
 /// `(bucket_ms, series_values)`.
@@ -804,6 +818,25 @@ struct ChHistogramRow {
     hsum: f64,
     hmin: Option<f64>,
     hmax: Option<f64>,
+    hbounds: Vec<f64>,
+    hbuckets: Vec<u64>,
+    /// 0 when the points omitted their sum (optional in OTLP).
+    has_sum: u8,
+}
+
+/// Latest cumulative histogram snapshot of one series in one time bucket.
+#[derive(::clickhouse::Row, Deserialize, Debug)]
+struct ChCumulativeSnapshotRow {
+    bucket_ms: i64,
+    series: String,
+    series_values: Vec<String>,
+    /// When the snapshot was taken, Unix milliseconds.
+    latest_ms: i64,
+    /// Series start, Unix milliseconds; -1 when the producer sent none.
+    start_ms: i64,
+    hcount: u64,
+    /// `None` when the producer omitted the sum (it is optional in OTLP).
+    hsum: Option<f64>,
     hbounds: Vec<f64>,
     hbuckets: Vec<u64>,
 }
@@ -932,10 +965,15 @@ struct ChSpanStatsRow {
     p99_duration_ms: f64,
     /// Unix milliseconds (toUnixTimestamp64Milli)
     last_seen_ms: i64,
+    /// Spans at or under the Apdex threshold (0 when none was asked for).
+    satisfied_count: u64,
+    /// Spans over the threshold and at or under four times it.
+    tolerating_count: u64,
 }
 
-impl From<ChSpanStatsRow> for SpanStats {
-    fn from(r: ChSpanStatsRow) -> Self {
+impl ChSpanStatsRow {
+    fn into_stats(self, apdex_threshold_ms: Option<f64>) -> SpanStats {
+        let r = self;
         use chrono::TimeZone;
         let last_seen = chrono::Utc
             .timestamp_millis_opt(r.last_seen_ms)
@@ -961,9 +999,29 @@ impl From<ChSpanStatsRow> for SpanStats {
                 p99_ms: r.p99_duration_ms,
             },
             last_seen,
+            apdex_threshold_ms.map(|threshold_ms| crate::types::ApdexCounts {
+                threshold_ms,
+                satisfied: r.satisfied_count as i64,
+                tolerating: r.tolerating_count as i64,
+            }),
         )
     }
 }
+
+/// The predicate selecting one environment's spans, with two binds: the
+/// environment's deployment ids, then its lowercased name and slug
+/// ([`crate::storage::timescaledb::EnvironmentSpanScope`], resolved from
+/// Postgres, which ClickHouse cannot join). The rule of the Postgres
+/// backend's `environment_filter_sql`: a span of one of the environment's
+/// deployments, or a span with no deployment (`NULL`, or the `0` path
+/// ingest once stored) whose `deployment_environment` is the environment's
+/// name or slug, ignoring case. Qualified with the table, because the
+/// trace-summary queries alias aggregates under the column names.
+/// `lowerUTF8`, not `lower`: the labels come from Postgres `lower()`, which
+/// folds non-ASCII letters too, and ClickHouse `lower` only folds ASCII.
+const ENVIRONMENT_SPAN_FILTER_SQL: &str = "(has(?, spans.deployment_id) \
+     OR ((spans.deployment_id IS NULL OR spans.deployment_id = 0) \
+     AND has(?, lowerUTF8(spans.deployment_environment))))";
 
 /// A value bound into a ClickHouse query, in placeholder order.
 #[derive(Clone, Debug)]
@@ -972,6 +1030,8 @@ pub(crate) enum ChBind {
     I64(i64),
     F64(f64),
     Str(String),
+    I32s(Vec<i32>),
+    Strs(Vec<String>),
 }
 
 /// Apply an ordered bind list to a query builder.
@@ -985,6 +1045,8 @@ pub(crate) fn bind_all(
             ChBind::I64(v) => q.bind(v),
             ChBind::F64(v) => q.bind(v),
             ChBind::Str(v) => q.bind(v),
+            ChBind::I32s(v) => q.bind(v),
+            ChBind::Strs(v) => q.bind(v),
         };
     }
     q
@@ -996,11 +1058,15 @@ pub(crate) fn bind_all(
 /// The list and count queries MUST share this builder: a filter applied to one
 /// but not the other yields a total that disagrees with the rows.
 ///
-/// `environment_id` is **not** applied here. Resolving an environment to its
-/// deployments requires the Postgres `deployments` table, which ClickHouse
-/// cannot join against — the same limitation `query_trace_summaries` has. The
-/// caller is warned rather than silently given unfiltered numbers.
-fn build_ch_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<ChBind>) {
+/// `environment` is the query's `environment_id` resolved from Postgres
+/// ([`ClickHouseOtelStorage::span_stats_environment`]): the environment's
+/// project and what selects its spans there. It is applied as
+/// [`ENVIRONMENT_SPAN_FILTER_SQL`], the predicate the span list and trace
+/// summaries use, limited to the environment's own project.
+fn build_ch_span_stats_filters(
+    query: &SpanStatsQuery,
+    environment: Option<&(i32, crate::storage::timescaledb::EnvironmentSpanScope)>,
+) -> (String, Vec<ChBind>) {
     let mut where_parts: Vec<String> = Vec::new();
     let mut binds: Vec<ChBind> = Vec::new();
 
@@ -1030,10 +1096,7 @@ fn build_ch_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<ChBind>) 
     }
     if let Some(ref pattern) = query.name_pattern {
         where_parts.push("spans.name ILIKE ?".to_owned());
-        binds.push(ChBind::Str(format!(
-            "%{}%",
-            escape_like_pattern(pattern.as_str())
-        )));
+        binds.push(ChBind::Str(format!("%{}%", escape_like(pattern.as_str()))));
     }
     if let Some(kind) = query.kind {
         where_parts.push("spans.kind = ?".to_owned());
@@ -1051,11 +1114,13 @@ fn build_ch_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<ChBind>) 
         where_parts.push("deployment_id = ?".to_owned());
         binds.push(ChBind::I32(did));
     }
-    if query.environment_id.is_some() {
-        tracing::warn!(
-            "span-stats environment_id filter ignored: the ClickHouse backend cannot join \
-             the Postgres deployments table. Filter by deployment_id instead."
-        );
+    if let Some((project_id, scope)) = environment {
+        where_parts.push(format!(
+            "spans.project_id = ? AND {ENVIRONMENT_SPAN_FILTER_SQL}"
+        ));
+        binds.push(ChBind::I32(*project_id));
+        binds.push(ChBind::I32s(scope.deployment_ids.clone()));
+        binds.push(ChBind::Strs(scope.labels.clone()));
     }
     if let Some(ref attrs) = query.attributes {
         for (key, value) in attrs {
@@ -1121,34 +1186,6 @@ struct ChGenAiSummaryRow {
 struct ChSpanEventsRow {
     span_id: String,
     events: String, // JSON string
-}
-
-// ── LIKE pattern helpers ────────────────────────────────────────────────────
-
-/// Escape LIKE/ILIKE metacharacters in a user-supplied substring pattern.
-///
-/// ClickHouse LIKE uses backslash as the default escape character (no explicit
-/// `ESCAPE` clause required). We must escape:
-///
-/// - `\` → `\\`   (backslash itself, before the other replacements)
-/// - `%` → `\%`   (wildcard: any sequence of chars)
-/// - `_` → `\_`   (wildcard: exactly one char)
-///
-/// The caller then wraps the result with `%{escaped}%` to perform a
-/// case-insensitive substring search via ILIKE.
-///
-/// ## Verification
-///
-/// Confirmed against live ClickHouse 26.2: `'hello%world' LIKE '%\%%'`
-/// returns 1, `'helloXworld' LIKE '%\%%'` returns 0. The backslash is the
-/// default escape character; no `ESCAPE` clause is needed.
-pub(crate) fn escape_like_pattern(pattern: &str) -> String {
-    // Order matters: escape backslash first so the subsequent replacements
-    // don't double-escape the backslashes we just introduced.
-    pattern
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
 }
 
 // ── Metric bucket-interval translation ──────────────────────────────────────
@@ -1524,6 +1561,63 @@ impl ClickHouseOtelStorage {
         }
         Ok(())
     }
+
+    /// What selects `environment_id`'s spans in `project_id`, resolved
+    /// from Postgres through the inner store, or `None` when the query has
+    /// no environment filter. Spans in ClickHouse carry no environment id,
+    /// only their deployment and `deployment_environment` label; see
+    /// [`ENVIRONMENT_SPAN_FILTER_SQL`]. The deployment list grows with the
+    /// environment's deployments and is bound as one array literal, well
+    /// within ClickHouse's query size limit for any realistic history.
+    async fn environment_span_scope(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> StorageResult<Option<crate::storage::timescaledb::EnvironmentSpanScope>> {
+        match environment_id {
+            Some(environment_id) => Ok(Some(
+                self.inner
+                    .environment_span_scope(project_id, environment_id)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// The span-stats `environment_id` filter resolved from Postgres. A
+    /// span-stats query may cover several projects; an environment belongs
+    /// to one, so its spans are looked for there only, and an environment
+    /// that does not exist or whose project the query does not cover
+    /// selects nothing.
+    async fn span_stats_environment(
+        &self,
+        query: &SpanStatsQuery,
+    ) -> StorageResult<SpanStatsEnvironment> {
+        let Some(environment_id) = query.environment_id else {
+            return Ok(SpanStatsEnvironment::Unfiltered);
+        };
+        let Some(project_id) = self.inner.environment_project(environment_id).await? else {
+            return Ok(SpanStatsEnvironment::Nothing);
+        };
+        if !query.project_ids.contains(&project_id) {
+            return Ok(SpanStatsEnvironment::Nothing);
+        }
+        let scope = self
+            .inner
+            .environment_span_scope(project_id, environment_id)
+            .await?;
+        Ok(SpanStatsEnvironment::Selects((project_id, scope)))
+    }
+}
+
+/// What a span-stats `environment_id` filter selects in ClickHouse.
+enum SpanStatsEnvironment {
+    /// No environment filter.
+    Unfiltered,
+    /// The environment's project, and what selects its spans there.
+    Selects((i32, crate::storage::timescaledb::EnvironmentSpanScope)),
+    /// An environment outside the queried projects, or none at all.
+    Nothing,
 }
 
 impl ClickHouseOtelStorage {
@@ -1586,6 +1680,176 @@ impl ClickHouseOtelStorage {
         })?;
 
         Ok(total as u64)
+    }
+}
+
+impl ClickHouseOtelStorage {
+    /// A trace's spans by start time; with `limit`, only the first `limit`.
+    async fn read_trace(
+        &self,
+        project_id: i32,
+        trace_id: &str,
+        limit: Option<usize>,
+    ) -> StorageResult<Vec<SpanRecord>> {
+        // Simple point-lookup — the ORDER BY (project_id, trace_id, span_id)
+        // primary index makes this a sequential read of one contiguous block.
+        #[derive(::clickhouse::Row, Deserialize, Debug)]
+        struct ChRawSpanRow {
+            project_id: i32,
+            deployment_id: Option<i32>,
+            service_name: String,
+            service_version: String,
+            deployment_environment: String,
+            trace_id: String,
+            span_id: String,
+            parent_span_id: String,
+            name: String,
+            kind: String,
+            start_time_ms: i64,
+            end_time_ms: i64,
+            duration_ms: f64,
+            status_code: String,
+            status_message: String,
+            attributes: String,
+            events: String,
+        }
+
+        let sql = "SELECT project_id, deployment_id, service_name, service_version, \
+                   deployment_environment, trace_id, span_id, parent_span_id, name, kind, \
+                   toUnixTimestamp64Milli(start_time) AS start_time_ms, \
+                   toUnixTimestamp64Milli(end_time) AS end_time_ms, \
+                   duration_ms, status_code, status_message, attributes, events \
+                   FROM spans FINAL \
+                   WHERE project_id = ? AND trace_id = ? \
+                   ORDER BY start_time ASC";
+        let sql = match limit {
+            Some(_) => format!("{sql} LIMIT ?"),
+            None => sql.to_string(),
+        };
+
+        let mut query = self.read.query(&sql).bind(project_id).bind(trace_id);
+        if let Some(limit) = limit {
+            query = query.bind(limit as u64);
+        }
+        let rows = query
+            .fetch_all::<ChRawSpanRow>()
+            .await
+            .map_err(|e| ch_query_err("get_trace", e))?;
+
+        let spans: Vec<SpanRecord> = rows
+            .into_iter()
+            .map(|r| {
+                use chrono::TimeZone;
+                let start_time = chrono::Utc
+                    .timestamp_millis_opt(r.start_time_ms)
+                    .single()
+                    .unwrap_or_default();
+                let end_time = chrono::Utc
+                    .timestamp_millis_opt(r.end_time_ms)
+                    .single()
+                    .unwrap_or_default();
+                let attributes: std::collections::BTreeMap<String, String> =
+                    serde_json::from_str(&r.attributes).unwrap_or_default();
+                let events: Vec<SpanEvent> = serde_json::from_str(&r.events).unwrap_or_default();
+                let resource = crate::types::ResourceInfo {
+                    service_name: r.service_name,
+                    service_version: if r.service_version.is_empty() {
+                        None
+                    } else {
+                        Some(r.service_version)
+                    },
+                    deployment_environment: if r.deployment_environment.is_empty() {
+                        None
+                    } else {
+                        Some(r.deployment_environment)
+                    },
+                    attributes: std::collections::BTreeMap::new(),
+                };
+                SpanRecord {
+                    ingest_identity: None,
+                    project_id: r.project_id,
+                    deployment_id: r.deployment_id,
+                    resource,
+                    trace_id: r.trace_id,
+                    span_id: r.span_id,
+                    parent_span_id: if r.parent_span_id.is_empty() {
+                        None
+                    } else {
+                        Some(r.parent_span_id)
+                    },
+                    name: r.name,
+                    kind: str_to_span_kind(&r.kind),
+                    start_time,
+                    end_time,
+                    duration_ms: r.duration_ms,
+                    status_code: str_to_span_status(&r.status_code),
+                    status_message: r.status_message,
+                    attributes,
+                    events,
+                }
+            })
+            .collect();
+
+        debug!(
+            project_id,
+            trace_id,
+            count = spans.len(),
+            "ClickHouseOtelStorage: get_trace"
+        );
+        Ok(spans)
+    }
+}
+
+impl ClickHouseOtelStorage {
+    /// `AND ...` predicates for a span query's attribute filters, with their
+    /// string binds in placeholder order. Faceted keys read their slot
+    /// column; the rest extract from the JSON attributes.
+    fn span_attribute_filters(&self, query: &TraceQuery) -> (String, Vec<String>) {
+        let mut sql = String::new();
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(ref attrs) = query.attributes {
+            // Load the facet cache once for this query (lock-free ArcSwap read).
+            let facet_snapshot = self
+                .facet_cache
+                .as_ref()
+                .map(|c| c.load_full())
+                .unwrap_or_else(|| std::sync::Arc::new(std::collections::HashMap::new()));
+
+            for (key, value) in attrs {
+                if let Some(&slot) = facet_snapshot.get(key.as_str()) {
+                    // Faceted key: use the pre-populated slot column + bloom index.
+                    let column = crate::services::facet_service::facet_column_name(slot);
+                    sql.push_str(&format!(" AND {column} = ?"));
+                    binds.push(value.clone());
+                } else {
+                    // Unfaceted key: fall back to JSON extraction.
+                    sql.push_str(" AND JSONExtractString(attributes, ?) = ?");
+                    binds.push(key.clone());
+                    binds.push(value.clone());
+                }
+            }
+        }
+        if let Some(ref wanted) = query.attribute_path {
+            let facet_slot = self
+                .facet_cache
+                .as_ref()
+                .and_then(|c| c.load().get(wanted.key.as_str()).copied());
+            let column = match facet_slot {
+                Some(slot) => crate::services::facet_service::facet_column_name(slot),
+                None => "JSONExtractString(attributes, ?)".to_string(),
+            };
+            let [query_prefix, fragment_prefix] = wanted.suffixed();
+            sql.push_str(&format!(
+                " AND ({column} = ? OR startsWith({column}, ?) OR startsWith({column}, ?))"
+            ));
+            for value in [wanted.path.clone(), query_prefix, fragment_prefix] {
+                if facet_slot.is_none() {
+                    binds.push(wanted.key.clone());
+                }
+                binds.push(value);
+            }
+        }
+        (sql, binds)
     }
 }
 
@@ -1674,6 +1938,9 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// params are used for all filter values; only `ORDER BY` direction is
     /// interpolated (from a fixed enum — injection-safe).
     async fn query_spans(&self, query: TraceQuery) -> StorageResult<Vec<SpanRecord>> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         let limit = query.limit.unwrap_or(50).min(100);
         let offset = query.offset.unwrap_or(0);
 
@@ -1697,6 +1964,8 @@ impl OtelStorage for ClickHouseOtelStorage {
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
         let mut binds: Vec<Bv> = vec![Bv::I32(query.project_id)];
 
@@ -1739,36 +2008,18 @@ impl OtelStorage for ClickHouseOtelStorage {
             where_sql.push_str(" AND deployment_id = ?");
             binds.push(Bv::I32(did));
         }
-        // environment_id: CH has no JOIN to deployments; filter delegated when
-        // environment_id is set by falling back to inner (see module note).
-        // In Phase 1 we use the denormalized deployment_environment column
-        // for the common case; environment_id is not resolvable in CH without
-        // a separate Postgres lookup, so we skip that filter here.
-        if let Some(ref attrs) = query.attributes {
-            // Load the facet cache once for this query (lock-free ArcSwap read).
-            let facet_snapshot = self
-                .facet_cache
-                .as_ref()
-                .map(|c| c.load_full())
-                .unwrap_or_else(|| std::sync::Arc::new(std::collections::HashMap::new()));
-
-            for (key, value) in attrs {
-                if let Some(&slot) = facet_snapshot.get(key.as_str()) {
-                    // Faceted key: use the pre-populated slot column + bloom index.
-                    let column = crate::services::facet_service::facet_column_name(slot);
-                    where_sql.push_str(&format!(" AND {column} = ?"));
-                    binds.push(Bv::Str(value.clone()));
-                } else {
-                    // Unfaceted key: fall back to JSON extraction.
-                    where_sql.push_str(" AND JSONExtractString(attributes, ?) = ?");
-                    binds.push(Bv::Str(key.clone()));
-                    binds.push(Bv::Str(value.clone()));
-                }
-            }
+        if let Some(scope) = environment {
+            where_sql.push_str(" AND ");
+            where_sql.push_str(ENVIRONMENT_SPAN_FILTER_SQL);
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
         }
+        let (attribute_sql, attribute_binds) = self.span_attribute_filters(&query);
+        where_sql.push_str(&attribute_sql);
+        binds.extend(attribute_binds.into_iter().map(Bv::Str));
         if let Some(ref pattern) = query.name_pattern {
             where_sql.push_str(" AND name ILIKE ?");
-            binds.push(Bv::Str(format!("%{}%", escape_like_pattern(pattern))));
+            binds.push(Bv::Str(format!("%{}%", escape_like(pattern))));
         }
         if query.root_only {
             // Root spans use the '' sentinel for parent_span_id in the CH
@@ -1886,6 +2137,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 
@@ -2028,11 +2281,13 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// again and `argMax` can no longer tie between divergent copies.
     ///
     /// `deployment_environment` is a denormalized LowCardinality column at
-    /// ingest time; there is no CH→Postgres JOIN for environment names. The
-    /// `environment_id` filter in `TraceQuery` is therefore ignored here
-    /// (CH has no access to the `environments` Postgres table). This mirrors
-    /// the trade-off documented in ADR-016 §Consequences → Relational JOINs.
+    /// ingest time and there is no CH→Postgres JOIN (ADR-016 §Consequences →
+    /// Relational JOINs), so an `environment_id` filter is resolved from
+    /// Postgres first and applied as [`ENVIRONMENT_SPAN_FILTER_SQL`].
     async fn query_trace_summaries(&self, query: TraceQuery) -> StorageResult<Vec<TraceSummary>> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         let limit = query.limit.unwrap_or(50).min(100);
         let offset = query.offset.unwrap_or(0);
 
@@ -2045,6 +2300,8 @@ impl OtelStorage for ClickHouseOtelStorage {
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
 
         let mut where_parts: Vec<String> = vec!["project_id = ?".to_owned()];
@@ -2079,7 +2336,11 @@ impl OtelStorage for ClickHouseOtelStorage {
             where_parts.push("deployment_id = ?".to_owned());
             binds.push(Bv::I32(did));
         }
-        // environment_id: skipped — no Postgres JOIN in CH (see doc comment).
+        if let Some(scope) = environment {
+            where_parts.push(ENVIRONMENT_SPAN_FILTER_SQL.to_owned());
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
+        }
         if let Some(ref attrs) = query.attributes {
             // Load the facet cache once for this query (lock-free ArcSwap read).
             // If no cache is installed (facet feature disabled) we get an empty
@@ -2106,7 +2367,7 @@ impl OtelStorage for ClickHouseOtelStorage {
         }
         if let Some(ref pattern) = query.name_pattern {
             where_parts.push("name ILIKE ?".to_owned());
-            binds.push(Bv::Str(format!("%{}%", escape_like_pattern(pattern))));
+            binds.push(Bv::Str(format!("%{}%", escape_like(pattern))));
         }
 
         let where_sql = where_parts.join(" AND ");
@@ -2212,6 +2473,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 
@@ -2299,11 +2562,16 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// `status = OK` direction cannot misreport at all: `= 0` means no copy is
     /// ERROR, so the winning copy is not either.
     async fn count_traces(&self, query: TraceQuery) -> StorageResult<u64> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         enum Bv {
             I32(i32),
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
 
         let mut where_parts: Vec<String> = vec!["project_id = ?".to_owned()];
@@ -2338,6 +2606,11 @@ impl OtelStorage for ClickHouseOtelStorage {
             where_parts.push("deployment_id = ?".to_owned());
             binds.push(Bv::I32(did));
         }
+        if let Some(scope) = environment {
+            where_parts.push(ENVIRONMENT_SPAN_FILTER_SQL.to_owned());
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
+        }
         if let Some(ref attrs) = query.attributes {
             for (key, value) in attrs {
                 where_parts.push("JSONExtractString(attributes, ?) = ?".to_owned());
@@ -2347,7 +2620,7 @@ impl OtelStorage for ClickHouseOtelStorage {
         }
         if let Some(ref pattern) = query.name_pattern {
             where_parts.push("name ILIKE ?".to_owned());
-            binds.push(Bv::Str(format!("%{}%", escape_like_pattern(pattern))));
+            binds.push(Bv::Str(format!("%{}%", escape_like(pattern))));
         }
 
         let where_sql = where_parts.join(" AND ");
@@ -2388,6 +2661,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 
@@ -2414,7 +2689,7 @@ impl OtelStorage for ClickHouseOtelStorage {
     async fn has_traces(&self, project_id: i32) -> StorageResult<bool> {
         #[derive(::clickhouse::Row, Deserialize, Debug)]
         struct ChExistsRow {
-            #[allow(dead_code)]
+            #[allow(dead_code)] // maps the selected column; only the row's presence is used
             one: u8,
         }
 
@@ -2431,108 +2706,16 @@ impl OtelStorage for ClickHouseOtelStorage {
 
     /// Fetch all spans of a single trace, ordered by start_time ASC.
     async fn get_trace(&self, project_id: i32, trace_id: &str) -> StorageResult<Vec<SpanRecord>> {
-        // Simple point-lookup — the ORDER BY (project_id, trace_id, span_id)
-        // primary index makes this a sequential read of one contiguous block.
-        #[derive(::clickhouse::Row, Deserialize, Debug)]
-        struct ChRawSpanRow {
-            project_id: i32,
-            deployment_id: Option<i32>,
-            service_name: String,
-            service_version: String,
-            deployment_environment: String,
-            trace_id: String,
-            span_id: String,
-            parent_span_id: String,
-            name: String,
-            kind: String,
-            start_time_ms: i64,
-            end_time_ms: i64,
-            duration_ms: f64,
-            status_code: String,
-            status_message: String,
-            attributes: String,
-            events: String,
-        }
+        self.read_trace(project_id, trace_id, None).await
+    }
 
-        let sql = "SELECT project_id, deployment_id, service_name, service_version, \
-                   deployment_environment, trace_id, span_id, parent_span_id, name, kind, \
-                   toUnixTimestamp64Milli(start_time) AS start_time_ms, \
-                   toUnixTimestamp64Milli(end_time) AS end_time_ms, \
-                   duration_ms, status_code, status_message, attributes, events \
-                   FROM spans FINAL \
-                   WHERE project_id = ? AND trace_id = ? \
-                   ORDER BY start_time ASC";
-
-        let rows = self
-            .read
-            .query(sql)
-            .bind(project_id)
-            .bind(trace_id)
-            .fetch_all::<ChRawSpanRow>()
-            .await
-            .map_err(|e| ch_query_err("get_trace", e))?;
-
-        let spans: Vec<SpanRecord> = rows
-            .into_iter()
-            .map(|r| {
-                use chrono::TimeZone;
-                let start_time = chrono::Utc
-                    .timestamp_millis_opt(r.start_time_ms)
-                    .single()
-                    .unwrap_or_default();
-                let end_time = chrono::Utc
-                    .timestamp_millis_opt(r.end_time_ms)
-                    .single()
-                    .unwrap_or_default();
-                let attributes: std::collections::BTreeMap<String, String> =
-                    serde_json::from_str(&r.attributes).unwrap_or_default();
-                let events: Vec<SpanEvent> = serde_json::from_str(&r.events).unwrap_or_default();
-                let resource = crate::types::ResourceInfo {
-                    service_name: r.service_name,
-                    service_version: if r.service_version.is_empty() {
-                        None
-                    } else {
-                        Some(r.service_version)
-                    },
-                    deployment_environment: if r.deployment_environment.is_empty() {
-                        None
-                    } else {
-                        Some(r.deployment_environment)
-                    },
-                    attributes: std::collections::BTreeMap::new(),
-                };
-                SpanRecord {
-                    ingest_identity: None,
-                    project_id: r.project_id,
-                    deployment_id: r.deployment_id,
-                    resource,
-                    trace_id: r.trace_id,
-                    span_id: r.span_id,
-                    parent_span_id: if r.parent_span_id.is_empty() {
-                        None
-                    } else {
-                        Some(r.parent_span_id)
-                    },
-                    name: r.name,
-                    kind: str_to_span_kind(&r.kind),
-                    start_time,
-                    end_time,
-                    duration_ms: r.duration_ms,
-                    status_code: str_to_span_status(&r.status_code),
-                    status_message: r.status_message,
-                    attributes,
-                    events,
-                }
-            })
-            .collect();
-
-        debug!(
-            project_id,
-            trace_id,
-            count = spans.len(),
-            "ClickHouseOtelStorage: get_trace"
-        );
-        Ok(spans)
+    async fn get_trace_spans(
+        &self,
+        project_id: i32,
+        trace_id: &str,
+        max_spans: usize,
+    ) -> StorageResult<Vec<SpanRecord>> {
+        self.read_trace(project_id, trace_id, Some(max_spans)).await
     }
 
     /// Per-operation latency statistics, aggregated over the queried window.
@@ -2563,7 +2746,12 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// `percentile_cont`, so the two can disagree in the last digit or two —
     /// they never disagree about which operation is the outlier.
     async fn query_span_stats(&self, query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
-        let (where_sql, binds) = build_ch_span_stats_filters(&query);
+        let environment = match self.span_stats_environment(&query).await? {
+            SpanStatsEnvironment::Unfiltered => None,
+            SpanStatsEnvironment::Selects(scope) => Some(scope),
+            SpanStatsEnvironment::Nothing => return Ok(Vec::new()),
+        };
+        let (where_sql, binds) = build_ch_span_stats_filters(&query, environment.as_ref());
         let limit = query.effective_limit();
         let offset = query.effective_offset();
 
@@ -2597,7 +2785,11 @@ impl OtelStorage for ClickHouseOtelStorage {
                 toFloat64(quantileTDigest(0.50)(duration_ms)) AS p50_duration_ms,
                 toFloat64(quantileTDigest(0.95)(duration_ms)) AS p95_duration_ms,
                 toFloat64(quantileTDigest(0.99)(duration_ms)) AS p99_duration_ms,
-                toUnixTimestamp64Milli(max(start_time)) AS last_seen_ms
+                toUnixTimestamp64Milli(max(start_time)) AS last_seen_ms,
+                -- Apdex counts, in the same pass: satisfied at or under T,
+                -- tolerating up to 4T (ADR 111, D2).
+                countIf(duration_ms <= ?) AS satisfied_count,
+                countIf(duration_ms > ? AND duration_ms <= ?) AS tolerating_count
             FROM spans
             WHERE {where_sql}
             GROUP BY project_id, service_name, name
@@ -2606,7 +2798,16 @@ impl OtelStorage for ClickHouseOtelStorage {
             LIMIT ? OFFSET ?"#
         );
 
-        let mut q = bind_all(self.read.query(&sql), binds);
+        // The SELECT placeholders come before the WHERE ones in the text, so
+        // they are bound first.
+        let threshold = query.apdex_threshold_ms.unwrap_or(0.0);
+        let q = self
+            .read
+            .query(&sql)
+            .bind(threshold)
+            .bind(threshold)
+            .bind(threshold * 4.0);
+        let mut q = bind_all(q, binds);
         q = q
             .bind(query.min_count as i64)
             .bind(limit as i64)
@@ -2617,11 +2818,19 @@ impl OtelStorage for ClickHouseOtelStorage {
             .await
             .map_err(|e| ch_query_err("query_span_stats", e))?;
 
-        Ok(rows.into_iter().map(SpanStats::from).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| row.into_stats(query.apdex_threshold_ms))
+            .collect())
     }
 
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64> {
-        let (where_sql, binds) = build_ch_span_stats_filters(&query);
+        let environment = match self.span_stats_environment(&query).await? {
+            SpanStatsEnvironment::Unfiltered => None,
+            SpanStatsEnvironment::Selects(scope) => Some(scope),
+            SpanStatsEnvironment::Nothing => return Ok(0),
+        };
+        let (where_sql, binds) = build_ch_span_stats_filters(&query, environment.as_ref());
 
         // Mirrors the list query's GROUP BY/HAVING exactly so the total agrees
         // with the rows. `uniqExact` over the grouping tuple would be cheaper
@@ -3082,8 +3291,8 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// Trust boundary: although the OTLP ingest handler already validates metric
     /// names and caps labels before producing `MetricPoint`s, this method is the
     /// last gate before bytes hit the store. We re-apply the metric-name
-    /// allowlist here (defence in depth) and skip — rather than abort — any point
-    /// whose name is outside `[a-zA-Z0-9_.:-]`. The returned count reflects only
+    /// rule here (defence in depth) and skip — rather than abort — any point
+    /// whose name is outside `[A-Za-z0-9_.:/-]` or longer than 255 bytes. The returned count reflects only
     /// the points actually written.
     async fn store_metrics(&self, points: Vec<MetricPoint>) -> StorageResult<u64> {
         /// Maximum number of metric rows per ClickHouse HTTP insert request.
@@ -3097,11 +3306,14 @@ impl OtelStorage for ClickHouseOtelStorage {
         let safe: Vec<&MetricPoint> = points
             .iter()
             .filter(|p| {
-                if validate_metric_name(&p.metric_name).is_err() {
+                // Same rule as ingest (`OtelService::ingest_metrics` drops and
+                // counts these first), so this only trips for a caller that
+                // bypasses the service.
+                if !crate::ingest::metric_name::is_storable_metric_name(&p.metric_name) {
                     tracing::warn!(
                         project_id = p.project_id,
-                        metric_name = %p.metric_name,
-                        "ClickHouse store_metrics: dropping metric, name outside allowlist (possible injection attempt)"
+                        reason = crate::ingest::metric_name::rejection_reason(&p.metric_name),
+                        "ClickHouse store_metrics: dropping metric whose name is not a valid instrument name"
                     );
                     false
                 } else {
@@ -3236,7 +3448,7 @@ impl OtelStorage for ClickHouseOtelStorage {
             let parts: Vec<String> = query
                 .group_by
                 .iter()
-                .map(|_| "attributes[?]".to_string())
+                .map(|key| ch_label_expr(key))
                 .collect();
             format!("[{}] AS series_values", parts.join(", "))
         };
@@ -3253,7 +3465,7 @@ impl OtelStorage for ClickHouseOtelStorage {
             let parts: Vec<String> = query
                 .group_by
                 .iter()
-                .map(|_| "attributes[?]".to_string())
+                .map(|key| ch_label_expr(key))
                 .collect();
             format!("[{}]", parts.join(", "))
         };
@@ -3272,8 +3484,17 @@ impl OtelStorage for ClickHouseOtelStorage {
         if query.environment.is_some() {
             where_clauses.push("deployment_environment = ?".to_string());
         }
-        for _ in &query.label_filters {
-            where_clauses.push("attributes[?] = ?".to_string());
+        for (key, _) in &query.label_filters {
+            where_clauses.push(match label_alias(key) {
+                // A key renamed by the HTTP semantic conventions matches under
+                // either name; the value is bound twice (see `bind_filters`).
+                // A missing alias reads as `''`, so it only matches when present.
+                Some(alias) => format!(
+                    "(attributes[?] = ? OR (mapContains(attributes, '{alias}') \
+                     AND attributes['{alias}'] = ?))"
+                ),
+                None => "attributes[?] = ?".to_string(),
+            });
         }
         if query.start_time.is_some() {
             where_clauses.push("timestamp >= fromUnixTimestamp64Milli(?)".to_string());
@@ -3281,9 +3502,55 @@ impl OtelStorage for ClickHouseOtelStorage {
         if query.end_time.is_some() {
             where_clauses.push("timestamp <= fromUnixTimestamp64Milli(?)".to_string());
         }
-        // Only aggregate rows that carry a scalar value.
-        where_clauses.push("value IS NOT NULL".to_string());
         let where_sql = where_clauses.join(" AND ");
+
+        // Explicit-bucket histogram rows. Their scalar `value` is the mean since
+        // the series started, so the scalar query skips them and they are read
+        // through the per-window histogram queries below instead.
+        // A histogram with no explicit bounds is valid OTLP (one bucket holding
+        // every observation), so only the bucket counts are required, except
+        // for a point with no bounds holding exactly one observation: Sentry
+        // distributions store each sample that way, and its `value` is the
+        // sample itself, so it stays a scalar row with exact quantiles.
+        const HISTOGRAM_ROW: &str = "(notEmpty(histogram_bucket_counts) \
+            AND (notEmpty(histogram_bounds) OR ifNull(histogram_count, 0) != 1))";
+
+        // Binds, in placeholder order: the `attributes[?]` group keys of the
+        // projection, the WHERE params in clause order (with `start` for the
+        // lower time bound), then the caller binds LIMIT.
+        let bind_filters =
+            |mut q: ::clickhouse::query::Query, start: Option<chrono::DateTime<chrono::Utc>>| {
+                for key in &query.group_by {
+                    q = q.bind(key.clone());
+                }
+                q = q.bind(query.project_id);
+                if let Some(ref name) = query.metric_name {
+                    q = q.bind(name.clone());
+                }
+                if let Some(mt) = query.metric_type {
+                    q = q.bind(mt.to_string());
+                }
+                if let Some(ref svc) = query.service_name {
+                    q = q.bind(svc.clone());
+                }
+                if let Some(ref env) = query.environment {
+                    q = q.bind(env.clone());
+                }
+                for (k, v) in &query.label_filters {
+                    q = q.bind(k.clone());
+                    q = q.bind(v.clone());
+                    if label_alias(k).is_some() {
+                        q = q.bind(v.clone());
+                    }
+                }
+                if let Some(start) = start {
+                    q = q.bind(start.timestamp_millis());
+                }
+                if let Some(end) = query.end_time {
+                    q = q.bind(end.timestamp_millis());
+                }
+                q
+            };
 
         let sql = format!(
             "SELECT \
@@ -3295,150 +3562,230 @@ impl OtelStorage for ClickHouseOtelStorage {
                  {agg_expr} AS agg_value, \
                  {group_select} \
              FROM metrics \
-             WHERE {where_sql} \
+             WHERE {where_sql} AND value IS NOT NULL AND NOT {HISTOGRAM_ROW} \
              GROUP BY bucket_ms{group_by_extra} \
-             ORDER BY bucket_ms ASC \
+             ORDER BY bucket_ms ASC, series_values ASC \
              LIMIT ?"
         );
-
-        // Bind order: SELECT group keys first (the `attributes[?]` in the
-        // projection), then WHERE params in clause order, then LIMIT.
-        let mut q = self.read.query(&sql);
-        for key in &query.group_by {
-            q = q.bind(key.clone());
-        }
-        q = q.bind(query.project_id);
-        if let Some(ref name) = query.metric_name {
-            q = q.bind(name.clone());
-        }
-        if let Some(mt) = query.metric_type {
-            q = q.bind(mt.to_string());
-        }
-        if let Some(ref svc) = query.service_name {
-            q = q.bind(svc.clone());
-        }
-        if let Some(ref env) = query.environment {
-            q = q.bind(env.clone());
-        }
-        for (k, v) in &query.label_filters {
-            q = q.bind(k.clone());
-            q = q.bind(v.clone());
-        }
-        if let Some(start) = query.start_time {
-            q = q.bind(start.timestamp_millis());
-        }
-        if let Some(end) = query.end_time {
-            q = q.bind(end.timestamp_millis());
-        }
-        q = q.bind(limit);
-
-        let rows = q
+        let rows = bind_filters(self.read.query(&sql), query.start_time)
+            .bind(limit)
             .fetch_all::<ChMetricBucketRow>()
             .await
             .map_err(|e| ch_query_err("query_metrics", e))?;
 
-        // Histogram summary, computed separately so cumulative re-exports are NOT
-        // double-counted. The inner query collapses each series (cumulative ->
-        // latest snapshot via argMax/max; delta or unspecified -> sum across the
-        // window); the outer sums those per-series results up to the requested
-        // grouping granularity. Matched back to the scalar rows by
-        // (bucket_ms, series_values).
-        let hist_sql = format!(
-            "SELECT bucket_ms, series_values, \
+        // Histogram windows. When their read fails, the scalar rows already
+        // read are still returned (and the failure logged), so a gauge query
+        // never fails on the histogram path; with nothing to return, the
+        // error is reported.
+        let histograms: StorageResult<
+            std::collections::HashMap<(i64, Vec<String>), HistogramSummary>,
+        > = async {
+        // DELTA (and unspecified) histograms: every point holds one export
+        // interval's observations, so a bucket adds the points that share a
+        // bucket layout element-wise; layouts are merged afterwards. An exact
+        // min/max survives only if every non-empty point reported one. The
+        // row limit counts (bucket, group) keys, not rows, so every layout of
+        // a returned key is read.
+        let delta_sql = format!(
+            "SELECT bucket_ms, series_values, hcount, hsum, hmin, hmax, hbounds, hbuckets, has_sum \
+             FROM ( \
+             SELECT bucket_ms, series_values, \
                  sum(s_count) AS hcount, sum(s_sum) AS hsum, \
-                 min(s_min) AS hmin, max(s_max) AS hmax, \
-                 anyIf(s_bounds, notEmpty(s_bounds)) AS hbounds, \
-                 sumForEach(s_buckets) AS hbuckets \
+                 if(countIf(s_min IS NULL AND s_count > 0) = 0, min(s_min), NULL) AS hmin, \
+                 if(countIf(s_max IS NULL AND s_count > 0) = 0, max(s_max), NULL) AS hmax, \
+                 s_bounds AS hbounds, \
+                 sumForEach(s_buckets) AS hbuckets, \
+                 s_has_sum AS has_sum, \
+                 dense_rank() OVER (ORDER BY bucket_ms, series_values) AS key_rank \
              FROM ( \
                  SELECT \
                      toInt64(toUnixTimestamp(toStartOfInterval(timestamp, {interval_sql}))) * 1000 AS bucket_ms, \
                      any({group_array}) AS series_values, \
                      attributes_hash AS ah, \
-                     if(any(temporality) = 'cumulative', max(ifNull(histogram_count, 0)), sum(ifNull(histogram_count, 0))) AS s_count, \
-                     if(any(temporality) = 'cumulative', max(ifNull(histogram_sum, 0)), sum(ifNull(histogram_sum, 0))) AS s_sum, \
-                     min(histogram_min) AS s_min, \
-                     max(histogram_max) AS s_max, \
-                     any(histogram_bounds) AS s_bounds, \
-                     if(any(temporality) = 'cumulative', argMax(histogram_bucket_counts, timestamp), sumForEach(histogram_bucket_counts)) AS s_buckets \
+                     histogram_bounds AS s_bounds, \
+                     isNotNull(histogram_sum) AS s_has_sum, \
+                     sum(ifNull(histogram_count, 0)) AS s_count, \
+                     sum(ifNull(histogram_sum, 0)) AS s_sum, \
+                     if(countIf(histogram_min IS NULL AND ifNull(histogram_count, 0) > 0) = 0, \
+                         min(histogram_min), NULL) AS s_min, \
+                     if(countIf(histogram_max IS NULL AND ifNull(histogram_count, 0) > 0) = 0, \
+                         max(histogram_max), NULL) AS s_max, \
+                     sumForEach(histogram_bucket_counts) AS s_buckets \
                  FROM metrics \
-                 WHERE {where_sql} AND notEmpty(histogram_bucket_counts) \
-                 GROUP BY bucket_ms, ah \
+                 WHERE {where_sql} AND {HISTOGRAM_ROW} AND temporality != 'cumulative' \
+                 GROUP BY bucket_ms, ah, s_bounds, s_has_sum \
              ) \
-             GROUP BY bucket_ms, series_values \
-             ORDER BY bucket_ms ASC \
-             LIMIT ?"
+             GROUP BY bucket_ms, series_values, s_bounds, s_has_sum \
+             ) \
+             WHERE key_rank <= ? \
+             ORDER BY bucket_ms ASC"
         );
-        let mut hq = self.read.query(&hist_sql);
-        for key in &query.group_by {
-            hq = hq.bind(key.clone());
-        }
-        hq = hq.bind(query.project_id);
-        if let Some(ref name) = query.metric_name {
-            hq = hq.bind(name.clone());
-        }
-        if let Some(mt) = query.metric_type {
-            hq = hq.bind(mt.to_string());
-        }
-        if let Some(ref svc) = query.service_name {
-            hq = hq.bind(svc.clone());
-        }
-        if let Some(ref env) = query.environment {
-            hq = hq.bind(env.clone());
-        }
-        for (k, v) in &query.label_filters {
-            hq = hq.bind(k.clone());
-            hq = hq.bind(v.clone());
-        }
-        if let Some(start) = query.start_time {
-            hq = hq.bind(start.timestamp_millis());
-        }
-        if let Some(end) = query.end_time {
-            hq = hq.bind(end.timestamp_millis());
-        }
-        hq = hq.bind(limit);
-        let hist_rows = hq
+        let delta_rows = bind_filters(self.read.query(&delta_sql), query.start_time)
+            .bind(limit)
             .fetch_all::<ChHistogramRow>()
             .await
-            .map_err(|e| ch_query_err("query_metrics histogram", e))?;
+            .map_err(|e| ch_query_err("query_metrics histogram (delta)", e))?;
         let mut hist_map: std::collections::HashMap<(i64, Vec<String>), HistogramSummary> =
             std::collections::HashMap::new();
-        for h in hist_rows {
-            if h.hbounds.is_empty() {
-                continue;
+        for h in delta_rows {
+            // Points that omitted their sum are a row of their own: their sum
+            // is estimated from their buckets instead of being read as zero.
+            let sum = if h.has_sum != 0 {
+                h.hsum
+            } else {
+                histogram_window::estimate_sum_within(&h.hbounds, &h.hbuckets, h.hmin, h.hmax)
+            };
+            let summary = HistogramSummary {
+                count: h.hcount,
+                sum,
+                min: h.hmin,
+                max: h.hmax,
+                bounds: h.hbounds,
+                bucket_counts: h.hbuckets,
+            };
+            match hist_map.get_mut(&(h.bucket_ms, h.series_values.clone())) {
+                Some(existing) => histogram_window::merge_summary(existing, summary),
+                None => {
+                    hist_map.insert((h.bucket_ms, h.series_values), summary);
+                }
             }
-            hist_map.insert(
-                (h.bucket_ms, h.series_values.clone()),
-                HistogramSummary {
-                    count: h.hcount,
-                    sum: h.hsum,
-                    min: h.hmin,
-                    max: h.hmax,
-                    bounds: h.hbounds,
-                    bucket_counts: h.hbuckets,
-                },
-            );
         }
 
+        // CUMULATIVE histograms hold running totals: read the latest snapshot
+        // of each series per bucket, from one bucket (plus a margin) before the
+        // query so the first bucket has a baseline, and window them (see
+        // `histogram_window`). A series is (metric, deployment, service,
+        // attribute set, start time): replicas and restarts are separate
+        // series. The sum is read through a tuple so that a NULL sum is the
+        // latest snapshot's (aggregates skip NULLs, tuples are never NULL).
+        let secs = interval_seconds(&interval_sql).max(1);
+        let scan_from = query
+            .start_time
+            .map(|start| histogram_window::lookback_start(start, secs));
+        // A snapshot taken before the query start is kept apart from the
+        // latest one of the same bucket, so it can be that bucket's baseline.
+        // The start is inlined as an integer built here.
+        let pre_group = match query.start_time {
+            Some(start) => format!(
+                ", timestamp < fromUnixTimestamp64Milli(toInt64({}))",
+                start.timestamp_millis()
+            ),
+            None => String::new(),
+        };
+        let cumulative_sql = format!(
+            "SELECT \
+                 toInt64(toUnixTimestamp(toStartOfInterval(timestamp, {interval_sql}))) * 1000 AS bucket_ms, \
+                 toString(sipHash64(metric_name, ifNull(deployment_id, -1), service_name, \
+                     attributes_hash, ifNull(toUnixTimestamp64Milli(start_time), -1))) AS series, \
+                 any({group_array}) AS series_values, \
+                 toUnixTimestamp64Milli(max(timestamp)) AS latest_ms, \
+                 any(ifNull(toUnixTimestamp64Milli(start_time), -1)) AS start_ms, \
+                 argMax(ifNull(histogram_count, 0), timestamp) AS hcount, \
+                 argMax(tuple(histogram_sum), timestamp).1 AS hsum, \
+                 argMax(histogram_bounds, timestamp) AS hbounds, \
+                 argMax(histogram_bucket_counts, timestamp) AS hbuckets \
+             FROM metrics \
+             WHERE {where_sql} AND {HISTOGRAM_ROW} AND temporality = 'cumulative' \
+             GROUP BY bucket_ms, series{pre_group} \
+             ORDER BY series ASC, bucket_ms ASC, latest_ms ASC"
+        );
+        // Streamed in (series, bucket) order into the window fold: memory
+        // holds one row and the output windows, not every snapshot scanned.
+        // A snapshot taken before the query start is only a baseline, even
+        // when its bucket overlaps the start.
+        let start = query.start_time;
+        let mut fold = histogram_window::CumulativeWindows::new(
+            start,
+            |s: &histogram_window::CumulativeSnapshot<Vec<String>>| {
+                histogram_window::snapshot_in_range(s.timestamp, start)
+            },
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        let mut cursor = bind_filters(self.read.query(&cumulative_sql), scan_from)
+            .fetch::<ChCumulativeSnapshotRow>()
+            .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?;
+        while let Some(r) = cursor
+            .next()
+            .await
+            .map_err(|e| ch_query_err("query_metrics histogram (cumulative)", e))?
+        {
+            let (Some(bucket), Some(timestamp)) = (
+                chrono::Utc.timestamp_millis_opt(r.bucket_ms).single(),
+                chrono::Utc.timestamp_millis_opt(r.latest_ms).single(),
+            ) else {
+                continue;
+            };
+            fold.push(histogram_window::CumulativeSnapshot {
+                series: r.series,
+                group: r.series_values,
+                bucket,
+                timestamp,
+                start_time: (r.start_ms >= 0)
+                    .then(|| chrono::Utc.timestamp_millis_opt(r.start_ms).single())
+                    .flatten(),
+                count: r.hcount,
+                sum: r.hsum,
+                bounds: r.hbounds,
+                bucket_counts: r.hbuckets,
+            });
+        }
+        let (windows, truncated) = fold.finish();
+        if truncated {
+            tracing::warn!(
+                project_id = query.project_id,
+                metric_name = ?query.metric_name,
+                limit,
+                "query_metrics: cumulative histogram windows exceed the row limit; \
+                 the latest buckets are omitted (narrow the time range or widen the bucket)"
+            );
+        }
+        for ((bucket, group), summary) in windows {
+            let key = (bucket.timestamp_millis(), group);
+            match hist_map.get_mut(&key) {
+                Some(existing) => histogram_window::merge_summary(existing, summary),
+                None => {
+                    hist_map.insert(key, summary);
+                }
+            }
+        }
+
+        Ok(hist_map)
+        }
+        .await;
+        let hist_map = match histograms {
+            Ok(windows) => windows,
+            Err(error) if !rows.is_empty() => {
+                tracing::warn!(
+                    project_id = query.project_id,
+                    metric_name = ?query.metric_name,
+                    error = %error,
+                    "query_metrics: histogram windows could not be read; \
+                     returning the scalar series only"
+                );
+                std::collections::HashMap::new()
+            }
+            Err(error) => return Err(error),
+        };
+
         let group_keys = query.group_by.clone();
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                // Look up the temporality-correct histogram summary (None for
-                // gauge/sum metrics, which produce no histogram rows).
-                let histogram_summary = hist_map
-                    .get(&(r.bucket_ms, r.series_values.clone()))
-                    .cloned();
-                let series_key = if group_keys.is_empty() {
-                    None
-                } else {
-                    Some(
-                        group_keys
-                            .iter()
-                            .cloned()
-                            .zip(r.series_values)
-                            .collect::<Vec<(String, String)>>(),
-                    )
-                };
+        let series_key_of = |values: Vec<String>| -> Option<Vec<(String, String)>> {
+            if group_keys.is_empty() {
+                None
+            } else {
+                Some(group_keys.iter().cloned().zip(values).collect())
+            }
+        };
+        // Each result carries its group values, so the row limit keeps the
+        // same (bucket, group) keys the histogram readers selected: all of
+        // them order groups by their values. Scalar rows never include
+        // histogram points, so a scalar row and a histogram window with the
+        // same key (a query over several metrics) are different data and
+        // both are returned, scalar first.
+        let mut buckets: Vec<(Vec<String>, MetricBucket)> =
+            Vec::with_capacity(rows.len() + hist_map.len());
+        for r in rows {
+            buckets.push((
+                r.series_values.clone(),
                 MetricBucket {
                     bucket: chrono::Utc
                         .timestamp_millis_opt(r.bucket_ms)
@@ -3453,11 +3800,31 @@ impl OtelStorage for ClickHouseOtelStorage {
                         Some(qq) => vec![(qq, r.agg_value)],
                         None => Vec::new(),
                     },
-                    histogram_summary,
-                    series_key,
-                }
-            })
-            .collect())
+                    histogram_summary: None,
+                    series_key: series_key_of(r.series_values),
+                },
+            ));
+        }
+        for ((bucket_ms, values), summary) in hist_map {
+            let Some(bucket) = chrono::Utc.timestamp_millis_opt(bucket_ms).single() else {
+                continue;
+            };
+            buckets.push((
+                values.clone(),
+                histogram_window::histogram_bucket(
+                    bucket,
+                    series_key_of(values),
+                    summary,
+                    query.aggregation,
+                ),
+            ));
+        }
+        buckets.sort_by(|(ga, a), (gb, b)| a.bucket.cmp(&b.bucket).then_with(|| ga.cmp(gb)));
+        histogram_window::truncate_to_keys(
+            &mut buckets,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        Ok(buckets.into_iter().map(|(_, b)| b).collect())
     }
 
     /// List distinct metric names for a project from the CH `metrics` table.
@@ -3578,6 +3945,10 @@ impl OtelStorage for ClickHouseOtelStorage {
 
     async fn query_logs(&self, query: LogQuery) -> StorageResult<Vec<LogRecord>> {
         self.inner.query_logs(query).await
+    }
+
+    async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
+        self.inner.count_logs(query).await
     }
 
     // ── Cross-project trace refs — native ClickHouse (ADR-027) ──────────────
@@ -4256,26 +4627,26 @@ mod tests {
         assert_eq!(str_to_span_status("BOGUS"), SpanStatusCode::Unset);
     }
 
-    // ── escape_like_pattern tests ─────────────────────────────────────────
+    // ── escape_like tests ─────────────────────────────────────────
 
     #[test]
     fn escape_plain_pattern_unchanged() {
-        assert_eq!(escape_like_pattern("hello"), "hello");
-        assert_eq!(escape_like_pattern("GET /api/v1"), "GET /api/v1");
+        assert_eq!(escape_like("hello"), "hello");
+        assert_eq!(escape_like("GET /api/v1"), "GET /api/v1");
     }
 
     #[test]
     fn escape_percent_metachar() {
         // A literal '%' in the user pattern must become '\%' so it does not
         // act as a wildcard in the LIKE expression.
-        assert_eq!(escape_like_pattern("%"), "\\%");
-        assert_eq!(escape_like_pattern("50%"), "50\\%");
+        assert_eq!(escape_like("%"), "\\%");
+        assert_eq!(escape_like("50%"), "50\\%");
     }
 
     #[test]
     fn escape_underscore_metachar() {
-        assert_eq!(escape_like_pattern("_id"), "\\_id");
-        assert_eq!(escape_like_pattern("user_name"), "user\\_name");
+        assert_eq!(escape_like("_id"), "\\_id");
+        assert_eq!(escape_like("user_name"), "user\\_name");
     }
 
     #[test]
@@ -4283,18 +4654,18 @@ mod tests {
         // A literal backslash must become '\\' and must be processed before
         // the other replacements so that introduced backslashes are not
         // double-escaped.
-        assert_eq!(escape_like_pattern("\\"), "\\\\");
+        assert_eq!(escape_like("\\"), "\\\\");
         // A pattern with both a backslash and a %:
         //   input:  `\%`  (backslash then percent)
         //   want:   `\\\%` (escaped backslash, then escaped percent)
-        assert_eq!(escape_like_pattern("\\%"), "\\\\\\%");
+        assert_eq!(escape_like("\\%"), "\\\\\\%");
     }
 
     #[test]
     fn wrapped_escaped_pattern_is_correct() {
         // Full round-trip: user types "50%" → ILIKE pattern "%50\%%"
         let pattern = "50%";
-        let wrapped = format!("%{}%", escape_like_pattern(pattern));
+        let wrapped = format!("%{}%", escape_like(pattern));
         assert_eq!(wrapped, "%50\\%%");
     }
 

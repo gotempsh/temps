@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth, Role};
 use temps_core::{
     error_builder::{bad_request, forbidden, internal_server_error, not_found},
     problemdetails::{self, Problem},
@@ -33,6 +33,20 @@ use super::types::{
 };
 use crate::errors::EmailError;
 use crate::services::{CreateDomainRequest, ImportDomainRequest};
+
+/// Turn a domain-service failure into its Problem Details, logging a caller
+/// mistake (a missing provider or domain, rejected credentials) as a warning
+/// and only a real server fault as an error.
+fn domain_operation_problem(operation: &str, error: EmailError) -> Problem {
+    let message = error.to_string();
+    let problem = Problem::from(error);
+    if problem.status_code.is_server_error() {
+        error!("Failed to {operation}: {message}");
+    } else {
+        warn!("Refused to {operation}: {message}");
+    }
+    problem
+}
 
 /// Map every EmailError variant to its correct HTTP status + real error message.
 ///
@@ -62,6 +76,17 @@ impl From<EmailError> for Problem {
                 .with_title("Sender Domain Not Authorized")
                 .with_detail(error.to_string()),
 
+            EmailError::DomainControlUnprovable { .. } => {
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Sender Domain Needs An Administrator")
+                    .with_detail(error.to_string())
+            }
+
+            EmailError::ReceivingStillConfigured { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Receiving Still Configured")
+                    .with_detail(error.to_string())
+            }
             EmailError::IdempotencyConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Idempotency Key Conflict")
                 .with_detail(error.to_string()),
@@ -92,6 +117,13 @@ impl From<EmailError> for Problem {
             // and distinguishes this from an InvalidCredentials rejection.
             EmailError::ProviderUnreachable { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Provider Unreachable")
+                .with_detail(error.to_string()),
+
+            // Temps gave up waiting on the provider. 504 says the upstream did
+            // not answer in time, which is what happened -- distinct from a
+            // 502 "could not reach it at all".
+            EmailError::ProviderTimeout { .. } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
+                .with_title("Provider Timed Out")
                 .with_detail(error.to_string()),
 
             // The domain's Temps-side record is already gone by the time this
@@ -196,7 +228,7 @@ pub async fn list_email_domain_projects(
         .list_authorized_projects(id)
         .await
         .map_err(Problem::from)?;
-    if !(auth.is_admin() || auth.has_role(&Role::PlatformAdmin)) {
+    if !(auth.bypasses_project_membership()) {
         if let (Some(checker), Some(user_id)) =
             (state.project_access_checker.as_ref(), auth.user_id_opt())
         {
@@ -340,7 +372,7 @@ pub async fn revoke_email_domain_project(
 /// caller may operate a project, but it does not prove authority over an
 /// arbitrary verified sender domain. Until domains have an explicit owner,
 /// only an instance administrator may change domain-to-project grants.
-fn require_global_sender_domain_authority(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
+fn require_global_sender_domain_authority(auth: &temps_authz::AuthContext) -> Result<(), Problem> {
     if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
         return Ok(());
     }
@@ -355,7 +387,7 @@ fn require_global_sender_domain_authority(auth: &temps_auth::AuthContext) -> Res
 
 async fn require_domain_project_change_audit(
     state: &AppState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     domain_id: i32,
     project_id: i32,
@@ -382,13 +414,19 @@ async fn require_domain_project_change_audit(
             error!(
                 "Refusing unaudited email-domain project {action} for domain {domain_id}, project {project_id}: {error}"
             );
-            internal_server_error()
-                .title("Audit Log Unavailable")
-                .detail("The sender-domain change was not applied because its audit record could not be stored")
-                .build()
+            domain_change_audit_problem()
         })?;
 
     Ok(correlation_id)
+}
+
+fn domain_change_audit_problem() -> Problem {
+    internal_server_error()
+        .title("Audit Log Unavailable")
+        .detail(
+            "The sender-domain change was not applied because its audit record could not be stored",
+        )
+        .build()
 }
 
 /// Browser sessions carry ambient cookie credentials, so unsafe requests must
@@ -397,8 +435,8 @@ async fn require_domain_project_change_audit(
 /// cookies, but it is not same-origin. Bearer-authenticated API/CLI clients do
 /// not use ambient credentials and therefore do not need browser origin
 /// headers.
-fn require_same_origin_session(
-    auth: &temps_auth::AuthContext,
+pub(super) fn require_same_origin_session(
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
 ) -> Result<(), Problem> {
     if !auth.is_session() || request_is_same_origin(metadata) {
@@ -532,6 +570,11 @@ pub async fn import_email_domain(
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Email provider not found"),
+        (status = 409, description = "Domain already exists"),
+        (status = 422, description = "The email provider rejected its credentials"),
+        (status = 502, description = "Email provider unreachable"),
+        (status = 504, description = "Email provider timed out"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -553,12 +596,7 @@ pub async fn create_email_domain(
         .domain_service
         .create(create_request)
         .await
-        .map_err(|e| {
-            error!("Failed to create email domain: {}", e);
-            internal_server_error()
-                .detail(format!("Failed to create domain: {}", e))
-                .build()
-        })?;
+        .map_err(|e| domain_operation_problem("create email domain", e))?;
 
     // Create audit log
     let audit = EmailDomainCreatedAudit {
@@ -852,12 +890,11 @@ pub async fn verify_domain(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
 
-    let result = state.domain_service.verify(id).await.map_err(|e| {
-        error!("Failed to verify email domain: {}", e);
-        internal_server_error()
-            .detail(format!("Failed to verify domain: {}", e))
-            .build()
-    })?;
+    let result = state
+        .domain_service
+        .verify(id)
+        .await
+        .map_err(|e| domain_operation_problem(&format!("verify email domain {id}"), e))?;
 
     // Create audit log
     let audit = EmailDomainVerifiedAudit {
@@ -924,6 +961,7 @@ pub async fn verify_domain(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The domain still receives mail; remove receiving for it first"),
         (status = 500, description = "Internal server error (includes provider-side cleanup failure; the local record is still deleted)")
     ),
     security(("bearer_auth" = []))
@@ -947,6 +985,11 @@ pub async fn delete_email_domain(
         .domain_service
         .delete(id, query.delete_from_provider)
         .await;
+    // Only a deletion that happened is audited.
+    let delete_result = match delete_result {
+        Err(error) if !local_record_deleted(&error) => return Err(error.into()),
+        other => other,
+    };
 
     // The domain's Temps-side row is gone in both the success case and the
     // ProviderCleanupFailed case (see DomainService::delete) -- audit the
@@ -969,6 +1012,15 @@ pub async fn delete_email_domain(
     delete_result?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether `DomainService::delete` removed the Temps-side record before
+/// failing with `error`. Only `ProviderCleanupFailed` comes after the row is
+/// gone; every other error (receiving still set up, a database error, a
+/// provider failure before the row was touched) changed nothing, so nothing
+/// is audited for it.
+fn local_record_deleted(error: &EmailError) -> bool {
+    matches!(error, EmailError::ProviderCleanupFailed { .. })
 }
 
 /// Setup DNS records for an email domain using a configured DNS provider
@@ -1230,10 +1282,46 @@ async fn create_dns_record(
 
 #[cfg(test)]
 mod tests {
-    use super::{request_is_same_origin, require_global_sender_domain_authority};
+    use super::{
+        domain_change_audit_problem, request_is_same_origin, require_global_sender_domain_authority,
+    };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use temps_auth::{AuthContext, Role};
+    use temps_authz::{AuthContext, Role};
     use temps_core::RequestMetadata;
+
+    #[test]
+    fn only_a_deletion_that_happened_is_audited() {
+        assert!(super::local_record_deleted(
+            &crate::errors::EmailError::ProviderCleanupFailed {
+                domain: "example.com".into(),
+                reason: "timeout".into(),
+            }
+        ));
+        for error in [
+            crate::errors::EmailError::ReceivingStillConfigured {
+                resource: "email domain",
+                id: 1,
+                receiving_domains: "in.example.com".into(),
+            },
+            crate::errors::EmailError::Database(sea_orm::DbErr::Custom("connection reset".into())),
+            crate::errors::EmailError::Decryption("bad key".into()),
+            crate::errors::EmailError::DomainNotFound(1),
+        ] {
+            assert!(!super::local_record_deleted(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn domain_change_audit_failure_problem_is_stable() {
+        let problem = domain_change_audit_problem();
+
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["title"], "Audit Log Unavailable");
+        assert_eq!(
+            problem.body["detail"],
+            "The sender-domain change was not applied because its audit record could not be stored"
+        );
+    }
 
     fn auth_with_role(role: Role) -> AuthContext {
         let now = chrono::Utc::now();

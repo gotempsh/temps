@@ -12,6 +12,7 @@ export type { FeatureMaturity } from '../api/types.gen.js'
 const COMMAND_FEATURE_KEYS: Readonly<Record<string, string>> = {
   analytics: 'web-analytics',
   funnels: 'funnels',
+  surveys: 'surveys',
   errors: 'error-tracking',
   metrics: 'otel-traces-metrics',
   traces: 'otel-traces-metrics',
@@ -25,6 +26,7 @@ const COMMAND_FEATURE_KEYS: Readonly<Record<string, string>> = {
   'ip-access': 'ip-access-geo',
   incidents: 'status-pages',
   sandbox: 'sandboxes-preview-environments',
+  'preview-gateway': 'sandboxes-preview-environments',
   workflow: 'ai-agents-workflows',
   revenue: 'revenue-tracking',
   'session-replay': 'session-replay',

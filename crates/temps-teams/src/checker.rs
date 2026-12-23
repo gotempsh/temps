@@ -146,6 +146,15 @@ pub(crate) enum CheckerError {
     },
 
     #[error(
+        "Failed to query team memberships for users {user_ids:?} on project {project_id}: {source}"
+    )]
+    MembersBatchQuery {
+        user_ids: Vec<i32>,
+        project_id: i32,
+        source: sea_orm::DbErr,
+    },
+
+    #[error(
         "A registered MembershipPermissionResolver failed for team member {team_member_id} \
          (user {user_id}, project batch {project_ids:?}): {source}"
     )]
@@ -409,6 +418,80 @@ impl TeamProjectAccessChecker {
             if let Some(allowed) = access.get(&project_id) {
                 self.cache.insert((user_id, project_id), *allowed).await;
             }
+        }
+
+        Ok(access)
+    }
+
+    /// Batch form of the binary access check for many users on one
+    /// project.
+    ///
+    /// At most two database queries for every cache miss together: the
+    /// project's grants, then the live memberships of the missed users in
+    /// the granted teams. An unrestricted project needs only the first.
+    async fn check_users_access_batch(
+        &self,
+        user_ids: &[i32],
+        project_id: i32,
+    ) -> Result<BTreeMap<i32, bool>, CheckerError> {
+        let mut unique_user_ids = user_ids.to_vec();
+        unique_user_ids.sort_unstable();
+        unique_user_ids.dedup();
+
+        let mut access = BTreeMap::new();
+        let mut misses = Vec::new();
+        for user_id in unique_user_ids {
+            if let Some(cached) = self.cache.get(&(user_id, project_id)).await {
+                access.insert(user_id, cached);
+            } else {
+                misses.push(user_id);
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok(access);
+        }
+
+        let granted_team_ids: Vec<i32> = project_team_access::Entity::find()
+            .filter(project_team_access::Column::ProjectId.eq(project_id))
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| CheckerError::AccessGrantQuery { project_id, source })?
+            .into_iter()
+            .map(|grant| grant.team_id)
+            .collect();
+
+        let allowed_users: Option<HashSet<i32>> = if granted_team_ids.is_empty() {
+            // No team has been granted access: unrestricted for everyone.
+            None
+        } else {
+            Some(
+                team_members::Entity::find()
+                    .filter(team_members::Column::UserId.is_in(misses.clone()))
+                    .filter(team_members::Column::TeamId.is_in(granted_team_ids))
+                    // A soft-deleted user keeps their membership rows; see
+                    // `check_uncached`.
+                    .inner_join(users::Entity)
+                    .filter(users::Column::DeletedAt.is_null())
+                    .all(self.db.as_ref())
+                    .await
+                    .map_err(|source| CheckerError::MembersBatchQuery {
+                        user_ids: misses.clone(),
+                        project_id,
+                        source,
+                    })?
+                    .into_iter()
+                    .map(|membership| membership.user_id)
+                    .collect(),
+            )
+        };
+
+        for user_id in misses {
+            let allowed = allowed_users
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&user_id));
+            access.insert(user_id, allowed);
+            self.cache.insert((user_id, project_id), allowed).await;
         }
 
         Ok(access)
@@ -801,7 +884,7 @@ fn permissions_from_resolved_memberships(
 /// Asks a registered [`MembershipPermissionResolver`], if any, what this
 /// membership's own role should resolve to. `Ok(None)` means "use the
 /// fixed role" — also the answer on a binary with no resolver registered.
-async fn resolve_member_side(
+pub(crate) async fn resolve_member_side(
     resolver: Option<&Arc<dyn MembershipPermissionResolver>>,
     membership: &team_members::Model,
 ) -> Result<Option<Vec<Permission>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -886,6 +969,16 @@ impl ProjectAccessChecker for TeamProjectAccessChecker {
         project_ids: &[i32],
     ) -> Result<BTreeMap<i32, bool>, Box<dyn std::error::Error + Send + Sync>> {
         self.check_access_batch(user_id, project_ids)
+            .await
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+    }
+
+    async fn users_can_access_project(
+        &self,
+        user_ids: &[i32],
+        project_id: i32,
+    ) -> Result<BTreeMap<i32, bool>, Box<dyn std::error::Error + Send + Sync>> {
+        self.check_users_access_batch(user_ids, project_id)
             .await
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
@@ -1482,6 +1575,86 @@ mod tests {
             2,
             "cold permission batch is bounded to two queries"
         );
+    }
+
+    #[tokio::test]
+    async fn users_on_a_gated_project_are_checked_in_two_queries_and_cached() {
+        // Arrange: project 42 is granted to team 10, which only user 1 is in.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![sample_grant(42, 10)]])
+                .append_query_results(vec![vec![sample_member(10, 1)]])
+                .into_connection(),
+        );
+        let checker = TeamProjectAccessChecker::new(db.clone());
+
+        // Act: duplicate, unsorted ids are resolved once; the second call has
+        // no queued results, so it must come from the cache.
+        let first = checker
+            .users_can_access_project(&[3, 1, 2, 1], 42)
+            .await
+            .expect("cold batch should resolve");
+        let second = checker
+            .users_can_access_project(&[1, 2, 3], 42)
+            .await
+            .expect("warm batch should use the cache");
+        let single = checker
+            .user_can_access_project(2, 42)
+            .await
+            .expect("the single check shares the cache");
+
+        // Assert.
+        assert_eq!(first, BTreeMap::from([(1, true), (2, false), (3, false)]));
+        assert_eq!(first, second);
+        assert!(!single);
+        drop(checker);
+        let statements = Arc::try_unwrap(db)
+            .expect("checker dropped, leaving one DB reference")
+            .into_transaction_log();
+        assert_eq!(statements.len(), 2, "one grants read, one memberships read");
+        let members = format!("{:?}", statements[1]);
+        assert!(members.contains("\\\"user_id\\\" IN"), "{members}");
+        assert!(members.contains("\\\"deleted_at\\\" IS NULL"), "{members}");
+    }
+
+    #[tokio::test]
+    async fn users_on_an_unrestricted_project_are_allowed_after_one_query() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<project_team_access::Model>::new()])
+                .into_connection(),
+        );
+        let checker = TeamProjectAccessChecker::new(db.clone());
+
+        let access = checker
+            .users_can_access_project(&[5, 4], 7)
+            .await
+            .expect("unrestricted project should resolve");
+
+        assert_eq!(access, BTreeMap::from([(4, true), (5, true)]));
+        drop(checker);
+        let statements = Arc::try_unwrap(db)
+            .expect("checker dropped, leaving one DB reference")
+            .into_transaction_log();
+        assert_eq!(statements.len(), 1, "no memberships read when unrestricted");
+    }
+
+    #[tokio::test]
+    async fn a_failed_memberships_read_fails_the_users_batch_naming_them() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![sample_grant(42, 10)]])
+            .append_query_errors(vec![sea_orm::DbErr::Custom("simulated failure".into())])
+            .into_connection();
+        let checker = new_checker(db);
+
+        let error = checker
+            .users_can_access_project(&[2, 1], 42)
+            .await
+            .expect_err("a failed read must not read as access");
+
+        let message = error.to_string();
+        assert!(message.contains("users [1, 2]"), "{message}");
+        assert!(message.contains("project 42"), "{message}");
     }
 
     #[tokio::test]

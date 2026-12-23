@@ -5,15 +5,20 @@
 //!
 //! This is the implementation behind `temps_core::SelfUpdater`; the HTTP surface
 //! lives in temps-config (`GET/POST /settings/update`). It reuses the download,
-//! checksum and atomic-swap machinery of `temps upgrade` — the only genuinely
-//! new problems here are (a) deciding honestly whether the process will come
-//! back after it exits, and (b) reporting the outcome of an operation that by
-//! definition kills the process that started it.
+//! checksum, Sigstore signature and atomic-swap machinery of `temps upgrade` —
+//! the only genuinely new problems here are (a) deciding honestly whether the
+//! process will come back after it exits, and (b) reporting the outcome of an
+//! operation that by definition kills the process that started it.
 //!
 //! **How the restart works.** Nothing in temps restarts temps. Where a
-//! supervisor is detected (systemd `Restart=always`, launchd `KeepAlive`) the
-//! binary is swapped and the process exits, and the supervisor brings it back
-//! on the new one. Where no supervisor is detected the binary is still
+//! supervisor is detected (systemd, launchd `KeepAlive`) the binary is swapped
+//! and the process exits, and the supervisor brings it back on the new one.
+//! Under systemd the unit's `Restart=` and exit-status settings, read again
+//! right before exiting, pick a status it relaunches on (see
+//! `automatic_restart_plan`); a unit that relaunches on none (`no`,
+//! `on-abnormal`, a `RestartPreventExitStatus=` for both, ...) gets the manual
+//! mode below instead of an outage. Elsewhere the status is
+//! [`RESTART_EXIT_CODE`]. Where no supervisor is detected the binary is still
 //! installed — the operator asked for the update and gets it — but the process
 //! deliberately keeps running the OLD version instead of exiting into an
 //! outage nothing would recover from. The capability says which of the two
@@ -25,7 +30,12 @@
 //! resolved on the next boot by comparing the running version against the
 //! target (`reconcile_journal`). So the console can say "updated to v0.2.0" or
 //! "came back on the old version" instead of the operator staring at a
-//! reconnecting spinner with no idea what happened.
+//! reconnecting spinner with no idea what happened. Where this process serves
+//! the public ports, booting on the target version is not enough: the attempt
+//! stays `pending` until they accept connections, and fails if they never do
+//! (`confirm_public_listeners`, issue #2251).
+
+pub mod handoff;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -33,24 +43,157 @@ use std::sync::{Arc, RwLock};
 use chrono::Utc;
 use temps_core::{
     AvailableUpdate, ReleaseCheckResult, SelfUpdateAttempt, SelfUpdateBlocker,
-    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdatePath, SelfUpdatePhase, SelfUpdatePolicy,
     SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
     UpdateStatusSlot, SELF_UPDATE_JOURNAL_FILE,
 };
 use tracing::{error, info, warn};
 
+use handoff::capability::{HandoffDecision, HandoffFacts, SystemdNotify};
+use handoff::{HandoffPaths, HandoffSupport};
+
 use crate::commands::upgrade::{
-    check_write_permission, create_upgrade_temp_file, current_version_tag, download_asset_to_file,
-    extract_binary_from_tarball_file, fetch_expected_checksum, fetch_latest_release_in_channel,
-    fetch_specific_release, finalize_staged_binary, is_newer_version, is_older_version,
-    platform_target, seal_staged_binary, stage_vm_agent_from_tarball, verify_computed_checksum,
-    GitHubRelease, UpgradeChannel,
+    check_release_channel, check_write_permission, create_upgrade_temp_file, current_version_tag,
+    download_asset_to_file, ensure_signature_published, extract_binary_from_tarball_file,
+    fetch_expected_checksum, fetch_specific_release, finalize_staged_binary, host_unsigned_remedy,
+    platform_target, preflight_staged_binary, seal_staged_binary, stage_vm_agent_from_tarball,
+    verify_computed_checksum, verify_release_asset, ChannelCheck, GitHubRelease,
+    ReleaseTrustSource, UpdateVerdict, UpgradeChannel,
 };
 
 /// Grace period between accepting the update and exiting the process. Long
 /// enough for the 202 response and one status poll to reach the console, so the
 /// UI can show "restarting" instead of an unexplained connection drop.
 const RESTART_GRACE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Exit status of the process handing over to its supervisor after an update,
+/// unless a readable systemd policy relaunches on a clean `0` (see
+/// `automatic_restart_plan`).
+///
+/// Non-zero on purpose. A clean `0` reads as "stopped on purpose" to systemd's
+/// common `Restart=on-failure` and to launchd's `KeepAlive.SuccessfulExit =
+/// false`, which then leave temps down on the new binary; a non-zero status
+/// is relaunched by those and by `Restart=always` alike. 75 is `EX_TEMPFAIL`
+/// ("try again"), which is what the exit means.
+pub(crate) const RESTART_EXIT_CODE: i32 = 75;
+
+/// Bound on asking systemd for the unit's restart policy.
+const SYSTEMCTL_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Which systemd manager runs the unit: the system one, or a user's
+/// (`systemctl --user`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemdScope {
+    System,
+    User,
+}
+
+/// The systemd unit temps runs as and the settings that decide whether systemd
+/// starts it again after it exits. Read at startup for the capability, and
+/// again right before an update exits, so an update never exits into a unit
+/// that will not relaunch it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemdRestartPolicy {
+    pub(crate) unit: String,
+    pub(crate) scope: SystemdScope,
+    /// `Restart=`.
+    pub(crate) restart: String,
+    /// Exit statuses of `SuccessExitStatus=`, counted as a clean exit.
+    pub(crate) success_exit_status: Vec<i32>,
+    /// Exit statuses of `RestartPreventExitStatus=`, never restarted.
+    pub(crate) prevent_exit_status: Vec<i32>,
+    /// Exit statuses of `RestartForceExitStatus=`, always restarted.
+    pub(crate) force_exit_status: Vec<i32>,
+}
+
+impl SystemdRestartPolicy {
+    /// Whether systemd starts the unit again after its main process exits with
+    /// `code`, following systemd.service(5): `RestartPreventExitStatus=` wins,
+    /// then `RestartForceExitStatus=`, then `Restart=`, where 0 and the
+    /// `SuccessExitStatus=` codes are clean exits. `on-abnormal`, `on-abort` and
+    /// `on-watchdog` react to signals, timeouts and watchdogs, never to an exit
+    /// status, and `no` never restarts.
+    pub(crate) fn restarts_on_exit(&self, code: i32) -> bool {
+        if self.prevent_exit_status.contains(&code) {
+            return false;
+        }
+        if self.force_exit_status.contains(&code) {
+            return true;
+        }
+        let clean = code == 0 || self.success_exit_status.contains(&code);
+        match self.restart.as_str() {
+            "always" => true,
+            "on-success" => clean,
+            "on-failure" => !clean,
+            _ => false,
+        }
+    }
+
+    /// The status an update exits with so this unit starts temps again: a clean
+    /// 0 when the unit restarts on it, else [`RESTART_EXIT_CODE`], else `None`
+    /// when no exit brings temps back.
+    pub(crate) fn relaunch_exit_code(&self) -> Option<i32> {
+        [0, RESTART_EXIT_CODE]
+            .into_iter()
+            .find(|code| self.restarts_on_exit(*code))
+    }
+
+    pub(crate) fn relaunches_after_update(&self) -> bool {
+        self.relaunch_exit_code().is_some()
+    }
+
+    /// The command that restarts the unit through the manager that owns it.
+    pub(crate) fn restart_command(&self) -> String {
+        match self.scope {
+            SystemdScope::System => format!("sudo systemctl restart {}", self.unit),
+            SystemdScope::User => format!("systemctl --user restart {}", self.unit),
+        }
+    }
+
+    /// `Restart=` plus the exit-status settings that change its meaning, as
+    /// the operator would write them in the unit.
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = vec![format!("Restart={}", self.restart)];
+        for (key, codes) in [
+            ("SuccessExitStatus", &self.success_exit_status),
+            ("RestartPreventExitStatus", &self.prevent_exit_status),
+            ("RestartForceExitStatus", &self.force_exit_status),
+        ] {
+            if !codes.is_empty() {
+                let codes: Vec<String> = codes.iter().map(i32::to_string).collect();
+                parts.push(format!("{key}={}", codes.join(" ")));
+            }
+        }
+        parts.join(", ")
+    }
+}
+
+/// How a finished update hands over to the new binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartPlan {
+    /// Exit with this status; the supervisor starts the new binary.
+    Exit(i32),
+    /// Keep serving the old binary until the operator restarts temps.
+    Manual,
+}
+
+/// The hand-over for an install whose capability promised an automatic
+/// restart. Under systemd the unit's policy picks the exit status, or turns the
+/// update manual when no exit would bring temps back. An unknown policy and
+/// other supervisors exit with [`RESTART_EXIT_CODE`], which `Restart=always`,
+/// `Restart=on-failure`, launchd's `KeepAlive` and container restart policies
+/// all relaunch.
+pub(crate) fn automatic_restart_plan(
+    supervisor: SupervisorKind,
+    policy: Option<&SystemdRestartPolicy>,
+) -> RestartPlan {
+    match (supervisor, policy) {
+        (SupervisorKind::Systemd, Some(policy)) => policy
+            .relaunch_exit_code()
+            .map_or(RestartPlan::Manual, RestartPlan::Exit),
+        _ => RestartPlan::Exit(RESTART_EXIT_CODE),
+    }
+}
 
 /// What the console should budget for the server to come back: the systemd unit
 /// installed by `deploy.sh` uses `RestartSec=5`, plus boot (migrations, plugin
@@ -61,6 +204,28 @@ const ESTIMATED_RESTART_SECS: u64 = 45;
 /// request (and the spinner behind it) waiting indefinitely.
 const CHECK_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long the new version has, from the start of the check, to accept
+/// connections on its public ports before the update is reported failed.
+/// Pingora alone retries a busy port for 30 s before it gives up.
+const LISTENER_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Wait between two checks of the public ports.
+const LISTENER_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Beside the journal: when the first process on an attempt's target version
+/// started checking its public ports. The deadline counts from there, so a
+/// process that keeps dying before its ports answer (it cannot bind them)
+/// does not restart the window on every boot.
+const LISTENER_CHECK_FILE: &str = "self-update-listener-check.json";
+
+/// What [`LISTENER_CHECK_FILE`] holds.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ListenerCheckStart {
+    /// The attempt it belongs to, by its `started_at`.
+    attempt_started_at: chrono::DateTime<Utc>,
+    first_check_at: chrono::DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 struct UpdaterState {
     phase: SelfUpdatePhase,
@@ -70,6 +235,35 @@ struct UpdaterState {
     migrations_applied: Option<u32>,
     migrations_total: Option<u32>,
     current_migration_name: Option<String>,
+    /// The pre-update lock capacity warning (see
+    /// [`refresh_lock_capacity_warning`]), shown as a caveat.
+    lock_capacity_warning: Option<String>,
+}
+
+/// Re-read the PostgreSQL lock table against the TimescaleDB chunk count and
+/// record the warning, if any, for the update caveat. A check that cannot run
+/// is logged and leaves the previous result in place.
+async fn refresh_lock_capacity_warning(state: &RwLock<UpdaterState>, database_url: &str) {
+    match crate::commands::upgrade::lock_capacity_warning(database_url).await {
+        Ok(warning) => {
+            if let Some(warning) = &warning {
+                warn!("{warning}");
+            }
+            if let Ok(mut state) = state.write() {
+                state.lock_capacity_warning = warning;
+            }
+        }
+        Err(reason) => warn!("Could not check PostgreSQL lock capacity before updating: {reason}"),
+    }
+}
+
+/// The public ports a `temps serve` process serves, and the signal that its
+/// own proxy holds them: what decides whether an update left them serving.
+pub struct PublicListeners {
+    /// `--address` and `--tls-address` under `--role=all`; empty under
+    /// `--role=console`, whose proxy is another process.
+    pub addresses: Vec<String>,
+    pub bound: temps_proxy::fatal_service::ListenersBound,
 }
 
 /// Replaces the on-disk binary and exits so the supervisor restarts it.
@@ -82,6 +276,10 @@ pub struct BinarySelfUpdater {
     /// the settings toggle, nothing reachable over HTTP can clear it.
     disabled_by_flag: bool,
     supervisor: SupervisorKind,
+    /// The unit's `Restart=` setting when `supervisor` is systemd and it could
+    /// be read. `None` keeps the automatic restart: the non-zero exit status
+    /// already covers the two policies that relaunch on one.
+    systemd_restart: Option<SystemdRestartPolicy>,
     /// Split-topology note supplied by the caller, merged into `caveats()`.
     topology_caveat: Option<String>,
     /// Shared notice slot the background notifier also writes. An on-demand
@@ -95,6 +293,22 @@ pub struct BinarySelfUpdater {
     /// forwarded to the migrate child as the flag (so it does not depend on the
     /// child inheriting the environment).
     pre_migration_backup: bool,
+    /// The public proxy's addresses when this process serves them
+    /// (`--role=all`): an update is a success only once they accept
+    /// connections. Empty when another process does (`--role=console`).
+    public_listeners: Vec<String>,
+    /// Turns true once this process's own proxy holds those listeners. A
+    /// connection alone could be answered by another program on the port.
+    listeners_bound: temps_proxy::fatal_service::ListenersBound,
+    /// What this process needs to hand its public listeners to a successor
+    /// instead of exiting (ADR-130). `None` where the caller cannot support
+    /// one at all — a `--role=console` process, or a host whose Pingora
+    /// server is not in this process.
+    handoff: Option<Arc<HandoffSupport>>,
+    /// What the systemd unit declares about notifications, read once at
+    /// startup (`systemctl show` is a subprocess; the capability endpoint is
+    /// polled). `None` under any other supervisor, and until the read lands.
+    systemd_notify: Arc<RwLock<Option<SystemdNotify>>>,
 }
 
 impl BinarySelfUpdater {
@@ -107,6 +321,11 @@ impl BinarySelfUpdater {
     /// relying on environment inheritance, because the parent may have received
     /// it as a `--database-url` flag (not in env) and a naively-spawned child
     /// would then hard-fail clap's required-arg check.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every argument is a distinct process-wide fact or handle this updater owns \
+                  for the life of the process; grouping them would only rename them"
+    )]
     pub fn new(
         data_dir: PathBuf,
         disabled_by_flag: bool,
@@ -114,6 +333,8 @@ impl BinarySelfUpdater {
         update_status: Arc<UpdateStatusSlot>,
         database_url: String,
         pre_migration_backup: bool,
+        public: PublicListeners,
+        handoff: Option<HandoffSupport>,
     ) -> Self {
         let binary_path = std::env::current_exe()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -123,8 +344,14 @@ impl BinarySelfUpdater {
             });
 
         let supervisor = detect_supervisor();
+        let systemd_restart = match supervisor {
+            SupervisorKind::Systemd => read_systemd_restart_policy(),
+            _ => None,
+        };
         info!(
             supervisor = supervisor.as_str(),
+            systemd_unit = systemd_restart.as_ref().map(|p| p.unit.as_str()),
+            systemd_restart = systemd_restart.as_ref().map(|p| p.describe()),
             binary = %binary_path.display(),
             disabled_by_flag,
             "Self-update capability initialized"
@@ -135,18 +362,219 @@ impl BinarySelfUpdater {
             data_dir,
             disabled_by_flag,
             supervisor,
+            systemd_restart,
             topology_caveat,
             update_status,
             state: Arc::new(RwLock::new(UpdaterState::default())),
             database_url,
             pre_migration_backup,
+            public_listeners: public.addresses,
+            listeners_bound: public.bound,
+            handoff: handoff.map(Arc::new),
+            systemd_notify: Arc::new(RwLock::new(None)),
         };
 
         let last_attempt = updater.reconcile_journal();
         if let Ok(mut state) = updater.state.write() {
             state.last_attempt = last_attempt;
         }
+        // So the version page can show the lock capacity caveat before the
+        // operator clicks, without waiting for a manual check.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = updater.state.clone();
+            let database_url = updater.database_url.clone();
+            runtime.spawn(async move {
+                refresh_lock_capacity_warning(&state, &database_url).await;
+            });
+            // Whether a handoff is possible depends on the unit's `Type=` and
+            // `NotifyAccess=`, which only `systemctl show` knows. Read once,
+            // off the startup path: the capability endpoint is polled, and
+            // spawning a subprocess per poll is not what a poll should cost.
+            if supervisor == SupervisorKind::Systemd && updater.handoff.is_some() {
+                let notify = updater.systemd_notify.clone();
+                runtime.spawn(async move {
+                    let read = match handoff::probes::systemd_unit_name() {
+                        Some((unit, scope)) => {
+                            handoff::probes::read_systemd_notify(&unit, scope).await
+                        }
+                        None => None,
+                    };
+                    match &read {
+                        Some(read) => info!(
+                            service_type = %read.service_type,
+                            notify_access = %read.notify_access,
+                            notify_socket = read.notify_socket,
+                            accepts_main_pid = read.accepts_main_pid(),
+                            "Read the systemd unit's notify settings for zero-downtime updates"
+                        ),
+                        None => info!(
+                            "Could not read the systemd unit's notify settings; updates will \
+                             restart rather than hand their listeners over"
+                        ),
+                    }
+                    if let Ok(mut notify) = notify.write() {
+                        *notify = read;
+                    }
+                });
+            }
+        }
         updater
+    }
+
+    /// The facts the handoff decision is made from, read fresh so the memory
+    /// figures are the ones the operator would see now. Three small `/proc`
+    /// reads; the unit's settings are the cached startup read.
+    fn handoff_facts(&self) -> HandoffFacts {
+        HandoffFacts {
+            serves_public_ports: !self.public_listeners.is_empty() && self.handoff.is_some(),
+            linux: cfg!(target_os = "linux"),
+            supervisor: self.supervisor,
+            notify: self
+                .systemd_notify
+                .read()
+                .ok()
+                .and_then(|notify| notify.clone()),
+            memory: handoff::probes::read_memory_headroom(),
+            socket_paths_fit: handoff::socket_paths_fit(&self.data_dir),
+        }
+    }
+
+    /// How this install would put a new binary into service, and why.
+    fn handoff_decision(&self) -> HandoffDecision {
+        handoff::capability::decide(&self.handoff_facts(), self.restart_mode())
+    }
+
+    /// What the console should wait for an automatic restart to report its
+    /// outcome: the restart, plus, where this process serves the public
+    /// ports, the time their check may take. Otherwise a check still running
+    /// would read in the console as a server that has not come back.
+    fn estimated_restart_secs(&self) -> u64 {
+        if self.public_listeners.is_empty() {
+            ESTIMATED_RESTART_SECS
+        } else {
+            ESTIMATED_RESTART_SECS + LISTENER_CONFIRM_DEADLINE.as_secs()
+        }
+    }
+
+    /// Whether `attempt` is waiting for this process's public ports: it
+    /// targeted the running version and has not been decided.
+    fn awaits_listeners(&self, attempt: &SelfUpdateAttempt) -> bool {
+        !self.public_listeners.is_empty()
+            && attempt.status == SelfUpdateStatus::Pending
+            && attempt.to_version.as_deref() == Some(current_version_tag().as_str())
+    }
+
+    /// Decide an attempt left `pending` by [`Self::reconcile_journal`]: a
+    /// success once this process's proxy holds every public listener and
+    /// each accepts connections, a failure if that is still not so after
+    /// [`LISTENER_CONFIRM_DEADLINE`]. Returns at once when nothing waits. Run
+    /// once per process, after startup begins.
+    pub(crate) async fn confirm_public_listeners(&self) {
+        self.confirm_public_listeners_within(LISTENER_CONFIRM_DEADLINE, LISTENER_PROBE_INTERVAL)
+            .await;
+    }
+
+    async fn confirm_public_listeners_within(
+        &self,
+        deadline: std::time::Duration,
+        interval: std::time::Duration,
+    ) {
+        let waiting = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.last_attempt.clone())
+            .filter(|attempt| self.awaits_listeners(attempt));
+        let Some(mut attempt) = waiting else {
+            return;
+        };
+        // What is left of the window the first boot on this version opened.
+        let spent = (Utc::now() - self.listener_check_started(&attempt))
+            .to_std()
+            .unwrap_or_default();
+        let remaining = deadline.saturating_sub(spent);
+        let started = tokio::time::Instant::now();
+        // Bound by this process first: before that, whatever answers on the
+        // port (another program, the startup bind check) is not the proxy.
+        let outcome = if self.listeners_bound.wait(remaining).await {
+            super::listener_probe::wait_for_listeners(
+                &self.public_listeners,
+                remaining.saturating_sub(started.elapsed()),
+                interval,
+            )
+            .await
+        } else {
+            Err(self.public_listeners.clone())
+        };
+        record_listener_outcome(&mut attempt, outcome, &self.binary_path, deadline);
+
+        // The journal is written under the state lock, which a new attempt
+        // takes in `try_claim` before it writes its own journal. So either
+        // this write lands first and the new attempt's replaces it, or a new
+        // attempt is under way (or done) and this one is no longer the last.
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_ours = !state.phase.is_active()
+            && state.last_attempt.as_ref().is_some_and(|current| {
+                current.started_at == attempt.started_at
+                    && current.status == SelfUpdateStatus::Pending
+            });
+        if !still_ours {
+            return;
+        }
+        match write_journal(&self.journal_path(), &attempt) {
+            // Only once the outcome is on disk: otherwise the next boot
+            // retries within the window this one started, not a new one.
+            Ok(()) => self.forget_listener_check(),
+            Err(e) => warn!("Could not persist the self-update outcome: {}", e),
+        }
+        state.last_attempt = Some(attempt);
+    }
+
+    /// When the check of `attempt`'s public ports began: as recorded by an
+    /// earlier boot on its version, or now, recorded for the next one. An
+    /// unreadable or unwritable record degrades to now, which only means the
+    /// window starts over.
+    fn listener_check_started(&self, attempt: &SelfUpdateAttempt) -> chrono::DateTime<Utc> {
+        let path = self.data_dir.join(LISTENER_CHECK_FILE);
+        let recorded = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ListenerCheckStart>(&bytes).ok())
+            .filter(|check| check.attempt_started_at == attempt.started_at);
+        if let Some(check) = recorded {
+            return check.first_check_at;
+        }
+        let check = ListenerCheckStart {
+            attempt_started_at: attempt.started_at,
+            first_check_at: Utc::now(),
+        };
+        let written = serde_json::to_vec(&check)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&path, bytes));
+        if let Err(e) = written {
+            warn!(path = %path.display(), "Could not record when the self-update listener check began: {}", e);
+        }
+        check.first_check_at
+    }
+
+    /// Re-read the attempt record from disk.
+    ///
+    /// A successor read the journal when it was built, which was before the
+    /// process it took over from wrote the record of the very update that
+    /// started it. Without this the console would keep reporting the update
+    /// before last.
+    pub(crate) fn refresh_last_attempt(&self) {
+        match read_journal(&self.journal_path()) {
+            Ok(Some(attempt)) => {
+                if let Ok(mut state) = self.state.write() {
+                    state.last_attempt = Some(attempt);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!("Could not re-read the self-update journal after the handoff: {e}"),
+        }
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -187,12 +615,38 @@ impl BinarySelfUpdater {
         let awaiting_manual_restart = attempt.status == SelfUpdateStatus::InstalledPendingRestart;
         attempt.finished_at = Some(Utc::now());
         if attempt.to_version.as_deref() == Some(running.as_str()) {
-            attempt.status = SelfUpdateStatus::Succeeded;
-            info!(
-                from = %attempt.from_version,
-                to = %running,
-                "Self-update completed: restarted on the new version"
-            );
+            if self.public_listeners.is_empty() {
+                attempt.status = SelfUpdateStatus::Succeeded;
+                info!(
+                    from = %attempt.from_version,
+                    to = %running,
+                    "Self-update completed: restarted on the new version"
+                );
+            } else if self.listener_window_spent(&attempt) {
+                // Earlier boots on this version used up the window without
+                // their ports ever answering: they kept dying first, for
+                // example on a port another program holds. Decided here,
+                // before this boot can die the same way.
+                record_listener_outcome(
+                    &mut attempt,
+                    Err(self.public_listeners.clone()),
+                    &self.binary_path,
+                    LISTENER_CONFIRM_DEADLINE,
+                );
+            } else {
+                // Decided by `confirm_public_listeners` once the public ports
+                // answer, or not. Left `pending` on disk too, so a process that
+                // dies before they do (it cannot bind them) is checked again on
+                // the next boot instead of having been called a success.
+                attempt.status = SelfUpdateStatus::Pending;
+                attempt.finished_at = None;
+                info!(
+                    from = %attempt.from_version,
+                    to = %running,
+                    listeners = ?self.public_listeners,
+                    "Restarted on the new version; the update succeeds once the public ports accept connections"
+                );
+            }
         } else if awaiting_manual_restart {
             // Still on the old binary, but nothing ever promised otherwise:
             // this install is waiting on a restart the operator hasn't done.
@@ -227,10 +681,34 @@ impl BinarySelfUpdater {
             );
         }
 
-        if let Err(e) = write_journal(&path, &attempt) {
-            warn!("Could not persist resolved self-update journal: {}", e);
+        match write_journal(&path, &attempt) {
+            Ok(()) if attempt.status != SelfUpdateStatus::Pending => self.forget_listener_check(),
+            Ok(()) => {}
+            Err(e) => warn!("Could not persist resolved self-update journal: {}", e),
         }
         Some(attempt)
+    }
+
+    /// Whether the boots on `attempt`'s version have used up the window for
+    /// its public ports. Records the window's start on the first boot,
+    /// synchronously, so a process that dies before any task runs still
+    /// counts toward it.
+    fn listener_window_spent(&self, attempt: &SelfUpdateAttempt) -> bool {
+        let spent = (Utc::now() - self.listener_check_started(attempt))
+            .to_std()
+            .unwrap_or_default();
+        spent >= LISTENER_CONFIRM_DEADLINE
+    }
+
+    /// Drop the record of when the listener check began, once the attempt it
+    /// belongs to is decided on disk.
+    fn forget_listener_check(&self) {
+        let check = self.data_dir.join(LISTENER_CHECK_FILE);
+        if let Err(e) = std::fs::remove_file(&check) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %check.display(), "Could not remove the self-update listener check: {}", e);
+            }
+        }
     }
 
     /// The command an operator runs by hand when the API path is unavailable.
@@ -245,12 +723,46 @@ impl BinarySelfUpdater {
         }
     }
 
+    /// The systemd unit's restart policy when it is known not to relaunch temps
+    /// after an update exits.
+    fn systemd_policy_without_relaunch(&self) -> Option<&SystemdRestartPolicy> {
+        if self.supervisor != SupervisorKind::Systemd {
+            return None;
+        }
+        self.systemd_restart
+            .as_ref()
+            .filter(|policy| !policy.relaunches_after_update())
+    }
+
+    /// How this install picks up a new binary. The supervisor decides, except
+    /// that a systemd unit whose `Restart=` would not relaunch temps gets the
+    /// manual mode: exiting there is an outage nothing recovers from.
+    fn restart_mode(&self) -> SelfUpdateRestartMode {
+        if self.systemd_policy_without_relaunch().is_some() {
+            return SelfUpdateRestartMode::Manual;
+        }
+        self.supervisor.restart_mode()
+    }
+
     /// Everything true about this install that the operator should know before
     /// clicking, but that does not stop the update. Composed rather than
     /// single-valued because a split-topology console in a container has two
     /// separate things worth saying.
     fn caveats(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(policy) = self.systemd_policy_without_relaunch() {
+            parts.push(format!(
+                "temps runs as the systemd unit {unit} with {settings}, which does not start it \
+                 again after it exits. The new binary will be installed and temps will keep \
+                 serving the current version until you run `{command}`. Set Restart=always in \
+                 the unit, without a RestartPreventExitStatus= for 0 or {code}, to let updates \
+                 restart temps on their own.",
+                unit = policy.unit,
+                settings = policy.describe(),
+                command = policy.restart_command(),
+                code = RESTART_EXIT_CODE,
+            ));
+        }
         match self.supervisor {
             SupervisorKind::Container => parts.push(
                 "This server runs in a container. The new binary is written into the container's \
@@ -269,6 +781,14 @@ impl BinarySelfUpdater {
         }
         if let Some(topology) = &self.topology_caveat {
             parts.push(topology.clone());
+        }
+        if let Some(warning) = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.lock_capacity_warning.clone())
+        {
+            parts.push(warning);
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
@@ -333,7 +853,37 @@ impl BinarySelfUpdater {
                 format!("An update is already running ({}).", phase.as_str()),
             ));
         }
+        if phase == SelfUpdatePhase::PendingRestart {
+            return Some((
+                SelfUpdateBlocker::InProgress,
+                self.awaiting_restart_reason(),
+            ));
+        }
         None
+    }
+
+    /// Why another update waits while an installed one has not been activated:
+    /// a second install would overwrite the rollback copy of the version still
+    /// serving, and leave the console unable to say which install a restart
+    /// activates.
+    fn awaiting_restart_reason(&self) -> String {
+        let installed = self
+            .state
+            .read()
+            .ok()
+            .and_then(|s| s.last_attempt.as_ref().and_then(|a| a.to_version.clone()))
+            .unwrap_or_else(|| "A new version".to_string());
+        let restart = match self.systemd_restart.as_ref() {
+            Some(policy) if self.supervisor == SupervisorKind::Systemd => {
+                format!("run `{}`", policy.restart_command())
+            }
+            _ => "restart temps".to_string(),
+        };
+        format!(
+            "{installed} is installed and waits for a restart to take effect. To activate it, \
+             {restart}. Another update can be installed after that restart, so the copy of the \
+             version serving now stays available for rollback."
+        )
     }
 
     /// Test-only: production code moves the phase through `try_claim` and the
@@ -358,7 +908,7 @@ impl BinarySelfUpdater {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.phase.is_active() {
+        if state.phase.is_active() || state.phase == SelfUpdatePhase::PendingRestart {
             return Err(SelfUpdateError::AlreadyRunning {
                 phase: state.phase.as_str(),
             });
@@ -369,21 +919,35 @@ impl BinarySelfUpdater {
     }
 }
 
-/// Refuse to install an older release just because it is the newest on the
-/// tracked channel -- e.g. a nightly install whose channel was switched to
-/// beta, where the newest beta predates the running nightly. Rolling back is
-/// still possible, but only by pinning the version explicitly.
+/// Refuse to install a release just because it is the newest on the tracked
+/// channel when it is older than the running build, or may be -- e.g. a nightly
+/// install whose channel was switched to beta, where the newest beta predates
+/// the running nightly, or a development or fork build whose tag is not a
+/// version. Installing it is still possible, but only by pinning the version
+/// explicitly. `verdict` is the channel check's, `None` when the version was
+/// pinned.
 fn ensure_not_implicit_downgrade(
-    target_version: Option<&str>,
+    verdict: Option<UpdateVerdict>,
     channel: UpgradeChannel,
     from_version: &str,
     to_version: &str,
 ) -> anyhow::Result<()> {
-    if target_version.is_none() && is_older_version(to_version, from_version) {
+    if verdict == Some(UpdateVerdict::AheadOfChannel) {
         return Err(anyhow::anyhow!(
             "Refusing to downgrade from {from_version} to {to_version}: {to_version} is the \
              newest release on the '{}' channel, but it is older than the running build. \
              Pin {to_version} explicitly to roll back on purpose.",
+            channel.as_str()
+        ));
+    }
+    if matches!(
+        verdict,
+        Some(UpdateVerdict::Undetermined | UpdateVerdict::Incomparable)
+    ) {
+        return Err(anyhow::anyhow!(
+            "Could not establish that {to_version}, the newest release on the '{}' channel, is \
+             newer than the running {from_version}, so installing it could be a downgrade. To \
+             install it anyway, pin {to_version} explicitly.",
             channel.as_str()
         ));
     }
@@ -410,6 +974,7 @@ pub(crate) fn resolve_channel(
 impl SelfUpdater for BinarySelfUpdater {
     fn capability(&self, policy: &SelfUpdatePolicy) -> SelfUpdateCapability {
         let blocker = self.find_blocker(policy);
+        let handoff = self.handoff_decision();
         let current_version = current_version_tag();
         // The capability also backs the version page, so it reports the
         // effective channel even when no update is pending.
@@ -449,10 +1014,15 @@ impl SelfUpdater for BinarySelfUpdater {
             reason: blocker.as_ref().map(|(_, r)| r.clone()),
             manual_command: self.manual_command(blocker.as_ref().map(|(b, _)| *b)),
             current_version: current_version.clone(),
+            worker_install: temps_core::worker_install::PlaneBuild::new(env!("TEMPS_VERSION"))
+                .worker_install(),
             channel: channel.as_str().to_string(),
             channel_is_pinned: pinned,
             supervisor: self.supervisor,
-            restart_mode: self.supervisor.restart_mode(),
+            restart_mode: self.restart_mode(),
+            update_path: handoff.path,
+            update_path_reason: handoff.reason,
+            handoff_blocker: handoff.blocker,
             binary_path: self.binary_path.display().to_string(),
             caveat: self.caveats(),
             phase,
@@ -477,9 +1047,11 @@ impl SelfUpdater for BinarySelfUpdater {
                     .read()
                     .map(|s| s.phase)
                     .unwrap_or(SelfUpdatePhase::Idle);
-                return Err(SelfUpdateError::AlreadyRunning {
-                    phase: phase.as_str(),
-                });
+                if phase.is_active() {
+                    return Err(SelfUpdateError::AlreadyRunning {
+                        phase: phase.as_str(),
+                    });
+                }
             }
             return Err(SelfUpdateError::Unavailable { blocker, reason });
         }
@@ -503,7 +1075,15 @@ impl SelfUpdater for BinarySelfUpdater {
 
         let current_version = current_version_tag();
 
-        let restart_mode = self.supervisor.restart_mode();
+        let restart_mode = self.restart_mode();
+        let decision = self.handoff_decision();
+        // Resolved at the click, not at the handover: the operator was shown
+        // this path in the capability, and a memory reading that moved in
+        // between must not quietly turn a promised zero-downtime update into
+        // a restart (or the reverse) minutes later.
+        let handoff = (decision.path == SelfUpdatePath::SocketHandoff)
+            .then(|| self.handoff.clone())
+            .flatten();
         let (channel, _) = resolve_channel(policy.channel.as_deref(), &current_version);
         let job = UpdateJob {
             binary_path: self.binary_path.clone(),
@@ -512,10 +1092,13 @@ impl SelfUpdater for BinarySelfUpdater {
             target_version,
             triggered_by_user_id,
             restart_mode,
+            supervisor: self.supervisor,
+            systemd_restart: self.systemd_restart.clone(),
             channel,
             state: self.state.clone(),
             database_url: self.database_url.clone(),
             pre_migration_backup: self.pre_migration_backup.then(|| self.data_dir.clone()),
+            handoff,
         };
         tokio::spawn(job.run());
 
@@ -523,6 +1106,7 @@ impl SelfUpdater for BinarySelfUpdater {
             user_id = ?triggered_by_user_id,
             from = %current_version,
             restart_mode = restart_mode.as_str(),
+            update_path = decision.path.as_str(),
             "Self-update accepted; downloading in the background"
         );
 
@@ -531,7 +1115,7 @@ impl SelfUpdater for BinarySelfUpdater {
             // Nothing goes down in manual mode, so the caller has nothing to
             // wait out.
             estimated_restart_secs: match restart_mode {
-                SelfUpdateRestartMode::Automatic => ESTIMATED_RESTART_SECS,
+                SelfUpdateRestartMode::Automatic => self.estimated_restart_secs(),
                 SelfUpdateRestartMode::Manual => 0,
             },
             restart_mode,
@@ -539,24 +1123,32 @@ impl SelfUpdater for BinarySelfUpdater {
     }
 
     async fn check_now(&self, channel: Option<String>) -> Result<ReleaseCheckResult, String> {
+        refresh_lock_capacity_warning(&self.state, &self.database_url).await;
         let current_version = current_version_tag();
         let (channel, _) = resolve_channel(channel.as_deref(), &current_version);
 
-        let release =
-            tokio::time::timeout(CHECK_NOW_TIMEOUT, fetch_latest_release_in_channel(channel))
-                .await
-                .map_err(|_| {
-                    format!(
-                        "Checking the {} channel timed out after {}s.",
-                        channel.as_str(),
-                        CHECK_NOW_TIMEOUT.as_secs()
-                    )
-                })?
-                .map_err(|e| format!("Could not check the {} channel: {e}", channel.as_str()))?;
+        let ChannelCheck {
+            release,
+            verdict,
+            security_update,
+        } = tokio::time::timeout(
+            CHECK_NOW_TIMEOUT,
+            check_release_channel(channel, &current_version),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Checking the {} channel timed out after {}s.",
+                channel.as_str(),
+                CHECK_NOW_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("Could not check the {} channel: {e}", channel.as_str()))?;
 
-        let update_available = is_newer_version(&release.tag_name, &current_version);
+        let update_available = verdict == UpdateVerdict::Available;
         if update_available {
             self.update_status.set(AvailableUpdate {
+                security_update,
                 current_version: current_version.clone(),
                 latest_version: release.tag_name.clone(),
                 channel: channel.as_str().to_string(),
@@ -575,6 +1167,7 @@ impl SelfUpdater for BinarySelfUpdater {
             current = %current_version,
             latest = %release.tag_name,
             update_available,
+            ?verdict,
             "Release check requested from the console"
         );
 
@@ -584,6 +1177,7 @@ impl SelfUpdater for BinarySelfUpdater {
             latest_version: Some(release.tag_name),
             release_url: Some(release.html_url),
             update_available,
+            comparison: verdict.comparison(),
         })
     }
 
@@ -602,6 +1196,12 @@ struct UpdateJob {
     target_version: Option<String>,
     triggered_by_user_id: Option<i32>,
     restart_mode: SelfUpdateRestartMode,
+    /// What `restart_mode` was decided from. Under systemd the unit's policy
+    /// is read again right before exiting, since it may have been changed and
+    /// reloaded since startup; `systemd_restart` is the startup reading,
+    /// used when that second read fails.
+    supervisor: SupervisorKind,
+    systemd_restart: Option<SystemdRestartPolicy>,
     /// Channel the "newest release" lookup uses when no version is pinned.
     channel: UpgradeChannel,
     state: Arc<RwLock<UpdaterState>>,
@@ -612,6 +1212,21 @@ struct UpdateJob {
     /// Data dir to pass with `--pre-migration-backup` to the migrate child,
     /// when `temps serve` was started with that flag.
     pre_migration_backup: Option<PathBuf>,
+    /// Set when this update hands its public listeners to a successor instead
+    /// of exiting (ADR-130). `None` keeps the exit-and-restart path.
+    handoff: Option<Arc<HandoffSupport>>,
+}
+
+/// A release that is on disk with its migrations applied: what is left is
+/// putting the running process onto it.
+struct Applied {
+    to_version: String,
+    /// Where the replaced binary was kept, so an aborted handoff can put it
+    /// back. `None` when keeping a backup failed, which is best effort.
+    backup_path: Option<PathBuf>,
+    /// How to hand over when no socket handoff is possible, decided against
+    /// the unit as it was right before this point.
+    plan: RestartPlan,
 }
 
 /// Failure discriminator for `UpdateJob::execute`.
@@ -699,26 +1314,131 @@ impl UpdateJob {
         }
     }
 
+    /// Hand the public listeners to a successor started from the new binary.
+    /// `true` when it took over and this process must exit; `false` when the
+    /// handoff was aborted, the previous binary is back and this process is
+    /// still serving.
+    async fn hand_over(
+        &self,
+        support: &HandoffSupport,
+        to_version: &str,
+        backup_path: Option<&Path>,
+        started_at: chrono::DateTime<Utc>,
+    ) -> bool {
+        let paths = HandoffPaths::for_attempt(&support.data_dir, started_at);
+        info!(
+            from = %self.from_version,
+            to = %to_version,
+            "Binary replaced and migrations applied — handing ports 80/443 to the new version \
+             without closing them"
+        );
+        match handoff::hand_over(support, &paths, &self.binary_path, backup_path, to_version).await
+        {
+            handoff::HandoffOutcome::HandedOver { successor_pid } => {
+                info!(
+                    from = %self.from_version,
+                    to = %to_version,
+                    successor_pid,
+                    "The new version has the public listeners; this process is handing the unit \
+                     over and exiting"
+                );
+                true
+            }
+            handoff::HandoffOutcome::Aborted {
+                reason,
+                successor_log,
+            } => {
+                let message = format!(
+                    "{to_version} was installed, its migrations were applied, but it did not \
+                     take over the public ports: {reason}. The previous binary has been put \
+                     back and this server is still serving {from}. Nothing went down.{log}",
+                    from = self.from_version,
+                    log = match &successor_log {
+                        Some(log) => format!(" The new version's last output was: {log}"),
+                        None => String::new(),
+                    }
+                );
+                let attempt =
+                    SelfUpdateAttempt {
+                        from_version: self.from_version.clone(),
+                        to_version: Some(to_version.to_string()),
+                        status: SelfUpdateStatus::Failed,
+                        started_at,
+                        finished_at: Some(Utc::now()),
+                        triggered_by_user_id: self.triggered_by_user_id,
+                        error: Some(message.clone()),
+                        previous_binary_path: backup_path.map(|p| p.display().to_string()),
+                        // Migrations DID run, on the new binary, before the
+                        // handoff was attempted: the counts are already in the
+                        // journal entry `execute` wrote, and are re-stated here so
+                        // the failed record does not read as "nothing happened".
+                        migrations_applied: self.state.read().ok().and_then(|s| {
+                            s.last_attempt.as_ref().and_then(|a| a.migrations_applied)
+                        }),
+                        migrations_total: self
+                            .state
+                            .read()
+                            .ok()
+                            .and_then(|s| s.last_attempt.as_ref().and_then(|a| a.migrations_total)),
+                    };
+                if let Err(e) = write_journal(&self.journal_path, &attempt) {
+                    warn!("Could not persist the aborted handoff: {}", e);
+                }
+                if let Ok(mut state) = self.state.write() {
+                    state.phase = SelfUpdatePhase::Failed;
+                    state.phase_error = Some(message);
+                    state.last_attempt = Some(attempt);
+                }
+                false
+            }
+        }
+    }
+
     async fn run(self) {
         let started_at = Utc::now();
         match self.execute(started_at).await {
-            Ok(target) => match self.restart_mode {
-                SelfUpdateRestartMode::Automatic => {
+            Ok(Applied {
+                to_version: target,
+                backup_path,
+                plan,
+            }) => match plan {
+                RestartPlan::Exit(code) => {
                     // The swap is done, migrations applied, and the journal
-                    // says `pending`. Exiting is now the whole job: the
-                    // supervisor brings us back on the new binary and the next
-                    // boot resolves the journal.
+                    // says `pending`. What is left is putting this process on
+                    // the new binary: by handing the public listeners to a
+                    // successor where that is possible (ADR-130), otherwise
+                    // by exiting so the supervisor relaunches, which the next
+                    // boot resolves from the journal.
                     self.set_phase(SelfUpdatePhase::Restarting, None);
+                    if let Some(support) = self.handoff.clone() {
+                        if self
+                            .hand_over(&support, &target, backup_path.as_deref(), started_at)
+                            .await
+                        {
+                            // Never returns: the successor holds the ports and
+                            // systemd has been told it is the main process, so
+                            // this one is serving nothing. Exit status 0 — this
+                            // is a deliberate, completed handover, and a
+                            // supervisor must NOT start a third process.
+                            tokio::time::sleep(RESTART_GRACE).await;
+                            std::process::exit(0);
+                        }
+                        // Aborted: the sockets never moved and the previous
+                        // binary is back. Keep serving; the failure is
+                        // recorded.
+                        return;
+                    }
                     warn!(
                         from = %self.from_version,
                         to = %target,
+                        exit_status = code,
                         "Binary replaced and migrations applied — exiting so the supervisor \
                          restarts temps on the new version"
                     );
                     tokio::time::sleep(RESTART_GRACE).await;
-                    std::process::exit(0);
+                    std::process::exit(code);
                 }
-                SelfUpdateRestartMode::Manual => {
+                RestartPlan::Manual => {
                     // Installed and migrated, but exiting here would take the
                     // server down with nothing to bring it back. Keep serving
                     // the old binary and make the outstanding restart obvious.
@@ -726,8 +1446,9 @@ impl UpdateJob {
                     warn!(
                         from = %self.from_version,
                         to = %target,
-                        "Binary replaced and migrations applied, but no supervisor was detected \
-                         — temps is STILL RUNNING {} and will pick up {} when you restart it",
+                        "Binary replaced and migrations applied, but nothing would start temps \
+                         again after it exits — temps is STILL RUNNING {} and will pick up {} \
+                         when you restart it",
                         self.from_version,
                         target
                     );
@@ -824,19 +1545,23 @@ impl UpdateJob {
     /// and is returned as `ExecuteError::PreSwap`. Once the binary is on
     /// disk, any failure is `ExecuteError::PostSwapMigration` — the operator
     /// is told exactly what state the install is in and what to do next.
-    async fn execute(&self, started_at: chrono::DateTime<Utc>) -> Result<String, ExecuteError> {
+    async fn execute(&self, started_at: chrono::DateTime<Utc>) -> Result<Applied, ExecuteError> {
         let (to_version, backup_path) = self
             .download_verify_swap()
             .await
             .map_err(ExecuteError::PreSwap)?;
 
-        let backup_str = backup_path.map(|p| p.display().to_string());
+        let backup_str = backup_path.as_ref().map(|p| p.display().to_string());
 
         // Run the new binary's migrator so the schema is up to date before
         // anything restarts. This MUST use the new binary (not in-process) so
         // it applies migrations compiled into the new version, not the old one.
         let (migrations_applied, migrations_total) =
             self.run_migration_step(&to_version, &backup_str).await?;
+
+        // Decided here, right before the journal records it and the process
+        // acts on it, so the journal and the exit status always agree.
+        let plan = self.restart_plan().await;
 
         // Written BEFORE the exit: once the process is gone there is no second
         // chance to record what it was doing.
@@ -846,14 +1571,14 @@ impl UpdateJob {
             // `Pending` means "we are about to exit, resolve this on the next
             // boot". In manual mode nothing exits, so the attempt is already
             // as finished as it can get until the operator restarts.
-            status: match self.restart_mode {
-                SelfUpdateRestartMode::Automatic => SelfUpdateStatus::Pending,
-                SelfUpdateRestartMode::Manual => SelfUpdateStatus::InstalledPendingRestart,
+            status: match plan {
+                RestartPlan::Exit(_) => SelfUpdateStatus::Pending,
+                RestartPlan::Manual => SelfUpdateStatus::InstalledPendingRestart,
             },
             started_at,
-            finished_at: match self.restart_mode {
-                SelfUpdateRestartMode::Automatic => None,
-                SelfUpdateRestartMode::Manual => Some(Utc::now()),
+            finished_at: match plan {
+                RestartPlan::Exit(_) => None,
+                RestartPlan::Manual => Some(Utc::now()),
             },
             triggered_by_user_id: self.triggered_by_user_id,
             error: None,
@@ -870,7 +1595,46 @@ impl UpdateJob {
             state.last_attempt = Some(attempt);
         }
 
-        Ok(to_version)
+        Ok(Applied {
+            to_version,
+            backup_path,
+            plan,
+        })
+    }
+
+    /// How this update hands over, decided against the unit as it is now.
+    ///
+    /// The capability's restart mode was read at startup; the operator may
+    /// have edited the unit and run `systemctl daemon-reload` since, and
+    /// systemd applies the reloaded policy at the exit. A fresh reading that
+    /// fails falls back to the startup one.
+    async fn restart_plan(&self) -> RestartPlan {
+        if self.restart_mode == SelfUpdateRestartMode::Manual {
+            return RestartPlan::Manual;
+        }
+        let policy = if self.supervisor == SupervisorKind::Systemd {
+            match tokio::task::spawn_blocking(read_systemd_restart_policy).await {
+                Ok(Some(policy)) => Some(policy),
+                Ok(None) => self.systemd_restart.clone(),
+                Err(e) => {
+                    warn!("Reading the unit's restart policy before exiting failed: {e}");
+                    self.systemd_restart.clone()
+                }
+            }
+        } else {
+            None
+        };
+        let plan = automatic_restart_plan(self.supervisor, policy.as_ref());
+        if let (RestartPlan::Manual, Some(policy)) = (plan, policy.as_ref()) {
+            warn!(
+                unit = %policy.unit,
+                settings = %policy.describe(),
+                "The unit no longer starts temps again after it exits; keeping the old \
+                 version running until `{}`",
+                policy.restart_command()
+            );
+        }
+        plan
     }
 
     /// Everything from "resolve release" through "replace binary on disk".
@@ -880,7 +1644,7 @@ impl UpdateJob {
     async fn download_verify_swap(&self) -> anyhow::Result<(String, Option<PathBuf>)> {
         let target = platform_target()?;
 
-        let release = self.resolve_release().await?;
+        let (release, verdict) = self.resolve_release().await?;
         let to_version = release.tag_name.clone();
         if to_version == self.from_version {
             return Err(anyhow::anyhow!(
@@ -888,12 +1652,13 @@ impl UpdateJob {
                 self.from_version
             ));
         }
-        ensure_not_implicit_downgrade(
-            self.target_version.as_deref(),
-            self.channel,
-            &self.from_version,
-            &to_version,
-        )?;
+        if verdict == Some(UpdateVerdict::UpToDate) {
+            return Err(anyhow::anyhow!(
+                "Already running the same build as {to_version} ({}) — nothing to update",
+                self.from_version
+            ));
+        }
+        ensure_not_implicit_downgrade(verdict, self.channel, &self.from_version, &to_version)?;
 
         let tarball_name = format!("temps-{}.tar.gz", target);
         let asset = release
@@ -913,6 +1678,10 @@ impl UpdateJob {
                         .join(", ")
                 )
             })?;
+
+        // An unsigned release is refused before the download, not after.
+        ensure_signature_published(&release, &tarball_name, false)
+            .map_err(|e| e.with_unsigned_remedy(&host_unsigned_remedy(&release.tag_name)))?;
 
         info!(
             to = %to_version,
@@ -946,6 +1715,19 @@ impl UpdateJob {
         // install.sh: never install bytes that could not be verified.
         let expected = fetch_expected_checksum(&release, &tarball_name).await?;
         verify_computed_checksum(&computed, &expected)?;
+        // And on its Sigstore signature, pinned to the release workflow at
+        // this tag. There is no opt-out from the console: an unsigned (old)
+        // release can only be installed deliberately, from a shell, with
+        // `temps upgrade --allow-unsigned`.
+        verify_release_asset(
+            &ReleaseTrustSource::PublicGood,
+            &release,
+            &tarball_name,
+            &computed,
+            false,
+        )
+        .await
+        .map_err(|e| e.with_unsigned_remedy(&host_unsigned_remedy(&release.tag_name)))?;
 
         let mut staged_file = create_upgrade_temp_file(&parent, ".temps-selfupdate-bin.")?;
         let staged_path = staged_file.path().to_path_buf();
@@ -985,6 +1767,12 @@ impl UpdateJob {
             }
         };
 
+        // Last look before the swap: an install whose lock table is too small
+        // for its chunk count gets the warning in the log and on the version
+        // page. It does not stop the update; the migration's own error names
+        // the fix if it does run out.
+        refresh_lock_capacity_warning(&self.state, &self.database_url).await;
+
         self.set_phase(SelfUpdatePhase::Installing, None);
         // Keep the outgoing binary next to the new one so a release that boots
         // but misbehaves can be reverted with a single `mv`, without network.
@@ -1006,6 +1794,10 @@ impl UpdateJob {
                     "Host binary updated but the Firecracker guest agent could not be replaced; it is still the previous version"
                 ),
             }
+        }
+
+        if let Some(reminder) = crate::commands::firecracker::launcher_refresh_reminder() {
+            warn!(to = %to_version, "{reminder}");
         }
 
         Ok((to_version, backup_path))
@@ -1071,8 +1863,7 @@ impl UpdateJob {
         // credential out of the parent's own log stream — `warn!` below IS
         // the parent's log stream, same as `Stdio::inherit()` would have
         // been, just structured instead of raw. `redact_dsn` is what
-        // actually prevents the leak, by stripping any `scheme://user:pass@`
-        // prefix before the line is logged.
+        // removes URL credentials and withholds ambiguous DSN diagnostics.
         let stderr_task = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -1111,14 +1902,17 @@ impl UpdateJob {
                         );
                     }
                     "finished" => {
+                        // The failure also reaches the update result and logs via
+                        // the structured progress stream.
+                        let error = event.error.as_deref().map(redact_dsn);
                         if event.success {
                             applied += 1;
                         } else {
                             last_failure = Some((
                                 event.name.clone(),
-                                event
-                                    .error
-                                    .clone()
+                                error
+                                    .as_deref()
+                                    .map(str::to_owned)
                                     .unwrap_or_else(|| "no error detail reported".to_string()),
                             ));
                         }
@@ -1131,7 +1925,7 @@ impl UpdateJob {
                             total = event.total,
                             name = %event.name,
                             success = event.success,
-                            error = event.error.as_deref().unwrap_or(""),
+                            error = error.as_deref().unwrap_or(""),
                             "Migration step finished"
                         );
                     }
@@ -1190,16 +1984,20 @@ impl UpdateJob {
 
     /// The release to install: an explicit pin, or the newest one on the channel
     /// this install already tracks (inferred from the running version tag, the
-    /// same rule the startup notifier uses).
-    async fn resolve_release(&self) -> anyhow::Result<GitHubRelease> {
+    /// same rule the startup notifier uses). With it, unless the version was pinned, how the
+    /// channel check ordered it against the running build.
+    async fn resolve_release(&self) -> anyhow::Result<(GitHubRelease, Option<UpdateVerdict>)> {
         match &self.target_version {
-            Some(version) => fetch_specific_release(version).await,
-            None => fetch_latest_release_in_channel(self.channel).await,
+            Some(version) => Ok((fetch_specific_release(version).await?, None)),
+            None => {
+                let check = check_release_channel(self.channel, &self.from_version).await?;
+                Ok((check.release, Some(check.verdict)))
+            }
         }
     }
 }
 
-/// Strip `scheme://user:pass@` credentials from a line before it is logged.
+/// Remove URL userinfo or suppress diagnostics with sensitive DSN options.
 ///
 /// Defense in depth for the `migrate` child's stderr: that child has
 /// `TEMPS_DATABASE_URL` in its environment, and a connection-failure message
@@ -1208,6 +2006,27 @@ impl UpdateJob {
 /// inheriting it only changes WHERE the line goes, not whether it contains a
 /// credential — this is what actually keeps one out of the log.
 fn redact_dsn(line: &str) -> std::borrow::Cow<'_, str> {
+    const WITHHELD: &str = "[database connection details redacted]";
+    // libpq accepts spaces around '=' and quoted/escaped values. Do not
+    // attempt to find the end of a password in arbitrary log text.
+    if line.match_indices('=').any(|(i, _)| {
+        let key = line[..i]
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
+        [
+            "password",
+            "sslpassword",
+            "passfile",
+            "pgpassword",
+            "pgpassfile",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+    }) {
+        return std::borrow::Cow::Borrowed(WITHHELD);
+    }
     if !line.contains("://") {
         return std::borrow::Cow::Borrowed(line);
     }
@@ -1216,6 +2035,16 @@ fn redact_dsn(line: &str) -> std::borrow::Cow<'_, str> {
     let mut redacted_any = false;
     while let Some(scheme_pos) = rest.find("://") {
         let (before, after_marker) = rest.split_at(scheme_pos + 3);
+        // Query keys may be percent encoded. Suppress the whole diagnostic
+        // even when URL parsing would fail, including malformed userinfo.
+        let token = after_marker.split_whitespace().next().unwrap_or_default();
+        if token.contains(['?', '#'])
+            || token
+                .split_once('/')
+                .is_some_and(|(_, path)| path.contains('@'))
+        {
+            return std::borrow::Cow::Borrowed(WITHHELD);
+        }
         result.push_str(before);
         // The userinfo component, if present, ends at the next '/' or
         // whitespace — scan only that span for a trailing '@'.
@@ -1287,48 +2116,151 @@ fn detect_supervisor() -> SupervisorKind {
 /// downgrading a legitimate systemd install to manual restarts.
 fn running_under_systemd_service() -> bool {
     match std::fs::read_to_string("/proc/self/cgroup") {
-        Ok(cgroup) => cgroup.lines().any(|line| {
-            line.rsplit('/')
-                .next()
-                .is_some_and(|unit| unit.ends_with(".service"))
-        }),
+        Ok(cgroup) => service_unit_from_cgroup(&cgroup).is_some(),
         Err(_) => true,
     }
 }
 
-/// Run the staged binary's `--version` before trusting it.
-///
-/// Catches the failures a checksum cannot: a build for the wrong libc, a
-/// missing shared library, a corrupted extraction. Cheap insurance — without
-/// it, a binary that cannot exec turns a one-click update into an outage that
-/// only a console on the host can fix.
-///
-/// Runs directly against the already-staged extraction file (the same one
-/// `finalize_staged_binary` will persist) instead of writing a second full
-/// copy just to exec it — that second copy is exactly the kind of extra
-/// in-memory/on-disk buffering the streaming rewrite of this flow removed
-/// everywhere else.
-fn preflight_staged_binary(staged_path: &Path) -> anyhow::Result<()> {
-    let output = std::process::Command::new(staged_path)
-        .arg("--version")
-        .output();
+/// The `*.service` unit a `/proc/self/cgroup` listing places this process in,
+/// and the manager that runs it: a unit below a `user@<uid>.service` belongs
+/// to that user's manager (`systemctl --user`).
+fn service_unit_from_cgroup(cgroup: &str) -> Option<(String, SystemdScope)> {
+    cgroup.lines().find_map(|line| {
+        let path = line.splitn(3, ':').nth(2).unwrap_or(line);
+        let mut components = path.rsplit('/');
+        let unit = components
+            .next()
+            .filter(|unit| unit.ends_with(".service"))?;
+        let scope = if components.any(|c| c.starts_with("user@") && c.ends_with(".service")) {
+            SystemdScope::User
+        } else {
+            SystemdScope::System
+        };
+        Some((unit.to_string(), scope))
+    })
+}
 
-    let output = output.map_err(|e| {
-        anyhow::anyhow!(
-            "The downloaded binary could not be executed on this host: {}. \
-             The running version was left untouched.",
-            e
-        )
-    })?;
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "The downloaded binary exited with {} when asked for its version: {}. \
-             The running version was left untouched.",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+/// Read the restart settings of the unit this process runs as, from the
+/// manager that owns it.
+///
+/// `None` when the unit or its policy cannot be determined (no cgroup file,
+/// no `systemctl`, a hung or failing call): the caller then keeps the
+/// automatic restart, which the non-zero [`RESTART_EXIT_CODE`] makes safe for
+/// both `Restart=always` and `Restart=on-failure`.
+fn read_systemd_restart_policy() -> Option<SystemdRestartPolicy> {
+    let cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(cgroup) => cgroup,
+        Err(e) => {
+            warn!("Could not read /proc/self/cgroup to find the systemd unit: {e}");
+            return None;
+        }
+    };
+    let (unit, scope) = service_unit_from_cgroup(&cgroup)?;
+    let parsed = systemctl_show_restart(&unit, scope).and_then(|stdout| {
+        parse_restart_properties(&stdout)
+            .ok_or_else(|| format!("systemctl show {unit} printed no Restart= value"))
+    });
+    match parsed {
+        Ok(properties) => Some(SystemdRestartPolicy {
+            unit,
+            scope,
+            restart: properties.restart,
+            success_exit_status: properties.success_exit_status,
+            prevent_exit_status: properties.prevent_exit_status,
+            force_exit_status: properties.force_exit_status,
+        }),
+        Err(reason) => {
+            warn!(unit = %unit, "Could not read the unit's restart settings: {reason}");
+            None
+        }
     }
-    Ok(())
+}
+
+/// The unit properties that decide whether systemd restarts it after an exit.
+const RESTART_PROPERTIES: &str =
+    "--property=Restart,SuccessExitStatus,RestartPreventExitStatus,RestartForceExitStatus";
+
+/// `systemctl [--user] show <unit>` for [`RESTART_PROPERTIES`], bounded by
+/// [`SYSTEMCTL_SHOW_TIMEOUT`] so a stuck D-Bus cannot hold up startup or an
+/// update's exit.
+fn systemctl_show_restart(unit: &str, scope: SystemdScope) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("systemctl");
+    if scope == SystemdScope::User {
+        command.arg("--user");
+    }
+    let mut child = command
+        .args(["show", unit, RESTART_PROPERTIES])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run systemctl show {unit}: {e}"))?;
+    let deadline = std::time::Instant::now() + SYSTEMCTL_SHOW_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "systemctl show {unit} did not answer within {} s",
+                    SYSTEMCTL_SHOW_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("waiting for systemctl show {unit} failed: {e}")),
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut stdout)
+            .map_err(|e| format!("reading systemctl show {unit} output failed: {e}"))?;
+    }
+    if !status.success() {
+        return Err(format!("systemctl show {unit} exited with {status}"));
+    }
+    Ok(stdout)
+}
+
+/// What `systemctl show` printed for [`RESTART_PROPERTIES`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RestartProperties {
+    restart: String,
+    success_exit_status: Vec<i32>,
+    prevent_exit_status: Vec<i32>,
+    force_exit_status: Vec<i32>,
+}
+
+/// Parse the `Key=value` lines of `systemctl show`. `None` without a
+/// non-empty `Restart=`. The exit-status lists hold numeric statuses followed
+/// by signal names; signals never match an exit status, so only the numbers
+/// are kept.
+fn parse_restart_properties(stdout: &str) -> Option<RestartProperties> {
+    let mut properties = RestartProperties::default();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let codes = || -> Vec<i32> {
+            value
+                .split_whitespace()
+                .filter_map(|token| token.parse().ok())
+                .collect()
+        };
+        match key.trim() {
+            "Restart" => properties.restart = value.trim().to_string(),
+            "SuccessExitStatus" => properties.success_exit_status = codes(),
+            "RestartPreventExitStatus" => properties.prevent_exit_status = codes(),
+            "RestartForceExitStatus" => properties.force_exit_status = codes(),
+            _ => {}
+        }
+    }
+    (!properties.restart.is_empty()).then_some(properties)
 }
 
 /// Arguments for the `temps migrate` child of an update. With
@@ -1355,6 +2287,69 @@ pub(crate) fn migrate_child_args(pre_migration_backup: Option<&Path>) -> Vec<std
 /// process dies between the two steps, the install is still intact. Best
 /// effort: failing to keep a backup must not block an otherwise valid update,
 /// since the release remains downloadable.
+/// Decide `attempt` from whether the public listeners answered.
+fn record_listener_outcome(
+    attempt: &mut SelfUpdateAttempt,
+    outcome: Result<(), Vec<String>>,
+    binary_path: &Path,
+    deadline: std::time::Duration,
+) {
+    attempt.finished_at = Some(Utc::now());
+    let target = attempt
+        .to_version
+        .clone()
+        .unwrap_or_else(|| "?".to_string());
+    match outcome {
+        Ok(()) => {
+            attempt.status = SelfUpdateStatus::Succeeded;
+            info!(
+                from = %attempt.from_version,
+                to = %target,
+                "Self-update completed: the new version serves its public ports"
+            );
+        }
+        Err(refused) => {
+            attempt.status = SelfUpdateStatus::Failed;
+            let rollback = match &attempt.previous_binary_path {
+                Some(previous) => format!(
+                    " To go back to the previous version, run `sudo mv {} {}` and restart \
+                     Temps.",
+                    shell_quote(previous),
+                    shell_quote(&binary_path.display().to_string())
+                ),
+                None => String::new(),
+            };
+            attempt.error = Some(format!(
+                "Restarted on {target}, but its proxy was not serving {} {} s after it \
+                 first started, so applications are unreachable. Its log names the cause: a \
+                 bind error means another program holds the port.{rollback}",
+                refused.join(", "),
+                deadline.as_secs()
+            ));
+            error!(
+                from = %attempt.from_version,
+                to = %target,
+                refused = ?refused,
+                "Self-update failed: the new version does not serve its public ports"
+            );
+        }
+    }
+}
+
+/// `value` as one shell word: as it is when it needs no quoting, otherwise in
+/// single quotes, so a path with a space can be pasted into a command.
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c));
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
 fn backup_current_binary(binary_path: &Path) -> anyhow::Result<Option<PathBuf>> {
     let backup_path = binary_path.with_extension("bak");
     match std::fs::copy(binary_path, &backup_path) {
@@ -1401,610 +2396,4 @@ fn write_journal(path: &Path, attempt: &SelfUpdateAttempt) -> anyhow::Result<()>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_implicit_downgrade_across_channels_is_refused() {
-        let err = ensure_not_implicit_downgrade(
-            None,
-            UpgradeChannel::Beta,
-            "v0.1.0-nightly.20261004.32a8e9c1",
-            "v0.1.0-beta.56",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Refusing to downgrade"), "{err}");
-        assert!(err.contains("'beta' channel"), "{err}");
-    }
-
-    #[test]
-    fn test_pinned_rollback_and_real_upgrades_are_allowed() {
-        assert!(ensure_not_implicit_downgrade(
-            Some("v0.1.0-beta.56"),
-            UpgradeChannel::Beta,
-            "v0.1.0-nightly.20261004.32a8e9c1",
-            "v0.1.0-beta.56",
-        )
-        .is_ok());
-        assert!(ensure_not_implicit_downgrade(
-            None,
-            UpgradeChannel::Nightly,
-            "v0.1.0-nightly.20261003.6f74680e",
-            "v0.1.0-nightly.20261004.32a8e9c1",
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn test_redact_dsn_strips_credentials() {
-        let line = "error connecting to postgresql://app:hunter2@db:5432/temps: connection refused";
-        let redacted = redact_dsn(line);
-        assert!(!redacted.contains("hunter2"), "{redacted}");
-        assert!(!redacted.contains("app:"), "{redacted}");
-        assert!(redacted.contains("***@db:5432/temps"), "{redacted}");
-    }
-
-    #[test]
-    fn test_redact_dsn_leaves_credential_free_lines_untouched() {
-        let line = "FATAL: password authentication failed for user \"app\"";
-        assert_eq!(redact_dsn(line), line);
-    }
-
-    #[test]
-    fn test_redact_dsn_leaves_url_without_userinfo_untouched() {
-        let line = "fetching https://example.com/releases/latest";
-        assert_eq!(redact_dsn(line), line);
-    }
-
-    #[test]
-    fn test_redact_dsn_handles_multiple_urls_in_one_line() {
-        let line = "postgres://a:b@host1/db and postgres://c:d@host2/db";
-        let redacted = redact_dsn(line);
-        assert!(!redacted.contains("a:b"), "{redacted}");
-        assert!(!redacted.contains("c:d"), "{redacted}");
-        assert_eq!(
-            redacted,
-            "postgres://***@host1/db and postgres://***@host2/db"
-        );
-    }
-
-    fn updater(
-        dir: &Path,
-        disabled_by_flag: bool,
-        supervisor: SupervisorKind,
-    ) -> BinarySelfUpdater {
-        BinarySelfUpdater {
-            // A path inside the temp dir: present and writable, so the write
-            // check passes and the test exercises the blocker being asserted.
-            binary_path: dir.join("temps"),
-            data_dir: dir.to_path_buf(),
-            disabled_by_flag,
-            supervisor,
-            topology_caveat: None,
-            update_status: Arc::new(UpdateStatusSlot::new()),
-            state: Arc::new(RwLock::new(UpdaterState::default())),
-            // Tests don't exercise the migrate subprocess, so the URL value
-            // doesn't matter — it only needs to be present in the struct.
-            database_url: String::new(),
-            pre_migration_backup: false,
-        }
-    }
-
-    /// Settings-backed policy for tests: enabled/disabled, channel inferred.
-    fn policy(enabled: bool) -> SelfUpdatePolicy {
-        SelfUpdatePolicy {
-            enabled,
-            channel: None,
-        }
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("temps-self-update-test-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(dir.join("temps"), b"#!/bin/sh\n").expect("write fake binary");
-        dir
-    }
-
-    #[test]
-    fn test_flag_blocks_even_when_everything_else_is_fine() {
-        let dir = temp_dir("flag");
-        let cap = updater(&dir, true, SupervisorKind::Systemd).capability(&policy(true));
-        assert!(!cap.can_apply);
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByFlag));
-        // The reason must say the flag cannot be cleared from the UI, or an
-        // admin will hunt for a toggle that does not exist.
-        assert!(cap.reason.unwrap().contains("--disable-self-update"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_flag_wins_over_settings_toggle() {
-        // Both off: the flag is the one the operator cannot undo in the UI, so
-        // it must be the reported blocker.
-        let dir = temp_dir("flag-wins");
-        let cap = updater(&dir, true, SupervisorKind::Systemd).capability(&policy(false));
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByFlag));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_settings_toggle_blocks() {
-        let dir = temp_dir("setting");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(false));
-        assert!(!cap.can_apply);
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledBySetting));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_container_installs_with_a_caveat_instead_of_being_refused() {
-        let dir = temp_dir("container");
-        let cap = updater(&dir, false, SupervisorKind::Container).capability(&policy(true));
-        // The operator asked for the binary to be updated; a container is a
-        // reason to warn, not to refuse.
-        assert!(cap.can_apply, "blocked by {:?}", cap.blocker);
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Manual);
-        // ...but they must be told the swap does not survive a recreate.
-        let caveat = cap.caveat.expect("container needs a caveat");
-        assert!(
-            caveat.contains("recreating") || caveat.contains("recreate"),
-            "{caveat}"
-        );
-        // The durable fix points at the image, not `temps upgrade`.
-        assert!(cap.manual_command.contains("docker"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_unsupervised_installs_without_restarting() {
-        let dir = temp_dir("unsupervised");
-        let cap = updater(&dir, false, SupervisorKind::None).capability(&policy(true));
-        // Installing still works with no supervisor — only the restart is out
-        // of reach, and that is stated rather than used as a refusal.
-        assert!(cap.can_apply, "blocked by {:?}", cap.blocker);
-        assert_eq!(cap.blocker, None);
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Manual);
-        let caveat = cap.caveat.expect("manual restart needs a caveat");
-        assert!(caveat.contains("restart it"), "{caveat}");
-        assert_eq!(cap.manual_command, "temps upgrade");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_supervised_install_restarts_automatically_and_has_no_caveat() {
-        let dir = temp_dir("supervised-mode");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
-        assert_eq!(cap.caveat, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_split_topology_caveat_is_kept_alongside_the_restart_caveat() {
-        let dir = temp_dir("caveats");
-        let mut u = updater(&dir, false, SupervisorKind::None);
-        u.topology_caveat = Some("Console only; restart the proxy too.".to_string());
-        let caveat = u.capability(&policy(true)).caveat.expect("both caveats");
-        assert!(caveat.contains("restart it"), "{caveat}");
-        assert!(caveat.contains("restart the proxy too"), "{caveat}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_supervised_install_can_apply() {
-        let dir = temp_dir("ok");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
-        assert!(
-            cap.can_apply,
-            "blocked by {:?}: {:?}",
-            cap.blocker, cap.reason
-        );
-        assert_eq!(cap.blocker, None);
-        assert_eq!(cap.phase, SelfUpdatePhase::Idle);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_refused_when_disabled_reports_blocker() {
-        let dir = temp_dir("start-refused");
-        let err = updater(&dir, false, SupervisorKind::Systemd)
-            .start(None, Some(1), &policy(false))
-            .expect_err("must refuse when disabled in settings");
-        assert_eq!(err.blocker(), Some(SelfUpdateBlocker::DisabledBySetting));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_rejects_a_bad_version_without_claiming_the_updater() {
-        // A typo must fail the request outright and leave the updater free,
-        // not occupy it and surface later as a background failure.
-        let dir = temp_dir("bad-version");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        let err = updater
-            .start(
-                Some("v/../../../../../owner/repo/releases/latest".to_string()),
-                Some(1),
-                &policy(true),
-            )
-            .expect_err("must reject a traversal-shaped version");
-        assert!(matches!(err, SelfUpdateError::InvalidVersion { .. }));
-        assert_eq!(
-            err.blocker(),
-            None,
-            "a bad argument is not an install blocker"
-        );
-        // Still idle, so a corrected retry works immediately.
-        assert_eq!(
-            updater.capability(&policy(true)).phase,
-            SelfUpdatePhase::Idle
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_refused_while_another_attempt_runs() {
-        let dir = temp_dir("start-busy");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        updater.set_phase(SelfUpdatePhase::Downloading, None);
-        let err = updater
-            .start(None, Some(1), &policy(true))
-            .expect_err("must refuse a concurrent attempt");
-        assert!(matches!(err, SelfUpdateError::AlreadyRunning { .. }));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_concurrent_starts_claim_the_updater_exactly_once() {
-        // Two callers racing on the same updater must not both win: they
-        // would share the binary, the .bak and the temp files, and can leave a
-        // truncated executable behind. The claim is a test-and-set under one
-        // lock, so exactly one wins however they interleave.
-        let dir = temp_dir("concurrent-claim");
-        let updater = Arc::new(updater(&dir, false, SupervisorKind::Systemd));
-
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let updater = updater.clone();
-                let accepted = accepted.clone();
-                let rejected = rejected.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    match updater.try_claim() {
-                        Ok(()) => accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                        Err(SelfUpdateError::AlreadyRunning { .. }) => {
-                            rejected.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        }
-                        Err(e) => panic!("unexpected error: {e}"),
-                    };
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().expect("thread");
-        }
-
-        assert_eq!(
-            accepted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "exactly one caller may claim the updater"
-        );
-        assert_eq!(rejected.load(std::sync::atomic::Ordering::SeqCst), 7);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_failed_phase_does_not_block_a_retry() {
-        // A previous failure must not wedge the updater — the operator has to
-        // be able to try again after fixing whatever broke.
-        let dir = temp_dir("retry");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        updater.set_phase(SelfUpdatePhase::Failed, Some("network down".to_string()));
-        let cap = updater.capability(&policy(true));
-        assert!(cap.can_apply);
-        assert_eq!(cap.phase, SelfUpdatePhase::Failed);
-        assert_eq!(cap.phase_error.as_deref(), Some("network down"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_pending_journal_resolves_to_succeeded_on_matching_version() {
-        let dir = temp_dir("journal-ok");
-        let running = current_version_tag();
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some(running.clone()),
-            status: SelfUpdateStatus::Pending,
-            started_at: Utc::now(),
-            finished_at: None,
-            triggered_by_user_id: Some(3),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: None,
-            migrations_total: None,
-        };
-        let path = dir.join(SELF_UPDATE_JOURNAL_FILE);
-        write_journal(&path, &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        assert!(resolved.finished_at.is_some());
-        // Resolution is persisted, so a later boot doesn't redo it.
-        let reread = read_journal(&path).expect("read").expect("entry");
-        assert_eq!(reread.status, SelfUpdateStatus::Succeeded);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_pending_journal_resolves_to_failed_on_version_mismatch() {
-        let dir = temp_dir("journal-fail");
-        let attempt = SelfUpdateAttempt {
-            from_version: current_version_tag(),
-            // A version we are demonstrably not running.
-            to_version: Some("v999.0.0".to_string()),
-            status: SelfUpdateStatus::Pending,
-            started_at: Utc::now(),
-            finished_at: None,
-            triggered_by_user_id: None,
-            error: None,
-            previous_binary_path: Some("/usr/local/bin/temps.bak".to_string()),
-            migrations_applied: None,
-            migrations_total: None,
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Failed);
-        let error = resolved.error.expect("failure must explain itself");
-        assert!(error.contains("v999.0.0"), "{error}");
-        // The operator needs to be told where the old binary went.
-        assert!(error.contains("/usr/local/bin/temps.bak"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_resolved_journal_is_left_alone() {
-        // Already-decided attempts must not be re-resolved on every boot,
-        // which would rewrite a success into a failure once the NEXT version
-        // is installed.
-        let dir = temp_dir("journal-stable");
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some("v0.0.2".to_string()),
-            status: SelfUpdateStatus::Succeeded,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: None,
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(2),
-            migrations_total: Some(2),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        assert_eq!(resolved.to_version.as_deref(), Some("v0.0.2"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_installed_pending_restart_survives_a_restart_on_the_old_version() {
-        // The operator installed an update but has not restarted yet. Booting
-        // the OLD binary must not turn that into a failure — the new binary is
-        // still sitting there waiting.
-        let dir = temp_dir("journal-pending-restart");
-        let attempt = SelfUpdateAttempt {
-            from_version: current_version_tag(),
-            to_version: Some("v999.0.0".to_string()),
-            status: SelfUpdateStatus::InstalledPendingRestart,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: Some(1),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(0),
-            migrations_total: Some(0),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::None)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::InstalledPendingRestart);
-        assert_eq!(resolved.error, None, "waiting is not a failure");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_installed_pending_restart_resolves_once_the_new_version_boots() {
-        let dir = temp_dir("journal-pending-done");
-        let running = current_version_tag();
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some(running.clone()),
-            status: SelfUpdateStatus::InstalledPendingRestart,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: Some(1),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(1),
-            migrations_total: Some(1),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::None)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_missing_journal_is_not_an_error() {
-        let dir = temp_dir("journal-absent");
-        assert!(updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_corrupt_journal_degrades_instead_of_failing_startup() {
-        let dir = temp_dir("journal-corrupt");
-        std::fs::write(dir.join(SELF_UPDATE_JOURNAL_FILE), "{not json").expect("write");
-        assert!(updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_preflight_rejects_a_binary_that_cannot_run() {
-        let dir = temp_dir("preflight");
-        let staged_path = dir.join("staged");
-        std::fs::write(&staged_path, b"definitely not an executable").unwrap();
-        // Not a valid executable — exec must fail, and the error must say the
-        // running version is untouched.
-        let err = preflight_staged_binary(&staged_path).expect_err("must reject");
-        assert!(err.to_string().contains("left untouched"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_preflight_accepts_valid_binary_after_staging_handle_is_closed() {
-        use std::io::Write;
-
-        let dir = temp_dir("preflight-valid");
-        let mut staged = create_upgrade_temp_file(&dir, ".temps-selfupdate-bin.")
-            .expect("create staged executable");
-        staged
-            .as_file_mut()
-            .write_all(b"#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\nexit 1\n")
-            .expect("write staged executable");
-
-        let staged_path = seal_staged_binary(staged).expect("seal staged executable");
-        preflight_staged_binary(staged_path.as_ref())
-            .expect("a valid staged binary must execute after its write handle is closed");
-
-        drop(staged_path);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_child_takes_the_backup_only_when_serve_was_started_with_it() {
-        assert_eq!(
-            migrate_child_args(None),
-            vec!["migrate", "--yes", "--progress-format=json"]
-        );
-        assert_eq!(
-            migrate_child_args(Some(Path::new("/srv/temps-data"))),
-            vec![
-                "migrate",
-                "--yes",
-                "--progress-format=json",
-                "--pre-migration-backup",
-                "--data-dir",
-                "/srv/temps-data",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_backup_keeps_the_original_in_place() {
-        let dir = temp_dir("backup");
-        let binary = dir.join("temps");
-        let backup = backup_current_binary(&binary)
-            .expect("backup")
-            .expect("path");
-        assert!(binary.exists(), "the original must never be moved away");
-        assert!(backup.exists());
-        assert_eq!(
-            std::fs::read(&binary).unwrap(),
-            std::fs::read(&backup).unwrap()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_post_swap_migration_error_carries_to_version_and_backup_path() {
-        // This is the one failure mode that did not exist before migrations were
-        // added to the update flow: a failure AFTER the binary was replaced.
-        // The error must carry the `to_version` so the journal entry can record
-        // what binary is now on disk (not None, which would be wrong), and the
-        // `backup_path` so the operator knows how to recover.
-        let err = ExecuteError::PostSwapMigration {
-            to_version: "v0.2.0".to_string(),
-            backup_path: Some("/usr/local/bin/temps.bak".to_string()),
-            error: "migrate exited with code 1".to_string(),
-            migrations_applied: Some(2),
-            migrations_total: Some(5),
-        };
-
-        let msg = err.to_string();
-        // Must name the version that is now on disk.
-        assert!(msg.contains("v0.2.0"), "error message: {msg}");
-        // Must tell the operator where the old binary is.
-        assert!(msg.contains("temps.bak"), "error message: {msg}");
-        // Must NOT claim the running binary was untouched.
-        assert!(!msg.contains("left untouched"), "error message: {msg}");
-        // Must tell the operator to run migrate themselves.
-        assert!(
-            msg.contains("temps migrate") || msg.contains("migrate"),
-            "error message: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_migrating_phase_blocks_a_concurrent_trigger() {
-        // `Migrating` must be active (i.e. block a second trigger) so two
-        // concurrent updates can't race the migrate step against the same schema.
-        let dir = temp_dir("migrating-blocks");
-        let u = updater(&dir, false, SupervisorKind::Systemd);
-        u.set_phase(SelfUpdatePhase::Migrating, None);
-        let err = u
-            .start(None, Some(1), &policy(true))
-            .expect_err("must refuse while migrating");
-        assert!(matches!(err, SelfUpdateError::AlreadyRunning { .. }));
-        let cap = u.capability(&policy(true));
-        assert_eq!(cap.phase, SelfUpdatePhase::Migrating);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_capability_reports_migration_progress_from_state() {
-        // While migrating, the live progress fields should be visible in the
-        // capability so the frontend can show "2 of 5 migrations applied".
-        let dir = temp_dir("migration-progress");
-        let u = updater(&dir, false, SupervisorKind::Systemd);
-        {
-            let mut state = u.state.write().expect("write lock");
-            state.phase = SelfUpdatePhase::Migrating;
-            state.migrations_applied = Some(2);
-            state.migrations_total = Some(5);
-            state.current_migration_name = Some("m20260811_add_column".to_string());
-        }
-        let cap = u.capability(&policy(true));
-        assert_eq!(cap.phase, SelfUpdatePhase::Migrating);
-        assert_eq!(cap.migrations_applied, Some(2));
-        assert_eq!(cap.migrations_total, Some(5));
-        assert_eq!(
-            cap.current_migration_name.as_deref(),
-            Some("m20260811_add_column")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

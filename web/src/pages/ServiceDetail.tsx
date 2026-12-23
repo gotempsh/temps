@@ -1,15 +1,36 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import {
+  memberProgress,
+  type MemberProgressInput,
+} from '@/lib/cluster-member-progress'
 import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
+  clusterDownMembers,
+  canOfferPromote,
+  clusterHasNoWritablePrimary,
+  describeClusterMember,
+  memberRemovalBreaksQuorum,
+} from '@/lib/cluster-member-status'
+import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import type { ProblemDetails } from '@/api/client'
+import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
+import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
+import { formatParameterValue } from '@/components/storage/edit-service-payload'
+import {
+  adminListNodesOptions,
   deleteServiceMutation,
+  getClusterHealthOptions,
   getClusterHealthQueryKey,
   getProjectsOptions,
-  listS3SourcesOptions,
+  getRestoredDatabasesQueryKey,
   getServiceOptions,
+  getServiceClusterDnsQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
+  promoteClusterMemberMutation,
   listServiceProjectsOptions,
   startServiceMutation,
   stopServiceMutation,
@@ -25,15 +46,19 @@ import {
 } from '@/lib/external-service-backups'
 import { ClusterHealthPanel } from '@/components/storage/ClusterHealthPanel'
 import { MonitoringCard } from '@/components/storage/MonitoringCard'
-import { ServiceLogIngestionCard } from '@/components/storage/ServiceLogIngestionCard'
 import { EditServiceDialog } from '@/components/storage/EditServiceDialog'
 import { ServiceResourcesPanel } from '@/components/storage/ServiceResourcesPanel'
+import { ServiceTlsCard } from '@/components/storage/ServiceTlsCard'
+import { RestoredDatabasesPanel } from '@/components/storage/RestoredDatabasesPanel'
+import { ServiceHealthcheckCard } from '@/components/storage/ServiceHealthcheckCard'
+import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { MajorUpgradeDialog } from '@/components/storage/MajorUpgradeDialog'
 import {
   ServiceHealthBadge,
   ServiceHealthCard,
 } from '@/components/storage/ServiceHealthCard'
 import { WalHealthPanel } from '@/components/storage/WalHealthPanel'
+import { backupDestinationsOptions } from '@/components/storage/backup-destinations-query'
 import { TriggerBackupDialog } from '@/components/storage/TriggerBackupDialog'
 import {
   ScheduleBackupsAction,
@@ -85,10 +110,14 @@ import {
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { EnvVariablesDisplay } from '@/components/ui/env-variables-display'
 import { ServiceLogo } from '@/components/ui/service-logo'
+import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
+import { clusterDnsNeedsRecheck } from '@/components/storage/cluster-dns-warning'
+import { ServiceFailedCallout } from '@/components/storage/ServiceFailedCallout'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
-import { isServiceSettling } from '@/lib/service-readiness'
+import { serviceRefetchInterval } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -131,8 +160,6 @@ import {
   ArrowUpCircle,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   Database,
   Eye,
@@ -152,12 +179,13 @@ import {
   XCircle,
   BarChart2,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { toast } from 'sonner'
 import { toastRedeployAfterLinkChange } from '@/lib/service-link-redeploy'
 import { LogIngestBudgetWarning } from '@/components/observability/LogIngestBudgetNotice'
+import { scrollToElementId } from '@/lib/scroll-to-element'
 
 /**
  * Pick the role label to render for a cluster member.
@@ -200,17 +228,6 @@ function formatShortDuration(ms: number): string {
 /** A running service, or one still waiting on its readiness check, can be stopped. */
 function isStoppable(status: string): boolean {
   return status === 'running' || status === 'starting'
-}
-
-function memberDisplayRole(member: {
-  role: string
-  live_state?: string | null
-}): string {
-  if (member.role === 'monitor') return 'monitor'
-  const live = member.live_state
-  if (live === 'primary' || live === 'single') return 'primary'
-  if (live) return 'replica'
-  return member.role
 }
 
 export function ServiceDetail() {
@@ -259,13 +276,14 @@ export function ServiceDetail() {
     isLoading,
     error: queryError,
     refetch,
+    isFetching: isFetchingService,
   } = useQuery({
     ...getServiceOptions({
       path: { id: parseInt(id!) },
     }),
     enabled: !!id,
     refetchInterval: (query) =>
-      isServiceSettling(query.state.data?.service?.status) ? 2000 : false,
+      serviceRefetchInterval(query.state.data?.service),
   })
   const parameterRevealScope = `${id}:${location.key}:${service?.service.updated_at ?? 'loading'}`
 
@@ -280,6 +298,32 @@ export function ServiceDetail() {
   // Query for PostgreSQL major-version upgrades. Only relevant for postgres
   // services; harmless for others (the query is enabled conditionally below).
   const isPostgres = service?.service?.service_type === 'postgres'
+  // The Cluster members card reads each member's state from the monitor,
+  // not just its container. Same query (and cache entry) as the Cluster
+  // health panel below, so it is fetched once.
+  const isPostgresCluster =
+    isPostgres && service?.service?.topology === 'cluster'
+  // Whether a member's node is lost decides how many data members its
+  // removal must leave, as on the server. Without access to the node list
+  // (it needs SettingsRead) the member's own `unreachable` mark stands in,
+  // so a refusal is expected and not reported as a page failure.
+  const { data: nodeList } = useQuery({
+    ...adminListNodesOptions(),
+    enabled: !!id && isPostgresCluster,
+    retry: false,
+    refetchInterval: 15000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE_REFUSAL },
+  })
+  const clusterHealthQuery = useQuery({
+    ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
+    enabled: !!id && isPostgresCluster,
+    refetchInterval: 5000,
+    staleTime: 0,
+  })
+  const clusterHealth = {
+    report: clusterHealthQuery.data,
+    failed: clusterHealthQuery.isError,
+  }
   const { data: pgUpgrades } = useQuery({
     queryKey: ['pg-upgrades', id],
     queryFn: () => listPgUpgrades(parseInt(id!)),
@@ -366,7 +410,7 @@ export function ServiceDetail() {
   // Backup destinations decide whether the Backups card can offer to back
   // this database up or must onboard a destination first.
   const backupSourcesQuery = useQuery({
-    ...listS3SourcesOptions(),
+    ...backupDestinationsOptions(),
     retry: false,
   })
   const backupSources = backupSourcesQuery.data ?? []
@@ -396,18 +440,6 @@ export function ServiceDetail() {
 
   const paginatedBackups = serviceBackups
 
-  const backupsPageWindow = useMemo(() => {
-    const windowSize = Math.min(5, backupsTotalPages)
-    const start = Math.max(
-      1,
-      Math.min(
-        backupsPage - Math.floor(windowSize / 2),
-        backupsTotalPages - windowSize + 1
-      )
-    )
-    return Array.from({ length: windowSize }, (_, idx) => start + idx)
-  }, [backupsPage, backupsTotalPages])
-
   const [isLinkPopoverOpen, setIsLinkPopoverOpen] = useState(
     () =>
       (
@@ -423,6 +455,11 @@ export function ServiceDetail() {
     onSuccess: (_data, variables) => {
       toast.success('Service linked successfully')
       refetchLinkedProjects()
+      void queryClient.invalidateQueries({
+        queryKey: getRestoredDatabasesQueryKey({
+          path: { id: variables.path.id },
+        }),
+      })
       setIsLinkPopoverOpen(false)
       const project = allProjectsData?.projects?.find(
         (candidate) => candidate.id === variables.body.project_id
@@ -449,7 +486,7 @@ export function ServiceDetail() {
     } else {
       setBreadcrumbs([
         { label: 'Databases', href: '/storage' },
-        { label: 'Service Details', href: `/storage/${id}` },
+        { label: 'Service details', href: `/storage/${id}` },
       ])
     }
   }, [setBreadcrumbs, id, service])
@@ -460,9 +497,7 @@ export function ServiceDetail() {
   const serviceLoaded = !!service
   useEffect(() => {
     if (!serviceLoaded || location.hash !== `#${SERVICE_BACKUPS_ANCHOR}`) return
-    document
-      .getElementById(SERVICE_BACKUPS_ANCHOR)
-      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    scrollToElementId(SERVICE_BACKUPS_ANCHOR, { behavior: 'smooth' })
   }, [serviceLoaded, location.hash])
 
   // Notify when cluster creation or a readiness-gated start settles
@@ -479,8 +514,17 @@ export function ServiceDetail() {
     } else if (prevStatus === 'starting' && currentStatus === 'failed') {
       toast.error(`${name} failed to initialize`)
     }
+    // Running again may mean a new container (Stop then Start recreates one
+    // without the cluster resolver), so its DNS warning is read again.
+    if (clusterDnsNeedsRecheck(prevStatus, currentStatus) && id) {
+      void queryClient.invalidateQueries({
+        queryKey: getServiceClusterDnsQueryKey({
+          path: { id: parseInt(id) },
+        }),
+      })
+    }
     prevStatusRef.current = currentStatus
-  }, [service?.service?.status, service?.service?.name])
+  }, [service?.service?.status, service?.service?.name, id, queryClient])
 
   const startService = useMutation({
     ...startServiceMutation(),
@@ -567,37 +611,21 @@ export function ServiceDetail() {
     },
   })
 
-  // Promote a replica to primary by triggering a pg_auto_failover
-  // failover. The backend runs `pg_autoctl perform promotion` inside
-  // the chosen container; the monitor demotes the current primary and
-  // the role reconciler refreshes role-aliased VIPs on its next tick.
+  // Switch the primary over to a replica. The server refuses unless the
+  // primary replicates synchronously and the replica has caught up, makes
+  // the old primary read-only, waits for the replica to flush its last
+  // write, then asks the failover monitor to promote; it answers with the
+  // switchover's status, which the cluster panel keeps showing.
   const promoteMember = useMutation({
-    mutationFn: async (options: { serviceId: number; memberId: number }) => {
-      const response = await fetch(
-        `/api/external-services/${options.serviceId}/members/${options.memberId}/promote`,
-        {
-          method: 'POST',
-          credentials: 'include',
-        }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to promote member')
-      }
-    },
-    onSuccess: () => {
-      toast.success('Promotion initiated', {
-        description:
-          'pg_auto_failover is demoting the current primary; the table will update as roles flip.',
-      })
+    ...promoteClusterMemberMutation(),
+    meta: { errorTitle: 'Failed to promote cluster member' },
+    onSuccess: (status) => {
+      toast.success('Switchover started', { description: status.detail })
       setMemberToPromote(null)
 
-      // Refetch immediately so the dialog closes onto fresh data,
-      // then poll a few more times because pg_auto_failover's FSM
-      // takes a beat to transition (wait_primary → primary) and the
-      // reconciler runs every 5s. After ~10s either the table reflects
-      // reality or the promotion failed silently and the existing 5s
-      // poll will catch the next steady state.
+      // Refetch immediately so the dialog closes onto fresh data, then a
+      // few more times while the monitor finishes the promotion and the
+      // role reconciler (5s tick) moves the role-aliased addresses.
       const ping = () => {
         refetch()
         queryClient.invalidateQueries({
@@ -608,9 +636,14 @@ export function ServiceDetail() {
       const delays = [1500, 3500, 6500, 10000]
       delays.forEach((ms) => setTimeout(ping, ms))
     },
-    onError: (error: Error) => {
-      toast.error('Failed to promote cluster member', {
-        description: error.message,
+    // A per-mutation onError replaces the app-wide default one, so announce
+    // the refusal here (a permission or network error records no switchover
+    // status). The cluster panel shows a recorded one too, with what state
+    // the primary was left in.
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
+      queryClient.invalidateQueries({
+        queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
     },
   })
@@ -659,23 +692,18 @@ export function ServiceDetail() {
     )
   }
 
+  const deletionPlan = serviceDeletionPlan(service?.service.status ?? '')
   const handleDelete = () => {
-    deleteService.mutate({ path: { id: parseInt(id!) } })
+    deleteService.mutate({
+      path: { id: parseInt(id!) },
+      ...(deletionPlan.unlink ? { query: { unlink: true } } : {}),
+    })
   }
-
-  const backAction = (
-    <Button variant="ghost" size="icon" asChild>
-      <Link to="/storage" aria-label="Back to storage">
-        <ArrowLeft className="h-4 w-4" />
-      </Link>
-    </Button>
-  )
 
   if (isLoading) {
     return (
       <Detail
         title={<Skeleton className="h-7 w-56" />}
-        actions={backAction}
         facts={[0, 1, 2, 3].map(() => ({
           label: <Skeleton className="h-3 w-16" />,
           value: <Skeleton className="h-4 w-24" />,
@@ -707,7 +735,9 @@ export function ServiceDetail() {
     )
   }
 
-  if (queryError || !service) {
+  // A failed refresh keeps the loaded page (and its open dialogs); only a
+  // service that never loaded is replaced by the error.
+  if (!service) {
     return (
       <PageState
         variant="failed"
@@ -732,12 +762,34 @@ export function ServiceDetail() {
     pending: { tone: 'running', label: 'Pending' },
     creating: { tone: 'running', label: 'Creating' },
     starting: { tone: 'running', label: 'Starting' },
+    restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
+    // Its node stopped sending heartbeats and was failed over.
+    unavailable: { tone: 'error', label: 'Node lost' },
   }
-  const verdict = SERVICE_STATUS_VERDICT[service.service.status] ?? {
-    tone: 'idle' as StatusTone,
-    label: service.service.status,
-  }
+  // A running cluster with a member whose container is not running is not
+  // "Running": that is how a cluster without its monitor looked healthy.
+  const downMembers =
+    service.service.topology === 'cluster'
+      ? clusterDownMembers(
+          service.service.status,
+          service.service.members ?? []
+        )
+      : undefined
+  // A running cluster with no member that can take a write is an outage
+  // for every linked app, whatever its own status says (F-ui-4).
+  const noWritablePrimary =
+    service.service.topology === 'cluster' &&
+    service.service.status === 'running' &&
+    clusterHasNoWritablePrimary(clusterHealth, service.service.members ?? [])
+  const verdict = noWritablePrimary
+    ? { tone: 'error' as StatusTone, label: 'No writable primary' }
+    : downMembers
+      ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+      : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+          tone: 'idle' as StatusTone,
+          label: service.service.status,
+        })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -796,7 +848,13 @@ export function ServiceDetail() {
         facts={facts}
         actions={
           <>
-            {backAction}
+            <RefreshButton
+              queryKeys={serviceRefreshQueryKeys(
+                service.service.id,
+                id,
+                externalServiceBackupsQueryKey(service.service.id)
+              )}
+            />
             {/*
               Linked projects: collapsed into a header chip so the body of the
               page can stay focused on Health + Configuration. Click to see the
@@ -1041,8 +1099,28 @@ export function ServiceDetail() {
         main={
           <>
             {error ? <Callout tone="error">{error}</Callout> : null}
+            {queryError ? (
+              <Callout tone="error" title="Couldn't refresh service">
+                Showing the last loaded service.{' '}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void refetch()}
+                  disabled={isFetchingService}
+                >
+                  Retry service
+                </Button>
+              </Callout>
+            ) : null}
 
             <ActiveRestoreBanner serviceId={service.service.id} />
+
+            {/* What the last restore brought back, and links missing its data. */}
+            <RestoredDatabasesPanel
+              key={service.service.id}
+              serviceId={service.service.id}
+              serviceType={service.service.service_type}
+            />
 
             {/* This service's containers over the log ingestion budget. */}
             <LogIngestBudgetWarning
@@ -1064,6 +1142,28 @@ export function ServiceDetail() {
             />
 
             {/*
+              Why a standalone service failed when the readiness panel has
+              nothing to say, such as a creation that was interrupted, with
+              Start and Delete. Renders nothing otherwise.
+            */}
+            <ServiceFailedCallout
+              status={service.service.status}
+              topology={service.service.topology}
+              errorMessage={service.service.error_message}
+              readiness={service.service.readiness}
+              onStart={handleServiceAction}
+              startPending={startService.isPending}
+              onDelete={() => setIsDeleteDialogOpen(true)}
+            />
+
+            {/*
+              A container that cannot resolve overlay addresses, so its
+              backups cannot reach an object store on another node.
+              Renders nothing otherwise.
+            */}
+            <ServiceClusterDnsWarning serviceId={service.service.id} />
+
+            {/*
               Health is the highest-signal block on this page, so it sits
               directly under the header.
             */}
@@ -1081,7 +1181,13 @@ export function ServiceDetail() {
               <WalHealthPanel
                 serviceId={parseInt(id!)}
                 serviceType={service.service.service_type}
-                onUpgrade={() => setIsUpgradeDialogOpen(true)}
+                // A service on a worker node cannot change its image here
+                // (the server refuses it), so it gets no upgrade action.
+                onUpgrade={
+                  service.service.node_id
+                    ? undefined
+                    : () => setIsUpgradeDialogOpen(true)
+                }
                 onBackup={() => setIsBackupDialogOpen(true)}
                 isImported={!!service.current_parameters?.container_name}
               />
@@ -1096,18 +1202,39 @@ export function ServiceDetail() {
                 }
                 metricsEnabled={service.service.metrics_enabled ?? false}
                 onMonitoringChange={() => refetch()}
+                cluster={service.service.topology === 'cluster'}
               />
             )}
 
-            {/* Always shown: the budget applies whether or not it is running. */}
-            <ServiceLogIngestionCard serviceId={service.service.id} />
+            {service.service.status === 'unavailable' && (
+              <Callout
+                tone="error"
+                title="The node this service runs on is lost"
+              >
+                {service.service.error_message ??
+                  `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
+                Deploys of linked projects fail until it is back. If it is gone
+                for good, restore a backup onto another node, delete this
+                service (deleting it also unlinks it from its projects), then
+                link the projects to the restored service.
+              </Callout>
+            )}
+
+            {downMembers && (
+              <Callout tone="warning" title="Cluster member not running">
+                {downMembers.join(', ')}{' '}
+                {downMembers.length === 1 ? 'is' : 'are'} down. Temps is
+                starting {downMembers.length === 1 ? 'it' : 'them'} again; the
+                health history shows each attempt.
+              </Callout>
+            )}
 
             {/* Cluster Creation Progress */}
             {service.service.topology === 'cluster' &&
               service.service.status === 'creating' && (
                 <Callout tone="info" title="Creating cluster members…">
-                  This may take a minute. Members will appear below as they are
-                  provisioned.
+                  Members are created one at a time, the monitor first. Each row
+                  below shows what it is doing.
                 </Callout>
               )}
 
@@ -1188,7 +1315,7 @@ export function ServiceDetail() {
                           <Button variant="outline" size="sm" asChild>
                             <Link to={`/storage/${id}/members/add`}>
                               <Plus className="h-4 w-4 mr-1" />
-                              Add Replica
+                              Add replica
                             </Link>
                           </Button>
                         )}
@@ -1200,31 +1327,37 @@ export function ServiceDetail() {
                         // The backend rejects removal of monitor + current
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
-                        // 400. Quorum check uses the wire-side member list:
-                        // 2 data members minimum to keep HA.
-                        const dataMembers = (
-                          service.service.members ?? []
-                        ).filter((m) => m.role !== 'monitor')
-                        const wouldBreakQuorum =
-                          member.role !== 'monitor' && dataMembers.length <= 2
+                        // 400. A member whose node is lost protects nothing,
+                        // so once the monitor confirms another member as
+                        // the primary, it only needs one data member left.
+                        const wouldBreakQuorum = memberRemovalBreaksQuorum(
+                          member,
+                          service.service.members ?? [],
+                          nodeList?.nodes,
+                          clusterHealth
+                        )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
-                        const isLivePrimary =
-                          memberDisplayRole(member) === 'primary'
+                        const presentation = describeClusterMember(
+                          member,
+                          clusterHealth
+                        )
+                        // Remove: only a member a current answer says is
+                        // not the primary; an unknown role keeps it.
                         const removable =
                           member.role !== 'monitor' &&
-                          !isLivePrimary &&
+                          presentation.confirmedNotPrimary &&
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
-                        // Promote: any running data member that isn't
-                        // already the primary or the monitor. Backend
-                        // re-validates so this is purely UI courtesy.
-                        const promotable =
-                          member.role !== 'monitor' &&
-                          !isLivePrimary &&
-                          member.status === 'running' &&
-                          service.service.status === 'running'
+                        // Promote: a running data member the monitor
+                        // confirms is registered and not the primary.
+                        // Backend re-validates.
+                        const promotable = canOfferPromote(
+                          member,
+                          presentation,
+                          service.service.status
+                        )
                         return (
                           <div
                             key={member.id}
@@ -1242,14 +1375,11 @@ export function ServiceDetail() {
                                     {member.container_name}
                                   </span>
                                   <Badge
-                                    variant={
-                                      memberDisplayRole(member) === 'primary'
-                                        ? 'default'
-                                        : 'secondary'
-                                    }
+                                    variant={presentation.role.variant}
                                     className="capitalize text-xs"
+                                    title={presentation.role.title}
                                   >
-                                    {memberDisplayRole(member)}
+                                    {presentation.role.label}
                                   </Badge>
                                 </div>
                                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1263,25 +1393,19 @@ export function ServiceDetail() {
                                     </span>
                                   )}
                                 </div>
+                                <MemberProgressLine member={member} />
                               </div>
                             </div>
                             <div className="flex items-center gap-2 flex-shrink-0">
                               <Badge
-                                variant={
-                                  member.status === 'running'
-                                    ? 'default'
-                                    : member.status === 'failed'
-                                      ? 'destructive'
-                                      : member.status === 'creating'
-                                        ? 'outline'
-                                        : 'secondary'
-                                }
+                                variant={presentation.status.variant}
                                 className="capitalize"
+                                title={presentation.status.title}
                               >
                                 {member.status === 'creating' && (
                                   <Loader2 className="h-3 w-3 animate-spin mr-1" />
                                 )}
-                                {member.status}
+                                {presentation.status.label}
                               </Badge>
                               {promotable && (
                                 <Button
@@ -1337,6 +1461,22 @@ export function ServiceDetail() {
               serviceId={service.service.id}
               serviceName={service.service.name}
             />
+
+            {/* The container's Docker healthcheck and its overrides */}
+            <ServiceHealthcheckCard
+              serviceId={service.service.id}
+              serviceName={service.service.name}
+              serviceStatus={service.service.status}
+            />
+
+            {/* Server TLS for managed PostgreSQL (ADR-093) */}
+            {service.service.service_type === 'postgres' && (
+              <ServiceTlsCard
+                serviceId={service.service.id}
+                serviceName={service.service.name}
+                serviceStatus={service.service.status}
+              />
+            )}
 
             {/* Backups Section */}
             <Card id={SERVICE_BACKUPS_ANCHOR} className="scroll-mt-20">
@@ -1408,7 +1548,7 @@ export function ServiceDetail() {
                     onTriggerBackup={() => setIsBackupDialogOpen(true)}
                   />
                 ) : (
-                  <ul role="list" className="divide-y divide-border">
+                  <ul role="list" className="@container divide-y divide-border">
                     {paginatedBackups.map((backup) => {
                       const key =
                         backup.backup_id ||
@@ -1450,7 +1590,7 @@ export function ServiceDetail() {
                         <li key={key}>
                           <Link
                             to={linkTo}
-                            className="flex items-center gap-3 py-3 transition-colors hover:bg-muted/40 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-md sm:gap-4 -mx-2 px-2"
+                            className="flex items-center gap-3 py-3 transition-colors hover:bg-muted/40 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-md @md:gap-4 -mx-2 px-2"
                           >
                             <div className="flex size-9 shrink-0 items-center justify-center rounded-md bg-muted">
                               <ServiceIcon className="size-4 text-muted-foreground" />
@@ -1462,54 +1602,66 @@ export function ServiceDetail() {
                               short UUID, error preview). */}
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                                <p className="truncate text-sm font-medium">
-                                  <TimeAgo date={backup.started_at} />
-                                </p>
-                                <span
-                                  className="hidden text-xs text-muted-foreground sm:inline"
-                                  aria-hidden
-                                >
-                                  ·
-                                </span>
-                                <span className="font-mono text-xs text-muted-foreground tabular-nums hidden sm:inline">
-                                  {fmtDateTime(backup.started_at)}
-                                </span>
-                                {backup.backup_type ? (
-                                  <Badge variant="outline" className="text-xs">
-                                    {backup.backup_type}
-                                  </Badge>
-                                ) : null}
-                                {isCompleted ? (
-                                  <Badge
-                                    variant="outline"
-                                    className="gap-1 border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-xs"
+                                {/* Two groups that wrap whole, so every row
+                                  breaks in the same place whatever its length. */}
+                                <div className="flex min-w-0 items-center gap-2">
+                                  <p className="truncate text-sm font-medium">
+                                    <TimeAgo date={backup.started_at} />
+                                  </p>
+                                  <span
+                                    className="hidden text-xs text-muted-foreground @md:inline"
+                                    aria-hidden
                                   >
-                                    <CheckCircle2 className="h-3 w-3" />
-                                    Completed
-                                  </Badge>
-                                ) : isRunning ? (
-                                  <Badge
-                                    variant="secondary"
-                                    className="gap-1 text-xs"
-                                  >
-                                    <Radio className="h-3 w-3 animate-pulse" />
-                                    {state === 'pending'
-                                      ? 'Pending'
-                                      : 'Running'}
-                                  </Badge>
-                                ) : isFailed ? (
-                                  <Badge
-                                    variant="destructive"
-                                    className="gap-1 text-xs"
-                                  >
-                                    <XCircle className="h-3 w-3" />
-                                    Failed
-                                  </Badge>
-                                ) : (
-                                  <Badge variant="outline" className="text-xs">
-                                    {state}
-                                  </Badge>
-                                )}
+                                    ·
+                                  </span>
+                                  <span className="font-mono text-xs text-muted-foreground tabular-nums hidden @md:inline">
+                                    {fmtDateTime(backup.started_at)}
+                                  </span>
+                                </div>
+                                <div className="flex basis-full items-center gap-2 @2xl:basis-auto">
+                                  {backup.backup_type ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-xs"
+                                    >
+                                      {backup.backup_type}
+                                    </Badge>
+                                  ) : null}
+                                  {isCompleted ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="gap-1 border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-xs"
+                                    >
+                                      <CheckCircle2 className="h-3 w-3" />
+                                      Completed
+                                    </Badge>
+                                  ) : isRunning ? (
+                                    <Badge
+                                      variant="secondary"
+                                      className="gap-1 text-xs"
+                                    >
+                                      <Radio className="h-3 w-3 animate-pulse" />
+                                      {state === 'pending'
+                                        ? 'Pending'
+                                        : 'Running'}
+                                    </Badge>
+                                  ) : isFailed ? (
+                                    <Badge
+                                      variant="destructive"
+                                      className="gap-1 text-xs"
+                                    >
+                                      <XCircle className="h-3 w-3" />
+                                      Failed
+                                    </Badge>
+                                  ) : (
+                                    <Badge
+                                      variant="outline"
+                                      className="text-xs"
+                                    >
+                                      {state}
+                                    </Badge>
+                                  )}
+                                </div>
                               </div>
                               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
                                 <span className="truncate">
@@ -1528,7 +1680,7 @@ export function ServiceDetail() {
                                   </span>
                                 ) : null}
                                 {backup.backup_id ? (
-                                  <span className="font-mono">
+                                  <span className="hidden font-mono @lg:inline">
                                     #{backup.backup_id.slice(0, 8)}
                                   </span>
                                 ) : null}
@@ -1555,7 +1707,7 @@ export function ServiceDetail() {
                             <Button
                               variant="ghost"
                               size="sm"
-                              className="hidden gap-2 sm:flex"
+                              className="hidden gap-2 @md:flex"
                               tabIndex={-1}
                               asChild={false}
                             >
@@ -1569,62 +1721,15 @@ export function ServiceDetail() {
                   </ul>
                 )}
                 {backupsTotalPages > 1 && (
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mt-4">
-                    <div className="text-sm text-muted-foreground">
-                      <span className="hidden sm:inline tabular-nums">
-                        Showing {(backupsPage - 1) * BACKUPS_PAGE_SIZE + 1} to{' '}
-                        {Math.min(
-                          backupsPage * BACKUPS_PAGE_SIZE,
-                          serviceBackupsData?.total ?? 0
-                        )}{' '}
-                        of {serviceBackupsData?.total ?? 0} backups
-                      </span>
-                      <span className="sm:hidden tabular-nums">
-                        {backupsPage} / {backupsTotalPages}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          setBackupsPage(Math.max(1, backupsPage - 1))
-                        }
-                        disabled={backupsPage === 1}
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                        <span className="max-sm:sr-only">Previous</span>
-                      </Button>
-                      <div className="hidden sm:flex items-center gap-1">
-                        {backupsPageWindow.map((pageNum) => (
-                          <Button
-                            key={pageNum}
-                            variant={
-                              pageNum === backupsPage ? 'default' : 'outline'
-                            }
-                            size="sm"
-                            onClick={() => setBackupsPage(pageNum)}
-                            className="w-10"
-                          >
-                            {pageNum}
-                          </Button>
-                        ))}
-                      </div>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() =>
-                          setBackupsPage(
-                            Math.min(backupsTotalPages, backupsPage + 1)
-                          )
-                        }
-                        disabled={backupsPage === backupsTotalPages}
-                      >
-                        <span className="max-sm:sr-only">Next</span>
-                        <ChevronRight className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </div>
+                  <ResponsivePagination
+                    className="mt-4"
+                    page={backupsPage}
+                    pageSize={BACKUPS_PAGE_SIZE}
+                    total={serviceBackupsData?.total ?? 0}
+                    totalPages={backupsTotalPages}
+                    onPageChange={setBackupsPage}
+                    ariaLabel="Backups pagination"
+                  />
                 )}
               </CardContent>
             </Card>
@@ -1634,7 +1739,7 @@ export function ServiceDetail() {
                 <CardHeader>
                   <CardTitle className="flex items-center gap-2">
                     <ArrowUpCircle className="h-5 w-5" />
-                    Major Version Upgrades
+                    Major version upgrades
                   </CardTitle>
                   <CardDescription>
                     History of PostgreSQL major-version upgrades for this
@@ -1885,7 +1990,7 @@ export function ServiceDetail() {
                                   value={
                                     isSensitive
                                       ? (revealedValue ?? '')
-                                      : String(value)
+                                      : formatParameterValue(value)
                                   }
                                   minimal
                                   className="h-8 w-8 shrink-0"
@@ -1908,7 +2013,7 @@ export function ServiceDetail() {
             {/* Environment Variables Section */}
             <Card>
               <CardHeader>
-                <CardTitle>Environment Variables</CardTitle>
+                <CardTitle>Environment variables</CardTitle>
                 <CardDescription>
                   Preview of environment variables available to the services
                   linked to it
@@ -1962,7 +2067,7 @@ export function ServiceDetail() {
       <Dialog open={isStopDialogOpen} onOpenChange={setIsStopDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Stop Service</DialogTitle>
+            <DialogTitle>Stop service</DialogTitle>
             <DialogDescription>
               Are you sure you want to stop{' '}
               <span className="font-medium text-foreground">
@@ -1985,7 +2090,7 @@ export function ServiceDetail() {
               busy={stopService.isPending}
               busyLabel="Stopping…"
             >
-              Stop Service
+              Stop service
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1997,7 +2102,7 @@ export function ServiceDetail() {
         resourceType="service"
         resourceName={service.service.name}
         requireTypedName
-        consequences="All data associated with this service will be permanently removed."
+        consequences={deletionPlan.consequences}
         isPending={deleteService.isPending}
         onConfirm={handleDelete}
       />
@@ -2037,17 +2142,17 @@ export function ServiceDetail() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Promote to Primary</DialogTitle>
+            <DialogTitle>Promote to primary</DialogTitle>
             <DialogDescription>
-              Trigger a pg_auto_failover failover so{' '}
+              Make{' '}
               <span className="font-mono text-foreground">
                 {memberToPromote?.container_name}
               </span>{' '}
-              becomes the new primary. The current primary will be demoted to a
-              replica. Brief write unavailability is expected during the
-              transition (typically a few seconds). The role reconciler
-              refreshes the role-aliased VIP DNS records on its next tick (≤30s)
-              so app connections that use the FQDN follow without restart.
+              the primary without losing a committed write. The current primary
+              becomes read-only and its sessions end, so writes fail for a few
+              seconds until this member takes over; applications should
+              reconnect and retry. Refused while the primary does not replicate
+              synchronously or this member has not caught up.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2062,8 +2167,10 @@ export function ServiceDetail() {
               onClick={() =>
                 memberToPromote &&
                 promoteMember.mutate({
-                  serviceId: parseInt(id!),
-                  memberId: memberToPromote.id,
+                  path: {
+                    id: parseInt(id!),
+                    member_id: memberToPromote.id,
+                  },
                 })
               }
               busy={promoteMember.isPending}
@@ -2164,6 +2271,22 @@ function LinkedResourceNote({ serviceType }: { serviceType: string }) {
         </>
       ) : null}
       {copy.trail}
+    </p>
+  )
+}
+
+function MemberProgressLine({ member }: { member: MemberProgressInput }) {
+  const progress = memberProgress(member)
+  if (!progress) return null
+  return (
+    <p
+      className={
+        progress.tone === 'error'
+          ? 'text-xs text-destructive break-words'
+          : 'text-xs text-muted-foreground'
+      }
+    >
+      {progress.text}
     </p>
   )
 }

@@ -21,8 +21,8 @@ use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use crate::error::SandboxError;
 use crate::handlers::sandboxes::{SandboxInner, SandboxResponse};
 use crate::handlers::SandboxAppState;
-use crate::services::placement::PlacementNode;
-use crate::services::sandbox_service::{node_cleanup_command, NodeEviction};
+use crate::services::placement::{AutomaticPlacement, PlacementNode};
+use crate::services::sandbox_service::{node_cleanup_command, NodeEviction, SandboxResourceHints};
 
 /// Sandbox placement state: the operator allow-list and every node.
 #[derive(Debug, Serialize, ToSchema)]
@@ -32,6 +32,12 @@ pub struct SandboxPlacementResponse {
     pub allowed_node_ids: Option<Vec<i32>>,
     /// Every node (control plane first) with its placement state.
     pub nodes: Vec<PlacementNode>,
+    /// Whether a sandbox created without a node can be placed under this
+    /// allow-list. `available: false` with a reason when, for example, every
+    /// allowed node is a dedicated worker that only takes sandboxes that
+    /// request it: such a save is kept, since creates that name a node still
+    /// work, but every create without one fails.
+    pub automatic_placement: AutomaticPlacement,
 }
 
 /// A live sandbox on a node, with its owner. For sandboxes the caller does
@@ -169,9 +175,8 @@ impl AuditOperation for SandboxNodeEvictedAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize SandboxNodeEvictedAudit: {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -195,9 +200,8 @@ impl AuditOperation for SandboxPlacementUpdatedAudit {
     fn user_agent(&self) -> &str {
         &self.context.user_agent
     }
-    fn serialize(&self) -> anyhow::Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize SandboxPlacementUpdatedAudit: {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -217,17 +221,59 @@ pub async fn get_sandbox_placement(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<SandboxAppState>>,
 ) -> Result<impl IntoResponse, Problem> {
-    super::sandboxes::sandbox_permission_guard(
-        &auth,
-        Permission::SandboxesRead,
-        Permission::ProjectsRead,
-    )?;
+    require_placement_read(&auth)?;
     let allowed_node_ids = state.sandbox_service.allowed_node_ids().await?;
-    let nodes = state.sandbox_service.placement_nodes().await?;
+    let overview = state.sandbox_service.placement_overview().await?;
     Ok(Json(SandboxPlacementResponse {
         allowed_node_ids,
-        nodes,
+        nodes: overview.nodes,
+        automatic_placement: overview.automatic_placement,
     }))
+}
+
+fn require_placement_read(auth: &temps_auth::context::AuthContext) -> Result<(), Problem> {
+    super::sandboxes::sandbox_permission_guard(
+        auth,
+        Permission::SandboxesRead,
+        Permission::ProjectsRead,
+    )
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ResourceHintsQuery {
+    pub node: Option<String>,
+    pub backend: Option<temps_sandbox_providers::SandboxBackend>,
+}
+
+/// Effective resource defaults and input ceilings for the requested placement.
+#[utoipa::path(
+    get,
+    tag = "Sandboxes",
+    path = "/v1/sandboxes/resource-defaults",
+    params(ResourceHintsQuery),
+    responses(
+        (status = 200, description = "Effective sandbox defaults", body = SandboxResourceHints),
+        (status = 400, description = "Invalid placement or backend"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 422, description = "No eligible placement"),
+        (status = 503, description = "Host unavailable"),
+        (status = 500, description = "Could not load sandbox settings")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_sandbox_resource_defaults(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<SandboxAppState>>,
+    Query(query): Query<ResourceHintsQuery>,
+) -> Result<impl IntoResponse, Problem> {
+    require_placement_read(&auth)?;
+    Ok(Json(
+        state
+            .sandbox_service
+            .resource_hints(auth.user_id(), query.node, query.backend)
+            .await?,
+    ))
 }
 
 /// Set which nodes may run new sandboxes. Admin only.
@@ -283,10 +329,19 @@ pub async fn update_sandbox_placement(
         }
     }
 
-    let nodes = state.sandbox_service.placement_nodes().await?;
+    let overview = state.sandbox_service.placement_overview().await?;
+    if let Some(reason) = overview.automatic_placement.reason.as_deref() {
+        tracing::warn!(
+            user_id = %user_id,
+            allowed_node_ids = ?allowed_node_ids,
+            %reason,
+            "sandbox placement: the saved allow-list leaves no node for sandboxes created without one"
+        );
+    }
     Ok(Json(SandboxPlacementResponse {
         allowed_node_ids,
-        nodes,
+        nodes: overview.nodes,
+        automatic_placement: overview.automatic_placement,
     }))
 }
 
@@ -342,6 +397,7 @@ pub async fn list_node_sandboxes(
                 SandboxResponse::with_template(entry.summary, template, &parts).sandbox;
             if entry.owner_user_id != Some(caller) {
                 sandbox.preview_password_hint = None;
+                sandbox.preview_allowed_cidrs = Vec::new();
                 sandbox.source_repo_url = None;
             }
             NodeSandboxEntry {
@@ -721,8 +777,14 @@ mod tests {
             allowed: true,
             eligible: true,
             reason: None,
+            running_sandboxes: 1,
+            starting_sandboxes: 0,
+            stopped_sandboxes: 0,
+            hosted_sandboxes: 1,
             live_sandboxes: 1,
             dedicated: false,
+            takes_unrequested_sandboxes: true,
+            backends: Vec::new(),
         }
     }
 
@@ -861,12 +923,15 @@ mod tests {
         );
         let service =
             Arc::new(crate::services::sandbox_service::tests::preview_test_service_with_db(db));
+        let image_preparation =
+            crate::services::sandbox_service::tests::image_preparation_for(&service);
         let state = Arc::new(SandboxAppState {
             sandbox_service: service,
             snapshot_service: None,
             project_access_checker: None,
             audit_service: None,
             sensitive_action_authorizer: authorizer,
+            image_preparation,
         });
         crate::handlers::configure_routes()
             .with_state(state)

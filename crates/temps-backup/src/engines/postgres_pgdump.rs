@@ -31,7 +31,7 @@ use tracing::info;
 use super::dump_capture::{capture_dump, CaptureRequest, DumpAttempt, DumpCaptureError};
 use super::oneshot::OneShotSpec;
 use super::v2_common;
-use temps_backup_core::engine_v2::{BackupContext, BackupEngine, BackupError, BackupOutcome};
+use crate::execution::engine_v2::{BackupContext, BackupEngine, BackupError, BackupOutcome};
 
 pub(crate) const ENGINE_KEY: &str = "postgres_pgdump";
 const DUMP_FILE_SUFFIX: &str = "dump.sql.gz";
@@ -115,7 +115,10 @@ impl BackupEngine for PostgresPgDumpEngine {
             .encryption_service
             .decrypt_string(service.config.as_deref().unwrap_or("{}"))
             .unwrap_or_else(|_| "{}".to_string());
-        let pg = load_postgres_params(&config_json);
+        let mut pg = load_postgres_params(&config_json);
+        pg.docker_image = super::image_pull::ensure_image_pulled_v2(&pg.docker_image, ENGINE_KEY)
+            .await?
+            .into_reference();
 
         // ── One-shot pg_dumpall container ────────────────────────────────────
         //
@@ -126,8 +129,6 @@ impl BackupEngine for PostgresPgDumpEngine {
         let attempt = DumpAttempt::new(POSTGRES_TOOL, ENGINE_KEY, &backup_uuid)?;
         let spec = pgdump_spec(&attempt, backup_id, &service.name, &pg);
         let host_dump_path = attempt.host_path(SIDECAR_DUMP_GZ);
-
-        super::image_pull::ensure_image_pulled_v2(&pg.docker_image, ENGINE_KEY).await?;
 
         let file_size = capture_dump(
             &deps.docker,

@@ -802,7 +802,7 @@ impl AutofixService {
         status: Option<&str>,
         error_group_id: Option<i32>,
     ) -> Result<(Vec<autofix_incidents::Model>, u64, u64, u64), AutofixError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let mut query = autofix_incidents::Entity::find()
             .filter(autofix_incidents::Column::ProjectId.eq(project_id));
@@ -829,7 +829,7 @@ impl AutofixService {
             .await
             .map_err(AutofixError::db("counting autofix incidents"))?;
         let items = paginator
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await
             .map_err(AutofixError::db("listing autofix incidents"))?;
         Ok((items, total, page, page_size))

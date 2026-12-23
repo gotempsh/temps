@@ -27,9 +27,8 @@ interface RegistryMirrorSettingsProps {
 }
 
 /**
- * Distinct from `DockerRegistrySettings` above: that one authenticates pulls
- * to one *named* private registry a user's own image reference already
- * points at. This rewrites Temps' own generated, otherwise-anonymous
+ * Distinct from `RegistryLogins`: those authenticate pulls from the registry a
+ * user's own image reference already points at. This rewrites Temps' own generated, otherwise-anonymous
  * `docker.io` references (autopack's `FROM node:22-slim`) for operators whose
  * internal registry is a path-prefixing reverse proxy rather than a
  * `registry-mirrors`-compatible pull-through cache.
@@ -90,7 +89,7 @@ export function RegistryMirrorSettings({
               rel="noopener noreferrer"
               className="underline"
             >
-              Configure a Docker Registry Mirror
+              Configure a Docker registry mirror
             </a>{' '}
             for both options.
           </AlertDescription>

@@ -36,6 +36,9 @@ for (const width of [1440, 390]) {
       return route.fulfill({ json: servicesListBody(url, services) })
     })
     await page.goto('/projects')
+    // The list itself: the sidebar's tree names the same services, and is
+    // not what the filter narrows.
+    const list = page.getByRole('main')
     const search = page.getByRole('textbox', {
       name: 'Filter projects and services by name or slug',
     })
@@ -44,8 +47,8 @@ for (const width of [1440, 390]) {
     await expect(page).toHaveURL(/q=billing/)
     // The filter is applied by the server, not by hiding cards client-side.
     await expect.poll(() => searches).toContain('billing')
-    await expect(page.getByRole('link', { name: /Billing API/ })).toBeVisible()
-    await expect(page.getByRole('link', { name: /Documentation/ })).toHaveCount(
+    await expect(list.getByRole('link', { name: /Billing API/ })).toBeVisible()
+    await expect(list.getByRole('link', { name: /Documentation/ })).toHaveCount(
       0
     )
     await page.reload()
@@ -59,7 +62,7 @@ for (const width of [1440, 390]) {
       .click()
     await expect(search).toHaveValue('')
     await expect(
-      page.getByRole('link', { name: /Documentation/ })
+      list.getByRole('link', { name: /Documentation/ })
     ).toBeVisible()
     await expect(page).not.toHaveURL(/[?&]q=/)
     expect(

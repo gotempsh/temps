@@ -12,9 +12,11 @@ import {
   createService,
   getService,
   getServiceBySlug,
+  getServiceClusterDns,
   deleteService,
   startService,
   stopService,
+  retryCluster,
   getServiceTypes,
   getServiceTypeParameters,
   listServiceProjects,
@@ -40,6 +42,7 @@ import {
 import type {
   CreatableServiceTypeRoute,
   ExternalServiceInfo,
+  ServiceClusterDnsStatus,
   ServiceTypeRoute,
   ServiceAlertRuleResponse,
   MetricDataPoint,
@@ -47,8 +50,12 @@ import type {
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
+import { parseIntegerFlag } from '../../lib/command-kit.js'
+import { ValidationError } from '../../utils/errors.js'
+import type { ClusterMemberRequest, DatabaseProvisioningMode } from '../../api/types.gen.js'
 
 const SERVICE_TYPE_LABELS: Record<ServiceTypeRoute, string> = {
   postgres: 'PostgreSQL',
@@ -73,7 +80,7 @@ const SERVICE_TYPE_DEFAULTS: Record<string, Record<string, unknown>> = {
 
 // JSON Schema → interactive prompt parameters
 interface SchemaProperty {
-  type?: string
+  type?: string | string[]
   description?: string
   default?: unknown
   example?: unknown
@@ -99,20 +106,37 @@ interface PromptParam {
   param_type: string
 }
 
+/**
+ * The scalar type of a schema property: the first non-null entry of a
+ * `["string", "null"]` style union, `string` when untyped.
+ */
+function scalarSchemaType(type: string | string[] | undefined): string {
+  if (Array.isArray(type)) return type.find((t) => t !== 'null') ?? 'string'
+  return type ?? 'string'
+}
+
 export function schemaToPromptParams(schema: JsonSchema): PromptParam[] {
   if (!schema?.properties) return []
   const required = new Set(schema.required ?? [])
   const readonly = new Set(schema.readonly ?? [])
-  return Object.entries(schema.properties).map(([name, prop]) => ({
-    name,
-    label: name.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
-    description: prop.description,
-    default_value: prop.default ?? prop.example,
-    required: required.has(name),
-    readonly: readonly.has(name),
-    enum_values: prop.enum,
-    param_type: prop.type ?? 'string',
-  }))
+  return (
+    Object.entries(schema.properties)
+      // Object-valued parameters (the `env` overrides map) cannot be answered
+      // with a single text prompt; they have dedicated flags (--env).
+      .filter(([, prop]) => scalarSchemaType(prop.type) !== 'object')
+      .map(([name, prop]) => ({
+        name,
+        label: name.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
+        description: prop.description,
+        default_value: prop.default ?? prop.example,
+        required: required.has(name),
+        readonly: readonly.has(name),
+        enum_values: prop.enum,
+        // Nullable unions (`["integer", "null"]`) keep being answered as
+        // text, as before; only the object filter above reads through them.
+        param_type: typeof prop.type === 'string' ? prop.type : 'string',
+      }))
+  )
 }
 
 /**
@@ -150,8 +174,12 @@ interface CreateOptions {
   type?: string
   name?: string
   set?: string[]
+  env?: string[]
   backend?: string
   bucket?: string[]
+  node?: string
+  topology?: string
+  member?: string[]
   yes?: boolean
 }
 
@@ -189,6 +217,59 @@ export function applyS3Flags(
   return result
 }
 
+/**
+ * Build the `env` parameter (container environment overrides) from
+ * repeatable --env KEY=VALUE, --unset-env KEY and --clear-env.
+ *
+ * The server merges `env` into the stored overrides: a value sets a variable,
+ * null removes it, and `env: null` clears every override. Returns undefined
+ * when no flag was given, so the stored overrides are left alone. Values are
+ * always sent as strings (no --set style coercion: `0123` stays `0123`).
+ */
+export function buildEnvOverrides(options: {
+  env?: string[]
+  unsetEnv?: string[]
+  clearEnv?: boolean
+}): Record<string, string | null> | null | undefined {
+  const env = options.env ?? []
+  const unset = options.unsetEnv ?? []
+  if (options.clearEnv) {
+    if (env.length > 0 || unset.length > 0) {
+      throw new Error('--clear-env cannot be combined with --env or --unset-env')
+    }
+    return null
+  }
+  if (env.length === 0 && unset.length === 0) return undefined
+  // Null prototype, so a name such as `__proto__` or `constructor` is an
+  // ordinary own key rather than a prototype lookup or setter.
+  const result: Record<string, string | null> = Object.create(null)
+  // Errors name the argument's position, never its text: a mistyped
+  // `--env API_TOKEN:value` would otherwise print the secret to the
+  // terminal or a CI log.
+  for (const [index, pair] of env.entries()) {
+    const eqIdx = pair.indexOf('=')
+    if (eqIdx === -1) {
+      throw new Error(`Invalid --env #${index + 1}: expected KEY=VALUE`)
+    }
+    const key = pair.slice(0, eqIdx).trim()
+    if (!key) {
+      throw new Error(`Invalid --env #${index + 1}: the key before "=" is empty`)
+    }
+    result[key] = pair.slice(eqIdx + 1)
+  }
+  for (const raw of unset) {
+    const key = raw.trim()
+    if (!key) {
+      throw new Error('--unset-env needs a variable name')
+    }
+    if (Object.hasOwn(result, key)) {
+      throw new Error(`"${key}" is both set with --env and removed with --unset-env`)
+    }
+    result[key] = null
+  }
+  return result
+}
+
 interface ShowOptions {
   id: string
   json?: boolean
@@ -204,6 +285,11 @@ interface StartStopOptions {
   id: string
 }
 
+interface RetryOptions {
+  id: string
+  member?: string[]
+}
+
 interface ProjectsOptions {
   id: string
   json?: boolean
@@ -213,6 +299,9 @@ interface UpdateOptions {
   id: string
   name?: string
   set?: string[]
+  env?: string[]
+  unsetEnv?: string[]
+  clearEnv?: boolean
 }
 
 interface UpgradeOptions {
@@ -237,6 +326,9 @@ interface ImportOptions {
 interface LinkOptions {
   id: string
   project?: string
+  databaseMode?: string
+  databaseName?: string
+  envAlias?: string[]
 }
 
 interface UnlinkOptions {
@@ -295,8 +387,22 @@ export function registerServicesCommands(program: Command): void {
     .option('-t, --type <type>', 'Service type (postgres, mongodb, redis, s3)')
     .option('-n, --name <name>', 'Service name')
     .option('-s, --set <key=value>', 'Set a parameter (repeatable)', collectSet, [])
+    .option(
+      '-e, --env <KEY=VALUE>',
+      'Container environment override (repeatable, e.g. TZ=Europe/Madrid). Variables Temps manages (credentials, ports, data paths, proxies, TEMPS_*) are refused with the reason',
+      collectSet,
+      [],
+    )
     .option('--backend <backend>', 'S3 storage engine: rustfs (default) or garage (s3/blob only)')
     .option('--bucket <name>', 'Bucket to create (repeatable, s3/blob only; the first is S3_BUCKET)', collectSet, [])
+    .option('--node <id>', 'Worker node to run the service on (default: the control plane)')
+    .option('--topology <topology>', 'standalone (default) or cluster (highly available, several members)')
+    .option(
+      '--member <role[@node]>',
+      'With --topology cluster: a member, monitor, primary or replica, optionally on a node id (repeatable; exactly one monitor)',
+      collectSet,
+      [],
+    )
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createServiceAction)
 
@@ -328,6 +434,18 @@ export function registerServicesCommands(program: Command): void {
     .requiredOption('--id <id>', 'Service ID')
     .action(stopServiceAction)
 
+  services
+    .command('retry')
+    .description('Retry creating a cluster service whose creation failed')
+    .requiredOption('--id <id>', 'Service ID')
+    .option(
+      '--member <role[@node]>',
+      'Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable)',
+      collectSet,
+      [],
+    )
+    .action(retryServiceAction)
+
   const typesCmd = services
     .command('types')
     .description('List available service types')
@@ -353,6 +471,14 @@ export function registerServicesCommands(program: Command): void {
     .requiredOption('--id <id>', 'Service ID')
     .option('-n, --name <name>', 'Docker image name (e.g., postgres:18-alpine)')
     .option('-s, --set <key=value>', 'Set a parameter (repeatable)', collectSet, [])
+    .option(
+      '-e, --env <KEY=VALUE>',
+      'Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept',
+      collectSet,
+      [],
+    )
+    .option('--unset-env <KEY>', 'Remove a container environment override (repeatable)', collectSet, [])
+    .option('--clear-env', 'Remove every container environment override')
     .action(updateServiceAction)
 
   services
@@ -390,6 +516,16 @@ export function registerServicesCommands(program: Command): void {
     .description('Link a service to a project')
     .requiredOption('--id <id>', 'Service ID')
     .option('-p, --project <slug>', 'Project slug (auto-detected from .temps/config.json)')
+    .option(
+      '--database-mode <mode>',
+      'Which database deployments get: project (one per project), project_environment (one per environment) or custom',
+    )
+    .option('--database-name <name>', 'With --database-mode custom: the exact database name')
+    .option(
+      '--env-alias <APP_NAME=INJECTED_NAME>',
+      'Also inject a variable under the name the app reads, e.g. DATABASE_URL=POSTGRES_URL (repeatable)',
+      (value: string, previous: string[] = []) => [...previous, value],
+    )
     .action(linkServiceAction)
 
   services
@@ -490,7 +626,6 @@ export function registerServicesCommands(program: Command): void {
     .requiredOption('--id <id>', 'Service ID')
     .requiredOption('-m, --metric <name>', 'Metric name, e.g. "pg.connections_active"')
     .option('-r, --range <window>', 'Time window: 1h, 6h, 24h, 7d (default: 24h)')
-    .option('-p, --percentile <n>', 'Histogram percentile (0-100) instead of a plain average')
     .option('--json', 'Output raw JSON instead of a formatted table')
     .action(serviceMetricsRangeAction)
 
@@ -613,14 +748,45 @@ async function listServicesAction(options: { json?: boolean }): Promise<void> {
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Type', accessor: (s) => SERVICE_TYPE_LABELS[s.service_type] || s.service_type },
     { header: 'Version', accessor: (s) => s.version || '-' },
-    { header: 'Status', key: 'status', color: (v) => statusBadge(v === 'running' ? 'active' : v === 'stopped' ? 'inactive' : 'pending') },
+    { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
   ]
 
   printTable(services, columns, { style: 'minimal' })
   newline()
 }
 
+const CLUSTER_ROLES = ['monitor', 'primary', 'replica']
+
+/** `--node`, `--topology` and `--member` as request fields, checked before anything is sent. */
+export function servicePlacement(options: Pick<CreateOptions, 'node' | 'topology' | 'member'>): {
+  node_id?: number
+  topology?: string
+  members?: ClusterMemberRequest[]
+} {
+  const placement: { node_id?: number; topology?: string; members?: ClusterMemberRequest[] } = {}
+  if (options.node !== undefined) placement.node_id = parseIntegerFlag(options.node, '--node', 1)
+  if (options.topology !== undefined) {
+    if (options.topology !== 'standalone' && options.topology !== 'cluster') {
+      throw new ValidationError(`--topology must be standalone or cluster, got "${options.topology}"`)
+    }
+    placement.topology = options.topology
+  }
+  const members = options.member ?? []
+  if (members.length > 0) {
+    if (placement.topology !== 'cluster') throw new ValidationError('--member needs --topology cluster')
+    placement.members = members.map((value) => {
+      const [role, node] = value.split('@')
+      if (!role || !CLUSTER_ROLES.includes(role)) {
+        throw new ValidationError(`--member ${value}: the role must be one of ${CLUSTER_ROLES.join(', ')}`)
+      }
+      return node === undefined ? { role } : { role, node_id: parseIntegerFlag(node, `--member ${value}`, 1) }
+    })
+  }
+  return placement
+}
+
 async function createServiceAction(options: CreateOptions): Promise<void> {
+  const placement = servicePlacement(options)
   await requireAuth()
   await setupClient()
 
@@ -634,7 +800,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
   })
 
   if (types.length === 0) {
-    warning('No service types available')
+    failure('No service types available')
     return
   }
 
@@ -644,15 +810,16 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
 
   const hasSetParams = options.set && options.set.length > 0
   const hasS3Flags = Boolean(options.backend) || (options.bucket?.length ?? 0) > 0
+  const hasEnvFlags = (options.env?.length ?? 0) > 0
 
   // Automation mode: -y with type+name, OR type+name+set (explicit params = no need for -y)
   const isAutomation = (options.yes && options.type && options.name) ||
-    (options.type && options.name && (hasSetParams || hasS3Flags))
+    (options.type && options.name && (hasSetParams || hasS3Flags || hasEnvFlags))
 
   if (isAutomation) {
     // Validate service type
     if (!types.includes(options.type as ServiceTypeRoute)) {
-      warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+      failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
       return
     }
     serviceType = options.type as CreatableServiceTypeRoute
@@ -663,7 +830,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set!)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     } else {
@@ -672,15 +839,19 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
     }
     try {
       parameters = applyS3Flags(serviceType, parameters, options)
+      const env = buildEnvOverrides({ env: options.env })
+      if (env) {
+        parameters.env = env
+      }
     } catch (e) {
-      warning((e as Error).message)
+      failure((e as Error).message)
       return
     }
   } else {
     // Interactive mode — use --type and --name if provided, prompt for the rest
     if (options.type) {
       if (!types.includes(options.type as ServiceTypeRoute)) {
-        warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+        failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
         return
       }
       serviceType = options.type as CreatableServiceTypeRoute
@@ -708,8 +879,12 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
     // Get parameters schema for the service type (returns JSON Schema)
     try {
       parameters = applyS3Flags(serviceType, parameters, options)
+      const env = buildEnvOverrides({ env: options.env })
+      if (env) {
+        parameters.env = env
+      }
     } catch (e) {
-      warning((e as Error).message)
+      failure((e as Error).message)
       return
     }
 
@@ -780,6 +955,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
         name,
         service_type: serviceType,
         parameters,
+        ...placement,
       },
     })
     if (error) {
@@ -798,7 +974,7 @@ async function showService(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -824,9 +1000,15 @@ async function showService(options: ShowOptions): Promise<void> {
   keyValue('ID', service.id)
   keyValue('Type', SERVICE_TYPE_LABELS[service.service_type] || service.service_type)
   keyValue('Version', service.version || 'N/A')
-  keyValue('Status', statusBadge(service.status === 'running' ? 'active' : service.status === 'stopped' ? 'inactive' : 'pending'))
+  keyValue('Status', statusBadge(service.status))
+  for (const line of failureHint(service)) info(line)
   if (service.connection_info) {
     keyValue('Connection', colors.muted(service.connection_info))
+  }
+  const [dnsHeadline, ...dnsDetails] = clusterDnsHint(await readClusterDns(id))
+  if (dnsHeadline !== undefined) {
+    warning(dnsHeadline)
+    for (const line of dnsDetails) info(line)
   }
   keyValue('Created', new Date(service.created_at).toLocaleString())
   keyValue('Updated', new Date(service.updated_at).toLocaleString())
@@ -854,7 +1036,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -865,7 +1047,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !details) {
-    warning(`Service ${options.id} not found`)
+    failure(`Service ${options.id} not found`)
     return
   }
 
@@ -879,7 +1061,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -903,7 +1085,7 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -921,13 +1103,96 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
   info(`Run: temps services show --id ${options.id} to check the status`)
 }
 
+/**
+ * What a failed service says about its failure, and for a cluster how to
+ * retry it. The status itself is shown as the server reports it: `creating`
+ * and `failed` used to both read as "pending".
+ */
+/**
+ * Whether the service's container resolves overlay addresses, or `undefined`
+ * when that cannot be read: `show` still prints the rest.
+ */
+async function readClusterDns(id: number): Promise<ServiceClusterDnsStatus | undefined> {
+  const { data, error } = await getServiceClusterDns({ client, path: { id } })
+  if (error || !data) return undefined
+  return data
+}
+
+/**
+ * The warning `show` prints for a container that cannot resolve overlay
+ * addresses: the server's reason (naming the service and the node), then
+ * what fixes it. Empty when there is nothing to fix.
+ */
+export function clusterDnsHint(status: ServiceClusterDnsStatus | undefined): string[] {
+  if (!status) return []
+  const reason = sanitizeTerminalText(status.reason ?? '')
+  switch (status.state) {
+    case 'created_before_cluster_dns':
+      return [reason, ...clusterDnsFix(status)]
+    case 'ready':
+    case 'disabled':
+    case 'not_needed':
+    case 'unknown':
+      return []
+  }
+}
+
+/** The fix line for a container without the cluster resolver, per server `action`. */
+function clusterDnsFix(status: ServiceClusterDnsStatus): string[] {
+  switch (status.action) {
+    case 'stop_and_start_service':
+      return [
+        `Fix: stop and start the service to recreate the container (data is kept): temps services stop --id ${status.service_id}, then temps services start --id ${status.service_id}.`,
+      ]
+    case 'recreate_container':
+      return [
+        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data.',
+      ]
+    case null:
+    case undefined:
+      return []
+  }
+}
+
+export function failureHint(service: Pick<ExternalServiceInfo, 'id' | 'status' | 'error_message' | 'topology'>): string[] {
+  if (service.status !== 'failed') return []
+  const lines: string[] = []
+  if (service.error_message) lines.push(`Error: ${sanitizeTerminalText(service.error_message)}`)
+  if (service.topology === 'cluster') lines.push(`Run: temps services retry --id ${service.id} to create it again`)
+  return lines
+}
+
+async function retryServiceAction(options: RetryOptions): Promise<void> {
+  const id = parseIntegerFlag(options.id, '--id', 1)
+  // Checked before any request, like `create`.
+  const { members } = servicePlacement({ topology: 'cluster', member: options.member })
+
+  await requireAuth()
+  await setupClient()
+
+  await withSpinner('Retrying cluster creation...', async () => {
+    const { error } = await retryCluster({
+      client,
+      path: { id },
+      // Without members the server reuses the ones recorded for the service.
+      body: members && members.length > 0 ? { members } : {},
+    })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+  })
+
+  success('Cluster creation restarted')
+  info(`Run: temps services show --id ${id} to follow it`)
+}
+
 async function stopServiceAction(options: StartStopOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -995,7 +1260,7 @@ async function showServiceTypeInfo(type: string): Promise<void> {
   })
 
   if (error) {
-    warning(`Failed to get parameters for "${type}": ${getErrorMessage(error)}`)
+    failure(`Failed to get parameters for "${type}": ${getErrorMessage(error)}`)
     return
   }
 
@@ -1007,7 +1272,7 @@ async function showServiceTypeInfo(type: string): Promise<void> {
 
   // Build a clean output for agents: each parameter with its metadata
   const params: Record<string, {
-    type: string
+    type: string | string[]
     description?: string
     required: boolean
     readonly: boolean
@@ -1046,7 +1311,7 @@ async function listLinkedProjects(options: ProjectsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1087,18 +1352,23 @@ async function updateServiceAction(options: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
   let parameters: Record<string, unknown> = {}
-  if (options.set && options.set.length > 0) {
-    try {
+  try {
+    if (options.set && options.set.length > 0) {
       parameters = parseSetPairs(options.set)
-    } catch (e) {
-      warning((e as Error).message)
-      return
     }
+    const env = buildEnvOverrides(options)
+    if (env !== undefined) {
+      parameters.env = env
+    }
+  } catch (e) {
+    failure((e as Error).message)
+    process.exitCode = 1
+    return
   }
 
   await withSpinner('Updating service...', async () => {
@@ -1125,7 +1395,7 @@ async function upgradeServiceAction(options: UpgradeOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1163,13 +1433,13 @@ async function repointContinuousArchiveSourceAction(options: RepointContinuousAr
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
   const newS3SourceId = parseInt(options.s3Source, 10)
   if (isNaN(newS3SourceId)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -1215,7 +1485,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
     })
 
     if (!types.includes(options.type as ServiceTypeRoute)) {
-      warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+      failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
       return
     }
     serviceType = options.type as ServiceTypeRoute
@@ -1226,7 +1496,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     }
@@ -1241,7 +1511,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
     })
 
     if (types.length === 0) {
-      warning('No service types available')
+      failure('No service types available')
       return
     }
 
@@ -1268,7 +1538,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     }
@@ -1294,13 +1564,58 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
   info('Run: temps services list to see all services')
 }
 
+const DATABASE_MODES: DatabaseProvisioningMode[] = ['project', 'project_environment', 'custom']
+
+/** `--database-mode` and `--database-name` as link fields. */
+export function linkDatabaseFields(options: Pick<LinkOptions, 'databaseMode' | 'databaseName'>): {
+  database_provisioning_mode?: DatabaseProvisioningMode
+  custom_database_name?: string
+} {
+  const mode = options.databaseMode as DatabaseProvisioningMode | undefined
+  if (mode !== undefined && !DATABASE_MODES.includes(mode)) {
+    throw new ValidationError(`--database-mode must be one of ${DATABASE_MODES.join(', ')}, got "${options.databaseMode}"`)
+  }
+  if ((mode === 'custom') !== (options.databaseName !== undefined)) {
+    throw new ValidationError('--database-name goes with --database-mode custom, and custom needs --database-name')
+  }
+  return {
+    ...(mode && { database_provisioning_mode: mode }),
+    ...(options.databaseName !== undefined && { custom_database_name: options.databaseName }),
+  }
+}
+
+/**
+ * `--env-alias APP_NAME=INJECTED_NAME` flags as the link's `env_aliases`:
+ * the name the app reads, mapped to the variable the service injects. The
+ * server checks the names; this refuses a malformed or repeated flag.
+ */
+export function linkEnvAliases(values: string[] | undefined): Record<string, string> | undefined {
+  if (!values?.length) return undefined
+  const aliases: Record<string, string> = {}
+  for (const value of values) {
+    const at = value.indexOf('=')
+    const app = value.slice(0, at).trim()
+    const injected = value.slice(at + 1).trim()
+    if (at <= 0 || !app || !injected) {
+      throw new ValidationError(`--env-alias takes APP_NAME=INJECTED_NAME, such as DATABASE_URL=POSTGRES_URL, not "${value}"`)
+    }
+    if (app in aliases) {
+      throw new ValidationError(`--env-alias names ${app} twice`)
+    }
+    aliases[app] = injected
+  }
+  return aliases
+}
+
 async function linkServiceAction(options: LinkOptions): Promise<void> {
+  const database = linkDatabaseFields(options)
+  const envAliases = linkEnvAliases(options.envAlias)
   await requireAuth()
   await setupClient()
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1312,6 +1627,8 @@ async function linkServiceAction(options: LinkOptions): Promise<void> {
       path: { id },
       body: {
         project_id: project.id,
+        ...database,
+        ...(envAliases && { env_aliases: envAliases }),
       },
     })
     if (error) {
@@ -1328,7 +1645,7 @@ async function unlinkServiceAction(options: UnlinkOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1342,7 +1659,7 @@ async function unlinkServiceAction(options: UnlinkOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1366,7 +1683,7 @@ async function envAction(options: EnvOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1380,16 +1697,7 @@ async function envAction(options: EnvOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    // API returns HashMap<String, String> but OpenAPI spec says Vec<EnvironmentVariableInfo>
-    // Handle both formats for compatibility
-    if (data && !Array.isArray(data)) {
-      return Object.entries(data as Record<string, string>).map(([name, value]) => ({
-        name,
-        value: String(value),
-        sensitive: /password|secret|token|key/i.test(name),
-      }))
-    }
-    return data ?? []
+    return serviceEnvironmentEntries(data)
   })
 
   if (options.json) {
@@ -1419,7 +1727,7 @@ async function envVarAction(options: EnvVarOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1478,7 +1786,7 @@ async function connectAction(name: string, options: { project?: string; json?: b
   }
 
   if (!service) {
-    warning(`Service "${name}" not found`)
+    failure(`Service "${name}" not found`)
     info('Run: temps services list to see available services')
     return
   }
@@ -1495,15 +1803,16 @@ async function connectAction(name: string, options: { project?: string; json?: b
     return data
   })
 
-  // Try to get environment variables if linked to a project
-  let envVars: Array<{ name: string; value: string; sensitive?: boolean }> = []
+  // Try to get environment variables if linked to a project. The endpoint
+  // returns a map of variable name to its masked value.
+  let envVars: ServiceEnvironmentEntry[] = []
   if (options.project) {
     const project = await resolveProjectId(options.project)
     const { data: vars } = await getServiceEnvironmentVariables({
       client,
       path: { id: service.id, project_id: project.id },
     })
-    envVars = vars ?? []
+    envVars = serviceEnvironmentEntries(vars)
   }
 
   if (options.json) {
@@ -1523,7 +1832,8 @@ async function connectAction(name: string, options: { project?: string; json?: b
   newline()
   header(`${icons.info} ${details.service.name}`)
   keyValue('Type', SERVICE_TYPE_LABELS[details.service.service_type] || details.service.service_type)
-  keyValue('Status', statusBadge(details.service.status === 'running' ? 'active' : 'inactive'))
+  keyValue('Status', statusBadge(details.service.status))
+  for (const line of failureHint(details.service)) info(line)
   if (details.service.version) {
     keyValue('Version', details.service.version)
   }
@@ -1558,6 +1868,26 @@ interface ServiceLogsOptions {
 /** Parse a relative duration string ("15m", "1h", "24h", "7d") into the
  *  equivalent Date in the past, or return null if it is not a recognised
  *  relative format (assumed to be an ISO 8601 string instead). */
+export interface ServiceEnvironmentEntry {
+  name: string
+  value: string
+  sensitive: boolean
+}
+
+/** Turn the service environment response, a map of variable name to its
+ *  masked value, into display rows sorted by name. */
+export function serviceEnvironmentEntries(
+  data: Record<string, string> | undefined,
+): ServiceEnvironmentEntry[] {
+  return Object.entries(data ?? {})
+    .map(([name, value]) => ({
+      name,
+      value,
+      sensitive: /password|secret|token|key/i.test(name),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
 export function parseFromFlag(value: string): Date | null {
   const match = value.match(/^(\d+)(m|h|d)$/)
   if (!match || !match[1] || !match[2]) return null
@@ -1604,7 +1934,7 @@ async function serviceLogsAction(options: ServiceLogsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -1741,7 +2071,7 @@ async function serviceSlowQueriesAction(options: ServiceSlowQueriesOptions): Pro
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -1854,7 +2184,7 @@ async function serviceEnablePgStatStatementsAction(
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -1867,7 +2197,7 @@ async function serviceEnablePgStatStatementsAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1956,7 +2286,6 @@ interface ServiceMetricsRangeOptions {
   id: string
   metric: string
   range?: string
-  percentile?: string
   json?: boolean
 }
 
@@ -1967,12 +2296,6 @@ async function serviceMetricsRangeAction(options: ServiceMetricsRangeOptions): P
   const id = parseServiceId(options.id)
   if (id === undefined) return
 
-  const percentile = options.percentile !== undefined ? Number(options.percentile) : undefined
-  if (percentile !== undefined && (isNaN(percentile) || percentile < 0 || percentile > 100)) {
-    warning('Invalid --percentile — must be a number between 0 and 100')
-    return
-  }
-
   const points = await withSpinner(`Fetching "${options.metric}"…`, async () => {
     const { data, error } = await externalServiceMetricsGetRange({
       client,
@@ -1980,7 +2303,6 @@ async function serviceMetricsRangeAction(options: ServiceMetricsRangeOptions): P
       query: {
         metric: options.metric,
         range: options.range,
-        percentile,
       },
     })
     if (error) {
@@ -2216,25 +2538,25 @@ async function serviceMetricsAlertRulesCreateAction(
   if (id === undefined) return
 
   if (!isValidComparator(options.comparator)) {
-    warning(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
+    failure(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
     return
   }
 
   const threshold = Number(options.threshold)
   if (isNaN(threshold)) {
-    warning('Invalid --threshold — must be a number')
+    failure('Invalid --threshold — must be a number')
     return
   }
 
   const forDurationSecs = options.forDuration !== undefined ? Number(options.forDuration) : undefined
   if (forDurationSecs !== undefined && (isNaN(forDurationSecs) || forDurationSecs < 0)) {
-    warning('Invalid --for-duration — must be a non-negative number of seconds')
+    failure('Invalid --for-duration — must be a non-negative number of seconds')
     return
   }
 
   const severity = options.severity ?? 'warning'
   if (!isValidSeverity(severity)) {
-    warning('Invalid --severity — must be "warning" or "critical"')
+    failure('Invalid --severity — must be "warning" or "critical"')
     return
   }
 
@@ -2293,17 +2615,17 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (ruleId === undefined) return
 
   if (options.comparator !== undefined && !isValidComparator(options.comparator)) {
-    warning(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
+    failure(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
     return
   }
 
   if (options.severity !== undefined && !isValidSeverity(options.severity)) {
-    warning('Invalid --severity — must be "warning" or "critical"')
+    failure('Invalid --severity — must be "warning" or "critical"')
     return
   }
 
   if (options.enable && options.disable) {
-    warning('Cannot pass both --enable and --disable')
+    failure('Cannot pass both --enable and --disable')
     return
   }
 
@@ -2311,7 +2633,7 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (options.threshold !== undefined) {
     threshold = Number(options.threshold)
     if (isNaN(threshold)) {
-      warning('Invalid --threshold — must be a number')
+      failure('Invalid --threshold — must be a number')
       return
     }
   }
@@ -2320,7 +2642,7 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (options.forDuration !== undefined) {
     forDurationSecs = Number(options.forDuration)
     if (isNaN(forDurationSecs) || forDurationSecs < 0) {
-      warning('Invalid --for-duration — must be a non-negative number of seconds')
+      failure('Invalid --for-duration — must be a non-negative number of seconds')
       return
     }
   }
@@ -2377,7 +2699,7 @@ async function serviceMetricsAlertRulesRemoveAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

@@ -53,10 +53,14 @@ impl TempsPlugin for DnsPlugin {
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
             // Create DnsProviderService
-            let provider_service = Arc::new(DnsProviderService::new(
-                db.clone(),
-                encryption_service.clone(),
-            ));
+            // Optional: without the telemetry plugin nothing is reported.
+            let telemetry = context
+                .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
+                .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
+            let provider_service = Arc::new(
+                DnsProviderService::new(db.clone(), encryption_service.clone())
+                    .with_telemetry(telemetry),
+            );
             context.register_service(provider_service.clone());
 
             // Expose the provider service as the public hostname resolver so

@@ -3,11 +3,15 @@
 
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
-import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { setupClient, client, getErrorMessage, getWebUrl } from '../../lib/api-client.js'
+import { controlPlaneReachLabel } from '../../lib/control-plane-reach.js'
+import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import {
   getPlatformInfo,
   getPlatformFeatures,
+  getPlatformVersion,
   getAccessInfo,
+  getControlPlaneReach,
   getPrivateIp,
   getPublicIp,
   getUpdateCapability,
@@ -19,14 +23,18 @@ import {
 } from '../../api/sdk.gen.js'
 import { platformAlertRulesList, platformAlertRulesSet } from './alert-rules.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { registerPlatformExtraCommands } from './extra.js'
+import { platformImagesAction } from './images.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate, failure, cancelled } from '../../ui/output.js'
+import type { PlatformVersion } from '../../api/types.gen.js'
 
 export function registerPlatformCommands(program: Command): void {
   const platform = program
     .command('platform')
     .alias('plat')
     .description('View platform and server information')
+  registerPlatformExtraCommands(platform)
 
   platform
     .command('info')
@@ -35,16 +43,37 @@ export function registerPlatformCommands(program: Command): void {
     .action(platformInfoAction)
 
   platform
+    .command('version')
+    .description('Show the version of the Temps server you are signed in to')
+    .option('--json', 'Output in JSON format')
+    .action(platformVersionAction)
+
+  platform
     .command('features')
     .description('Show which capabilities the server process actually provides')
     .option('--json', 'Output in JSON format')
     .action(platformFeaturesAction)
 
   platform
+    .command('images')
+    .description('List the database and helper images this release runs, by digest')
+    .option('--plain', 'Print one image reference per line, to feed a mirroring script')
+    .option('--json', 'Output in JSON format')
+    .action(platformImagesAction)
+
+  platform
     .command('access')
     .description('Get access and networking information')
     .option('--json', 'Output in JSON format')
     .action(accessInfoAction)
+
+  platform
+    .command('reach')
+    .description(
+      'Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried'
+    )
+    .option('--json', 'Output in JSON format')
+    .action(platformReachAction)
 
   platform
     .command('private-ip')
@@ -165,6 +194,48 @@ async function platformInfoAction(options: { json?: boolean }): Promise<void> {
  * started with `--profile control-plane` deploys to worker nodes only, and
  * nothing else in the CLI says so.
  */
+/**
+ * The rows `temps platform version` prints: the release tag, then the full
+ * build string only when it says more than the tag (a commit, a build time).
+ */
+export function serverVersionRows(version: PlatformVersion): Array<[string, string]> {
+  const rows: Array<[string, string]> = [['Version', version.version]]
+  if (version.build && version.build !== version.version) {
+    rows.push(['Build', version.build])
+  }
+  return rows
+}
+
+async function platformVersionAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const version = await withSpinner('Fetching server version...', async () => {
+    const { data, error } = await getPlatformVersion({ client })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (!version) {
+    info('Server version not available')
+    return
+  }
+
+  if (options.json) {
+    json(version)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Temps Server`)
+  for (const [label, value] of serverVersionRows(version)) {
+    keyValue(label, value)
+  }
+  newline()
+}
+
 async function platformFeaturesAction(options: { json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -209,6 +280,53 @@ async function platformFeaturesAction(options: { json?: boolean }): Promise<void
     info(
       'This server runs no workloads of its own. Applications run on worker nodes joined with `temps join`.'
     )
+  }
+  newline()
+}
+
+async function platformReachAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const reach = await withSpinner('Checking whether deployed apps reach Temps...', async () => {
+    const { data, error } = await getControlPlaneReach({ client })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (!reach) {
+    info('The server did not say whether deployed apps reach Temps')
+    return
+  }
+
+  if (options.json) {
+    json(reach)
+    return
+  }
+
+  const label = controlPlaneReachLabel(reach.state)
+  newline()
+  header(`${icons.globe} Deployed apps → Temps`)
+  keyValue('TEMPS_API_URL', reach.api_url)
+  keyValue(
+    'Status',
+    reach.state === 'reachable'
+      ? colors.success(label)
+      : reach.state === 'not_reachable'
+        ? colors.error(label)
+        : colors.muted(label)
+  )
+  if (reach.checked_at) keyValue('Checked', formatDate(reach.checked_at))
+  if (reach.since) keyValue('Failing since', formatDate(reach.since))
+  newline()
+  if (reach.state === 'not_reachable') {
+    warning(reach.reason)
+    if (reach.fix) info(reach.fix)
+    if (reach.setup_path) info(`Settings: ${getWebUrl()}${reach.setup_path}`)
+  } else {
+    info(reach.reason)
   }
   newline()
 }
@@ -436,7 +554,7 @@ async function updateApplyAction(options: {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled.')
+      cancelled('Cancelled.')
       return
     }
   }
@@ -469,7 +587,7 @@ async function updateApplyAction(options: {
 
   newline()
   if (!outcome) {
-    warning('The server did not report an outcome in time.')
+    failure('The server did not report an outcome in time.')
     info('Check the service on the host (systemctl status temps / journalctl -u temps).')
     process.exitCode = 1
     return
@@ -664,13 +782,12 @@ async function updateChannelAction(
     }
     const { error: writeErr } = await updateSettings({
       client,
-      body: {
-        ...current,
+      body: settingsWriteBody(current, {
         self_update: buildSelfUpdateSettings(current, requested, isAuto),
-      } as never,
+      }) as never,
     })
     if (writeErr) {
-      throw new Error(getErrorMessage(writeErr))
+      throw new Error(settingsWriteError(writeErr))
     }
   })
 

@@ -405,7 +405,8 @@ pub struct OperationsQuery {
 }
 
 impl OperationsQuery {
-    /// Apply defaults and bounds: page defaults to 1 (minimum 1), page size
+    /// Apply defaults and bounds: page defaults to 1 and is clamped to
+    /// `1..=temps_core::config::MAX_PAGE`, page size
     /// defaults to [`OPERATIONS_DEFAULT_PAGE_SIZE`] and is clamped to
     /// `1..=OPERATIONS_MAX_PAGE_SIZE`.
     pub fn normalize(
@@ -416,7 +417,7 @@ impl OperationsQuery {
         project_id: Option<i32>,
     ) -> Self {
         Self {
-            page: page.unwrap_or(1).max(1),
+            page: temps_core::pagination::clamp_page(page),
             page_size: page_size
                 .unwrap_or(OPERATIONS_DEFAULT_PAGE_SIZE)
                 .clamp(1, OPERATIONS_MAX_PAGE_SIZE),
@@ -1423,11 +1424,35 @@ mod tests {
     }
 
     #[test]
-    fn offset_overflow_is_a_validation_error() {
+    fn huge_page_is_clamped_and_builds_a_bounded_offset() {
         let query = OperationsQuery::normalize(Some(u64::MAX), Some(100), None, None, None);
+        assert_eq!(query.page, temps_core::config::MAX_PAGE);
+
+        let built = built(&query, &OperationsScope::Instance, all_access());
+        let expected_offset = i64::try_from((temps_core::config::MAX_PAGE - 1) * 100)
+            .expect("the largest clamped offset fits in i64");
+        assert_eq!(built.page_values[2], Value::from(expected_offset));
+    }
+
+    #[test]
+    fn offset_overflow_is_a_validation_error() {
+        // `normalize` caps the page, so only a query built field by field can
+        // overflow the offset; it must still fail as a validation error.
+        let query = OperationsQuery {
+            page: u64::MAX,
+            page_size: 100,
+            status: OperationStatusFilter::All,
+            kind: None,
+            project_id: None,
+        };
         let result =
             build_operations_query(&query, &OperationsScope::Instance, all_access(), window());
-        assert!(matches!(result, Err(OperationsError::Validation { .. })));
+        match result {
+            Err(OperationsError::Validation { message }) => {
+                assert!(message.contains(&u64::MAX.to_string()), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
     }
 
     // ---- SQL builder ------------------------------------------------------
@@ -1753,15 +1778,14 @@ mod tests {
 
     // ---- integration (Docker) --------------------------------------------
 
-    async fn test_database() -> Option<temps_database::test_utils::TestDatabase> {
-        match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn test_database() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => Some(database),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) || error
-                    .to_string()
-                    .contains("failed to initialize a docker client") =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string())
+                    || error
+                        .to_string()
+                        .contains("failed to initialize a docker client") =>
             {
                 println!("Docker not available, skipping");
                 None

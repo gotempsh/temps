@@ -21,17 +21,38 @@ import {
   Shield,
   ChevronDown,
   ChevronUp,
+  TriangleAlert,
 } from 'lucide-react'
 import { format } from 'date-fns'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getApiKeyPermissionsOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { ApiKeyResponse } from '@/api/client'
-import { DataTable, type DataTableColumn } from '@temps-sdk/ds'
+import {
+  DataTable,
+  Status,
+  type DataTableColumn,
+  type ResponsivePaginationProps,
+} from '@temps-sdk/ds'
+import { EmptyState } from '@/components/ui/empty-state'
 import { ReadFailure } from '@/components/ui/read-failure'
+import {
+  API_KEY_EXPIRY_TONE_CLASS,
+  apiKeyCanActivate,
+  apiKeyCanDeactivate,
+  apiKeyExpiryTone,
+  apiKeyRoleLabel,
+  apiKeyStatusDisplay,
+  permissionCountLabel,
+} from './api-key-display'
 
 interface ApiKeyTableProps {
   apiKeys: ApiKeyResponse[] | undefined
+  /** Every key the user owns, across pages; decides the empty state. */
+  total?: number
+  /** Days ahead the server counts as expiring soon, for the tooltip. */
+  expiringSoonDays?: number
+  pagination?: ResponsivePaginationProps
   isLoading: boolean
   /** The list read's error. A failed read is never an empty list. */
   error?: unknown
@@ -66,8 +87,10 @@ function PermissionsDisplay({ apiKey }: { apiKey: ApiKeyResponse }) {
       ? apiKey.permissions
       : rolePermissions
 
+  const roleLabel = apiKeyRoleLabel(apiKey.role_type)
+
   if (!allPermissions || allPermissions.length === 0) {
-    return <Badge variant="outline">{apiKey.role_type}</Badge>
+    return <Badge variant="outline">{roleLabel}</Badge>
   }
 
   const displayPermissions = expanded
@@ -78,21 +101,24 @@ function PermissionsDisplay({ apiKey }: { apiKey: ApiKeyResponse }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div className="flex items-center gap-1">
-          <Shield className="h-3 w-3" />
-          <Badge variant="outline" className="cursor-help">
-            {apiKey.role_type === 'custom' ? 'Custom' : apiKey.role_type} (
-            {allPermissions.length})
-          </Badge>
-        </div>
+        <button
+          type="button"
+          className="flex cursor-help flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Shield className="h-3 w-3 shrink-0" aria-hidden />
+          <Badge variant="outline">{roleLabel}</Badge>
+          <span className="whitespace-nowrap text-xs text-muted-foreground">
+            {permissionCountLabel(allPermissions.length)}
+          </span>
+        </button>
       </TooltipTrigger>
       <TooltipContent className="max-w-md" side="left">
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <p className="font-semibold text-xs">
               {apiKey.role_type === 'custom'
-                ? 'Custom Permissions:'
-                : `${apiKey.role_type} Role Permissions:`}
+                ? 'Custom permissions'
+                : `${roleLabel} role permissions`}
             </p>
             {hasMore && (
               <Button
@@ -134,8 +160,53 @@ function PermissionsDisplay({ apiKey }: { apiKey: ApiKeyResponse }) {
   )
 }
 
+function scopeLabel(key: ApiKeyResponse) {
+  return key.project_id
+    ? `Project #${key.project_id} · ${key.environment_id ? `Environment #${key.environment_id}` : 'All environments'}`
+    : 'Account-wide'
+}
+
+function ExpiresCell({
+  apiKey,
+  expiringSoonDays,
+}: {
+  apiKey: ApiKeyResponse
+  expiringSoonDays?: number
+}) {
+  if (!apiKey.expires_at) return <>Never</>
+  const tone = apiKeyExpiryTone(apiKey)
+  const date = format(new Date(apiKey.expires_at), 'MMM d, yyyy')
+  const title =
+    tone === 'expired'
+      ? 'Expired'
+      : tone === 'expiring-soon'
+        ? `Expires within ${expiringSoonDays ?? 30} days`
+        : undefined
+  return (
+    <span
+      className={`inline-flex items-center gap-1 whitespace-nowrap ${API_KEY_EXPIRY_TONE_CLASS[tone]}`}
+      title={title}
+      data-expiry-tone={tone}
+    >
+      {tone === 'expiring-soon' && (
+        <TriangleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      )}
+      {date}
+      {title && <span className="sr-only"> ({title})</span>}
+    </span>
+  )
+}
+
+function StatusCell({ apiKey }: { apiKey: ApiKeyResponse }) {
+  const { tone, label } = apiKeyStatusDisplay(apiKey)
+  return <Status tone={tone} label={label} />
+}
+
 export function ApiKeyTable({
   apiKeys,
+  total,
+  expiringSoonDays,
+  pagination,
   isLoading,
   error,
   onRetry,
@@ -148,11 +219,14 @@ export function ApiKeyTable({
   onCreateClick,
 }: ApiKeyTableProps) {
   const hasKeys = !!apiKeys && apiKeys.length > 0
+  // A page past the end (after deleting the last key on it) has no rows but
+  // the user still owns keys: that is not the "no keys yet" state.
+  const ownsKeys = hasKeys || (total ?? 0) > 0
   const readFailed = error != null
 
   // Check the read before the empty branch: a refused or failed read must not
   // tell the user they have no keys and invite them to create the first one.
-  if (readFailed && !hasKeys) {
+  if (readFailed && !ownsKeys) {
     return (
       <ReadFailure
         resource="API keys"
@@ -163,21 +237,15 @@ export function ApiKeyTable({
     )
   }
 
-  if (!isLoading && !hasKeys) {
+  if (!isLoading && !ownsKeys) {
     return (
-      <div className="flex flex-col items-center justify-center py-12 space-y-4">
-        <div className="rounded-full bg-muted p-4">
-          <Key className="h-8 w-8 text-muted-foreground" />
-        </div>
-        <div className="text-center space-y-2">
-          <h3 className="text-lg font-semibold">No API keys yet</h3>
-          <p className="text-sm text-muted-foreground max-w-sm">
-            Create your first API key to enable programmatic access to your
-            resources
-          </p>
-        </div>
-        <Button onClick={onCreateClick}>Create Your First API Key</Button>
-      </div>
+      <EmptyState
+        size="compact"
+        icon={Key}
+        title="No API keys yet"
+        description="Create a key to call the Temps API from scripts, CI or the CLI."
+        action={<Button onClick={onCreateClick}>Create API key</Button>}
+      />
     )
   }
 
@@ -185,46 +253,66 @@ export function ApiKeyTable({
     {
       key: 'name',
       header: 'Name',
+      className: 'whitespace-normal [overflow-wrap:anywhere]',
       render: (key) => (
         <button
           onClick={() => onView(key)}
           className="hover:underline cursor-pointer text-left font-medium"
         >
           {key.name}
+          <span className="block @3xl:hidden text-xs font-normal text-muted-foreground">
+            {scopeLabel(key)}
+          </span>
         </button>
       ),
     },
     {
       key: 'key_prefix',
-      header: 'Key Prefix',
+      header: 'Key prefix',
+      className: 'hidden @5xl:table-cell',
       render: (key) => (
-        <code className="text-xs bg-muted px-1 py-0.5 rounded">
-          {key.key_prefix}...
+        <code className="whitespace-nowrap rounded bg-muted px-1 py-0.5 text-xs">
+          {key.key_prefix}…
         </code>
       ),
     },
     {
       key: 'permissions',
-      header: 'Access Level',
+      header: 'Access level',
+      className: 'hidden @xl:table-cell',
       render: (key) => <PermissionsDisplay apiKey={key} />,
+    },
+    {
+      key: 'project_id',
+      header: 'Scope',
+      className: 'hidden @3xl:table-cell',
+      render: (key) =>
+        key.project_id ? (
+          <span className="text-xs">
+            Project #{key.project_id}
+            {key.environment_id
+              ? ` · Environment #${key.environment_id}`
+              : ' · All environments'}
+          </span>
+        ) : (
+          'Account-wide'
+        ),
     },
     {
       key: 'status',
       header: 'Status',
-      render: (key) => (
-        <Badge variant={key.is_active ? 'default' : 'secondary'}>
-          {key.is_active ? 'Active' : 'Inactive'}
-        </Badge>
-      ),
+      render: (key) => <StatusCell apiKey={key} />,
     },
     {
       key: 'created_at',
       header: 'Created',
+      className: 'hidden @7xl:table-cell',
       render: (key) => format(new Date(key.created_at), 'MMM d, yyyy'),
     },
     {
       key: 'last_used_at',
-      header: 'Last Used',
+      header: 'Last used',
+      className: 'hidden @7xl:table-cell',
       render: (key) =>
         key.last_used_at
           ? format(new Date(key.last_used_at), 'MMM d, yyyy HH:mm')
@@ -233,18 +321,10 @@ export function ApiKeyTable({
     {
       key: 'expires_at',
       header: 'Expires',
-      render: (key) =>
-        key.expires_at ? (
-          <span
-            className={
-              new Date(key.expires_at) < new Date() ? 'text-destructive' : ''
-            }
-          >
-            {format(new Date(key.expires_at), 'MMM d, yyyy')}
-          </span>
-        ) : (
-          'Never'
-        ),
+      className: 'hidden @5xl:table-cell',
+      render: (key) => (
+        <ExpiresCell apiKey={key} expiringSoonDays={expiringSoonDays} />
+      ),
     },
     {
       key: 'actions',
@@ -259,16 +339,17 @@ export function ApiKeyTable({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem onClick={() => onView(key)}>
-              View Details
+              View details
             </DropdownMenuItem>
             <DropdownMenuItem onClick={() => onEdit(key)}>
               Edit
             </DropdownMenuItem>
-            {key.is_active ? (
+            {apiKeyCanDeactivate(key) && (
               <DropdownMenuItem onClick={() => onDeactivate(key.id)}>
                 Deactivate
               </DropdownMenuItem>
-            ) : (
+            )}
+            {apiKeyCanActivate(key) && (
               <DropdownMenuItem onClick={() => onActivate(key.id)}>
                 Activate
               </DropdownMenuItem>
@@ -303,6 +384,7 @@ export function ApiKeyTable({
         rows={apiKeys ?? []}
         rowKey={(key) => key.id}
         isLoading={isLoading}
+        pagination={pagination}
       />
     </TooltipProvider>
   )

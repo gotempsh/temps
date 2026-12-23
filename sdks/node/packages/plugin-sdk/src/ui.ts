@@ -12,7 +12,7 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, extname } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 const MIME_TYPES: Record<string, string> = {
@@ -109,6 +109,58 @@ export function createUiHandler(
     res.end("Not Found");
     return true;
   };
+}
+
+/**
+ * Answer a request under `/ui` from a directory of compiled UI files, the
+ * way `runPlugin` serves what a plugin's `uiDistPath()` names: files as they
+ * are, `index.html` for a route without an extension, and nothing outside
+ * the directory. `undefined` when the path is not under `/ui`.
+ */
+export function uiDirectoryResponse(
+  distDir: string,
+  pathname: string
+): Response | undefined {
+  if (pathname === "/ui") {
+    return new Response(null, { status: 302, headers: { Location: "/ui/" } });
+  }
+  if (!pathname.startsWith("/ui/")) return undefined;
+
+  const root = resolve(distDir);
+  const relativePath = pathname.slice("/ui/".length) || "index.html";
+  const filePath = join(root, relativePath);
+  if (!filePath.startsWith(root + sep)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  if (isFile(filePath)) return fileResponse(filePath, false);
+  const index = join(root, "index.html");
+  if (!hasFileExtension(relativePath) && isFile(index)) {
+    return fileResponse(index, true);
+  }
+  return new Response("Not Found", { status: 404 });
+}
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function fileResponse(filePath: string, isFallback: boolean): Response {
+  const ext = extname(filePath).toLowerCase();
+  const content = readFileSync(filePath);
+  return new Response(new Uint8Array(content), {
+    headers: {
+      "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+      "Content-Length": String(content.byteLength),
+      "Cache-Control":
+        ext === ".html" || isFallback
+          ? "no-cache, no-store, must-revalidate"
+          : "public, max-age=31536000, immutable",
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------

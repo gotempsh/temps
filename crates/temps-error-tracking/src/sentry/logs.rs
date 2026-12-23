@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use temps_otel::ingest::decode::INGEST_ENVIRONMENT_ATTRIBUTE;
 use temps_otel::types::{LogAttributeType, LogRecord, LogSeverity, ResourceInfo};
 
 use super::envelope::{EnvelopeError, ItemHeader};
@@ -172,6 +173,14 @@ pub(super) fn decode_attributes_with_arrays(
     for (key, raw) in values {
         if key.starts_with(RESERVED_PREFIX) {
             return Err(invalid("reserved attribute namespace"));
+        }
+        // The OTLP ingest environment is Temps' to write: the logs
+        // environment filter trusts it, so a DSN bound to one environment
+        // could otherwise file its logs under another environment of the
+        // project. A sender's copy is dropped rather than refused, so the
+        // rest of its envelope (logs, spans, metrics) is still stored.
+        if key == INGEST_ENVIRONMENT_ATTRIBUTE {
+            continue;
         }
         let attribute: Attribute<'_> = serde_json::from_str(raw.get()).map_err(json_error)?;
         let value = match attribute.ty.as_str() {
@@ -336,9 +345,10 @@ pub fn decode_logs(
             );
         }
         records.push(LogRecord {
+            workload: None,
             ingest_identity: None,
             attribute_types,
-            project_id: auth.project_id,
+            project_id: Some(auth.project_id),
             deployment_id: auth.deployment_id,
             resource,
             timestamp: time,
@@ -380,7 +390,10 @@ mod tests {
         let payload = br#"{"items":[{"timestamp":1790000000.123456789,"trace_id":"11111111111111111111111111111111","span_id":"2222222222222222","level":"warn","severity_number":16,"body":"Synthetic item 7","attributes":{"large":{"type":"integer","value":9007199254740993},"fraction":{"type":"double","value":0.1234567890123456789},"flag":{"type":"boolean","value":true},"sentry.message.template":{"type":"string","value":"Synthetic item %s"},"sentry.message.parameter.0":{"type":"integer","value":7},"sentry.release":{"type":"string","value":"synthetic-1"},"sentry.environment":{"type":"string","value":"test"},"service.name":{"type":"string","value":"synthetic-service"}}}]}"#;
         let records = decode_logs(&header(1), payload, &auth()).unwrap();
         let record = &records[0];
-        assert_eq!((record.project_id, record.deployment_id), (41, Some(43)));
+        assert_eq!(
+            (record.project_id, record.deployment_id),
+            (Some(41), Some(43))
+        );
         assert_eq!(record.attributes["temps.sentry.environment_id"], "42");
         assert_eq!(record.timestamp.timestamp_subsec_nanos(), 123456789);
         assert_eq!(
@@ -527,6 +540,33 @@ mod tests {
             let error = decode_logs(&header(1), &payload, &auth()).unwrap_err();
             assert!(!error.to_string().contains("SECRET_SYNTHETIC"));
         }
+    }
+
+    /// The environment attribute OTLP ingest writes is not the sender's to
+    /// set through Sentry either: the logs environment filter trusts it
+    /// before the DSN's own environment. A claimed copy is dropped and the
+    /// log is still stored, so one attribute does not cost the envelope.
+    #[test]
+    fn drops_a_claimed_otlp_ingest_environment() {
+        let mut value_log = log();
+        value_log["attributes"] = serde_json::json!({
+            INGEST_ENVIRONMENT_ATTRIBUTE: {"type":"integer", "value":5},
+            "kept": {"type":"string", "value":"yes"},
+        });
+        let payload = serde_json::to_vec(&serde_json::json!({"items":[value_log]})).unwrap();
+        let records = decode_logs(&header(1), &payload, &auth()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(
+            !records[0]
+                .attributes
+                .contains_key(INGEST_ENVIRONMENT_ATTRIBUTE),
+            "{:?}",
+            records[0].attributes
+        );
+        assert_eq!(
+            records[0].attributes.get("kept").map(String::as_str),
+            Some("yes")
+        );
     }
 
     #[test]

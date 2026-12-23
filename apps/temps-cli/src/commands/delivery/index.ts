@@ -40,6 +40,7 @@ import {
   warning,
   error,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 import {
   DEFAULT_PAGE_SIZE,
@@ -679,10 +680,11 @@ async function bindingsListAction(options: BindingsListOptions): Promise<void> {
   const result = await withSpinner(
     'Fetching delivery bindings...',
     async () => {
+      const { page, page_size, sort_by, sort_order } = paging.value
       const { data, error: apiError } = await listDomainDeliveryBindings({
         client,
         path: { project_id: project.id },
-        query: paging.value,
+        query: { page, page_size, sort_by, sort_order },
       })
       if (apiError || !data) {
         throw new Error(
@@ -895,7 +897,7 @@ async function bindingsRemoveAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

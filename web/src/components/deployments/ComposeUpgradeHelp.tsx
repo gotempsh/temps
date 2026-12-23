@@ -24,11 +24,51 @@ const INSTALLATIONS = [
 
 type Installation = (typeof INSTALLATIONS)[number]['id']
 
-// Package commands assume Docker's repository is configured. Keep the
-// upgrade scoped to Compose; a system-wide package upgrade is unnecessary.
+// The plugin package exists only in Docker's repository, which a host running
+// its distribution's own Docker does not have: add it when it is missing. The
+// package lists are refreshed before that check, and a Docker source that is
+// already configured is never added again, since it may use another key and two
+// keys for one repository break apt. apt lists the sources (--print-uris), so a
+// backup or a disabled file does not count as configured. The distribution's Compose package owns
+// the same file, so one transaction replaces it: a failed download leaves it in
+// place. Docker itself and its containers are left alone.
 const COMMANDS = {
-  apt: 'sudo apt-get update && sudo apt-get install docker-compose-plugin',
-  rpm: 'sudo dnf install --refresh docker-compose-plugin',
+  apt: `sudo sh -c '
+set -e
+. /etc/os-release
+apt-get update
+if [ -z "$(apt-cache madison docker-compose-plugin)" ]; then
+  if apt-get update --print-uris | grep -q "//download[.]docker[.]com/"; then
+    echo "The Docker repository configured in /etc/apt could not be reached or does not offer docker-compose-plugin for this system." >&2
+    exit 1
+  fi
+  apt-get install -y ca-certificates curl
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update
+fi
+# "package-" removes it in the same step that installs the plugin.
+old=
+for p in docker-compose docker-compose-v2; do
+  if dpkg -s "$p" >/dev/null 2>&1; then old="$old $p-"; fi
+done
+apt-get install -y --no-install-recommends docker-compose-plugin $old
+'`,
+  rpm: `sudo sh -c '
+set -e
+. /etc/os-release
+case "$ID" in fedora|rhel|centos) os=$ID ;; *) os=centos ;; esac
+if [ ! -e /etc/yum.repos.d/docker-ce.repo ]; then
+  curl -fsSL "https://download.docker.com/linux/$os/docker-ce.repo" -o /etc/yum.repos.d/docker-ce.repo
+fi
+if rpm -q docker-compose >/dev/null 2>&1; then
+  dnf swap -y --refresh --setopt=install_weak_deps=False docker-compose docker-compose-plugin
+else
+  dnf install -y --refresh --setopt=install_weak_deps=False docker-compose-plugin
+fi
+'`,
 }
 
 interface ComposeUpgradeHelpProps {
@@ -99,12 +139,14 @@ export function ComposeUpgradeHelp({
           {command && (
             <div className="space-y-2">
               <p>
-                Run this on the Temps server. It installs or updates the Compose
-                plugin using Docker&apos;s package repository.
+                Run this on the Temps server. It adds Docker&apos;s package
+                repository if needed and installs the Compose plugin from it,
+                replacing the distribution&apos;s own Compose package. Docker
+                and your containers are not touched.
               </p>
               <Command value={command} label="Copy Compose update command" />
               <p className="text-muted-foreground">
-                If the package is missing or still too old, follow{' '}
+                On another distribution, follow{' '}
                 <a
                   href="https://docs.docker.com/compose/install/linux/#install-using-the-repository"
                   target="_blank"

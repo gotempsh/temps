@@ -193,15 +193,75 @@ pub async fn namespace(
     }
     // Only verify an existing directory. No path from Docker metadata is ever
     // created or chmod'ed. Workload labels cannot create this platform record.
-    tokio::task::spawn_blocking(move || {
-        if proof(&advertised).is_ok_and(|actual|actual==expected) { Ok(advertised) }
-        else { Err(unavailable("co-located processes sharing Docker must share the same protected runtime-health coordination directory")) }
-    }).await.map_err(|_|HostError::JournalFailed)?
+    tokio::task::spawn_blocking(move || adopt_advertised(advertised, &expected))
+        .await
+        .map_err(|_| HostError::JournalFailed)?
+}
+
+/// What an operator reads when the coordination volume names a directory
+/// that is gone: the process that created it no longer runs (a removed
+/// installation, a temporary test home), and nothing will recreate it.
+const STALE_COORDINATION: &str = "the Docker volume temps-runtime-health-coordination-v1 names a \
+     runtime-health coordination directory that no longer exists, so the process that created it \
+     no longer runs. If no other Temps process uses this Docker daemon, remove the volume (`docker \
+     volume rm temps-runtime-health-coordination-v1`; it holds labels only) and runtime health \
+     starts on its next retry";
+
+/// Use the directory another process sharing this Docker daemon advertised,
+/// once its marker proves it is the same namespace.
+fn adopt_advertised(advertised: PathBuf, expected: &str) -> Result<PathBuf, HostError> {
+    if matches!(
+        std::fs::symlink_metadata(&advertised),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(unavailable(STALE_COORDINATION));
+    }
+    if proof(&advertised).is_ok_and(|actual| actual == expected) {
+        Ok(advertised)
+    } else {
+        Err(unavailable(
+            "co-located processes sharing Docker must share the same protected runtime-health coordination directory",
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coordination_directory_that_is_gone_is_reported_with_the_remedy() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("removed-home").join("locks");
+        let Err(HostError::Coordination { reason }) = adopt_advertised(gone.clone(), "proof")
+        else {
+            panic!("a missing directory must not be adopted");
+        };
+        assert!(reason.contains("no longer exists"), "{reason}");
+        assert!(reason.contains(COORDINATION_VOLUME), "{reason}");
+        assert!(reason.contains("docker volume rm"), "{reason}");
+        assert!(
+            !gone.exists(),
+            "paths from daemon metadata must not be created"
+        );
+    }
+
+    #[test]
+    fn a_coordination_directory_with_another_proof_is_not_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let (directory, _) = prepare(root.path()).unwrap();
+        let Err(HostError::Coordination { reason }) =
+            adopt_advertised(directory.clone(), "another-proof")
+        else {
+            panic!("a directory with another proof must not be adopted");
+        };
+        assert!(reason.contains("must share the same"), "{reason}");
+        let (_, actual) = prepare(root.path()).unwrap();
+        assert_eq!(
+            adopt_advertised(directory.clone(), &actual).unwrap(),
+            directory
+        );
+    }
 
     #[tokio::test]
     async fn coordination_reuses_one_namespace_and_does_not_adopt_unshared_or_foreign_metadata(

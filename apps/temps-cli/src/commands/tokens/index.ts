@@ -5,7 +5,7 @@ import type { Command } from 'commander'
 import { requireAuth, config, credentials } from '../../config/store.js'
 import { setupClient, normalizeApiUrl } from '../../lib/api-client.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
-import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
@@ -274,7 +274,7 @@ async function createTokenAction(options: CreateOptions): Promise<void> {
     if (options.expiresIn && options.expiresIn !== 'never') {
       const iso = computeExpiryIso(options.expiresIn)
       if (iso === null) {
-        warning('Invalid expiration days')
+        failure('Invalid expiration days')
         return
       }
       expiresAt = iso
@@ -382,7 +382,7 @@ async function showTokenAction(options: ShowOptions): Promise<void> {
 
   const tokenId = parseInt(options.id, 10)
   if (isNaN(tokenId)) {
-    warning('Invalid token ID')
+    failure('Invalid token ID')
     return
   }
 
@@ -426,7 +426,7 @@ async function deleteTokenAction(options: RemoveOptions): Promise<void> {
 
   const tokenId = parseInt(options.id, 10)
   if (isNaN(tokenId)) {
-    warning('Invalid token ID')
+    failure('Invalid token ID')
     return
   }
 
@@ -447,7 +447,7 @@ async function deleteTokenAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

@@ -9,6 +9,7 @@ import {
   firstDeployTrackingPath,
   hasCompletedDeployment,
   sampleProjectName,
+  sampleStartError,
   startSampleDeploy,
 } from './first-deploy'
 
@@ -198,5 +199,30 @@ describe('startSampleDeploy', () => {
       projectSlug: 'hello-temps',
     })
     expect(r.deploys).toEqual([])
+  })
+})
+
+describe('sampleStartError', () => {
+  test('is undefined once the deployment started', () => {
+    expect(
+      sampleStartError({
+        status: 'started',
+        projectSlug: 'hello-temps',
+        environmentName: 'production',
+      })
+    ).toBeUndefined()
+  })
+
+  test('says why it did not start', () => {
+    expect(
+      sampleStartError({ status: 'no_environment', projectSlug: 'hello-temps' })
+    ).toBe('The project has no environment to deploy to.')
+    expect(
+      sampleStartError({
+        status: 'deploy_failed',
+        projectSlug: 'hello-temps',
+        error: { detail: 'The image could not be pulled.' },
+      })
+    ).toBe('The image could not be pulled.')
   })
 })

@@ -58,9 +58,14 @@ impl Default for CookieConfig {
 
 /// Result of resolving an upstream peer, including optional container metadata
 pub struct PeerSelection {
+    pub in_flight: Option<temps_routes::replica_policy::InFlightGuard>,
+
     pub peer: Box<HttpPeer>,
     pub container_id: Option<String>,
     pub container_name: Option<String>,
+    /// Set when `peer` is a local container's Docker network address rather
+    /// than its published port; see [`temps_routes::direct_dial`].
+    pub direct: Option<temps_routes::direct_dial::DirectDialUsed>,
 }
 
 /// Trait for resolving upstream peers based on host and request information
@@ -91,6 +96,22 @@ pub trait UpstreamResolver: Send + Sync {
     ) -> PingoraResult<PeerSelection> {
         let _ = method;
         self.resolve_peer(host, path, sni_hostname).await
+    }
+
+    /// Resolve the retry of a failed connect, skipping the backends in `avoid`
+    /// when the host has others. A resolver with one backend per host has nothing
+    /// to skip, so this defaults to resolving as usual.
+    async fn resolve_peer_avoiding(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        sni_hostname: Option<&str>,
+        avoid: &[String],
+    ) -> PingoraResult<PeerSelection> {
+        let _ = avoid;
+        self.resolve_peer_for_request(host, path, method, sni_hostname)
+            .await
     }
 
     /// Check if a host has custom routing configured

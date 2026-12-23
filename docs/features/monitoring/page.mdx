@@ -284,6 +284,113 @@ def health():
 
 ---
 
+## Uptime monitors of your environments {{ anchor: true, id: 'environment-monitors' }}
+
+Temps checks each deployed environment's address with a `GET` and records what answered. Open your project, then **Monitoring → Uptime**, and pick a monitor. Its page shows the status, **why** it has it, and the code a healthy application returns when it is not a `2xx`.
+
+| Status | Means |
+| --- | --- |
+| **Operational** | Your application answered with a status you count as healthy. A non-2xx one is named: "Operational, returning HTTP 401". |
+| **Degraded** | Your application answered a status below 500 that you do not count as healthy ("HTTP 404, expected 200"), or Temps routes the address to nothing. |
+| **Major outage** | Your application answered a `5xx` you do not count as healthy, or nothing answered: the connection failed or timed out. |
+| **Unverified** | Temps could not check the application itself, and says why. It is not counted as up or down: uptime, alarms, incidents, the project's health and status pages ignore it. |
+
+### Healthy status codes
+
+By default **any response below 500** is healthy: a redirect to a login, a `401` on an API or a `404` on `/` still means the application is running. To be stricter, open the monitor and change **Healthy status codes**, next to its path:
+
+- **Any response below 500** (default)
+- **2xx and 3xx**
+- **Only 200**
+- **Custom**: up to 10 codes (`401`), classes (`2xx`) and ranges (`200-299`). A list may include a `5xx`; the console warns, because an outage that shows up as that code is then not reported.
+
+When a check fails because of its code, **Accept HTTP 404** on the same page adds it to the list. The setting is kept across deployments, and a change applies from the next check on; checks already recorded keep their status.
+
+```bash
+# Only 200; then 2xx, 3xx and 401; then back to the default
+temps monitors update 31 --accepted-statuses 200
+temps monitors update 31 --accepted-statuses 2xx --accepted-statuses 3xx --accepted-statuses 401
+temps monitors update 31 --set 'accepted_statuses=[]'
+```
+
+`accepted_statuses` on `POST /api/projects/{project_id}/monitors` and `PATCH /api/monitors/{monitor_id}` is the same setting; an empty list is the default.
+
+### What is checked
+
+- **Redirects are not followed.** A `301` is judged as a `301`, so **Only 200** does not accept it. The redirect Temps itself makes from HTTP to HTTPS is not your application's answer: the check repeats over HTTPS and judges that.
+- **Refusals Temps makes are not your application's.** An IP access rule, Shield, a rate limit, an edge rule or an access-rules refusal is **Unverified**, whatever its code, and the page says which. For an IP rule it offers **Allow monitor**. An address with no route, or a static site with no file at the path, is **Degraded**. A `5xx` page of Temps ("no healthy container") is a **Major outage**, even when the list accepts that code.
+- **Addresses published through a CDN or tunnel.** A check that leaves the server cannot prove who wrote a `4xx`; before accepting one, Temps asks its own proxy and reports **Unverified** if the proxy says it answered. A `4xx` from the CDN itself counts as the application's. The same question is asked about an answer that may be Temps' password page or sign-in. A `5xx` from a CDN, `520`–`530` included, stays an outage unless the list names that exact code.
+- **Password pages and sign-ins of Temps.** The page you put in front of an environment is what visitors are meant to meet, so when it answers normally the monitor is **Operational** and says that the application behind it was not checked. It is judged by the list like any answer: **Only 200** accepts the password page and reports a sign-in redirect as "HTTP 303 from Temps' sign-in, expected 200". Checks never get past the page. What Temps already knows still counts: when the environment has no running container that can be reached, or the runtime health checks of every container of the deployment say that it is stopped, refuses connections or does not answer in time, the monitor is a **Major outage**. An application that runs but is broken behind the page (it answers `500`, say) cannot be seen this way.
+- **An older proxy.** Until a proxy that runs separately is upgraded, a `4xx` it relays cannot be told from one it made, and is **Unverified**.
+
+### Incidents
+
+A failing check opens an incident and an alarm, and the next operational one resolves them, also when Temps was restarted or upgraded in between and whichever deployment was current then. You get one notification for it. An **Unverified** check opens and resolves nothing, with one exception: an incident or alarm that an earlier version opened only because Temps refused the check, or could not run it, is resolved as "Temps could not verify this application; it was not shown to be down". If any check since failed for another reason (a `5xx`, a timeout, a refused connection, DNS), it stays open until an operational check. Neither that exception nor a restart ever touches an incident you created, retitled or posted an update to.
+
+---
+
+## Monitor URLs, ports, certificates and DNS outside Temps {{ anchor: true, id: 'target-monitors' }}
+
+An uptime monitor does not need a Temps environment. Point one at a third-party API, a site hosted elsewhere, a database port or a domain, and it records uptime, opens incidents, sends your alert notifications and can be shown on a [status page](/docs/status-pages) like any other monitor.
+
+Open your project, then **Monitoring → Uptime → Monitor outside Temps**, pick what to check and enter the target:
+
+| Check | Target | Up when | Degraded when |
+| --- | --- | --- | --- |
+| **HTTP** | a full URL | the status is one you expect (default any 2xx or 3xx) and, if set, a keyword is in, or absent from, the first 256 KiB of the body | the answer is slower than the threshold you set |
+| **TCP port** | `host:port` | a connection opens within the timeout | the connection is slower than the threshold you set |
+| **TLS certificate** | `host`, or `host:port` (default 443) | the certificate chain is publicly trusted, matches the host and is valid | it expires within the warning period (default 14 days) |
+| **DNS record** | a host name | the A, AAAA, CNAME, MX, TXT or NS record exists and, if you list values, one answer matches | — |
+
+- **HTTP requests.** Choose the method, the expected statuses (`200`, `204`, or a class such as `2xx`) and request headers and a body, for example an `Authorization` header for an API that needs one. Headers and body are **stored encrypted** and never shown again: the console and API only list the header names. Redirects are not followed, so a `301` is judged as a `301`. Response bodies are read only for the keyword and never stored.
+- **Only public targets.** A target must be a public address, or a name that resolves to one, when you save it, and it is resolved and checked again on every probe, so a monitor cannot be pointed at a private, loopback or link-local address. A DNS check never reports a private address it receives, only that the answer is non-public.
+- **Limits.** Up to 50 such monitors per project, each checked at most every 30 seconds (default 60) with a timeout of 0.5 to 30 seconds. They share the scheduler with environment monitors, so adding them does not add resident processes.
+- **Alerts.** An outage opens an incident and notifies through your project's alert channels. Deployment alarms do not apply, since no deployment is involved.
+
+ICMP ping, domain registration expiry and scripted browser checks are not available.
+
+### Check from more than one place {{ anchor: true, id: 'probe-locations' }}
+
+A check from one place cannot tell a target that is down from a network path that is. In a cluster, switch on **Check from worker nodes too** on a monitor: each check then also runs from up to four online worker nodes at the same time, one per `region` label first, each through its own network and resolver.
+
+- **Down only when most agree.** The monitor is down when more than half of the locations that answered say down, and degraded when more than half say down or degraded. A tie is not a majority: with this server and one worker, both must agree. A location that does not answer (an unreachable node, or an agent too old for the check) is listed and not counted.
+- **What each location saw** is on the monitor's page under **Locations**, and in `temps monitors show`. The check recorded in the uptime history names the failing locations when the verdict is down or degraded.
+- **The same rules everywhere.** A worker validates the check as this server does and refuses targets that are not public from where it stands. Request headers and a body travel only encrypted to that node's key; a node that cannot receive them encrypted is skipped for that monitor.
+- **Without worker nodes** the switch says so and links to **Settings → Nodes**; checks run from this server only. Monitors of Temps environments are checked from this server.
+
+A single-server install cannot learn that it is unreachable from outside. Point an external checker at one of your public URLs for that.
+
+### From the CLI
+
+```bash
+# An API that must answer 200 with "ok" in the body, degraded above 800 ms
+temps monitors add-target --project-id 4 --kind http --name "Payments API" \
+  --target https://api.example.com/health --expect-status 200 --keyword ok \
+  --degraded-after-ms 800 --header-file ./payments-headers.txt
+
+# A database port, a certificate warned 30 days ahead, and a CNAME
+temps monitors add-target --project-id 4 --kind tcp --name "Database" --target db.example.com:5432
+temps monitors add-target --project-id 4 --kind tls --name "Shop certificate" --target shop.example.com --warn-days 30
+temps monitors add-target --project-id 4 --kind dns --name "Docs CNAME" --target docs.example.com \
+  --record CNAME --expect edge.example.net
+
+# Check from the cluster's worker nodes too, and see where from
+temps monitors update-target --project-id 4 --monitor-id 31 --from-nodes
+temps monitors locations --project-id 4
+
+# Pause one; change its check (the check flags replace the whole check)
+temps monitors update-target --project-id 4 --monitor-id 31 --pause
+temps monitors update-target --project-id 4 --monitor-id 31 --kind http --expect-status 2xx
+```
+
+The header file holds one `Name: value` per line, so secrets stay out of your shell history. Update keeps the stored headers and body unless you pass `--header-file` or `--body-file`.
+
+### From the API
+
+`POST /api/projects/{project_id}/monitors/targets` creates a monitor and `PATCH /api/projects/{project_id}/monitors/{monitor_id}/target` changes one; listing, history and deletion use the existing monitor endpoints. `GET /api/projects/{project_id}/monitors/probe-locations` lists where checks would run from, with `configured: false` and the reason when no worker node is online. Creating needs `status_page:create` and changing needs `status_page:write` on the project; both are audit-logged with the target host only.
+
+---
+
 ## Alert Notifications
 
 Alerts reach people through two instance-wide pieces and one per-project piece:
@@ -336,6 +443,10 @@ Restart and Redeploy ask for confirmation first.
 ### Firing metric alerts
 
 When a metric alert rule fires, the Metrics page lists it above the charts. Click the row to open the chart of the metric that fired, with the rule's filters applied. **View alarm** opens the alarm the rule raised, where you can acknowledge or silence it. Rules that alert per series link to the alarm of the first firing series, and other rules open the project's alarm list. **Edit rule** opens the rule.
+
+### Alerts on log lines
+
+A metric alert rule can also count the log lines a saved search matches, for example error lines that mention a failed payment, and fire when the count crosses a threshold within a window of up to one hour. It raises alarms and notifications like any other rule. See [Alerts on Logs](/docs/logs#alerts-on-logs).
 
 ---
 

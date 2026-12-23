@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
-use temps_auth::{
+use temps_authz::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
     RequireAuth,
 };
@@ -23,30 +23,36 @@ use temps_core::{AuditLogger, DateTime, RequestMetadata};
 use utoipa::OpenApi;
 
 use super::audit::{StatusPageMutationAction, StatusPageMutationAudit};
-use super::public::{__path_get_public_status_page, __path_get_public_status_page_json};
+use super::public::{
+    __path_get_public_status_page, __path_get_public_status_page_feed,
+    __path_get_public_status_page_json, __path_unlock_public_status_page,
+};
 use super::status_pages::{
     __path_add_status_page_domain, __path_create_status_page, __path_delete_status_page,
     __path_get_status_page, __path_list_status_page_domains, __path_list_status_pages,
-    __path_publish_status_page, __path_remove_status_page_domain, __path_renew_status_page_domain,
-    __path_rotate_status_page_url, __path_unpublish_status_page, __path_update_status_page,
-    __path_verify_status_page_domain, add_status_page_domain, create_status_page,
-    delete_status_page, get_status_page, list_status_page_domains, list_status_pages,
-    publish_status_page, remove_status_page_domain, renew_status_page_domain,
-    rotate_status_page_url, unpublish_status_page, update_status_page, verify_status_page_domain,
+    __path_preview_status_page, __path_publish_status_page, __path_remove_status_page_domain,
+    __path_renew_status_page_domain, __path_rotate_status_page_url, __path_unpublish_status_page,
+    __path_update_status_page, __path_verify_status_page_domain, add_status_page_domain,
+    create_status_page, delete_status_page, get_status_page, list_status_page_domains,
+    list_status_pages, preview_status_page, publish_status_page, remove_status_page_domain,
+    renew_status_page_domain, rotate_status_page_url, unpublish_status_page, update_status_page,
+    verify_status_page_domain,
 };
 use crate::services::public_pages::{
     AddStatusPageDomainRequest, CreateStatusPageRequest, DnsRecordInstruction,
     PublicComponentStatus, PublicDayStatus, PublicIncident, PublicIncidentSeverity,
-    PublicIncidentStatus, PublicIncidentUpdate, PublicStatusComponent, PublicStatusPageResponse,
-    PublicUptimeDay, StatusPageDomainResponse, StatusPageDomainService, StatusPageDomainStatus,
-    StatusPageListResponse, StatusPageMonitorInput, StatusPageMonitorResponse, StatusPageResponse,
-    UpdateStatusPageRequest, VerificationMethod,
+    PublicIncidentStatus, PublicIncidentUpdate, PublicMaintenance, PublicMaintenanceStatus,
+    PublicStatusComponent, PublicStatusPageResponse, PublicUptimeDay, StatusPageAppearance,
+    StatusPageAppearanceInput, StatusPageDomainResponse, StatusPageDomainService,
+    StatusPageDomainStatus, StatusPageListResponse, StatusPageMonitorInput,
+    StatusPageMonitorResponse, StatusPagePreviewResponse, StatusPageProject, StatusPageResponse,
+    StatusPageTheme, UpdateStatusPageRequest, VerificationMethod,
 };
 use crate::services::{
     CreateIncidentRequest, CreateMonitorRequest, CurrentStatusResponse, IncidentBucketedResponse,
     IncidentListResponse, IncidentResponse, IncidentUpdateResponse, MonitorResponse,
     ProjectMonitorHealth, PublicStatusPageService, StatusBucketedResponse, StatusPageError,
-    StatusPageOverview, StatusPageService, UpdateIncidentStatusRequest,
+    StatusPageOverview, StatusPageService, UpdateIncidentRequest, UpdateIncidentStatusRequest,
     UpdateIncidentUpdateVisibilityRequest, UpdateMonitorRequest, UptimeHistoryResponse,
 };
 
@@ -80,6 +86,7 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         list_incidents,
         get_incident,
         update_incident_status,
+        update_incident,
         get_incident_updates,
         set_incident_update_visibility,
         get_bucketed_incidents,
@@ -87,6 +94,7 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         list_status_pages,
         create_status_page,
         get_status_page,
+        preview_status_page,
         update_status_page,
         publish_status_page,
         unpublish_status_page,
@@ -99,6 +107,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
         remove_status_page_domain,
         get_public_status_page,
         get_public_status_page_json,
+        get_public_status_page_feed,
+        unlock_public_status_page,
     ),
     components(
         schemas(
@@ -107,23 +117,36 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             CreateMonitorRequest,
             UpdateMonitorRequest,
             CurrentStatusResponse,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorIpBlock,
+            temps_core::uptime_monitor_ip_access::IpAccessPolicyScope,
+            temps_core::uptime_monitor_ip_access::UptimeMonitorBlockReason,
+            temps_core::uptime_monitor_ip_access::IpAccessMode,
             UptimeHistoryResponse,
             StatusBucketedResponse,
             IncidentResponse,
             IncidentListResponse,
             CreateIncidentRequest,
             UpdateIncidentStatusRequest,
+            UpdateIncidentRequest,
             IncidentUpdateResponse,
+            IncidentUpdateList,
             UpdateIncidentUpdateVisibilityRequest,
             IncidentBucketedResponse,
             ProjectMonitorHealth,
+            temps_core::environment_address::ReachSummary,
+            temps_core::environment_address::ReachSummaryState,
             ProjectsMonitorHealthResponse,
             CreateStatusPageRequest,
             UpdateStatusPageRequest,
             StatusPageMonitorInput,
             StatusPageMonitorResponse,
+            StatusPageProject,
             StatusPageResponse,
             StatusPageListResponse,
+            StatusPageAppearance,
+            StatusPageAppearanceInput,
+            StatusPageTheme,
+            StatusPagePreviewResponse,
             PublicStatusPageResponse,
             PublicStatusComponent,
             PublicComponentStatus,
@@ -133,6 +156,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             PublicIncidentSeverity,
             PublicIncidentStatus,
             PublicIncidentUpdate,
+            PublicMaintenance,
+            PublicMaintenanceStatus,
             AddStatusPageDomainRequest,
             StatusPageDomainResponse,
             StatusPageDomainStatus,
@@ -212,6 +237,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -281,6 +307,9 @@ where
             monitor_id: Some(monitor.id),
             status: None,
             is_public: None,
+            accepted_statuses: (!monitor.accepted_statuses.is_empty())
+                .then(|| monitor.accepted_statuses.clone()),
+            failure_threshold: Some(monitor.failure_threshold),
         },
     )
     .await;
@@ -315,6 +344,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -357,6 +387,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -367,7 +398,15 @@ where
         .map_err(map_error)
 }
 
-/// Update a monitor's check path
+/// Update a monitor's name, check interval, check path or accepted statuses
+///
+/// Fields left out keep their stored value; at least one is required. The
+/// monitor keeps its ID and uptime history. `check_interval_seconds` is
+/// clamped like on create (minimum 30). Changing `check_path` discards probe
+/// results still in flight for the old path. `accepted_statuses` takes codes,
+/// classes and ranges (`401`, `2xx`, `200-299`); an empty list goes back to
+/// the default, any response below 500. A monitor of a target outside Temps
+/// refuses it: use `check.expected_status`.
 #[utoipa::path(
     patch,
     path = "/monitors/{monitor_id}",
@@ -410,6 +449,10 @@ where
         app_state.project_access_checker()
     );
 
+    let sets_accepted = request.accepted_statuses.is_some();
+    // What this request committed, validated by `update_monitor`; the monitor
+    // read back afterwards may already carry a later editor's value.
+    let requested_threshold = request.failure_threshold;
     let monitor = app_state
         .status_page_service()
         .monitor_service()
@@ -431,6 +474,8 @@ where
             monitor_id: Some(monitor_id),
             status: None,
             is_public: None,
+            accepted_statuses: sets_accepted.then(|| monitor.accepted_statuses.clone()),
+            failure_threshold: requested_threshold,
         },
     )
     .await;
@@ -501,6 +546,8 @@ where
             monitor_id: Some(monitor_id),
             status: None,
             is_public: None,
+            accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -544,6 +591,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     // Custom timeframe only when BOTH bounds are given; otherwise the documented
     // default (last 24h) applies. These were previously non-optional `DateTime`
@@ -605,6 +653,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     // Custom range only when BOTH bounds are given; otherwise fall back to the
     // `days`-based default (see get_uptime_history's own doc: 60 days). These
@@ -666,6 +715,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let interval = query.interval.as_deref().unwrap_or("hourly");
     // These were previously non-optional `DateTime` fields, so the documented
@@ -719,12 +769,28 @@ where
         project_id,
         app_state.project_access_checker()
     );
+    // A public first update reaches every published page showing this
+    // project, so a project-scoped credential must not post for another one.
+    project_scope_guard!(auth, project_id);
+    let first_update_is_public = request.is_public
+        && request
+            .message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
     let incident = app_state
         .status_page_service()
         .incident_service()
         .create_incident(project_id, request)
         .await
         .map_err(map_error)?;
+    if first_update_is_public {
+        // A custom incident posted straight to the public changes what
+        // published pages show.
+        app_state
+            .public_status_page_service()
+            .refresh_project_pages(project_id)
+            .await;
+    }
 
     record_status_page_audit(
         app_state.as_ref(),
@@ -739,7 +805,9 @@ where
             environment_id: incident.environment_id,
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
-            is_public: None,
+            is_public: Some(first_update_is_public),
+            accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -777,6 +845,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let (incidents, total) = app_state
         .status_page_service()
@@ -826,6 +895,7 @@ where
         .get_incident_project_id(incident_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -908,6 +978,84 @@ where
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
             is_public: Some(update_is_public),
+            accepted_statuses: None,
+            failure_threshold: None,
+        },
+    )
+    .await;
+
+    Ok(Json(incident))
+}
+
+/// Set or clear the heading an incident shows on published status pages
+#[utoipa::path(
+    patch,
+    path = "/incidents/{incident_id}",
+    request_body = UpdateIncidentRequest,
+    params(
+        ("incident_id" = i32, Path, description = "Incident ID"),
+    ),
+    responses(
+        (status = 200, description = "Incident updated; published pages are re-rendered", body = IncidentResponse),
+        (status = 400, description = "Invalid public title"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Incident not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    tag = "Status Page",
+    security(("bearer_auth" = []))
+)]
+pub async fn update_incident<T>(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<T>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(incident_id): Path<i32>,
+    Json(request): Json<UpdateIncidentRequest>,
+) -> Result<impl IntoResponse, Problem>
+where
+    T: StatusPageAppState,
+{
+    // Instance-wide ceiling first, so a forbidden caller cannot tell a
+    // missing id from another project's incident.
+    permission_guard!(auth, StatusPageWrite);
+    let incidents = app_state.status_page_service().incident_service();
+    let project_id = incidents
+        .get_incident_project_id(incident_id)
+        .await
+        .map_err(map_error)?;
+    project_permission_guard!(
+        auth,
+        StatusPageWrite,
+        project_id,
+        app_state.project_access_checker()
+    );
+    project_scope_guard!(auth, project_id);
+    let incident = incidents
+        .set_public_title(incident_id, &request.public_title)
+        .await
+        .map_err(map_error)?;
+    app_state
+        .public_status_page_service()
+        .refresh_project_pages(project_id)
+        .await;
+
+    record_status_page_audit(
+        app_state.as_ref(),
+        StatusPageMutationAudit {
+            actor_user_id: auth.user_id_opt(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+            action: StatusPageMutationAction::IncidentPublicTitleChanged,
+            project_id,
+            resource_type: "incident",
+            resource_id: incident.id,
+            environment_id: incident.environment_id,
+            monitor_id: incident.monitor_id,
+            status: Some(incident.status.clone()),
+            is_public: None,
+            accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -921,9 +1069,10 @@ where
     path = "/incidents/{incident_id}/updates",
     params(
         ("incident_id" = i32, Path, description = "Incident ID"),
+        temps_core::PageQuery,
     ),
     responses(
-        (status = 200, description = "Successfully retrieved incident updates", body = Vec<IncidentUpdateResponse>),
+        (status = 200, description = "One page of the incident's updates, newest first", body = IncidentUpdateList),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Incident not found"),
@@ -936,6 +1085,7 @@ pub async fn get_incident_updates<T>(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<T>>,
     Path(incident_id): Path<i32>,
+    Query(page): Query<temps_core::PageQuery>,
 ) -> Result<impl IntoResponse, Problem>
 where
     T: StatusPageAppState,
@@ -947,15 +1097,22 @@ where
         .get_incident_project_id(incident_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
         .incident_service()
-        .get_incident_updates(incident_id)
+        .get_incident_updates(incident_id, page)
         .await
-        .map(Json)
+        .map(|(items, total)| Json(IncidentUpdateList::new(items, total, page)))
         .map_err(map_error)
 }
+
+temps_core::paginated_response!(
+    /// One page of an incident's updates, newest first.
+    IncidentUpdateList,
+    IncidentUpdateResponse
+);
 
 /// Show or hide an incident update on published status pages
 #[utoipa::path(
@@ -1032,6 +1189,8 @@ where
                 .to_string(),
             ),
             is_public: Some(update.is_public),
+            accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -1071,6 +1230,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let interval = bucket_query.interval.as_deref().unwrap_or("hourly");
     // Previously non-optional `DateTime` fields made the documented
@@ -1102,6 +1262,8 @@ where
 pub struct ProjectsHealthQuery {
     /// Comma-separated list of project IDs
     pub project_ids: String,
+    /// Select one environment within the authorized projects; defaults to production.
+    pub environment_id: Option<i32>,
 }
 
 /// Batch response for projects health
@@ -1163,7 +1325,7 @@ where
     let summaries = app_state
         .status_page_service()
         .monitor_service()
-        .get_projects_monitor_health(&project_ids)
+        .get_projects_monitor_health_for_environment(&project_ids, query.environment_id)
         .await
         .map_err(map_error)?;
 
@@ -1183,7 +1345,7 @@ where
 /// request with up to 100 project ids does not cause one authorization query
 /// sequence per project.
 async fn require_projects_monitor_health_access(
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     checker: Option<&dyn temps_core::ProjectAccessChecker>,
     project_ids: &[i32],
 ) -> Result<(), Problem> {
@@ -1214,7 +1376,7 @@ async fn require_projects_monitor_health_access(
 
     // Instance administrators retain the same bypass as the single-project
     // project access and permission guards.
-    if auth.is_admin() || auth.has_role(&temps_auth::permissions::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -1230,7 +1392,7 @@ async fn require_projects_monitor_health_access(
         return Err(projects_monitor_health_access_check_failed());
     };
 
-    let required_permission = temps_auth::permissions::Permission::StatusPageRead.to_string();
+    let required_permission = temps_authz::permissions::Permission::StatusPageRead.to_string();
     let permissions = checker
         .effective_project_permissions_batch(user_id, &unique_project_ids)
         .await
@@ -1354,7 +1516,10 @@ where
             "/projects/{project_id}/incidents/bucketed",
             get(get_bucketed_incidents),
         )
-        .route("/incidents/{incident_id}", get(get_incident))
+        .route(
+            "/incidents/{incident_id}",
+            get(get_incident).patch(update_incident),
+        )
         .route(
             "/incidents/{incident_id}/status",
             patch(update_incident_status),
@@ -1368,7 +1533,7 @@ where
             patch(set_incident_update_visibility),
         )
         .route(
-            "/projects/{project_id}/status-pages",
+            "/status-pages",
             get(list_status_pages).post(create_status_page),
         )
         .route(
@@ -1376,6 +1541,10 @@ where
             get(get_status_page)
                 .patch(update_status_page)
                 .delete(delete_status_page),
+        )
+        .route(
+            "/status-pages/{status_page_id}/preview",
+            get(preview_status_page),
         )
         .route(
             "/status-pages/{status_page_id}/publish",
@@ -1410,8 +1579,10 @@ where
 pub(crate) fn map_error(error: StatusPageError) -> Problem {
     match error {
         StatusPageError::NotFound => not_found().detail("Resource not found").build(),
+        StatusPageError::TargetMonitor(error) => Problem::from(error),
         error @ (StatusPageError::StatusPageNotFound { .. }
         | StatusPageError::IncidentUpdateNotFound { .. }
+        | StatusPageError::IncidentNotFound { .. }
         | StatusPageError::ProjectNotFound { .. }
         | StatusPageError::StatusPageDomainNotFound { .. }) => {
             not_found().detail(error.to_string()).build()
@@ -1421,7 +1592,8 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
         | StatusPageError::AcmeEmailRequired { .. }) => {
             bad_request().detail(error.to_string()).build()
         }
-        error @ StatusPageError::DomainOperationsThrottled { .. } => {
+        error @ (StatusPageError::DomainOperationsThrottled { .. }
+        | StatusPageError::InstanceDomainOperationsThrottled { .. }) => {
             temps_core::error_builder::ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
                 .title("Too Many Domain Operations")
                 .detail(error.to_string())
@@ -1439,6 +1611,12 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
         error @ StatusPageError::CertificateOperationInProgress { .. } => {
             temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
                 .title("Certificate Operation In Progress")
+                .detail(error.to_string())
+                .build()
+        }
+        error @ StatusPageError::HostnameCertificateDuplicate { .. } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .title("Certificate Not In Use")
                 .detail(error.to_string())
                 .build()
         }
@@ -1462,7 +1640,8 @@ pub(crate) fn map_error(error: StatusPageError) -> Problem {
                 .detail(error.to_string())
                 .build()
         }
-        error @ (StatusPageError::MonitorsNotInProject { .. }
+        error @ (StatusPageError::MonitorsNotFound { .. }
+        | StatusPageError::NoComponents
         | StatusPageError::PublishWithoutMonitors { .. }
         | StatusPageError::SystemUpdateCannotBePublic { .. }) => {
             bad_request().detail(error.to_string()).build()
@@ -1540,1179 +1719,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use sea_orm::{ActiveModelTrait, Set};
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Mutex,
-        },
-    };
-    use temps_auth::context::AuthContext;
-    use temps_auth::permissions::{Permission, Role};
-    use temps_config::ConfigService;
-    use temps_core::{NoopTelemetryReporter, ProjectAccessChecker, TelemetryReporter};
-    use temps_database::test_utils::TestDatabase;
-    use temps_entities::{
-        deployment_tokens::DeploymentTokenPermission, environments, projects,
-        upstream_config::UpstreamList, users,
-    };
-
-    /// Mock team-based project access checker: allows only the projects
-    /// listed in `allowed`, mirroring the plugin `TeamProjectAccessChecker`
-    /// registers when EE Teams is installed.
-    #[derive(Clone)]
-    struct MockProjectAccessChecker {
-        allowed: Vec<i32>,
-        effective_permissions: Option<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl ProjectAccessChecker for MockProjectAccessChecker {
-        async fn user_can_access_project(
-            &self,
-            _user_id: i32,
-            project_id: i32,
-        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(self.allowed.contains(&project_id))
-        }
-
-        async fn effective_project_permissions(
-            &self,
-            _user_id: i32,
-            project_id: i32,
-        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
-            if self.allowed.contains(&project_id) {
-                Ok(self.effective_permissions.clone())
-            } else {
-                Ok(Some(Vec::new()))
-            }
-        }
-    }
-
-    /// Records calls to the batch authorization surface so the bulk-health
-    /// regression tests fail if the route regresses to one check per project.
-    struct BatchProjectAccessChecker {
-        permissions: BTreeMap<i32, Option<Vec<String>>>,
-        coarse_access: BTreeMap<i32, bool>,
-        fail_permissions: bool,
-        fail_coarse_access: bool,
-        permission_calls: AtomicUsize,
-        coarse_calls: AtomicUsize,
-        permission_requests: Mutex<Vec<Vec<i32>>>,
-        coarse_requests: Mutex<Vec<Vec<i32>>>,
-    }
-
-    impl BatchProjectAccessChecker {
-        fn new(
-            permissions: BTreeMap<i32, Option<Vec<String>>>,
-            coarse_access: BTreeMap<i32, bool>,
-        ) -> Self {
-            Self {
-                permissions,
-                coarse_access,
-                fail_permissions: false,
-                fail_coarse_access: false,
-                permission_calls: AtomicUsize::new(0),
-                coarse_calls: AtomicUsize::new(0),
-                permission_requests: Mutex::new(Vec::new()),
-                coarse_requests: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn failing_permissions() -> Self {
-            let mut checker = Self::new(BTreeMap::new(), BTreeMap::new());
-            checker.fail_permissions = true;
-            checker
-        }
-    }
-
-    #[async_trait]
-    impl ProjectAccessChecker for BatchProjectAccessChecker {
-        async fn user_can_access_project(
-            &self,
-            _user_id: i32,
-            project_id: i32,
-        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(self
-                .coarse_access
-                .get(&project_id)
-                .copied()
-                .unwrap_or(false))
-        }
-
-        async fn user_can_access_projects(
-            &self,
-            _user_id: i32,
-            project_ids: &[i32],
-        ) -> Result<BTreeMap<i32, bool>, Box<dyn std::error::Error + Send + Sync>> {
-            self.coarse_calls.fetch_add(1, Ordering::SeqCst);
-            self.coarse_requests
-                .lock()
-                .expect("record coarse batch request")
-                .push(project_ids.to_vec());
-            if self.fail_coarse_access {
-                return Err("coarse project access unavailable".into());
-            }
-            Ok(project_ids
-                .iter()
-                .filter_map(|project_id| {
-                    self.coarse_access
-                        .get(project_id)
-                        .copied()
-                        .map(|allowed| (*project_id, allowed))
-                })
-                .collect())
-        }
-
-        async fn effective_project_permissions_batch(
-            &self,
-            _user_id: i32,
-            project_ids: &[i32],
-        ) -> Result<BTreeMap<i32, Option<Vec<String>>>, Box<dyn std::error::Error + Send + Sync>>
-        {
-            self.permission_calls.fetch_add(1, Ordering::SeqCst);
-            self.permission_requests
-                .lock()
-                .expect("record permission batch request")
-                .push(project_ids.to_vec());
-            if self.fail_permissions {
-                return Err("project permission resolution unavailable".into());
-            }
-            Ok(project_ids
-                .iter()
-                .filter_map(|project_id| {
-                    self.permissions
-                        .get(project_id)
-                        .cloned()
-                        .map(|permissions| (*project_id, permissions))
-                })
-                .collect())
-        }
-    }
-
-    struct TestAppState {
-        status_page_service: StatusPageService,
-        public_status_page_service: PublicStatusPageService,
-        status_page_domain_service: StatusPageDomainService,
-        telemetry: Arc<dyn TelemetryReporter>,
-        audit_service: Arc<dyn AuditLogger>,
-        project_access_checker: Option<Arc<dyn ProjectAccessChecker>>,
-    }
-
-    impl StatusPageAppState for TestAppState {
-        fn status_page_service(&self) -> &StatusPageService {
-            &self.status_page_service
-        }
-
-        fn public_status_page_service(&self) -> &PublicStatusPageService {
-            &self.public_status_page_service
-        }
-
-        fn status_page_domain_service(&self) -> &StatusPageDomainService {
-            &self.status_page_domain_service
-        }
-
-        fn telemetry(&self) -> &Arc<dyn TelemetryReporter> {
-            &self.telemetry
-        }
-
-        fn audit_service(&self) -> &Arc<dyn AuditLogger> {
-            &self.audit_service
-        }
-
-        fn project_access_checker(&self) -> Option<Arc<dyn ProjectAccessChecker>> {
-            self.project_access_checker.clone()
-        }
-    }
-
-    #[derive(Default)]
-    struct NoopAuditLogger;
-
-    #[async_trait]
-    impl AuditLogger for NoopAuditLogger {
-        async fn create_audit_log(
-            &self,
-            _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    struct FailingAuditLogger {
-        attempts: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl AuditLogger for FailingAuditLogger {
-        async fn create_audit_log(
-            &self,
-            _operation: &dyn temps_core::AuditOperation,
-        ) -> anyhow::Result<()> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            Err(anyhow::anyhow!("simulated audit persistence failure"))
-        }
-    }
-
-    fn test_request_metadata() -> RequestMetadata {
-        RequestMetadata {
-            ip_address: "192.0.2.25".to_string(),
-            user_agent: "status-page-route-test".to_string(),
-            headers: axum::http::HeaderMap::new(),
-            visitor_id_cookie: None,
-            session_id_cookie: None,
-            base_url: "http://localhost".to_string(),
-            scheme: "http".to_string(),
-            host: "localhost".to_string(),
-            is_secure: false,
-        }
-    }
-
-    fn test_user() -> users::Model {
-        let now = chrono::Utc::now();
-        users::Model {
-            id: 1,
-            name: "Test User".to_string(),
-            email: "test@example.com".to_string(),
-            password_hash: None,
-            email_verified: true,
-            email_verification_token: None,
-            email_verification_expires: None,
-            password_reset_token: None,
-            password_reset_expires: None,
-            must_change_password: false,
-            deleted_at: None,
-            mfa_secret: None,
-            mfa_enabled: false,
-            mfa_recovery_codes: None,
-            oidc_subject: None,
-            oidc_provider_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    /// A non-admin caller holding exactly `StatusPageDelete` -- lets the
-    /// delete-monitor guard test exercise `project_access_guard!` in
-    /// isolation, since `Role::User` doesn't hold `StatusPageDelete` (would
-    /// be rejected earlier by `permission_guard!`) and `Role::Admin` would
-    /// bypass `project_access_guard!` entirely.
-    fn status_page_delete_api_key_auth() -> AuthContext {
-        AuthContext::new_api_key(
-            test_user(),
-            None,
-            Some(vec![Permission::StatusPageDelete]),
-            "status-page-delete-key".to_string(),
-            1,
-        )
-    }
-
-    fn create_mock_config_service(db: &Arc<sea_orm::DatabaseConnection>) -> Arc<ConfigService> {
-        use temps_config::ServerConfig;
-        let config = ServerConfig::new(
-            "127.0.0.1:3000".to_string(),
-            "postgres://test:test@localhost/test".to_string(),
-            None,
-            None,
-        )
-        .expect("Failed to create test config");
-        Arc::new(ConfigService::new(Arc::new(config), db.clone()))
-    }
-
-    async fn create_test_project(db: &Arc<sea_orm::DatabaseConnection>) -> projects::Model {
-        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let slug = format!("test-project-{}", nanos);
-        let project = projects::ActiveModel {
-            name: Set("Test Project".to_string()),
-            slug: Set(slug.clone()),
-            directory: Set(slug),
-            main_branch: Set("main".to_string()),
-            preset: Set(temps_entities::preset::Preset::Nixpacks),
-            repo_name: Set("test-repo".to_string()),
-            repo_owner: Set("test-owner".to_string()),
-            ..Default::default()
-        };
-        project.insert(db.as_ref()).await.unwrap()
-    }
-
-    async fn create_test_environment(
-        db: &Arc<sea_orm::DatabaseConnection>,
-        project_id: i32,
-    ) -> environments::Model {
-        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let subdomain = format!("test-env-{}", nanos);
-        let slug = format!("test-env-{}", nanos);
-        let env = environments::ActiveModel {
-            project_id: Set(project_id),
-            name: Set(slug.clone()),
-            slug: Set(slug),
-            subdomain: Set(subdomain.clone()),
-            host: Set(format!("{}.local", subdomain)),
-            upstreams: Set(UpstreamList::default()),
-            ..Default::default()
-        };
-        env.insert(db.as_ref()).await.unwrap()
-    }
-
-    /// Live project + monitor + incident, wired to an `AppState` backed by
-    /// the checker `make_checker` builds from the real project id. Keeps the
-    /// `TestDatabase` alive for the fixture's lifetime -- dropping it early
-    /// would tear down the schema mid-test.
-    struct Fixture {
-        _db: TestDatabase,
-        app_state: Arc<TestAppState>,
-        project_id: i32,
-        environment_id: i32,
-        monitor_id: i32,
-        incident_id: i32,
-    }
-
-    async fn build_fixture(
-        make_checker: impl FnOnce(i32) -> Option<Arc<dyn ProjectAccessChecker>>,
-    ) -> Fixture {
-        build_fixture_with_audit(make_checker, Arc::new(NoopAuditLogger)).await
-    }
-
-    async fn build_fixture_with_audit(
-        make_checker: impl FnOnce(i32) -> Option<Arc<dyn ProjectAccessChecker>>,
-        audit_service: Arc<dyn AuditLogger>,
-    ) -> Fixture {
-        let test_db = TestDatabase::with_migrations().await.unwrap();
-        let db = test_db.connection_arc();
-        let config_service = create_mock_config_service(&db);
-        let snapshot_cache = Arc::new(crate::services::StatusSnapshotCache::new(db.clone()));
-        let public_status_page_service = PublicStatusPageService::new(
-            db.clone(),
-            config_service.clone(),
-            snapshot_cache.clone(),
-        );
-        let status_page_domain_service = StatusPageDomainService::new(
-            db.clone(),
-            config_service.clone(),
-            snapshot_cache,
-            Arc::new(
-                crate::services::public_pages::domains::test_support::FakeCertificates::new(
-                    db.clone(),
-                ),
-            ),
-            Arc::new(
-                crate::services::public_pages::domains::test_support::StubRouteTable {
-                    serving: Default::default(),
-                },
-            ),
-        );
-        let status_page_service = StatusPageService::new(db.clone(), config_service);
-
-        let project = create_test_project(&db).await;
-        let environment = create_test_environment(&db, project.id).await;
-
-        let monitor = status_page_service
-            .monitor_service()
-            .create_monitor(
-                project.id,
-                CreateMonitorRequest {
-                    name: "Test Monitor".to_string(),
-                    monitor_type: "web".to_string(),
-                    environment_id: environment.id,
-                    check_interval_seconds: Some(60),
-                    check_path: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let incident = status_page_service
-            .incident_service()
-            .create_incident(
-                project.id,
-                CreateIncidentRequest {
-                    title: "Test Incident".to_string(),
-                    description: None,
-                    severity: "minor".to_string(),
-                    environment_id: Some(environment.id),
-                    monitor_id: Some(monitor.id),
-                },
-            )
-            .await
-            .unwrap();
-
-        let app_state = Arc::new(TestAppState {
-            status_page_service,
-            public_status_page_service,
-            status_page_domain_service,
-            telemetry: Arc::new(NoopTelemetryReporter),
-            audit_service,
-            project_access_checker: make_checker(project.id),
-        });
-
-        Fixture {
-            _db: test_db,
-            app_state,
-            project_id: project.id,
-            environment_id: environment.id,
-            monitor_id: monitor.id,
-            incident_id: incident.id,
-        }
-    }
-
-    /// A checker that is registered but denies every project -- simulates a
-    /// user authenticated on the instance who is not a member of the team
-    /// that owns this monitor/incident's project.
-    fn denies_everything(_project_id: i32) -> Option<Arc<dyn ProjectAccessChecker>> {
-        Some(Arc::new(MockProjectAccessChecker {
-            allowed: vec![],
-            effective_permissions: None,
-        }))
-    }
-
-    /// A checker that grants access to exactly this fixture's project --
-    /// simulates a user who *is* a member of the owning team.
-    fn allows_this_project(project_id: i32) -> Option<Arc<dyn ProjectAccessChecker>> {
-        Some(Arc::new(MockProjectAccessChecker {
-            allowed: vec![project_id],
-            effective_permissions: None,
-        }))
-    }
-
-    /// Coarse project membership paired with the effective permissions of a
-    /// project viewer. This reproduces the bypass: the old
-    /// `permission_guard!` + `project_access_guard!` pair allowed the caller's
-    /// broad instance role to authorize mutations that the project role did
-    /// not grant.
-    fn viewer_for_this_project(project_id: i32) -> Option<Arc<dyn ProjectAccessChecker>> {
-        Some(Arc::new(MockProjectAccessChecker {
-            allowed: vec![project_id],
-            effective_permissions: Some(vec![Permission::StatusPageRead.to_string()]),
-        }))
-    }
-
-    /// Effective status-page permissions of a project admin, used to prove
-    /// that the permission-specific guard preserves the intended mutation
-    /// paths for sufficiently privileged project members.
-    fn status_page_admin_for_this_project(
-        project_id: i32,
-    ) -> Option<Arc<dyn ProjectAccessChecker>> {
-        Some(Arc::new(MockProjectAccessChecker {
-            allowed: vec![project_id],
-            effective_permissions: Some(vec![
-                Permission::StatusPageRead.to_string(),
-                Permission::StatusPageWrite.to_string(),
-                Permission::StatusPageCreate.to_string(),
-                Permission::StatusPageDelete.to_string(),
-            ]),
-        }))
-    }
-
-    fn assert_project_permission_denied(problem: Problem, required_permission: &str) {
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-        assert_eq!(
-            problem.body.get("type").and_then(|value| value.as_str()),
-            Some("https://temps.sh/probs/project-permission-denied")
-        );
-        assert_eq!(
-            problem
-                .body
-                .get("required_permission")
-                .and_then(|value| value.as_str()),
-            Some(required_permission)
-        );
-    }
-
-    /// Regression for the complete status-page mutation inventory. A caller
-    /// can be a coarse member of the project and hold broad instance-level
-    /// mutation permissions while their effective project role is read-only;
-    /// every status-page mutation must still be denied.
-    #[tokio::test]
-    async fn status_page_mutations_deny_effective_project_viewer() {
-        let fx = build_fixture(viewer_for_this_project).await;
-
-        let create_monitor_error = create_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateMonitorRequest {
-                name: "Forbidden Monitor".to_string(),
-                monitor_type: "web".to_string(),
-                environment_id: fx.environment_id,
-                check_interval_seconds: Some(60),
-                check_path: None,
-            }),
-        )
-        .await
-        .err()
-        .expect("an effective project viewer must not create a monitor");
-        assert_project_permission_denied(create_monitor_error, "status_page:create");
-
-        let create_incident_error = create_incident(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateIncidentRequest {
-                title: "Forbidden Incident".to_string(),
-                description: None,
-                severity: "minor".to_string(),
-                environment_id: Some(fx.environment_id),
-                monitor_id: Some(fx.monitor_id),
-            }),
-        )
-        .await
-        .err()
-        .expect("an effective project viewer must not create an incident");
-        assert_project_permission_denied(create_incident_error, "status_page:create");
-
-        let update_incident_error = update_incident_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.incident_id),
-            Json(UpdateIncidentStatusRequest {
-                status: "resolved".to_string(),
-                message: "forbidden update".to_string(),
-                is_public: false,
-            }),
-        )
-        .await
-        .err()
-        .expect("an effective project viewer must not update an incident");
-        assert_project_permission_denied(update_incident_error, "status_page:write");
-
-        let update_monitor_error = update_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.monitor_id),
-            Json(UpdateMonitorRequest {
-                check_path: "/forbidden".to_string(),
-            }),
-        )
-        .await
-        .err()
-        .expect("an effective project viewer must not update a monitor");
-        assert_project_permission_denied(update_monitor_error, "status_page:write");
-
-        let delete_monitor_error = delete_monitor(
-            RequireAuth(status_page_delete_api_key_auth()),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.monitor_id),
-        )
-        .await
-        .err()
-        .expect("an effective project viewer must not delete a monitor");
-        assert_project_permission_denied(delete_monitor_error, "status_page:delete");
-    }
-
-    /// A project role containing the requested permissions continues to
-    /// create monitors/incidents, update incidents, and delete monitors.
-    #[tokio::test]
-    async fn status_page_mutations_allow_effective_project_admin() {
-        let fx = build_fixture(status_page_admin_for_this_project).await;
-
-        let deletable_monitor = fx
-            .app_state
-            .status_page_service()
-            .monitor_service()
-            .create_monitor(
-                fx.project_id,
-                CreateMonitorRequest {
-                    name: "Deletable Monitor".to_string(),
-                    monitor_type: "web".to_string(),
-                    environment_id: fx.environment_id,
-                    check_interval_seconds: Some(60),
-                    check_path: None,
-                },
-            )
-            .await
-            .expect("fixture should create a monitor for the delete path");
-
-        let create_monitor_result = create_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateMonitorRequest {
-                name: "Allowed Monitor".to_string(),
-                monitor_type: "web".to_string(),
-                environment_id: fx.environment_id,
-                check_interval_seconds: Some(60),
-                check_path: None,
-            }),
-        )
-        .await;
-        assert!(
-            create_monitor_result.is_ok(),
-            "a project admin should be able to create a monitor"
-        );
-
-        let create_incident_result = create_incident(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateIncidentRequest {
-                title: "Allowed Incident".to_string(),
-                description: None,
-                severity: "minor".to_string(),
-                environment_id: Some(fx.environment_id),
-                monitor_id: Some(fx.monitor_id),
-            }),
-        )
-        .await;
-        assert!(
-            create_incident_result.is_ok(),
-            "a project admin should be able to create an incident"
-        );
-
-        let update_incident_result = update_incident_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.incident_id),
-            Json(UpdateIncidentStatusRequest {
-                status: "resolved".to_string(),
-                message: "authorized update".to_string(),
-                is_public: false,
-            }),
-        )
-        .await;
-        assert!(
-            update_incident_result.is_ok(),
-            "a project admin should be able to update an incident"
-        );
-
-        let update_monitor_result = update_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.monitor_id),
-            Json(UpdateMonitorRequest {
-                check_path: "/ready".to_string(),
-            }),
-        )
-        .await;
-        assert!(
-            update_monitor_result.is_ok(),
-            "a project admin should be able to update a monitor"
-        );
-
-        let delete_monitor_result = delete_monitor(
-            RequireAuth(status_page_delete_api_key_auth()),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(deletable_monitor.id),
-        )
-        .await;
-        assert!(
-            delete_monitor_result.is_ok(),
-            "a project admin should be able to delete a monitor"
-        );
-    }
-
-    #[tokio::test]
-    async fn status_page_mutations_succeed_when_audit_persistence_fails() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let audit_service: Arc<dyn AuditLogger> = Arc::new(FailingAuditLogger {
-            attempts: attempts.clone(),
-        });
-        let fx = build_fixture_with_audit(status_page_admin_for_this_project, audit_service).await;
-
-        let deletable_monitor = fx
-            .app_state
-            .status_page_service()
-            .monitor_service()
-            .create_monitor(
-                fx.project_id,
-                CreateMonitorRequest {
-                    name: "Audit failure delete target".to_string(),
-                    monitor_type: "web".to_string(),
-                    environment_id: fx.environment_id,
-                    check_interval_seconds: Some(60),
-                    check_path: None,
-                },
-            )
-            .await
-            .expect("fixture should create delete target");
-
-        let create_monitor_result = create_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateMonitorRequest {
-                name: "Audit failure monitor".to_string(),
-                monitor_type: "web".to_string(),
-                environment_id: fx.environment_id,
-                check_interval_seconds: Some(60),
-                check_path: None,
-            }),
-        )
-        .await;
-        assert!(create_monitor_result.is_ok());
-
-        let create_incident_result = create_incident(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.project_id),
-            Json(CreateIncidentRequest {
-                title: "Audit failure incident".to_string(),
-                description: None,
-                severity: "minor".to_string(),
-                environment_id: Some(fx.environment_id),
-                monitor_id: Some(fx.monitor_id),
-            }),
-        )
-        .await;
-        assert!(create_incident_result.is_ok());
-
-        let update_result = update_incident_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.incident_id),
-            Json(UpdateIncidentStatusRequest {
-                status: "monitoring".to_string(),
-                message: "audit logger unavailable".to_string(),
-                is_public: false,
-            }),
-        )
-        .await;
-        assert!(update_result.is_ok());
-
-        let update_monitor_result = update_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.monitor_id),
-            Json(UpdateMonitorRequest {
-                check_path: "/audit-unavailable".to_string(),
-            }),
-        )
-        .await;
-        assert!(update_monitor_result.is_ok());
-
-        let delete_result = delete_monitor(
-            RequireAuth(status_page_delete_api_key_auth()),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(deletable_monitor.id),
-        )
-        .await;
-        assert!(delete_result.is_ok());
-        assert_eq!(attempts.load(Ordering::SeqCst), 5);
-    }
-
-    #[tokio::test]
-    async fn delete_monitor_denies_missing_coarse_permission_before_id_lookup() {
-        let fx = build_fixture(allows_this_project).await;
-
-        let problem = delete_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(i32::MAX),
-        )
-        .await
-        .err()
-        .expect("user role lacks status-page delete permission");
-
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-        assert_eq!(
-            problem.body.get("type").and_then(|value| value.as_str()),
-            Some("https://temps.sh/probs/insufficient-permissions")
-        );
-    }
-
-    #[tokio::test]
-    async fn update_incident_denies_missing_coarse_permission_before_id_lookup() {
-        let fx = build_fixture(allows_this_project).await;
-
-        let problem = update_incident_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::Reader)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(i32::MAX),
-            Json(UpdateIncidentStatusRequest {
-                status: "resolved".to_string(),
-                message: "must not reach ownership lookup".to_string(),
-                is_public: false,
-            }),
-        )
-        .await
-        .err()
-        .expect("reader role lacks status-page write permission");
-
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-        assert_eq!(
-            problem.body.get("type").and_then(|value| value.as_str()),
-            Some("https://temps.sh/probs/insufficient-permissions")
-        );
-    }
-
-    /// Regression: before the fix, `get_monitor` never called
-    /// `project_access_guard!`, so any authenticated user with
-    /// `StatusPageRead` could read another team's monitor by id.
-    #[tokio::test]
-    async fn get_monitor_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.monitor_id),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(
-            rejection,
-            Some(StatusCode::FORBIDDEN),
-            "a user without team access to the monitor's project must be denied"
-        );
-    }
-
-    /// Sanity check for the happy path: a user whose team the checker grants
-    /// access to must still be able to read the monitor.
-    #[tokio::test]
-    async fn get_monitor_allows_user_with_project_access() {
-        let fx = build_fixture(allows_this_project).await;
-
-        let rejection = get_monitor(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.monitor_id),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_ne!(
-            rejection,
-            Some(StatusCode::FORBIDDEN),
-            "a user with team access to the monitor's project must not be denied"
-        );
-    }
-
-    /// Regression: `delete_monitor` never called `project_access_guard!`.
-    /// Uses an API-key caller scoped to exactly `StatusPageDelete` so the
-    /// project-access check is exercised in isolation from both the
-    /// instance-wide permission gate and the admin bypass.
-    #[tokio::test]
-    async fn delete_monitor_denies_caller_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = delete_monitor(
-            RequireAuth(status_page_delete_api_key_auth()),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.monitor_id),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(
-            rejection,
-            Some(StatusCode::FORBIDDEN),
-            "a caller without team access to the monitor's project must be denied"
-        );
-    }
-
-    /// Regression: `get_current_monitor_status` never called
-    /// `project_access_guard!`.
-    #[tokio::test]
-    async fn get_current_monitor_status_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_current_monitor_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.monitor_id),
-            Query(CurrentStatusQuery {
-                start_time: None,
-                end_time: None,
-            }),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
-    }
-
-    /// Regression: `get_uptime_history` never called `project_access_guard!`.
-    #[tokio::test]
-    async fn get_uptime_history_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_uptime_history(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.monitor_id),
-            Query(UptimeQuery {
-                days: None,
-                start_time: None,
-                end_time: None,
-            }),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
-    }
-
-    /// Regression: `get_bucketed_status` never called `project_access_guard!`.
-    #[tokio::test]
-    async fn get_bucketed_status_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_bucketed_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.monitor_id),
-            Query(BucketedQuery {
-                interval: None,
-                start_time: None,
-                end_time: None,
-            }),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
-    }
-
-    /// Regression: before the fix, `get_incident` never called
-    /// `project_access_guard!`, so any authenticated user with
-    /// `StatusPageRead` could read another team's incident by id.
-    #[tokio::test]
-    async fn get_incident_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_incident(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.incident_id),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(
-            rejection,
-            Some(StatusCode::FORBIDDEN),
-            "a user without team access to the incident's project must be denied"
-        );
-    }
-
-    /// Regression: before the fix, `update_incident_status` never called
-    /// `project_access_guard!`, so any authenticated user with
-    /// `StatusPageWrite` could write a fabricated status onto another
-    /// team's incident.
-    #[tokio::test]
-    async fn update_incident_status_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = update_incident_status(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Extension(test_request_metadata()),
-            Path(fx.incident_id),
-            Json(UpdateIncidentStatusRequest {
-                status: "resolved".to_string(),
-                message: "forged update".to_string(),
-                is_public: false,
-            }),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(
-            rejection,
-            Some(StatusCode::FORBIDDEN),
-            "a user without team access to the incident's project must not be able to write to it"
-        );
-    }
-
-    /// Regression: `get_incident_updates` never called `project_access_guard!`.
-    #[tokio::test]
-    async fn get_incident_updates_denies_user_without_project_access() {
-        let fx = build_fixture(denies_everything).await;
-
-        let rejection = get_incident_updates(
-            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
-            State(fx.app_state.clone()),
-            Path(fx.incident_id),
-        )
-        .await
-        .err()
-        .map(|p| p.status_code);
-
-        assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_denies_mixed_project_permissions_in_one_batch() {
-        let checker = BatchProjectAccessChecker::new(
-            BTreeMap::from([
-                (7, Some(vec![Permission::StatusPageRead.to_string()])),
-                (9, Some(Vec::new())),
-            ]),
-            BTreeMap::new(),
-        );
-        let auth = AuthContext::new_session(test_user(), Role::User);
-
-        let problem = require_projects_monitor_health_access(&auth, Some(&checker), &[9, 7, 9])
-            .await
-            .expect_err("one unauthorized project must deny the whole health request");
-
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-        assert_eq!(
-            problem.body.get("detail").and_then(|value| value.as_str()),
-            Some("You do not have access to all requested projects")
-        );
-        assert!(!problem.body.contains_key("project_id"));
-        assert!(!problem.body.contains_key("project_ids"));
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            *checker
-                .permission_requests
-                .lock()
-                .expect("read permission requests"),
-            vec![vec![7, 9]],
-            "duplicate ids must be resolved once in a deterministic batch"
-        );
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_fails_closed_on_checker_error() {
-        let checker = BatchProjectAccessChecker::failing_permissions();
-        let auth = AuthContext::new_session(test_user(), Role::User);
-
-        let problem = require_projects_monitor_health_access(&auth, Some(&checker), &[7, 9])
-            .await
-            .expect_err("checker infrastructure failure must fail closed");
-
-        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            problem.body.get("detail").and_then(|value| value.as_str()),
-            Some("Could not verify project access; please try again")
-        );
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_fails_closed_on_incomplete_batch_result() {
-        let checker = BatchProjectAccessChecker::new(
-            BTreeMap::from([(7, Some(vec![Permission::StatusPageRead.to_string()]))]),
-            BTreeMap::new(),
-        );
-        let auth = AuthContext::new_session(test_user(), Role::User);
-
-        let problem = require_projects_monitor_health_access(&auth, Some(&checker), &[7, 9])
-            .await
-            .expect_err("omitting a requested project must fail closed");
-
-        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_allows_read_permissions_with_one_deduplicated_batch() {
-        let read = Some(vec![Permission::StatusPageRead.to_string()]);
-        let checker = BatchProjectAccessChecker::new(
-            BTreeMap::from([(7, read.clone()), (9, read)]),
-            BTreeMap::new(),
-        );
-        let auth = AuthContext::new_session(test_user(), Role::User);
-
-        require_projects_monitor_health_access(&auth, Some(&checker), &[9, 7, 9])
-            .await
-            .expect("read permission on every project should allow the request");
-
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            *checker
-                .permission_requests
-                .lock()
-                .expect("read permission requests"),
-            vec![vec![7, 9]]
-        );
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_uses_one_coarse_batch_for_legacy_checker_answers() {
-        let checker = BatchProjectAccessChecker::new(
-            BTreeMap::from([(7, None), (9, None)]),
-            BTreeMap::from([(7, true), (9, true)]),
-        );
-        let auth = AuthContext::new_session(test_user(), Role::User);
-
-        require_projects_monitor_health_access(&auth, Some(&checker), &[9, 7])
-            .await
-            .expect("coarse access should preserve legacy checker behavior");
-
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            *checker
-                .coarse_requests
-                .lock()
-                .expect("read coarse requests"),
-            vec![vec![7, 9]]
-        );
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_admin_bypasses_failing_project_checker() {
-        let checker = BatchProjectAccessChecker::failing_permissions();
-        let auth = AuthContext::new_session(test_user(), Role::Admin);
-
-        require_projects_monitor_health_access(&auth, Some(&checker), &[7, 9])
-            .await
-            .expect("instance admins are not restricted by project membership");
-
-        assert_eq!(checker.permission_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(checker.coarse_calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn projects_monitor_health_confines_deployment_token_to_its_project() {
-        let auth = AuthContext::new_deployment_token(
-            7,
-            None,
-            None,
-            1,
-            "status-page-test-token".to_string(),
-            vec![DeploymentTokenPermission::FullAccess],
-        );
-
-        require_projects_monitor_health_access(&auth, None, &[7, 7])
-            .await
-            .expect("the token's own project remains in scope");
-
-        let problem = require_projects_monitor_health_access(&auth, None, &[7, 9])
-            .await
-            .expect_err("a bulk token request must not cross its project boundary");
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-        assert_eq!(
-            problem.body.get("detail").and_then(|value| value.as_str()),
-            Some("You do not have access to all requested projects")
-        );
-        assert!(!problem.body.contains_key("project_id"));
-        assert!(!problem.body.contains_key("project_ids"));
-    }
-}
+mod tests;

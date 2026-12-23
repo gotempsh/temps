@@ -27,6 +27,9 @@ pub enum WebhookError {
     #[error("Webhook not found: {0}")]
     NotFound(i32),
 
+    #[error("Project {project_id} not found")]
+    ProjectNotFound { project_id: i32 },
+
     #[error(
         "Webhook delivery {delivery_id} not found for webhook {webhook_id} in project {project_id}"
     )]
@@ -45,6 +48,16 @@ pub enum WebhookError {
         attempt_number: i32,
     },
 
+    /// The webhook's subscription changed between the caller's permission
+    /// check and the update, so the check no longer covers what would be
+    /// changed. Nothing was written; reading the webhook again and retrying is
+    /// safe.
+    #[error(
+        "Webhook {webhook_id} was changed by another request while this update was being \
+         checked; nothing was changed. Load it again and retry"
+    )]
+    ChangedConcurrently { webhook_id: i32 },
+
     #[error("HTTP request failed: {0}")]
     HttpError(#[from] reqwest::Error),
 
@@ -53,6 +66,37 @@ pub enum WebhookError {
 
     #[error("Invalid configuration: {0}")]
     InvalidConfiguration(String),
+
+    /// The target URL is malformed, not http(s), too long, or points at an
+    /// address deliveries refuse (loopback, private, cloud metadata, a name
+    /// that does not resolve). A client error, never a 500.
+    #[error("Invalid webhook URL: {reason}")]
+    InvalidUrl { reason: String },
+
+    #[error("Invalid webhook {field}: {message}")]
+    Validation {
+        field: &'static str,
+        message: String,
+    },
+}
+
+/// Longest webhook URL accepted, in characters. Far above any real endpoint,
+/// and keeps one row from holding an unbounded string.
+pub const MAX_WEBHOOK_URL_CHARS: usize = 2048;
+
+/// An empty secret would sign every delivery with an empty HMAC key, which
+/// proves nothing to the receiver: omit it (create) or send `null` (update)
+/// for an unsigned webhook instead.
+fn validate_secret(secret: &str) -> Result<(), WebhookError> {
+    if secret.is_empty() {
+        return Err(WebhookError::Validation {
+            field: "secret",
+            message: "must not be empty; omit it for an unsigned webhook, or send null on update \
+                      to remove the current one"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Result of a webhook delivery attempt
@@ -143,9 +187,15 @@ pub struct CreateWebhookRequest {
 #[derive(Debug, Clone)]
 pub struct UpdateWebhookRequest {
     pub url: Option<String>,
-    pub secret: Option<String>,
+    /// `None` keeps the stored secret, `Some(None)` removes it (deliveries
+    /// are then unsigned), `Some(Some(secret))` replaces it.
+    pub secret: Option<Option<String>>,
     pub events: Option<Vec<WebhookEventType>>,
     pub enabled: Option<bool>,
+    /// The stored `events` the caller's permissions were checked against.
+    /// When set, the update is refused (`ChangedConcurrently`) if the row's
+    /// subscription differs once locked.
+    pub authorized_events: Option<String>,
 }
 
 /// Shared reqwest settings for webhook delivery. Redirects are disabled so a
@@ -160,7 +210,9 @@ fn webhook_client_builder() -> reqwest::ClientBuilder {
 /// Webhook service for managing and delivering webhooks
 pub struct WebhookService {
     db: Arc<DatabaseConnection>,
-    http_client: reqwest::Client,
+    /// Shared client for IP-literal hosts. `None` when it could not be built
+    /// at startup; delivery then retries the build and reports its error.
+    http_client: Option<reqwest::Client>,
     encryption_service: Arc<temps_core::EncryptionService>,
 }
 
@@ -172,7 +224,13 @@ impl WebhookService {
     ) -> Self {
         let http_client = webhook_client_builder()
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|e| {
+                error!(
+                    "Failed to create the shared webhook HTTP client; it will be rebuilt per delivery: {}",
+                    e
+                );
+            })
+            .ok();
 
         Self {
             db,
@@ -186,6 +244,10 @@ impl WebhookService {
         &self,
         request: CreateWebhookRequest,
     ) -> Result<temps_entities::webhooks::Model, WebhookError> {
+        self.require_project(request.project_id).await?;
+        if let Some(secret) = &request.secret {
+            validate_secret(secret)?;
+        }
         // SECURITY: Validate URL to prevent SSRF attacks
         self.validate_webhook_url(&request.url).await?;
 
@@ -220,6 +282,17 @@ impl WebhookService {
         Ok(result)
     }
 
+    /// A missing (or deleted) project is [`WebhookError::ProjectNotFound`],
+    /// so a listing is not an empty 200 and a create is not a foreign-key
+    /// violation surfaced as a 500.
+    async fn require_project(&self, project_id: i32) -> Result<(), WebhookError> {
+        if temps_entities::projects::live_project_exists(self.db.as_ref(), project_id).await? {
+            Ok(())
+        } else {
+            Err(WebhookError::ProjectNotFound { project_id })
+        }
+    }
+
     /// Get a webhook by ID
     pub async fn get_webhook(
         &self,
@@ -251,11 +324,12 @@ impl WebhookService {
         page: u64,
         page_size: u64,
     ) -> Result<Vec<temps_entities::webhooks::Model>, WebhookError> {
+        self.require_project(project_id).await?;
         let webhooks = temps_entities::webhooks::Entity::find()
             .filter(temps_entities::webhooks::Column::ProjectId.eq(project_id))
             .order_by_desc(temps_entities::webhooks::Column::CreatedAt)
             .paginate(self.db.as_ref(), page_size)
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await?;
         Ok(webhooks)
     }
@@ -266,28 +340,49 @@ impl WebhookService {
         webhook_id: i32,
         request: UpdateWebhookRequest,
     ) -> Result<Option<temps_entities::webhooks::Model>, WebhookError> {
+        // SECURITY: Validate URL to prevent SSRF attacks. Before the
+        // transaction: it resolves DNS, which must not hold the row lock.
+        if let Some(url) = request.url.as_deref() {
+            self.validate_webhook_url(url).await?;
+        }
+
+        use sea_orm::{QuerySelect, TransactionTrait};
+        // Locked for the whole update, so the subscription the caller was
+        // authorized against is the one this update changes.
+        let txn = self.db.begin().await?;
         let webhook = temps_entities::webhooks::Entity::find_by_id(webhook_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?;
 
         let Some(webhook) = webhook else {
             return Ok(None);
         };
+        if request
+            .authorized_events
+            .as_deref()
+            .is_some_and(|authorized| authorized != webhook.events)
+        {
+            return Err(WebhookError::ChangedConcurrently { webhook_id });
+        }
 
         let mut active_model: temps_entities::webhooks::ActiveModel = webhook.into();
 
         if let Some(url) = request.url {
-            // SECURITY: Validate URL to prevent SSRF attacks
-            self.validate_webhook_url(&url).await?;
             active_model.url = Set(url);
         }
 
-        if let Some(secret) = request.secret {
-            let encrypted = self
-                .encryption_service
-                .encrypt(secret.as_bytes())
-                .map_err(|e| WebhookError::InvalidConfiguration(e.to_string()))?;
-            active_model.secret = Set(Some(encrypted));
+        match request.secret {
+            None => {}
+            Some(None) => active_model.secret = Set(None),
+            Some(Some(secret)) => {
+                validate_secret(&secret)?;
+                let encrypted = self
+                    .encryption_service
+                    .encrypt(secret.as_bytes())
+                    .map_err(|e| WebhookError::InvalidConfiguration(e.to_string()))?;
+                active_model.secret = Set(Some(encrypted));
+            }
         }
 
         if let Some(events) = request.events {
@@ -299,7 +394,8 @@ impl WebhookService {
             active_model.enabled = Set(enabled);
         }
 
-        let result = active_model.update(self.db.as_ref()).await?;
+        let result = active_model.update(&txn).await?;
+        txn.commit().await?;
         info!("Updated webhook {}", webhook_id);
         Ok(Some(result))
     }
@@ -381,7 +477,10 @@ impl WebhookService {
             }
             // IP-literal (or no) host: no DNS resolution happens, so there is no
             // rebinding window. The create-time IP validation still applies.
-            _ => Ok(self.http_client.clone()),
+            _ => match &self.http_client {
+                Some(client) => Ok(client.clone()),
+                None => webhook_client_builder().build().map_err(WebhookError::from),
+            },
         }
     }
 
@@ -569,6 +668,10 @@ impl WebhookService {
     /// Generate HMAC-SHA256 signature for webhook payload
     fn generate_signature(&self, secret: &str, timestamp: &str, payload: &str) -> String {
         let message = format!("{}.{}", timestamp, payload);
+        #[allow(
+            clippy::expect_used,
+            reason = "HMAC-SHA256 accepts keys of any length (longer keys are hashed, shorter ones padded), so new_from_slice never returns InvalidLength"
+        )]
         let mut mac =
             HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
         mac.update(message.as_bytes());
@@ -715,6 +818,46 @@ impl WebhookService {
         Ok(latest.map(|row| row.attempt_number).unwrap_or(0))
     }
 
+    /// Send `event` to `webhook` for the outbox: the first attempt of a new
+    /// delivery when `delivery_id` is `None`, otherwise the attempt after the
+    /// latest one recorded for that delivery (console retries included).
+    pub(crate) async fn send_event_attempt(
+        &self,
+        webhook: &temps_entities::webhooks::Model,
+        event: &WebhookEvent,
+        delivery_id: Option<i32>,
+    ) -> Result<WebhookDeliveryResult, WebhookError> {
+        let payload = serde_json::to_string(event)?;
+        let slot = match delivery_id {
+            None => AttemptSlot::first(),
+            Some(id) => AttemptSlot::next(id, self.latest_attempt_number(webhook.id, id).await?),
+        };
+        Ok(self
+            .send_attempt(webhook, event.event_type.as_str(), &event.id, payload, slot)
+            .await)
+    }
+
+    /// Whether any attempt of a delivery got a 2xx.
+    pub(crate) async fn any_attempt_succeeded(
+        &self,
+        webhook_id: i32,
+        stable_delivery_id: i32,
+    ) -> Result<bool, WebhookError> {
+        use temps_entities::webhook_deliveries::Column;
+
+        Ok(temps_entities::webhook_deliveries::Entity::find()
+            .filter(Column::WebhookId.eq(webhook_id))
+            .filter(
+                Condition::any()
+                    .add(Column::DeliveryId.eq(stable_delivery_id))
+                    .add(Column::Id.eq(stable_delivery_id)),
+            )
+            .filter(Column::Success.eq(true))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
+    }
+
     /// Retry a delivery after verifying its full project/webhook scope.
     ///
     /// The retry is recorded as the next attempt of the *same* delivery: it
@@ -810,20 +953,25 @@ impl WebhookService {
     /// - Port scanning the internal network
     /// - Exfiltrating data via DNS rebinding attacks
     async fn validate_webhook_url(&self, url: &str) -> Result<(), WebhookError> {
+        let length = url.chars().count();
+        if length > MAX_WEBHOOK_URL_CHARS {
+            return Err(WebhookError::InvalidUrl {
+                reason: format!("it is {length} characters; at most {MAX_WEBHOOK_URL_CHARS}"),
+            });
+        }
         // Basic URL format and scheme validation
         let parsed = temps_core::url_validation::validate_external_url(url).map_err(|e| {
-            WebhookError::InvalidConfiguration(format!("Invalid webhook URL: {}", e))
+            WebhookError::InvalidUrl {
+                reason: e.to_string(),
+            }
         })?;
 
         // For domain names, perform DNS resolution and validate resolved IPs
         if let Some(url::Host::Domain(domain)) = parsed.host() {
             temps_core::url_validation::validate_domain_async(domain)
                 .await
-                .map_err(|e| {
-                    WebhookError::InvalidConfiguration(format!(
-                        "Webhook URL domain validation failed: {}",
-                        e
-                    ))
+                .map_err(|e| WebhookError::InvalidUrl {
+                    reason: format!("domain '{domain}' failed validation: {e}"),
                 })?;
         }
 
@@ -848,6 +996,82 @@ mod tests {
         WebhookService::new(db, encryption_service)
     }
 
+    /// The row `live_project_exists` selects (only the id column).
+    fn project_id_row(id: i32) -> std::collections::BTreeMap<String, sea_orm::Value> {
+        std::collections::BTreeMap::from([("id".to_string(), sea_orm::Value::from(id))])
+    }
+
+    #[tokio::test]
+    async fn listing_a_missing_project_is_project_not_found() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
+                .into_connection(),
+        );
+        let error = service_with_db(db)
+            .list_webhooks_paginated(999_999, 1, 20)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WebhookError::ProjectNotFound {
+                    project_id: 999_999
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_under_a_missing_project_is_project_not_found_before_any_insert() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<
+                    std::collections::BTreeMap<String, sea_orm::Value>,
+                >::new()])
+                .into_connection(),
+        );
+        let error = service_with_db(db)
+            .create_webhook(CreateWebhookRequest {
+                project_id: 999_999,
+                url: "https://93.184.215.14/hook".to_string(),
+                secret: None,
+                events: vec![WebhookEventType::DeploymentFailed],
+                enabled: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WebhookError::ProjectNotFound {
+                    project_id: 999_999
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_with_an_out_of_range_page_does_not_panic() {
+        for page in [0, u64::MAX / 2, u64::MAX] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![project_id_row(1)]])
+                    .append_query_results(vec![Vec::<temps_entities::webhooks::Model>::new()])
+                    .into_connection(),
+            );
+            let webhooks = service_with_db(db)
+                .list_webhooks_paginated(1, page, 100)
+                .await
+                .unwrap();
+            assert!(webhooks.is_empty(), "page {page}");
+        }
+    }
+
     fn webhook(id: i32, project_id: i32) -> temps_entities::webhooks::Model {
         temps_entities::webhooks::Model {
             id,
@@ -861,7 +1085,220 @@ mod tests {
         }
     }
 
-    #[allow(deprecated)]
+    fn exists_db() -> MockDatabase {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![project_id_row(1)]])
+    }
+
+    fn create_request(url: &str, secret: Option<&str>) -> CreateWebhookRequest {
+        CreateWebhookRequest {
+            project_id: 1,
+            url: url.to_string(),
+            secret: secret.map(str::to_string),
+            events: vec![WebhookEventType::DeploymentFailed],
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn url_problems_are_invalid_url_not_a_configuration_error() {
+        let too_long = format!(
+            "https://93.184.215.14/{}",
+            "a".repeat(MAX_WEBHOOK_URL_CHARS)
+        );
+        for url in [
+            "not-a-url",
+            "ftp://example.com/",
+            "http://127.0.0.1:22/",
+            "http://169.254.169.254/latest",
+            too_long.as_str(),
+        ] {
+            let error = service_with_db(Arc::new(exists_db().into_connection()))
+                .create_webhook(create_request(url, None))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, WebhookError::InvalidUrl { .. }),
+                "{url}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_secret_is_refused_on_create_and_update() {
+        let error = service_with_db(Arc::new(exists_db().into_connection()))
+            .create_webhook(create_request("https://93.184.215.14/hook", Some("")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WebhookError::Validation {
+                    field: "secret",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![webhook(5, 1)]])
+            .into_connection();
+        let error = service_with_db(Arc::new(db))
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: None,
+                    secret: Some(Some(String::new())),
+                    events: None,
+                    enabled: None,
+                    authorized_events: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WebhookError::Validation {
+                    field: "secret",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The handler checks permissions against the subscription it read; if
+    /// another request changed it before this update locked the row, the
+    /// check no longer covers it and nothing is written.
+    #[tokio::test]
+    async fn an_update_is_refused_when_the_subscription_changed_after_the_check() {
+        let mut stored = webhook(5, 1);
+        stored.events = r#"["email.received"]"#.to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![stored.clone()]])
+                .into_connection(),
+        );
+        let error = service_with_db(db.clone())
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: None,
+                    secret: None,
+                    events: None,
+                    enabled: Some(true),
+                    authorized_events: Some(r#"["deployment.succeeded"]"#.to_string()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WebhookError::ChangedConcurrently { webhook_id: 5 }),
+            "{error:?}"
+        );
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("service dropped")
+                .into_transaction_log()
+        );
+        assert!(log.contains("FOR UPDATE"), "the row is locked: {log}");
+        assert!(
+            !log.contains("UPDATE \"webhooks\""),
+            "nothing written: {log}"
+        );
+
+        // The subscription that was checked is still the stored one: updated.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![stored.clone()]])
+                .append_query_results(vec![vec![stored.clone()]])
+                .into_connection(),
+        );
+        let updated = service_with_db(db)
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: None,
+                    secret: None,
+                    events: None,
+                    enabled: Some(false),
+                    authorized_events: Some(stored.events.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated.is_some());
+    }
+
+    /// URL validation resolves DNS, so it runs before the transaction that
+    /// locks the webhook row: a slow lookup never holds the lock, and a
+    /// refused URL touches nothing.
+    #[tokio::test]
+    async fn a_refused_url_is_rejected_before_the_row_is_locked() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let error = service_with_db(db.clone())
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: Some("http://127.0.0.1/hook".to_string()),
+                    secret: None,
+                    events: None,
+                    enabled: None,
+                    authorized_events: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WebhookError::InvalidUrl { .. }),
+            "{error:?}"
+        );
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped")
+            .into_transaction_log();
+        assert!(log.is_empty(), "no query ran: {log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_null_secret_on_update_removes_the_stored_one() {
+        let mut stored = webhook(5, 1);
+        stored.secret = Some("encrypted-secret".to_string());
+        let cleared = webhook(5, 1);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![stored]])
+                .append_query_results(vec![vec![cleared]])
+                .into_connection(),
+        );
+        let updated = service_with_db(db.clone())
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: None,
+                    secret: Some(None),
+                    events: None,
+                    enabled: None,
+                    authorized_events: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("webhook 5 exists");
+        assert_eq!(updated.secret, None);
+
+        let connection = Arc::try_unwrap(db).expect("service dropped");
+        let log = connection.into_transaction_log();
+        let update = format!("{:?}", log.last().expect("an UPDATE was issued")).replace('\\', "");
+        assert!(update.contains(r#""secret" = $"#), "{update}");
+        assert!(
+            update.contains("String(None)"),
+            "the secret column is set to NULL: {update}"
+        );
+    }
+
     fn delivery(id: i32, webhook_id: i32) -> temps_entities::webhook_deliveries::Model {
         temps_entities::webhook_deliveries::Model {
             id,
@@ -871,7 +1308,6 @@ mod tests {
             payload: "{}".to_string(),
             success: false,
             status_code: None,
-            response_body: None,
             error_message: None,
             attempt_number: 1,
             delivery_id: None,
@@ -881,7 +1317,6 @@ mod tests {
     }
 
     /// A history row for one attempt of a delivery.
-    #[allow(deprecated)]
     fn attempt_row(
         id: i32,
         webhook_id: i32,

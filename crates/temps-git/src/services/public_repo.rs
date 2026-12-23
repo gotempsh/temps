@@ -12,17 +12,23 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
+use temps_presets::stored_preset::StoredPresetExt;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Memory bound on one public branch listing. A repository with more branches
+/// than this yields a truncated [`PublicBranchList`], never a list that looks
+/// exhaustive.
+const MAX_PUBLIC_BRANCHES: usize = 1_000;
 
 /// Errors that can occur when accessing public repositories
 #[derive(Error, Debug)]
 pub enum PublicRepoError {
-    #[error("Repository not found: {0}")]
-    NotFound(String),
+    #[error("Repository not found: {context}")]
+    NotFound { context: String },
 
-    #[error("Repository is not public: {0}")]
-    RepositoryNotPublic(String),
+    #[error("Repository is not public: {repository}")]
+    RepositoryNotPublic { repository: String },
 
     #[error("Rate limit exceeded")]
     RateLimitExceeded,
@@ -38,11 +44,23 @@ pub enum PublicRepoError {
     #[error("API error: {0}")]
     ApiError(String),
 
-    #[error("Branch not found: {0}")]
-    BranchNotFound(String),
+    #[error("Branch not found: {branch}")]
+    BranchNotFound { branch: String },
 
-    #[error("Provider not supported: {0}")]
-    ProviderNotSupported(String),
+    /// The provider cannot answer "does branch X exist?" exactly, and the
+    /// branch list it can produce was cut short by its safety cap, so the
+    /// branch is neither confirmed nor ruled out. Never report this as a
+    /// missing branch: it is an unverifiable lookup, not a negative answer.
+    #[error("Branch '{branch}' of repository '{repository}' could not be verified: it is absent from a branch list capped at {listed} branches, and this provider offers no single-branch lookup")]
+    BranchLookupUnavailable {
+        repository: String,
+        branch: String,
+        listed: usize,
+    },
+
+    /// `subject` is the provider's name, or a sentence saying what it cannot do.
+    #[error("Provider not supported: {subject}")]
+    ProviderNotSupported { subject: String },
 
     #[error("Internal error: {0}")]
     Internal(String),
@@ -74,6 +92,37 @@ pub struct PublicBranch {
     pub name: String,
     pub commit_sha: String,
     pub protected: bool,
+}
+
+/// Branches as a provider returned them, plus whether its safety cap stopped
+/// the walk before the repository ran out of branches.
+///
+/// The public counterpart of [`crate::services::git_provider::BranchList`],
+/// and the same rule holds: a branch absent from a truncated list is not a
+/// branch that does not exist. Use [`PublicRepoProvider::get_branch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicBranchList {
+    pub branches: Vec<PublicBranch>,
+    /// `true` when the cap cut the list short.
+    pub truncated: bool,
+}
+
+impl PublicBranchList {
+    /// Every branch the repository has.
+    pub fn complete(branches: Vec<PublicBranch>) -> Self {
+        Self {
+            branches,
+            truncated: false,
+        }
+    }
+
+    /// Branches up to a provider's safety cap, with more left unread.
+    pub fn truncated(branches: Vec<PublicBranch>) -> Self {
+        Self {
+            branches,
+            truncated: true,
+        }
+    }
 }
 
 /// What a user-supplied ref name turned out to be.
@@ -156,29 +205,46 @@ pub trait PublicRepoProvider: Send + Sync {
         repo: &str,
     ) -> Result<PublicRepoInfo, PublicRepoError>;
 
-    /// List branches for a repository
+    /// List branches for a repository, up to the provider's safety cap.
+    ///
+    /// The result says whether that cap cut the list short, because a capped
+    /// list is not evidence that a branch missing from it does not exist.
     async fn list_branches(
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError>;
+    ) -> Result<PublicBranchList, PublicRepoError>;
 
     /// Look up one branch by name; `Ok(None)` when the repository has no
     /// such branch. Providers answer this with a single request, so it works
     /// for repositories with thousands of branches, where
     /// [`Self::list_branches`] stops at its safety cap and would report an
     /// existing branch as missing.
+    ///
+    /// The default implementation scans that list and refuses to answer from
+    /// a truncated one, rather than turning "unread" into "absent".
     async fn get_branch(
         &self,
         owner: &str,
         repo: &str,
         branch: &str,
     ) -> Result<Option<PublicBranch>, PublicRepoError> {
-        Ok(self
-            .list_branches(owner, repo)
-            .await?
-            .into_iter()
-            .find(|b| b.name == branch))
+        let listed = self.list_branches(owner, repo).await?;
+        if let Some(found) = listed
+            .branches
+            .iter()
+            .find(|candidate| candidate.name == branch)
+        {
+            return Ok(Some(found.clone()));
+        }
+        if listed.truncated {
+            return Err(PublicRepoError::BranchLookupUnavailable {
+                repository: format!("{owner}/{repo}"),
+                branch: branch.to_string(),
+                listed: listed.branches.len(),
+            });
+        }
+        Ok(None)
     }
 
     /// The commit a tag points at, with annotated tags peeled; `Ok(None)`
@@ -189,10 +255,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _repo: &str,
         _tag: &str,
     ) -> Result<Option<String>, PublicRepoError> {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot look up tags",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot look up tags",
+                self.provider_name()
+            ),
+        })
     }
 
     /// The full object id of a commit given its full or abbreviated id;
@@ -203,10 +271,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _repo: &str,
         _sha: &str,
     ) -> Result<Option<String>, PublicRepoError> {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot look up commits",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot look up commits",
+                self.provider_name()
+            ),
+        })
     }
 
     /// Resolve a branch, tag or commit to the commit it points at.
@@ -285,10 +355,12 @@ pub trait PublicRepoProvider: Send + Sync {
         _reference: &str,
     ) -> Result<Vec<crate::services::repository_directory::DirectoryListingEntry>, PublicRepoError>
     {
-        Err(PublicRepoError::ProviderNotSupported(format!(
-            "{} public repositories cannot list directories",
-            self.provider_name()
-        )))
+        Err(PublicRepoError::ProviderNotSupported {
+            subject: format!(
+                "{} public repositories cannot list directories",
+                self.provider_name()
+            ),
+        })
     }
 }
 
@@ -345,15 +417,59 @@ fn ensure_repository_is_public(
     if is_public {
         Ok(())
     } else {
-        Err(PublicRepoError::RepositoryNotPublic(format!(
-            "{}/{}",
-            owner, repo
-        )))
+        Err(PublicRepoError::RepositoryNotPublic {
+            repository: format!("{}/{}", owner, repo),
+        })
     }
 }
 
+/// Validate a GitHub rename redirect target and return it normalised.
+///
+/// `original` is the GET request that was answered with the redirect, always
+/// `{api}/repos/{owner}/{repo}[/{rest}][?{query}]`. GitHub redirects a renamed
+/// repository to the same call on its numeric id, so the target must be
+/// exactly `{api}/repositories/{digits}[/{rest}][?{query}]` with the very
+/// same `rest` and query as the original request. Nothing is inferred from
+/// the redirect itself: no new segment, query, fragment or userinfo can be
+/// introduced, and the encoded or dot segments of `rest` were the caller's own.
+///
+/// The target is parsed with the `url` crate (which resolves encoded dot
+/// segments and lowercases the host) and its scheme, host and port must equal
+/// the configured API URL.
+fn checked_rename_target(api_url: &str, original: &url::Url, location: &str) -> Option<String> {
+    let api = url::Url::parse(api_url).ok()?;
+    let target = url::Url::parse(location).ok()?;
+    let same_origin = |url: &url::Url| {
+        url.scheme() == api.scheme()
+            && url.host_str() == api.host_str()
+            && url.port_or_known_default() == api.port_or_known_default()
+    };
+    if !same_origin(original)
+        || !same_origin(&target)
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.fragment().is_some()
+        || target.query() != original.query()
+    {
+        return None;
+    }
+    // `/repos/{owner}/{repo}` and whatever the request asked for after it.
+    let mut original_parts = original.path().strip_prefix("/repos/")?.splitn(3, '/');
+    let (_owner, _repo) = (original_parts.next()?, original_parts.next()?);
+    let rest = original_parts.next().map(|rest| format!("/{rest}"));
+    let id_and_rest = target.path().strip_prefix("/repositories/")?;
+    let (id, target_rest) = match id_and_rest.split_once('/') {
+        Some((id, rest)) => (id, Some(format!("/{rest}"))),
+        None => (id_and_rest, None),
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || target_rest != rest {
+        return None;
+    }
+    Some(target.to_string())
+}
+
 impl GitHubPublicProvider {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -363,17 +479,21 @@ impl GitHubPublicProvider {
             // would follow the redirect too).
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for the GitHub public API: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             api_url: "https://api.github.com".to_string(),
             token: None,
-        }
+        })
     }
 
     /// Create a provider with an authentication token (increases rate limit from 60 to 5000/hr)
-    pub fn with_token(token: String) -> Self {
+    pub fn with_token(token: String) -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -381,18 +501,22 @@ impl GitHubPublicProvider {
             // request; never allow a redirect to carry it to a third party.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for the GitHub public API: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             api_url: "https://api.github.com".to_string(),
             token: Some(token),
-        }
+        })
     }
 
     #[cfg(test)]
     fn with_token_and_api_url(token: String, api_url: String) -> Self {
-        let mut provider = Self::with_token(token);
+        let mut provider = Self::with_token(token).expect("build test GitHub provider");
         provider.api_url = api_url;
         provider
     }
@@ -406,7 +530,77 @@ impl GitHubPublicProvider {
         }
     }
 
+    /// The `Location` of a GitHub rename redirect worth following: a 301 or
+    /// 308 whose target passes [`checked_rename_target`] for the `original`
+    /// request. Anything else is not followed, so the auth header stays
+    /// confined to the API host.
+    ///
+    /// This is the first of two layers of token confinement: the target must
+    /// be exactly `/repositories/<id>` (plus the original remainder and query)
+    /// on the API origin. The second layer is [`Self::redirect_hop_request`],
+    /// which re-attaches the token only on an identical scheme, host and port.
+    fn rename_redirect_target(
+        &self,
+        original: &url::Url,
+        response: &reqwest::Response,
+    ) -> Option<String> {
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            return None;
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)?
+            .to_str()
+            .ok()?;
+        checked_rename_target(&self.api_url, original, location)
+    }
+
+    /// The request for the single rename-redirect hop: the original request's
+    /// headers (so `Accept: application/vnd.github.sha` survives) on the
+    /// validated `target`. The original `Authorization` is dropped and the
+    /// configured token is attached only when `target` is on the API origin
+    /// ([`checked_rename_target`] already guarantees it; this keeps the
+    /// credential from ever leaving that host even if the check is loosened).
+    ///
+    /// This is the second of two layers of token confinement; the first is the
+    /// exact `/repositories/<id>` target on the API origin chosen by
+    /// [`Self::rename_redirect_target`].
+    fn redirect_hop_request(
+        &self,
+        target: String,
+        mut headers: reqwest::header::HeaderMap,
+    ) -> reqwest::RequestBuilder {
+        headers.remove(reqwest::header::AUTHORIZATION);
+        let request = self.client.get(&target).headers(headers);
+        let same_host = url::Url::parse(&target)
+            .ok()
+            .zip(url::Url::parse(&self.api_url).ok())
+            .is_some_and(|(target, api)| {
+                target.scheme() == api.scheme()
+                    && target.host_str() == api.host_str()
+                    && target.port_or_known_default() == api.port_or_known_default()
+            });
+        if same_host {
+            self.auth_request(request)
+        } else {
+            request
+        }
+    }
+
     /// Send an HTTP request with retry logic for transient failures.
+    ///
+    /// Renamed repositories: every lookup of this provider (repository,
+    /// branch, tag, commit, tree, file, directory) goes through here and
+    /// follows the rename redirect on its own, with its original headers. The
+    /// stored `owner/name` therefore keeps working for each later call without
+    /// carrying the canonical identity from the first redirect into the next
+    /// request: the callers (branch handler, public pipeline) hold only the
+    /// stored name, and rewriting it per call would add a second source of
+    /// truth that can go stale. Persisting the new name is a separate,
+    /// user-visible change to the project and is deliberately not done here.
     async fn send_with_retry<F>(
         &self,
         mut build_request: F,
@@ -420,7 +614,30 @@ impl GitHubPublicProvider {
             .retry(|| {
                 let request = self.auth_request(build_request());
                 async move {
-                    let response = request.send().await.map_err(Self::map_error)?;
+                    // Only a plain GET can be answered by a rename redirect.
+                    let original = request
+                        .try_clone()
+                        .and_then(|request| request.build().ok())
+                        .filter(|built| built.method() == reqwest::Method::GET)
+                        .map(|built| (built.url().clone(), built.headers().clone()));
+                    let mut response = request.send().await.map_err(Self::map_error)?;
+
+                    // GitHub answers a renamed or transferred repository with
+                    // a 301/308 to `/repositories/{id}` on the same API host.
+                    // Follow that single hop; any other redirect target is
+                    // refused (see the client's redirect policy).
+                    if let Some((target, headers)) =
+                        original.as_ref().and_then(|(original, headers)| {
+                            self.rename_redirect_target(original, &response)
+                                .map(|target| (target, headers.clone()))
+                        })
+                    {
+                        response = self
+                            .redirect_hop_request(target, headers)
+                            .send()
+                            .await
+                            .map_err(Self::map_error)?;
+                    }
 
                     let status = response.status();
                     if status.is_server_error() {
@@ -440,7 +657,7 @@ impl GitHubPublicProvider {
     fn map_error(e: reqwest::Error) -> PublicRepoError {
         let error_str = e.to_string();
         if error_str.contains("404") {
-            PublicRepoError::NotFound(error_str)
+            PublicRepoError::NotFound { context: error_str }
         } else if error_str.contains("403") || error_str.contains("rate limit") {
             PublicRepoError::RateLimitExceeded
         } else {
@@ -456,7 +673,9 @@ impl GitHubPublicProvider {
     ) -> Result<(), PublicRepoError> {
         match status.as_u16() {
             200..=299 => Ok(()),
-            404 => Err(PublicRepoError::NotFound(context.to_string())),
+            404 => Err(PublicRepoError::NotFound {
+                context: context.to_string(),
+            }),
             429 => Err(PublicRepoError::RateLimitExceeded),
             403 if rate_limit_remaining == Some(0) => Err(PublicRepoError::RateLimitExceeded),
             403 => Err(PublicRepoError::PermissionDenied {
@@ -571,12 +790,6 @@ impl GitHubPublicProvider {
     }
 }
 
-impl Default for GitHubPublicProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[async_trait]
 impl PublicRepoProvider for GitHubPublicProvider {
     fn provider_name(&self) -> &'static str {
@@ -652,7 +865,7 @@ impl PublicRepoProvider for GitHubPublicProvider {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError> {
+    ) -> Result<PublicBranchList, PublicRepoError> {
         #[derive(Deserialize)]
         struct GitHubBranch {
             name: String,
@@ -691,20 +904,36 @@ impl PublicRepoProvider for GitHubPublicProvider {
             })?;
 
             let count = branches.len();
-            all_branches.extend(branches.into_iter().map(|b| PublicBranch {
+            // Keep the cap a real memory bound whatever the page size the
+            // provider actually answers with.
+            let remaining = MAX_PUBLIC_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(branches.into_iter().take(remaining).map(|b| PublicBranch {
                 name: b.name,
                 commit_sha: b.commit.sha,
                 protected: b.protected,
             }));
 
-            // Last page if fewer results than requested, or safety cap at 1000
-            if count < per_page || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(PublicBranchList::truncated(all_branches));
+            }
+            // Fewer results than requested means this was the last page, so
+            // the list is complete.
+            if count < per_page {
                 break;
+            }
+            // A full page with no budget left: more may follow, and saying so
+            // costs one exact lookup where claiming completeness would cost a
+            // false "branch not found".
+            if all_branches.len() >= MAX_PUBLIC_BRANCHES {
+                return Ok(PublicBranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(PublicBranchList::complete(all_branches))
     }
 
     async fn get_branch(
@@ -956,7 +1185,7 @@ impl GitLabPublicProvider {
     const MAX_TREE_TOTAL_PATH_BYTES: usize = 8 * 1024 * 1024;
     const MAX_TREE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
@@ -965,18 +1194,22 @@ impl GitLabPublicProvider {
             // internal network.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|error| {
+                PublicRepoError::Internal(format!(
+                    "Failed to create HTTP client for gitlab.com: {error}"
+                ))
+            })?;
 
-        Self {
+        Ok(Self {
             client,
             base_url: "https://gitlab.com".to_string(),
             custom_egress_limiter: None,
-        }
+        })
     }
 
     #[cfg(test)]
     fn with_test_base_url(base_url: String) -> Self {
-        let mut provider = Self::new();
+        let mut provider = Self::new().expect("build test GitLab provider");
         provider.base_url = base_url;
         provider
     }
@@ -1044,7 +1277,7 @@ impl GitLabPublicProvider {
     fn map_error(e: reqwest::Error) -> PublicRepoError {
         let error_str = e.to_string();
         if error_str.contains("404") {
-            PublicRepoError::NotFound(error_str)
+            PublicRepoError::NotFound { context: error_str }
         } else if error_str.contains("403")
             || error_str.contains("429")
             || error_str.contains("rate limit")
@@ -1061,7 +1294,9 @@ impl GitLabPublicProvider {
     ) -> Result<(), PublicRepoError> {
         match status.as_u16() {
             200..=299 => Ok(()),
-            404 => Err(PublicRepoError::NotFound(context.to_string())),
+            404 => Err(PublicRepoError::NotFound {
+                context: context.to_string(),
+            }),
             403 => Err(PublicRepoError::PermissionDenied {
                 operation: context.to_string(),
                 required_permission: "read_api and read_repository".to_string(),
@@ -1194,12 +1429,6 @@ impl GitLabPublicProvider {
     }
 }
 
-impl Default for GitLabPublicProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[async_trait]
 impl PublicRepoProvider for GitLabPublicProvider {
     fn provider_name(&self) -> &'static str {
@@ -1264,7 +1493,7 @@ impl PublicRepoProvider for GitLabPublicProvider {
         &self,
         owner: &str,
         repo: &str,
-    ) -> Result<Vec<PublicBranch>, PublicRepoError> {
+    ) -> Result<PublicBranchList, PublicRepoError> {
         let _egress_permit = self.acquire_custom_egress_permit().await?;
         #[derive(Deserialize)]
         struct GitLabBranch {
@@ -1301,19 +1530,36 @@ impl PublicRepoProvider for GitLabPublicProvider {
                     .await?;
 
             let count = branches.len();
-            all_branches.extend(branches.into_iter().map(|b| PublicBranch {
+            // Keep the cap a real memory bound whatever the page size the
+            // provider actually answers with.
+            let remaining = MAX_PUBLIC_BRANCHES.saturating_sub(all_branches.len());
+            let dropped_by_cap = count > remaining;
+            all_branches.extend(branches.into_iter().take(remaining).map(|b| PublicBranch {
                 name: b.name,
                 commit_sha: b.commit.id,
                 protected: b.protected,
             }));
 
-            if count < per_page || all_branches.len() >= 1000 {
+            // The cap dropped part of this page, so the repository certainly
+            // has branches this listing never saw.
+            if dropped_by_cap {
+                return Ok(PublicBranchList::truncated(all_branches));
+            }
+            // Fewer results than requested means this was the last page, so
+            // the list is complete.
+            if count < per_page {
                 break;
+            }
+            // A full page with no budget left: more may follow, and saying so
+            // costs one exact lookup where claiming completeness would cost a
+            // false "branch not found".
+            if all_branches.len() >= MAX_PUBLIC_BRANCHES {
+                return Ok(PublicBranchList::truncated(all_branches));
             }
             page += 1;
         }
 
-        Ok(all_branches)
+        Ok(PublicBranchList::complete(all_branches))
     }
 
     async fn get_branch(
@@ -1562,9 +1808,11 @@ impl PublicRepoProviderFactory {
     /// Create a provider for the given provider name
     pub fn create(provider: &str) -> Result<Box<dyn PublicRepoProvider>, PublicRepoError> {
         match provider.to_lowercase().as_str() {
-            "github" => Ok(Box::new(GitHubPublicProvider::new())),
-            "gitlab" => Ok(Box::new(GitLabPublicProvider::new())),
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            "github" => Ok(Box::new(GitHubPublicProvider::new()?)),
+            "gitlab" => Ok(Box::new(GitLabPublicProvider::new()?)),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 
@@ -1575,11 +1823,13 @@ impl PublicRepoProviderFactory {
     ) -> Result<Box<dyn PublicRepoProvider>, PublicRepoError> {
         match provider.to_lowercase().as_str() {
             "github" => match token {
-                Some(t) => Ok(Box::new(GitHubPublicProvider::with_token(t))),
-                None => Ok(Box::new(GitHubPublicProvider::new())),
+                Some(t) => Ok(Box::new(GitHubPublicProvider::with_token(t)?)),
+                None => Ok(Box::new(GitHubPublicProvider::new()?)),
             },
-            "gitlab" => Ok(Box::new(GitLabPublicProvider::new())),
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            "gitlab" => Ok(Box::new(GitLabPublicProvider::new()?)),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 
@@ -1593,22 +1843,24 @@ impl PublicRepoProviderFactory {
         match provider.to_lowercase().as_str() {
             "github" => {
                 if gitlab_instance.is_some() {
-                    return Err(PublicRepoError::ProviderNotSupported(
-                        "Custom base URLs are supported only for GitLab".to_string(),
-                    ));
+                    return Err(PublicRepoError::ProviderNotSupported {
+                        subject: "Custom base URLs are supported only for GitLab".to_string(),
+                    });
                 }
                 match token {
-                    Some(token) => Ok(Box::new(GitHubPublicProvider::with_token(token))),
-                    None => Ok(Box::new(GitHubPublicProvider::new())),
+                    Some(token) => Ok(Box::new(GitHubPublicProvider::with_token(token)?)),
+                    None => Ok(Box::new(GitHubPublicProvider::new()?)),
                 }
             }
             "gitlab" => match gitlab_instance {
                 Some((base_url, hostname, addresses)) => Ok(Box::new(
                     GitLabPublicProvider::with_resolved_base_url(base_url, &hostname, &addresses)?,
                 )),
-                None => Ok(Box::new(GitLabPublicProvider::new())),
+                None => Ok(Box::new(GitLabPublicProvider::new()?)),
             },
-            _ => Err(PublicRepoError::ProviderNotSupported(provider.to_string())),
+            _ => Err(PublicRepoError::ProviderNotSupported {
+                subject: provider.to_string(),
+            }),
         }
     }
 }
@@ -1664,6 +1916,9 @@ pub fn detect_presets_from_files(files: &[String]) -> Vec<DetectedPreset> {
 }
 
 #[cfg(test)]
+mod branch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1673,7 +1928,7 @@ mod tests {
             .expect_err("private repositories must never pass through public endpoints");
         assert!(matches!(
             error,
-            PublicRepoError::RepositoryNotPublic(name) if name == "owner/private"
+            PublicRepoError::RepositoryNotPublic { repository: name } if name == "owner/private"
         ));
     }
 
@@ -1810,7 +2065,7 @@ mod tests {
         let result = PublicRepoProviderFactory::create("bitbucket");
         assert!(result.is_err());
         match result {
-            Err(PublicRepoError::ProviderNotSupported(name)) => {
+            Err(PublicRepoError::ProviderNotSupported { subject: name }) => {
                 assert_eq!(name, "bitbucket");
             }
             _ => panic!("Expected ProviderNotSupported error"),
@@ -1823,7 +2078,9 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        let not_found = PublicRepoError::NotFound("repo not found".to_string());
+        let not_found = PublicRepoError::NotFound {
+            context: "repo not found".to_string(),
+        };
         assert!(not_found.to_string().contains("not found"));
 
         let rate_limit = PublicRepoError::RateLimitExceeded;
@@ -1858,6 +2115,299 @@ mod tests {
         let deserialized: PublicRepoInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.owner, "facebook");
         assert_eq!(deserialized.stars, 200000);
+    }
+
+    #[test]
+    fn rename_redirect_target_is_strict() {
+        let api = "https://api.github.com";
+        let get = |u: &str| url::Url::parse(u).unwrap();
+        let repo = get("https://api.github.com/repos/o/old");
+        let branch = get("https://api.github.com/repos/o/old/branches/main");
+        let commit = get("https://api.github.com/repos/o/old/commits/feature%2Fx?per_page=1");
+
+        // Valid: the same call on the numeric id.
+        assert_eq!(
+            checked_rename_target(api, &repo, "https://api.github.com/repositories/1234")
+                .as_deref(),
+            Some("https://api.github.com/repositories/1234")
+        );
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &branch,
+                "https://api.github.com/repositories/1234/branches/main"
+            )
+            .as_deref(),
+            Some("https://api.github.com/repositories/1234/branches/main")
+        );
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=1"
+            )
+            .as_deref(),
+            Some("https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=1")
+        );
+        // Uppercase host normalises to the same origin; the normalised URL is used.
+        assert_eq!(
+            checked_rename_target(api, &repo, "https://API.GITHUB.COM/repositories/1234")
+                .as_deref(),
+            Some("https://api.github.com/repositories/1234")
+        );
+
+        let rejected: [(&url::Url, &str); 22] = [
+            // Sub-path the request did not ask for.
+            (
+                &repo,
+                "https://api.github.com/repositories/1234/branches/main",
+            ),
+            (&repo, "https://api.github.com/repositories/1234/"),
+            // Different sub-path than the request.
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/other",
+            ),
+            (&branch, "https://api.github.com/repositories/1234"),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/main/x",
+            ),
+            // Query or fragment the request did not carry.
+            (&repo, "https://api.github.com/repositories/1234?x=1"),
+            (
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx",
+            ),
+            (
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=2",
+            ),
+            (&repo, "https://api.github.com/repositories/1234#frag"),
+            // Dot segments, encoded or not.
+            (&repo, "https://api.github.com/repositories/1/%2e%2e/x"),
+            (&repo, "https://api.github.com/repositories/1/%2E%2E/user"),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/../../user",
+            ),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches%2fmain",
+            ),
+            (&repo, "https://api.github.com/repositories/1%2f..%2fuser"),
+            (&repo, "https://api.github.com/repositories/%2e%2e/user"),
+            // Another authority.
+            (&repo, "https://api.github.com@evil.example/repositories/1"),
+            (&repo, "https://user:pw@api.github.com/repositories/1"),
+            (&repo, "https://api.github.com:8443/repositories/1"),
+            (&repo, "http://api.github.com/repositories/1"),
+            (&repo, "https://evil.example/repositories/1"),
+            // Not a numeric repository id.
+            (&repo, "https://api.github.com/repositories/abc"),
+            (&repo, "/repositories/1"),
+        ];
+        for (original, target) in rejected {
+            assert_eq!(
+                checked_rename_target(api, original, target),
+                None,
+                "{target}"
+            );
+        }
+        // A request that was not for `/repos/{owner}/{repo}` is never followed.
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &get("https://api.github.com/user"),
+                "https://api.github.com/repositories/1"
+            ),
+            None
+        );
+    }
+
+    /// A renamed public repository answers every request on the old name with
+    /// a 301 to the same call on `/repositories/{id}`: each lookup follows it.
+    #[tokio::test]
+    async fn github_public_lookups_follow_rename_redirects_for_every_call() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let mut mocks = Vec::new();
+        for (old, new, body) in [
+            (
+                "/repos/o/old/branches/main",
+                "/repositories/7/branches/main",
+                serde_json::json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":false}),
+            ),
+            (
+                "/repos/o/old/contents/dir",
+                "/repositories/7/contents/dir",
+                serde_json::json!([{"name":"f.txt","type":"file"}]),
+            ),
+            (
+                "/repos/o/old/contents/f.txt",
+                "/repositories/7/contents/f.txt",
+                serde_json::json!({"path":"f.txt","content":"aGk=","encoding":"base64"}),
+            ),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", old)
+                    .match_query(mockito::Matcher::Any)
+                    .with_status(301)
+                    // GitHub keeps the request's query on the redirect target.
+                    .with_header(
+                        "location",
+                        &format!(
+                            "{base}{new}{}",
+                            if old.contains("/contents/") {
+                                "?ref=main"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                    .create_async()
+                    .await,
+            );
+            mocks.push(
+                server
+                    .mock("GET", new)
+                    .match_query(mockito::Matcher::Any)
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(body.to_string())
+                    .create_async()
+                    .await,
+            );
+        }
+        let provider = GitHubPublicProvider::with_token_and_api_url("token".to_string(), base);
+
+        // The call `trigger_pipeline` makes for a branch of a renamed repo
+        // (`resolve_ref` looks the branch up with `get_branch`).
+        let resolved = provider
+            .resolve_ref("o", "old", "main")
+            .await
+            .expect("resolve_ref follows the rename")
+            .expect("main resolves");
+        assert_eq!(resolved.commit_sha, "a".repeat(40));
+        let entries = provider
+            .list_directory("o", "old", "dir", "main")
+            .await
+            .expect("list_directory follows the rename");
+        assert_eq!(entries.len(), 1);
+        let file = provider
+            .get_file_content("o", "old", "f.txt", "main")
+            .await
+            .expect("get_file_content follows the rename");
+        assert_eq!(file.path, "f.txt");
+        for mock in &mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    fn renamed_repository_body() -> String {
+        serde_json::json!({
+            "name": "new-name",
+            "full_name": "example/new-name",
+            "description": null,
+            "default_branch": "main",
+            "language": "Rust",
+            "stargazers_count": 0,
+            "forks_count": 0,
+            "private": false,
+            "owner": { "login": "example" }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn github_repository_lookup_follows_rename_redirect_on_same_api_host() {
+        let mut server = mockito::Server::new_async().await;
+        let moved = server
+            .mock("GET", "/repos/example/old-name")
+            .with_status(301)
+            .with_header("location", &format!("{}/repositories/4242", server.url()))
+            .create_async()
+            .await;
+        let target = server
+            .mock("GET", "/repositories/4242")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(renamed_repository_body())
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("token".to_string(), server.url());
+
+        let info = provider
+            .get_repository("example", "old-name")
+            .await
+            .expect("a rename redirect on the API host is followed");
+
+        assert_eq!(info.name, "new-name");
+        moved.assert_async().await;
+        target.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn github_repository_lookup_refuses_redirect_to_another_host() {
+        let mut server = mockito::Server::new_async().await;
+        let moved = server
+            .mock("GET", "/repos/example/old-name")
+            .with_status(301)
+            .with_header("location", "http://169.254.169.254/repositories/1")
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("token".to_string(), server.url());
+
+        let error = provider
+            .get_repository("example", "old-name")
+            .await
+            .expect_err("a redirect off the API host must not be followed");
+
+        assert!(matches!(error, PublicRepoError::ApiError(_)), "{error:?}");
+        moved.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn rename_redirect_to_another_host_never_receives_the_token_through_send_with_retry() {
+        // The API answers from `127.0.0.1`; the redirect points at `localhost`
+        // on another port: a different host that a server of ours can observe.
+        let mut api = mockito::Server::new_async().await;
+        let mut other = mockito::Server::new_async().await;
+        let other_port = other.socket_address().port();
+        let moved = api
+            .mock("GET", "/repos/example/old/commits/refs/tags/v1")
+            .match_header("authorization", "token secret-token")
+            .with_status(301)
+            .with_header(
+                "location",
+                &format!("http://localhost:{other_port}/repositories/9/commits/refs/tags/v1"),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let leaked = other
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(TAG_COMMIT)
+            .expect(0)
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("secret-token".to_string(), api.url());
+
+        let result = provider.get_tag_commit("example", "old", "v1").await;
+
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "the target check (first layer) must refuse a cross-host redirect; \
+             redirect_hop_request_keeps_headers_and_never_sends_the_token_to_another_host \
+             guards the hop-level check: {result:?}"
+        );
+        moved.assert_async().await;
+        leaked.assert_async().await;
     }
 
     #[tokio::test]
@@ -1896,7 +2446,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            PublicRepoError::RepositoryNotPublic(name)
+            PublicRepoError::RepositoryNotPublic { repository: name }
                 if name == "example/private-repository"
         ));
         repository.assert_async().await;
@@ -2159,8 +2709,8 @@ mod tests {
             &self,
             _owner: &str,
             _repo: &str,
-        ) -> Result<Vec<PublicBranch>, PublicRepoError> {
-            Ok(Vec::new())
+        ) -> Result<PublicBranchList, PublicRepoError> {
+            Ok(PublicBranchList::complete(Vec::new()))
         }
 
         async fn get_branch(
@@ -2378,8 +2928,8 @@ mod tests {
                 &self,
                 _: &str,
                 _: &str,
-            ) -> Result<Vec<PublicBranch>, PublicRepoError> {
-                Ok(Vec::new())
+            ) -> Result<PublicBranchList, PublicRepoError> {
+                Ok(PublicBranchList::complete(Vec::new()))
             }
             async fn get_file_tree(
                 &self,
@@ -2401,7 +2951,7 @@ mod tests {
         }
         assert!(matches!(
             BranchOnly.resolve_ref("o", "r", "v1").await,
-            Err(PublicRepoError::ProviderNotSupported(_))
+            Err(PublicRepoError::ProviderNotSupported { .. })
         ));
     }
 
@@ -2453,6 +3003,103 @@ mod tests {
             .is_none());
         found.assert_async().await;
         missing.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn github_rename_redirect_hop_keeps_the_sha_media_type_for_tag_and_commit_lookups() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let mut mocks = Vec::new();
+        let commit_id = format!("abcdef0{}", "1".repeat(33));
+        for (old, new, answer) in [
+            (
+                "/repos/example/old/commits/refs/tags/v1",
+                "/repositories/9/commits/refs/tags/v1",
+                TAG_COMMIT.to_string(),
+            ),
+            (
+                "/repos/example/old/commits/abcdef0",
+                "/repositories/9/commits/abcdef0",
+                commit_id.clone(),
+            ),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", old)
+                    .with_status(301)
+                    .with_header("location", &format!("{base}{new}"))
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+            // Without the Accept header GitHub answers JSON, not a bare id.
+            mocks.push(
+                server
+                    .mock("GET", new)
+                    .match_header("accept", "application/vnd.github.sha")
+                    .match_header("authorization", "token token")
+                    .with_status(200)
+                    .with_body(format!("{answer}\n"))
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let provider = GitHubPublicProvider::with_token_and_api_url("token".to_string(), base);
+
+        assert_eq!(
+            provider
+                .get_tag_commit("example", "old", "v1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(TAG_COMMIT)
+        );
+        assert_eq!(
+            provider
+                .get_commit_sha("example", "old", "abcdef0")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(commit_id.as_str())
+        );
+        for mock in &mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[test]
+    fn redirect_hop_request_keeps_headers_and_never_sends_the_token_to_another_host() {
+        let provider = GitHubPublicProvider::with_token_and_api_url(
+            "secret".to_string(),
+            "https://api.example.test".to_string(),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/vnd.github.sha"),
+        );
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("token stale"),
+        );
+
+        let same = provider
+            .redirect_hop_request(
+                "https://api.example.test/repositories/1".into(),
+                headers.clone(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(same.headers()["accept"], "application/vnd.github.sha");
+        assert_eq!(same.headers()["authorization"], "token secret");
+
+        let other = provider
+            .redirect_hop_request("https://other.example.test/repositories/1".into(), headers)
+            .build()
+            .unwrap();
+        assert_eq!(other.headers()["accept"], "application/vnd.github.sha");
+        assert!(other.headers().get("authorization").is_none());
     }
 
     #[tokio::test]
@@ -2722,7 +3369,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_get_repository_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.get_repository("expressjs", "express").await {
             Ok(repo) => {
@@ -2739,12 +3386,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_list_branches_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.list_branches("expressjs", "express").await {
             Ok(branches) => {
-                assert!(!branches.is_empty());
-                let has_master = branches.iter().any(|b| b.name == "master");
+                assert!(!branches.branches.is_empty());
+                let has_master = branches.branches.iter().any(|b| b.name == "master");
                 assert!(has_master, "Express should have a master branch");
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2756,7 +3403,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_get_file_tree_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider
             .get_file_tree("expressjs", "express", "master")
@@ -2776,14 +3423,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_github_nonexistent_repo_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         let result = provider
             .get_repository("this-does-not-exist-12345", "fake-repo")
             .await;
 
         match result {
-            Err(PublicRepoError::NotFound(_)) => {
+            Err(PublicRepoError::NotFound { .. }) => {
                 // Expected
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2800,7 +3447,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_get_repository_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using gitlab-org/gitlab as a well-known public repo
         match provider.get_repository("gitlab-org", "gitlab").await {
@@ -2818,14 +3465,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_list_branches_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using a smaller public GitLab repo for faster testing
         match provider.list_branches("gitlab-org", "gitlab-runner").await {
             Ok(branches) => {
-                assert!(!branches.is_empty(), "GitLab Runner should have branches");
+                assert!(
+                    !branches.branches.is_empty(),
+                    "GitLab Runner should have branches"
+                );
                 // Verify branch structure - GitLab runner uses stable branches
-                let first_branch = &branches[0];
+                let first_branch = &branches.branches[0];
                 assert!(
                     !first_branch.name.is_empty(),
                     "Branch name should not be empty"
@@ -2844,7 +3494,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_get_file_tree_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         // Using a smaller repo for file tree test
         match provider
@@ -2860,7 +3510,7 @@ mod tests {
             Err(PublicRepoError::RateLimitExceeded) => {
                 eprintln!("Skipping test due to rate limit");
             }
-            Err(PublicRepoError::BranchNotFound(_)) => {
+            Err(PublicRepoError::BranchNotFound { .. }) => {
                 // Try with master instead
                 eprintln!("main branch not found, this is expected if the default is master");
             }
@@ -2870,14 +3520,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_gitlab_nonexistent_repo_real_api() {
-        let provider = GitLabPublicProvider::new();
+        let provider = GitLabPublicProvider::new().unwrap();
 
         let result = provider
             .get_repository("this-does-not-exist-12345", "fake-repo")
             .await;
 
         match result {
-            Err(PublicRepoError::NotFound(_)) => {
+            Err(PublicRepoError::NotFound { .. }) => {
                 // Expected
             }
             Err(PublicRepoError::RateLimitExceeded) => {
@@ -2894,7 +3544,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_preset_detection_with_github_real_api() {
-        let provider = GitHubPublicProvider::new();
+        let provider = GitHubPublicProvider::new().unwrap();
 
         match provider.get_file_tree("vercel", "next.js", "canary").await {
             Ok(files) => {

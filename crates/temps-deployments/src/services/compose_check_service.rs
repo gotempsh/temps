@@ -258,6 +258,7 @@ impl ComposeCheckService {
             Ok(mut status) => *status = Some((support.clone(), Utc::now())),
             Err(poisoned) => *poisoned.into_inner() = Some((support.clone(), Utc::now())),
         }
+        self.executor.warn_about_removed_checkouts().await;
         support
     }
 
@@ -1345,6 +1346,7 @@ mod tests {
             encryption.clone(),
             Arc::new(NoopQueue),
             config,
+            Arc::new(temps_core::NoopAuditLogger),
         ));
         let executor = Arc::new(ComposeExecutor::new_with_handle(
             Arc::new(temps_core::DockerHandle::disabled(

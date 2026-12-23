@@ -8,6 +8,9 @@
 //! - **Teams** — named groups of users (`/teams`).
 //! - **Project access** — which teams may reach which projects, and with
 //!   what role (`/projects/{project_id}/access`).
+//! - **Direct access** — a project's owners give, change and take away
+//!   individual people's roles on it (`/projects/{project_id}/access/users`),
+//!   without an instance administrator. See [`direct_access`].
 //!
 //! # How enforcement works
 //!
@@ -43,6 +46,7 @@
 //! narrow a member below their team's access, never widen them past it.
 
 pub mod checker;
+pub mod direct_access;
 pub mod error;
 pub mod handlers;
 pub mod plugin;
@@ -50,6 +54,7 @@ pub mod role_permissions;
 pub mod service;
 
 pub use checker::TeamProjectAccessChecker;
+pub use direct_access::ProjectDirectAccessService;
 pub use error::TeamError;
 pub use handlers::{TeamsApiDoc, TeamsAppState};
 pub use plugin::TeamsPlugin;

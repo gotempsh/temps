@@ -19,11 +19,14 @@ use utoipa::OpenApi;
 use crate::providers::{sentry::SentryProvider, AuthContext, ErrorProvider};
 use crate::sentry::dsn_service::{public_key_prefix, DSNService};
 use crate::sentry::envelope::peek_envelope_dsn;
+use crate::sentry::rate_limit_header::{
+    rate_limit_value, set_rate_limits, telemetry_limit_reason, RateLimitScope, TELEMETRY_CATEGORIES,
+};
 use crate::sentry::rate_limiter::{Admission, IngestRateLimiter};
 use crate::sentry::types::{SentryEventRequest, SentryEventResponse};
 use crate::services::error_tracking_service::ErrorTrackingService;
-use temps_geo::IpAddressService;
-use temps_proxy::CachedPeerTable;
+use crate::services::ingest_spool::{ErrorSpool, SpoolRecord, SpoolRejection};
+use temps_routes::CachedPeerTable;
 
 /// Route suffix (relative to this plugin's public router — the server nests
 /// it under `/api` before mounting) that browser Sentry SDKs POST tunneled
@@ -52,6 +55,8 @@ const TUNNEL_DEFAULT_RATE_LIMIT_PER_MINUTE: i32 = 1000;
 /// value guaranteed to be past the rejection regardless of where in the window
 /// the client landed. Matches `temps-analytics`'s `INGEST_RETRY_AFTER_SECONDS`.
 const INGEST_RETRY_AFTER_SECONDS: &str = "60";
+/// [`INGEST_RETRY_AFTER_SECONDS`] as a number, for `X-Sentry-Rate-Limits`.
+const INGEST_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -80,8 +85,9 @@ pub struct AppState {
     pub cron_monitor_service: Arc<temps_monitoring::cron_monitors::CronMonitorService>,
     pub error_tracking_service: Arc<ErrorTrackingService>,
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
-    pub ip_address_service: Option<Arc<IpAddressService>>,
-    pub db: Option<Arc<sea_orm::DatabaseConnection>>,
+    /// Durable spool error events are appended to before the SDK is
+    /// answered; a background digester writes them to the database.
+    pub error_spool: ErrorSpool,
     pub telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
     /// Host -> project/environment/deployment resolution for the tunneled
     /// ingest route, used only when that request presents no DSN credential.
@@ -92,6 +98,198 @@ pub struct AppState {
     /// this is a separate injection rather than an accessor on the provider.
     pub dsn_service: Arc<DSNService>,
     pub rate_limiter: IngestRateLimiter,
+    /// ADR 109 D3: the project's visitor identity mode, shared with the
+    /// native replay routes and cleared when the setting changes. A
+    /// cookieless project stores no replay from any recording adapter.
+    pub cookieless_identity: Arc<temps_analytics::cookieless::CookielessIdentity>,
+    /// Hands acknowledged envelopes of DSNs that forward to another tracker
+    /// to the background forwarder, without waiting.
+    pub forwarder: Arc<super::forwarding::EnvelopeForwarder>,
+    /// Memory the error routes may hold for bodies being parsed. Error
+    /// events are bounded by the spool once parsed; this bounds the parsing.
+    pub parse_budget: super::parse_budget::ParseBudget,
+}
+
+/// The encrypted target an answered envelope is forwarded to: only an
+/// acknowledged envelope of a DSN that forwards, and never one that an
+/// instance already forwarded.
+fn forward_target<'a>(
+    dsn: &'a temps_entities::project_dsns::Model,
+    headers: &HeaderMap,
+    status: StatusCode,
+) -> Option<&'a str> {
+    let target = dsn.forward_dsn_encrypted.as_deref()?;
+    (status.is_success() && !super::forwarding::was_forwarded(headers)).then_some(target)
+}
+
+/// After an envelope was acknowledged, queue it for the DSN's forward
+/// target, if it has one. Never waits on the target and never changes the
+/// response; an envelope that was itself forwarded is not forwarded again.
+/// A cookieless project keeps no session replay (ADR 109 D3), so its
+/// replay items are not forwarded either.
+async fn forward_acknowledged(
+    state: &AppState,
+    dsn: &temps_entities::project_dsns::Model,
+    headers: &HeaderMap,
+    body: &Bytes,
+    status: StatusCode,
+) {
+    let Some(target) = forward_target(dsn, headers, status) else {
+        return;
+    };
+    let body =
+        match super::forwarding::without_item_types(body, super::forwarding::REPLAY_ITEM_TYPES) {
+            Ok(None) => body.clone(),
+            Ok(Some(without_replay)) => match state
+                .cookieless_identity
+                .identity_mode(dsn.project_id)
+                .await
+            {
+                Ok(mode) if !mode.is_cookieless() => body.clone(),
+                Ok(_) => without_replay,
+                Err(error) => {
+                    tracing::warn!(
+                        project_id = dsn.project_id,
+                        dsn_id = dsn.id,
+                        "visitor identity mode unavailable; replay not forwarded: {error}"
+                    );
+                    without_replay
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    dsn_id = dsn.id,
+                    "Envelope not forwarded: its items could not be read: {error}"
+                );
+                return;
+            }
+        };
+    if state.forwarder.offer(dsn.id, Arc::from(target), body)
+        == super::forwarding::ForwardOffer::Dropped
+    {
+        tracing::debug!(
+            dsn_id = dsn.id,
+            "Envelope not forwarded: the forwarding budget is full"
+        );
+    }
+}
+
+/// Admission to the store route, *before* Axum buffers its JSON body: a
+/// share of [`super::parse_budget::ParseBudget`] sized from the declared
+/// length, `SENTRY_INGEST_BODY_LIMIT` when none is declared, held until the
+/// request is answered. The envelope routes read their body through
+/// [`ChargedBody`] instead. Error events are accepted while the spool has
+/// room; this bounds only the memory of requests still being parsed.
+struct SentryParseAdmission {
+    _permit: super::parse_budget::ParsePermit,
+}
+
+impl axum::extract::FromRequestParts<Arc<AppState>> for SentryParseAdmission {
+    type Rejection = Response;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(SENTRY_INGEST_BODY_LIMIT, |length| {
+                length.min(SENTRY_INGEST_BODY_LIMIT)
+            });
+        state
+            .parse_budget
+            .try_admit(declared)
+            .map(|permit| Self { _permit: permit })
+            .map_err(|error| parse_budget_refused(&error))
+    }
+}
+
+/// 503 for a request the parse budget cannot hold now; the SDK retries.
+fn parse_budget_refused(error: &super::parse_budget::ParseBudgetExhausted) -> Response {
+    tracing::debug!(%error, "Sentry ingest refused: parse budget spent");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        "Ingest capacity exhausted",
+    )
+        .into_response()
+}
+
+/// The body of an envelope route, read into the parse budget: admitted
+/// from its declared length before anything is read, then charged frame by
+/// frame for what it is, so a body sent without a length (chunked) costs its
+/// real size rather than the limit. Replaces Axum's `Bytes`, and enforces
+/// `SENTRY_INGEST_BODY_LIMIT` itself.
+struct ChargedBody {
+    permit: super::parse_budget::ParsePermit,
+    bytes: Bytes,
+}
+
+impl axum::extract::FromRequest<Arc<AppState>> for ChargedBody {
+    type Rejection = Response;
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        if declared.is_some_and(|length| length > SENTRY_INGEST_BODY_LIMIT) {
+            return Err(body_too_large());
+        }
+        let mut permit = state
+            .parse_budget
+            .try_admit(declared.unwrap_or(0))
+            .map_err(|error| parse_budget_refused(&error))?;
+        let frames = request.into_body().into_data_stream();
+        match permit.read_body(frames, SENTRY_INGEST_BODY_LIMIT).await {
+            Ok(body) => Ok(Self {
+                permit,
+                bytes: Bytes::from(body),
+            }),
+            Err(super::parse_budget::ReadBodyError::Budget(error)) => {
+                Err(parse_budget_refused(&error))
+            }
+            Err(super::parse_budget::ReadBodyError::TooLarge { .. }) => Err(body_too_large()),
+            Err(error @ super::parse_budget::ReadBodyError::Read { .. }) => {
+                Err((StatusCode::BAD_REQUEST, error.to_string()).into_response())
+            }
+        }
+    }
+}
+
+fn body_too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("Request body exceeds the {SENTRY_INGEST_BODY_LIMIT}-byte limit"),
+    )
+        .into_response()
+}
+
+/// Decode `body` as its `Content-Encoding` says, charging an inflated gzip
+/// body to the request's parse budget. A refusal is the response to send,
+/// boxed: it is large and the success path should not carry its size.
+fn decompress_within(headers: &HeaderMap, body: &mut ChargedBody) -> Result<Bytes, Box<Response>> {
+    match gzip_encoded(headers) {
+        Ok(false) => Ok(body.bytes.clone()),
+        Ok(true) => body
+            .permit
+            .inflate_gzip(&body.bytes.clone(), MAX_DECOMPRESSED_SIZE)
+            .map(Bytes::from)
+            .map_err(|error| {
+                Box::new(match error {
+                    super::parse_budget::InflateError::Budget(error) => {
+                        parse_budget_refused(&error)
+                    }
+                    other => decompression_failed_response(&other.to_string()),
+                })
+            }),
+        Err(error) => Err(Box::new(decompression_failed_response(&error))),
+    }
 }
 
 /// Share native OTel concurrency admission *before* Axum buffers the body.
@@ -169,7 +367,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
     tag = "sentry-ingestor"
 )]
 async fn ingest_sentry_event(
-    _permit: SentryIngestPermit,
+    _admission: SentryParseAdmission,
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -191,28 +389,22 @@ async fn ingest_sentry_event(
     };
 
     // Authenticate using the provider
-    let auth = match state
-        .sentry_provider
-        .authenticate(project_id, dsn_key)
-        .await
-    {
-        Ok(auth) => auth,
-        Err(e) => {
-            tracing::error!("Authentication failed: {:?}", e);
-            return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
-        }
+    let dsn = match authenticate_sdk(&state, project_id, dsn_key).await {
+        Ok(dsn) => dsn,
+        Err(response) => return response,
     };
+    let auth = auth_from_dsn(&dsn);
 
     if !state
         .rate_limiter
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
 
     // Parse event using the provider
-    let mut parsed_event = match state.sentry_provider.parse_json_event(event, &auth).await {
+    let parsed_event = match state.sentry_provider.parse_json_event(event, &auth).await {
         Ok(event) => event,
         Err(e) => {
             tracing::error!("Failed to parse event: {:?}", e);
@@ -220,52 +412,68 @@ async fn ingest_sentry_event(
         }
     };
 
+    // Inbound filters (ADR 111, D1.4) drop the event before anything is
+    // stored. It is acknowledged like a stored one, as Sentry does, so the
+    // SDK neither retries nor reports an error; the rule counts the drop.
+    if state
+        .error_tracking_service
+        .inbound_filter_drop(&parsed_event.error_data)
+        .is_some()
+    {
+        let response = SentryEventResponse {
+            id: parsed_event.event_id,
+        };
+        return (StatusCode::OK, Json(response)).into_response();
+    }
+
     // Fix #2: resolve the real client IP using proxy-trust logic.
     // XFF is honored only when the direct TCP peer is loopback (our trusted Pingora proxy).
     // An attacker connecting directly and setting X-Forwarded-For is ignored.
     let peer = connect_info.map(|ext| ext.0 .0);
-    let client_ip = temps_auth::resolve_client_ip(&headers, peer);
+    let client_ip = temps_core::resolve_client_ip(&headers, peer);
 
-    // Enrich with IP geolocation and visitor correlation
-    enrich_error_event(
-        &mut parsed_event.error_data,
-        Some(client_ip.as_str()),
-        state.ip_address_service.as_ref(),
-        state.db.as_ref(),
-    )
-    .await;
-
-    // Store event using the error tracking service
-    match state
-        .error_tracking_service
-        .process_error_event(parsed_event.error_data)
-        .await
-    {
-        Ok(_) => {
-            // Once-per-instance: "error tracking is in use on this instance".
-            // report_once dedupes durably (and frees the error-ingest hot path
-            // of the previous per-event has_error_groups DB lookup), so this is
-            // instance-scoped — consistent with the other first-touch events —
-            // rather than the old per-project guard.
-            state.telemetry.report_once(
-                "error_tracking_first_error",
-                temps_core::telemetry::TelemetryEvent::new(
-                    temps_core::telemetry::TelemetryEventKind::ErrorTrackingFirstError,
-                ),
-            );
+    // The event is acknowledged once it is durable in the spool; geolocation,
+    // visitor correlation and storage happen in the background digester.
+    let record = SpoolRecord::new(
+        auth.project_id,
+        Some(client_ip),
+        vec![parsed_event.error_data],
+    );
+    match state.error_spool.append(&record).await {
+        Ok(()) => {
             let response = SentryEventResponse {
                 id: parsed_event.event_id,
             };
             (StatusCode::OK, Json(response)).into_response()
         }
-        Err(e) => {
-            tracing::error!("Failed to store event: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to store event: {}", e),
-            )
-                .into_response()
-        }
+        Err(rejection) => spool_rejected_response(&rejection),
+    }
+}
+
+/// The answer to an append the spool refused: `503` with the rejection's
+/// `Retry-After`, so the SDK keeps the event and retries.
+fn spool_rejected_response(rejection: &SpoolRejection) -> Response {
+    log_spool_rejection(rejection);
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("Error ingest is busy, retry later: {rejection}"),
+    )
+        .into_response();
+    set_retry_after(&mut response, rejection.retry_after_secs());
+    response
+}
+
+fn log_spool_rejection(rejection: &SpoolRejection) {
+    if rejection.is_fault() {
+        tracing::error!(error = %rejection, "Error event spool refused an envelope");
+    } else {
+        tracing::warn!(error = %rejection, "Error event spool refused an envelope");
+    }
+}
+
+fn set_retry_after(response: &mut Response, secs: u64) {
+    if let Ok(value) = http::HeaderValue::from_str(&secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
     }
 }
 
@@ -286,14 +494,13 @@ async fn ingest_sentry_event(
     tag = "sentry-ingestor"
 )]
 async fn ingest_sentry_envelope(
-    _permit: SentryIngestPermit,
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
     // Fix #2: read ConnectInfo from extensions for proxy-trust IP resolution.
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    body: Bytes,
+    mut body: ChargedBody,
 ) -> impl IntoResponse {
     // Log only key names — values and headers can contain the Sentry DSN auth key.
     debug!(
@@ -305,16 +512,9 @@ async fn ingest_sentry_envelope(
     let dsn_key = extract_dsn_key(&headers, &params);
 
     // Check if body is gzip-compressed
-    let decompressed_body = match decompress_if_needed(&headers, &body) {
+    let decompressed_body = match decompress_within(&headers, &mut body) {
         Ok(data) => data,
-        Err(e) => {
-            tracing::warn!("Failed to decompress envelope: {}", e);
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to decompress envelope: {}", e),
-            )
-                .into_response();
-        }
+        Err(response) => return *response,
     };
 
     // Authenticate using the provider (envelope parsing happens in provider)
@@ -325,32 +525,26 @@ async fn ingest_sentry_envelope(
         }
     };
 
-    let auth = match state
-        .sentry_provider
-        .authenticate(project_id, dsn_key)
-        .await
-    {
-        Ok(auth) => auth,
-        Err(e) => {
-            tracing::error!("Authentication failed: {:?}", e);
-            return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
-        }
+    let dsn = match authenticate_sdk(&state, project_id, dsn_key).await {
+        Ok(dsn) => dsn,
+        Err(response) => return response,
     };
+    let auth = auth_from_dsn(&dsn);
 
     if !state
         .rate_limiter
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
 
     // Fix #2: resolve the real client IP using proxy-trust logic.
     // XFF is honored only when the direct TCP peer is loopback (our trusted Pingora proxy).
     let peer = connect_info.map(|ext| ext.0 .0);
-    let client_ip = temps_auth::resolve_client_ip(&headers, peer);
+    let client_ip = temps_core::resolve_client_ip(&headers, peer);
 
-    process_parsed_envelope(
+    let response = process_parsed_envelope(
         &state,
         &auth,
         &decompressed_body,
@@ -358,7 +552,18 @@ async fn ingest_sentry_envelope(
         &headers,
         true,
     )
-    .await
+    .await;
+    // Forward with the DSN row authentication read: a second lookup could
+    // fail after the spool acknowledged the event and lose the copy.
+    forward_acknowledged(
+        &state,
+        &dsn,
+        &headers,
+        &decompressed_body,
+        response.status(),
+    )
+    .await;
+    response
 }
 
 #[utoipa::path(post,path="/{project_id}/security/",tag="sentry-ingestor",params(("project_id"=i32,Path)),
@@ -433,7 +638,7 @@ async fn ingest_browser_reports(
         return (StatusCode::UNAUTHORIZED, "Missing DSN key").into_response();
     };
     if state.rate_limiter.unresolved_budget_exhausted().await {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Key);
     }
     let dsn = match state.dsn_service.get_project_by_public_key(&key).await {
         Ok(Some(dsn)) if dsn.project_id == project_id => dsn,
@@ -463,7 +668,7 @@ async fn ingest_browser_reports(
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
     let body = match decompress_if_needed(&headers, &body) {
         Ok(body) => body,
@@ -476,7 +681,7 @@ async fn ingest_browser_reports(
         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
     };
     let peer = connect_info.map(|ext| ext.0 .0);
-    let client_ip = temps_auth::resolve_client_ip(&headers, peer);
+    let client_ip = temps_core::resolve_client_ip(&headers, peer);
     process_parsed_envelope(state, &auth, &envelope, &client_ip, &headers, true).await
 }
 
@@ -550,13 +755,12 @@ async fn ingest_browser_reports(
     tag = "sentry-ingestor"
 )]
 async fn ingest_tunneled_envelope(
-    _permit: SentryIngestPermit,
     State(state): State<Arc<AppState>>,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    mut body: ChargedBody,
 ) -> Response {
     let peer = connect_info.map(|ext| ext.0 .0);
 
@@ -576,7 +780,7 @@ async fn ingest_tunneled_envelope(
             tracing::warn!(
                 "Sentry tunnel: global unresolved-credential budget exhausted; rejecting a keyed request before any lookup"
             );
-            return rate_limited_response();
+            return rate_limited_response(RateLimitScope::Key);
         }
 
         let dsn = match state.dsn_service.get_project_by_public_key(&key).await {
@@ -627,19 +831,19 @@ async fn ingest_tunneled_envelope(
             .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
             .await
         {
-            return rate_limited_response();
+            return rate_limited_response(RateLimitScope::Project);
         }
 
         // Decompression is deliberately last: it is by far the most expensive
         // thing this route does (up to `MAX_DECOMPRESSED_SIZE` of inflate) and
         // nothing above it needed the body.
-        let decompressed_body = match decompress_if_needed(&headers, &body) {
+        let decompressed_body = match decompress_within(&headers, &mut body) {
             Ok(data) => data,
-            Err(e) => return decompression_failed_response(&e),
+            Err(response) => return *response,
         };
 
-        let client_ip = temps_auth::resolve_client_ip(&headers, peer);
-        return process_parsed_envelope(
+        let client_ip = temps_core::resolve_client_ip(&headers, peer);
+        let response = process_parsed_envelope(
             &state,
             &auth,
             &decompressed_body,
@@ -648,6 +852,15 @@ async fn ingest_tunneled_envelope(
             true,
         )
         .await;
+        forward_acknowledged(
+            &state,
+            &dsn,
+            &headers,
+            &decompressed_body,
+            response.status(),
+        )
+        .await;
+        return response;
     }
 
     // ── Path 2: no explicit credential ──────────────────────────────────
@@ -678,7 +891,7 @@ async fn ingest_tunneled_envelope(
                 .check_reserving(auth.project_id, Some(effective_tunnel_rate_limit(auth)))
                 .await;
             if admission == Admission::Denied {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
             host_reservation = Some((auth.project_id, admission));
         }
@@ -695,14 +908,14 @@ async fn ingest_tunneled_envelope(
                 tracing::warn!(
                     "Sentry tunnel: global unresolved-credential budget exhausted; rejecting a credential-free request before decompression"
                 );
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Key);
             }
         }
     }
 
-    let decompressed_body = match decompress_if_needed(&headers, &body) {
+    let decompressed_body = match decompress_within(&headers, &mut body) {
         Ok(data) => data,
-        Err(e) => {
+        Err(response) => {
             // A malformed body still fails after a slot was reserved above —
             // release it so a burst of bad gzip against project X cannot
             // quietly exhaust X's tunnel allowance without ever ingesting an
@@ -713,15 +926,15 @@ async fn ingest_tunneled_envelope(
                     .release(reserved_project_id, marker)
                     .await;
             }
-            return decompression_failed_response(&e);
+            return *response;
         }
     };
 
     let embedded = resolve_embedded_envelope_dsn(&state, &headers, &decompressed_body).await;
     let dsn_authenticated = embedded.is_some();
 
-    let auth = match embedded {
-        Some(dsn) => auth_from_dsn(&dsn),
+    let auth = match &embedded {
+        Some(dsn) => auth_from_dsn(dsn),
         None => match host_scope {
             Ok(auth) => auth,
             Err(response) => {
@@ -754,7 +967,7 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
         // `Host` had no configured limit (nothing was reserved) but the
@@ -766,7 +979,7 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
         Some((_, Admission::Denied)) => {
@@ -780,14 +993,14 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
     }
 
-    let client_ip = temps_auth::resolve_client_ip(&headers, peer);
+    let client_ip = temps_core::resolve_client_ip(&headers, peer);
 
-    process_parsed_envelope(
+    let response = process_parsed_envelope(
         &state,
         &auth,
         &decompressed_body,
@@ -795,7 +1008,11 @@ async fn ingest_tunneled_envelope(
         &headers,
         dsn_authenticated,
     )
-    .await
+    .await;
+    if let Some(dsn) = &embedded {
+        forward_acknowledged(&state, dsn, &headers, &decompressed_body, response.status()).await;
+    }
+    response
 }
 
 /// 429 with the `Retry-After` a client needs to back off sensibly.
@@ -803,13 +1020,25 @@ async fn ingest_tunneled_envelope(
 /// Every ingest route answers rate limiting identically: a browser SDK told
 /// only "too many requests" either hammers the endpoint or drops the data, and
 /// a self-hosted operator reading the network tab is left guessing.
-fn rate_limited_response() -> Response {
-    (
+///
+/// `X-Sentry-Rate-Limits` names every category at `scope`, so the SDK stops
+/// sending everything for the window instead of retrying each item type.
+fn rate_limited_response(scope: RateLimitScope) -> Response {
+    let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, INGEST_RETRY_AFTER_SECONDS)],
         "Rate limit exceeded".to_string(),
     )
-        .into_response()
+        .into_response();
+    let reason = match scope {
+        RateLimitScope::Project => "rate_limited",
+        RateLimitScope::Key => "unknown_key_budget",
+    };
+    set_rate_limits(
+        &mut response,
+        &rate_limit_value(INGEST_RETRY_AFTER_SECS, &[], scope, reason),
+    );
+    response
 }
 
 fn decompression_failed_response(error: &str) -> Response {
@@ -1116,6 +1345,35 @@ impl IntoResponse for TunnelCredentialRejection {
 /// Write-only by construction: an `AuthContext` is consumed exclusively by
 /// `process_parsed_envelope`, which appends error events. No read handler
 /// accepts one.
+/// Authenticate a direct SDK request (`/store/`, `/envelope/`) by its DSN
+/// key, cache first, the way the browser routes do. An unknown or revoked
+/// key, or another project's, is a 401. A database that cannot be reached
+/// is a 503 with `Retry-After`, which SDKs retry, never a 401, which they
+/// treat as a bad key and drop the event for; its detail stays in the log.
+async fn authenticate_sdk(
+    state: &AppState,
+    project_id: i32,
+    key: &str,
+) -> Result<temps_entities::project_dsns::Model, Response> {
+    match state.dsn_service.get_project_by_public_key(key).await {
+        Ok(Some(dsn)) if dsn.project_id == project_id => Ok(dsn),
+        Ok(_) => Err((StatusCode::UNAUTHORIZED, "Invalid project DSN").into_response()),
+        Err(error) => {
+            tracing::warn!(
+                project_id,
+                %error,
+                "DSN authentication could not read the database; the SDK is told to retry"
+            );
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, INGEST_RETRY_AFTER_SECONDS)],
+                "DSN authentication temporarily unavailable",
+            )
+                .into_response())
+        }
+    }
+}
+
 fn auth_from_dsn(dsn: &temps_entities::project_dsns::Model) -> AuthContext {
     AuthContext {
         project_id: dsn.project_id,
@@ -1159,7 +1417,7 @@ async fn process_parsed_envelope(
 ) -> Response {
     let request = super::inference::RequestInference::new(client_ip, headers);
     // Decode and validate all supported items before any durable writes.
-    let batch = match state.sentry_provider.parse_envelope_with_request(
+    let mut batch = match state.sentry_provider.parse_envelope_with_request(
         decompressed_body,
         auth,
         Some(&request),
@@ -1177,18 +1435,59 @@ async fn process_parsed_envelope(
                 .into_response();
         }
     };
-    let has_telemetry = !batch.feedback.is_empty()
-        || !batch.logs.is_empty()
-        || !batch.check_ins.is_empty()
-        || !batch.spans.is_empty()
-        || !batch.metrics.is_empty()
-        || batch.replay.is_some();
+    let has_telemetry = batch.has_telemetry();
     if (has_telemetry || !batch.client_outcomes.is_empty()) && !dsn_authenticated {
         return (
             StatusCode::UNAUTHORIZED,
             "A valid Sentry DSN is required for telemetry",
         )
             .into_response();
+    }
+    // Sessions count only once the envelope is acknowledged: they carry no
+    // id to deduplicate a retry, so an SDK resending after a failure would
+    // count them twice. A tunneled envelope without a DSN leaves them
+    // uncounted, as before release health (ADR 111, D3).
+    let sessions = std::mem::take(&mut batch.sessions);
+    let session_aggregates = std::mem::take(&mut batch.session_aggregates);
+    let attachments = batch.attachments.take();
+    if !dsn_authenticated {
+        if !sessions.is_empty() {
+            *batch.unsupported.entry("session").or_insert(0) += sessions.len();
+        }
+        if !session_aggregates.is_empty() {
+            *batch.unsupported.entry("sessions").or_insert(0) += session_aggregates.len();
+        }
+    }
+    // ADR 109 D3: a cookieless project keeps no session replay, from the
+    // native recorder or from Sentry's. Checked before any write, so the
+    // envelope's other items are still stored and the replay is reported as
+    // not stored instead of failing the envelope (which an SDK would resend).
+    if batch.replay.is_some() {
+        match state
+            .cookieless_identity
+            .identity_mode(auth.project_id)
+            .await
+        {
+            Ok(mode) if mode.is_cookieless() => {
+                batch.replay = None;
+                *batch.unsupported.entry("replay_event").or_insert(0) += 1;
+                *batch.unsupported.entry("replay_recording").or_insert(0) += 1;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    project_id = auth.project_id,
+                    "visitor identity mode of project {} unavailable; replay envelope refused: {error}",
+                    auth.project_id
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(axum::http::header::RETRY_AFTER, "60")],
+                    "Visitor identity unavailable",
+                )
+                    .into_response();
+            }
+        }
     }
     let unsupported = batch.unsupported.values().sum::<usize>();
     let unsupported_types = batch
@@ -1200,12 +1499,101 @@ async fn process_parsed_envelope(
     if unsupported > 0 {
         tracing::debug!(project_id = auth.project_id, unsupported_items = unsupported, types = %unsupported_types, "Sentry items unsupported; none stored");
     }
-    if has_telemetry {
-        if let Err(error) = state.otel_service.check_rate_limit(auth.project_id) {
-            return log_ingest_error(error, 0, unsupported, &unsupported_types);
+    // A telemetry rate limit or quota limits only the telemetry categories:
+    // an envelope that also carries error events still stores them, drops
+    // its telemetry and says so in `X-Sentry-Rate-Limits` on the 200; one
+    // with telemetry alone is refused with 429 and the same header.
+    let mut telemetry_limited: Option<&'static str> = None;
+    if batch.has_telemetry() {
+        let admitted = match state.otel_service.check_rate_limit(auth.project_id) {
+            Ok(()) => state.otel_service.check_quota(auth.project_id).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = admitted {
+            match telemetry_limit_reason(&error) {
+                Some(reason) if !batch.events.is_empty() => {
+                    tracing::warn!(
+                        project_id = auth.project_id,
+                        error_class = error.error_class(),
+                        "Sentry telemetry limited; storing the envelope's error events only"
+                    );
+                    batch.feedback.clear();
+                    batch.logs.clear();
+                    batch.check_ins.clear();
+                    batch.spans.clear();
+                    batch.metrics.clear();
+                    batch.replay = None;
+                    telemetry_limited = Some(reason);
+                }
+                Some(reason) => {
+                    let mut response = log_ingest_error(error, 0, unsupported, &unsupported_types);
+                    set_rate_limits(
+                        &mut response,
+                        &rate_limit_value(
+                            INGEST_RETRY_AFTER_SECS,
+                            TELEMETRY_CATEGORIES,
+                            RateLimitScope::Project,
+                            reason,
+                        ),
+                    );
+                    return response;
+                }
+                None => return log_ingest_error(error, 0, unsupported, &unsupported_types),
+            }
         }
-        if let Err(error) = state.otel_service.check_quota(auth.project_id).await {
-            return log_ingest_error(error, 0, unsupported, &unsupported_types);
+    }
+    // Items other than error events are written synchronously, so an
+    // envelope carrying any still takes the ingest permit OTel shares, before
+    // anything is written: a refusal leaves nothing for the retry to
+    // duplicate. Error-only envelopes, the burst case, are bounded by the
+    // spool instead. Read from what is left: telemetry a limit or the
+    // cookieless setting dropped above is not written.
+    let writes_synchronously = batch.has_telemetry()
+        || !batch.client_outcomes.is_empty()
+        || !sessions.is_empty()
+        || !session_aggregates.is_empty()
+        || attachments.is_some();
+    let _store_permit = if writes_synchronously {
+        match state.otel_service.try_acquire_ingest_permit() {
+            Ok(permit) => Some(permit),
+            Err(error) => return log_ingest_error(error, 0, unsupported, &unsupported_types),
+        }
+    } else {
+        None
+    };
+    // Error events (ADR 111 hot-path rule): no database write per event.
+    // Inbound filters run in memory; the rest is appended to the durable
+    // spool before anything else in the envelope is stored, so a refusal
+    // leaves nothing half-written for the SDK's retry to duplicate.
+    let mut errors_filtered = 0_u64;
+    let mut spooled = Vec::with_capacity(batch.events.len());
+    for event in std::mem::take(&mut batch.events) {
+        // Inbound filters (ADR 111, D1.4): dropped before storage, counted
+        // per rule, and acknowledged so the SDK does not retry.
+        if state
+            .error_tracking_service
+            .inbound_filter_drop(&event.error_data)
+            .is_some()
+        {
+            errors_filtered += 1;
+            continue;
+        }
+        spooled.push(event.error_data);
+    }
+    let errors_stored = spooled.len() as u64;
+    if !spooled.is_empty() {
+        let record = SpoolRecord::new(auth.project_id, Some(client_ip.to_string()), spooled);
+        if let Err(rejection) = state.error_spool.append(&record).await {
+            log_spool_rejection(&rejection);
+            let mut response = envelope_outcome(
+                StatusCode::SERVICE_UNAVAILABLE,
+                0,
+                0,
+                unsupported,
+                &unsupported_types,
+            );
+            set_retry_after(&mut response, rejection.retry_after_secs());
+            return response;
         }
     }
     let check_ins = if batch.check_ins.is_empty() {
@@ -1234,11 +1622,12 @@ async fn process_parsed_envelope(
                 }
                 let retryable = error.is_retryable();
                 let status = match error {
-                    CronMonitorError::Invalid(_) => StatusCode::BAD_REQUEST,
+                    CronMonitorError::Invalid { .. } => StatusCode::BAD_REQUEST,
                     CronMonitorError::NotFound { .. } | CronMonitorError::ScopeNotFound { .. } => {
                         StatusCode::NOT_FOUND
                     }
-                    CronMonitorError::Conflict => StatusCode::CONFLICT,
+                    CronMonitorError::Conflict { .. }
+                    | CronMonitorError::AlreadyConfigured { .. } => StatusCode::CONFLICT,
                     CronMonitorError::Limit => StatusCode::TOO_MANY_REQUESTS,
                     CronMonitorError::Database(_) if retryable => StatusCode::SERVICE_UNAVAILABLE,
                     CronMonitorError::Database(_)
@@ -1263,7 +1652,10 @@ async fn process_parsed_envelope(
         }
         response
     };
-    let mut domains = DomainReceipts::default();
+    let mut domains = DomainReceipts {
+        errors_filtered,
+        ..Default::default()
+    };
     if !batch.client_outcomes.is_empty() {
         match state
             .error_tracking_service
@@ -1350,66 +1742,6 @@ async fn process_parsed_envelope(
             }
         }
     }
-    let mut errors_stored = 0;
-    // Store each event using the error tracking service
-    for mut event in batch.events {
-        // Enrich with IP geolocation and visitor correlation
-        enrich_error_event(
-            &mut event.error_data,
-            Some(client_ip),
-            state.ip_address_service.as_ref(),
-            state.db.as_ref(),
-        )
-        .await;
-
-        match state
-            .error_tracking_service
-            .process_error_event_with_receipt(event.error_data)
-            .await
-        {
-            Ok(receipt) if receipt.stored => errors_stored += 1,
-            Ok(_) => domains.errors_duplicates += 1,
-            Err(error) => {
-                let status = match error {
-                    crate::services::types::ErrorTrackingError::Validation(_) => {
-                        StatusCode::BAD_REQUEST
-                    }
-                    crate::services::types::ErrorTrackingError::Database(db) => {
-                        if temps_otel::OtelError::Database(db).is_transient() {
-                            StatusCode::SERVICE_UNAVAILABLE
-                        } else {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        }
-                    }
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                tracing::error!(
-                    project_id = auth.project_id,
-                    error_class = "error_storage",
-                    "Failed to store Sentry error event"
-                );
-                return domains.apply(with_check_ins(envelope_outcome(
-                    status,
-                    errors_stored,
-                    0,
-                    unsupported,
-                    &unsupported_types,
-                )));
-            }
-        }
-
-        // Once-per-instance: "error tracking is in use here". report_once is
-        // idempotent and durably deduped, so no per-request flag is needed —
-        // and the error-ingest hot path no longer pays a has_error_groups DB
-        // lookup per envelope.
-        state.telemetry.report_once(
-            "error_tracking_first_error",
-            temps_core::telemetry::TelemetryEvent::new(
-                temps_core::telemetry::TelemetryEventKind::ErrorTrackingFirstError,
-            ),
-        );
-    }
-
     if !batch.spans.is_empty() {
         match state.otel_service.ingest_spans(batch.spans).await {
             Ok(n) => domains.spans = n,
@@ -1518,6 +1850,48 @@ async fn process_parsed_envelope(
         unsupported_items = unsupported,
         "Sentry envelope processed"
     );
+    if dsn_authenticated && (!sessions.is_empty() || !session_aggregates.is_empty()) {
+        let recorded = state.error_tracking_service.release_health.record_envelope(
+            auth.project_id,
+            &sessions,
+            &session_aggregates,
+        );
+        domains.sessions_queued = recorded.outcome.queued;
+        domains.sessions_dropped = recorded.outcome.dropped + recorded.outcome.rejected;
+        // Register the releases like those of events, so a release seen only
+        // in sessions is still ordered and tied to its deployment.
+        for release in &recorded.releases {
+            if let Err(error) = state
+                .error_tracking_service
+                .ingestion
+                .observe_release(auth.project_id, release, auth.deployment_id)
+                .await
+            {
+                tracing::warn!(project_id = auth.project_id, error = %error, "Could not register a session release");
+            }
+        }
+    }
+    // Attachments (ADR 111, D4) are queued only once the envelope is
+    // answered 200, after its event or feedback is stored, so the uploader
+    // finds their owner and an SDK retry after a failure is not stored
+    // twice. Envelopes without a DSN (tunneled) carry no attachments.
+    if let Some(attachments) = attachments {
+        if dsn_authenticated {
+            let offered = state.error_tracking_service.attachments.offer(
+                crate::services::attachments::AttachmentBatch {
+                    project_id: auth.project_id,
+                    environment_id: auth.environment_id,
+                    deployment_id: auth.deployment_id,
+                    sdk_event_id: attachments.sdk_event_id,
+                    attachments: attachments.items,
+                },
+            );
+            domains.attachments_queued = offered.queued;
+            domains.attachments_dropped = offered.dropped;
+        } else {
+            domains.attachments_dropped = attachments.items.len() as u64;
+        }
+    }
     let mut response = domains.apply(with_check_ins(envelope_outcome(
         StatusCode::OK,
         errors_stored,
@@ -1525,6 +1899,17 @@ async fn process_parsed_envelope(
         unsupported,
         &unsupported_types,
     )));
+    if let Some(reason) = telemetry_limited {
+        set_rate_limits(
+            &mut response,
+            &rate_limit_value(
+                INGEST_RETRY_AFTER_SECS,
+                TELEMETRY_CATEGORIES,
+                RateLimitScope::Project,
+                reason,
+            ),
+        );
+    }
     if check_ins.pending_configuration > 0 {
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1541,11 +1926,15 @@ struct DomainReceipts {
     client_outcome_duplicates: u64,
     feedback: u64,
     feedback_duplicates: u64,
-    errors_duplicates: u64,
+    errors_filtered: u64,
     spans: u64,
     metrics: u64,
     replay_segments: u64,
     replay_events: u64,
+    sessions_queued: u64,
+    sessions_dropped: u64,
+    attachments_queued: u64,
+    attachments_dropped: u64,
 }
 impl DomainReceipts {
     fn apply(&self, mut response: Response) -> Response {
@@ -1563,7 +1952,7 @@ impl DomainReceipts {
                 "x-temps-sentry-feedback-duplicates",
                 self.feedback_duplicates,
             ),
-            ("x-temps-sentry-errors-duplicates", self.errors_duplicates),
+            ("x-temps-sentry-errors-filtered", self.errors_filtered),
             ("x-temps-sentry-spans-stored", self.spans),
             ("x-temps-sentry-metrics-stored", self.metrics),
             (
@@ -1571,6 +1960,13 @@ impl DomainReceipts {
                 self.replay_segments,
             ),
             ("x-temps-sentry-replay-events-stored", self.replay_events),
+            ("x-temps-sentry-sessions-queued", self.sessions_queued),
+            ("x-temps-sentry-sessions-dropped", self.sessions_dropped),
+            ("x-temps-sentry-attachments-queued", self.attachments_queued),
+            (
+                "x-temps-sentry-attachments-dropped",
+                self.attachments_dropped,
+            ),
         ] {
             if let Ok(value) = http::HeaderValue::from_str(&count.to_string()) {
                 response.headers_mut().insert(name, value);
@@ -1602,6 +1998,10 @@ fn envelope_outcome(
             ("x-temps-sentry-metrics-stored", "0".to_string()),
             ("x-temps-sentry-replay-segments-accepted", "0".to_string()),
             ("x-temps-sentry-replay-events-stored", "0".to_string()),
+            ("x-temps-sentry-sessions-queued", "0".to_string()),
+            ("x-temps-sentry-sessions-dropped", "0".to_string()),
+            ("x-temps-sentry-attachments-queued", "0".to_string()),
+            ("x-temps-sentry-attachments-dropped", "0".to_string()),
             ("x-temps-sentry-errors-stored", errors.to_string()),
             ("x-temps-sentry-errors-duplicates", "0".to_string()),
             ("x-temps-sentry-logs-stored", logs.to_string()),
@@ -1654,16 +2054,24 @@ const MAX_DECOMPRESSED_SIZE: usize = 10 * 1024 * 1024;
 ///
 /// SECURITY: Uses a size-limited reader to prevent decompression bomb attacks where
 /// a small compressed payload expands to consume all available memory.
-fn decompress_if_needed(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, String> {
+/// Whether the body is gzip (`true`) or sent as is (`false`); any other
+/// encoding is refused.
+fn gzip_encoded(headers: &HeaderMap) -> Result<bool, String> {
     let encodings: Vec<_> = headers.get_all(header::CONTENT_ENCODING).iter().collect();
     match encodings.as_slice() {
-        [] => return Ok(body.clone()),
+        [] => Ok(false),
         [value] => match value.to_str().map(str::trim) {
-            Ok(value) if value.eq_ignore_ascii_case("identity") => return Ok(body.clone()),
-            Ok(value) if value.eq_ignore_ascii_case("gzip") => {}
-            _ => return Err("Unsupported content encoding; use identity or gzip".into()),
+            Ok(value) if value.eq_ignore_ascii_case("identity") => Ok(false),
+            Ok(value) if value.eq_ignore_ascii_case("gzip") => Ok(true),
+            _ => Err("Unsupported content encoding; use identity or gzip".into()),
         },
-        _ => return Err("Multiple content encodings are unsupported".into()),
+        _ => Err("Multiple content encodings are unsupported".into()),
+    }
+}
+
+fn decompress_if_needed(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, String> {
+    if !gzip_encoded(headers)? {
+        return Ok(body.clone());
     }
 
     // Decompress gzip data with size limit to prevent decompression bombs
@@ -1689,63 +2097,6 @@ fn decompress_if_needed(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, Stri
     );
 
     Ok(Bytes::from(decompressed))
-}
-
-/// Enrich error event data with IP geolocation and visitor information.
-///
-/// This resolves the client IP to a geolocation record and looks up the
-/// most recent visitor for this project with the same IP address.
-async fn enrich_error_event(
-    error_data: &mut crate::services::types::CreateErrorEventData,
-    client_ip: Option<&str>,
-    ip_address_service: Option<&Arc<IpAddressService>>,
-    db: Option<&Arc<sea_orm::DatabaseConnection>>,
-) {
-    let ip = match client_ip.or(error_data.user_ip_address.as_deref()) {
-        Some(ip) if !ip.is_empty() => ip,
-        _ => return,
-    };
-
-    let ip_service = match ip_address_service {
-        Some(s) => s,
-        None => return,
-    };
-
-    // Resolve IP geolocation
-    match ip_service.get_or_create_ip(ip).await {
-        Ok(ip_info) => {
-            let geo_id = ip_info.id;
-            error_data.ip_geolocation_id = Some(geo_id);
-
-            // Try to find a visitor with this IP for this project
-            if let Some(db) = db {
-                use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
-                use temps_entities::visitor;
-
-                match visitor::Entity::find()
-                    .filter(visitor::Column::ProjectId.eq(error_data.project_id))
-                    .filter(visitor::Column::IpAddressId.eq(geo_id))
-                    .order_by_desc(visitor::Column::LastSeen)
-                    .one(db.as_ref())
-                    .await
-                {
-                    Ok(Some(v)) => {
-                        error_data.visitor_id = Some(v.id);
-                        debug!("Linked error event to visitor {} (ip: {})", v.id, ip);
-                    }
-                    Ok(None) => {
-                        // No visitor found for this IP — that's fine
-                    }
-                    Err(e) => {
-                        debug!("Failed to look up visitor by IP: {}", e);
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            debug!("Failed to resolve IP geolocation for {}: {}", ip, e);
-        }
-    }
 }
 
 /// Extract DSN key from Sentry auth headers or query parameters
@@ -1803,6 +2154,54 @@ fn extract_dsn_key(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_acknowledged_envelopes_of_forwarding_dsns_are_forwarded_once() {
+        let now = chrono::Utc::now();
+        let mut dsn = temps_entities::project_dsns::Model {
+            id: 3,
+            project_id: 1,
+            environment_id: None,
+            deployment_id: None,
+            name: "default".into(),
+            public_key: "0123456789abcdef".into(),
+            secret_key: "secret".into(),
+            is_active: true,
+            rate_limit_per_minute: None,
+            allowed_origins: None,
+            last_used_at: None,
+            event_count: 0,
+            forward_dsn_encrypted: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let headers = HeaderMap::new();
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::OK),
+            None,
+            "not forwarding"
+        );
+        dsn.forward_dsn_encrypted = Some("ciphertext".into());
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::OK),
+            Some("ciphertext")
+        );
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::SERVICE_UNAVAILABLE),
+            None,
+            "an envelope Temps refused is not forwarded"
+        );
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(
+            super::super::forwarding::FORWARDED_HEADER,
+            http::HeaderValue::from_static("1"),
+        );
+        assert_eq!(
+            forward_target(&dsn, &forwarded, StatusCode::OK),
+            None,
+            "an envelope another instance forwarded is not forwarded again"
+        );
+    }
     use super::*;
     use crate::providers::sentry::SentryProvider;
     use crate::sentry::dsn_service::DSNService;
@@ -1813,8 +2212,8 @@ mod tests {
     use axum_test::TestServer;
     use chrono::Utc;
     use std::sync::Arc;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::preset::Preset;
+    use temps_test_utils::TestDatabase;
 
     struct ConformanceNotifications;
     #[async_trait::async_trait]
@@ -1851,9 +2250,7 @@ mod tests {
         match TestDatabase::with_migrations().await {
             Ok(db) => Some(create_test_context_with_db(db).await),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!(
                     "Sentry ingestion integration test not run: container runtime unavailable"
@@ -1873,7 +2270,10 @@ mod tests {
 
     fn native_log_query(project_id: i32) -> temps_otel::types::LogQuery {
         temps_otel::types::LogQuery {
+            workload: None,
+            workload_in_any_project: false,
             project_id,
+            environment_id: None,
             attribute_filter: None,
             severity: None,
             service_name: None,
@@ -1884,6 +2284,156 @@ mod tests {
             limit: Some(100),
             offset: None,
         }
+    }
+
+    /// A Sentry replay envelope: a full-snapshot-sized meta event for
+    /// `replay_id`, sent now.
+    fn replay_envelope(replay_id: &str) -> String {
+        let now = chrono::Utc::now();
+        let event = serde_json::json!({
+            "platform": "javascript",
+            "replay_id": replay_id,
+            "segment_id": 0,
+            "replay_start_timestamp": now.timestamp() - 1,
+            "timestamp": now.timestamp(),
+            "urls": ["https://synthetic.example/"],
+        });
+        let recording = format!(
+            "{{\"segment_id\":0}}\n[{{\"type\":4,\"timestamp\":{},\"data\":{{\"width\":800,\"height\":600,\"href\":\"https://synthetic.example/\"}}}}]",
+            now.timestamp_millis()
+        );
+        format!(
+            "{{}}\n{{\"type\":\"replay_event\"}}\n{event}\n{{\"type\":\"replay_recording\",\"length\":{}}}\n{recording}\n",
+            recording.len()
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cookieless_project_stores_no_sentry_replay_and_still_accepts_the_envelope() {
+        use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter};
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let sessions = || async {
+            temps_entities::session_replay_sessions::Entity::find()
+                .filter(
+                    temps_entities::session_replay_sessions::Column::ProjectId.eq(ctx.project_id),
+                )
+                .count(ctx._db.connection())
+                .await
+                .expect("count sessions")
+        };
+
+        // A persistent project stores it: the envelope itself is valid.
+        let stored = server
+            .post(&url)
+            .text(replay_envelope("11111111111111111111111111111111"))
+            .await;
+        stored.assert_status_ok();
+        assert_eq!(
+            stored.header("x-temps-sentry-replay-segments-accepted"),
+            "1"
+        );
+        assert_eq!(sessions().await, 1);
+
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+                ctx.project_id
+            ))
+            .await
+            .expect("switch to cookieless");
+        ctx.app_state
+            .cookieless_identity
+            .forget_identity_mode(ctx.project_id)
+            .await;
+
+        let refused = server
+            .post(&url)
+            .text(replay_envelope("22222222222222222222222222222222"))
+            .await;
+        refused.assert_status_ok();
+        assert_eq!(
+            refused.header("x-temps-sentry-replay-segments-accepted"),
+            "0"
+        );
+        assert_eq!(refused.header("x-temps-sentry-unsupported-items"), "2");
+        assert_eq!(sessions().await, 1, "no session or visitor is stored");
+    }
+
+    /// A cookieless project keeps no replay, so forwarding its DSN sends the
+    /// envelope's other items but not the recording; a persistent project's
+    /// replay is forwarded as sent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cookieless_project_forwards_no_replay() {
+        use sea_orm::ConnectionTrait;
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE project_dsns SET forward_dsn_encrypted = 'ciphertext' \
+                 WHERE public_key = '{}'",
+                ctx.dsn_key
+            ))
+            .await
+            .expect("set a forward target");
+        let (forwarder, mut forwarded, _) = crate::sentry::forwarding::EnvelopeForwarder::new();
+        let mut state = (*ctx.app_state).clone();
+        state.forwarder = Arc::new(forwarder);
+        let server = TestServer::new(configure_routes().with_state(Arc::new(state)));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let envelope = |replay_id: &str| {
+            let event = serde_json::json!({
+                "event_id": replay_id,
+                "timestamp": chrono::Utc::now().timestamp(),
+                "platform": "javascript",
+                "level": "error",
+                "message": "checkout failed",
+            });
+            format!(
+                "{}{{\"type\":\"event\"}}\n{event}\n",
+                replay_envelope(replay_id)
+            )
+        };
+
+        server
+            .post(&url)
+            .text(envelope("33333333333333333333333333333333"))
+            .await
+            .assert_status_ok();
+        let kept = forwarded.try_recv().expect("forwarded");
+        let kept = String::from_utf8_lossy(&kept.body).to_string();
+        assert!(kept.contains("\"type\":\"replay_recording\""), "{kept}");
+
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+                ctx.project_id
+            ))
+            .await
+            .expect("switch to cookieless");
+        ctx.app_state
+            .cookieless_identity
+            .forget_identity_mode(ctx.project_id)
+            .await;
+        server
+            .post(&url)
+            .text(envelope("44444444444444444444444444444444"))
+            .await
+            .assert_status_ok();
+        let stripped = forwarded.try_recv().expect("forwarded");
+        let stripped = String::from_utf8_lossy(&stripped.body).to_string();
+        assert!(!stripped.contains("replay_recording"), "{stripped}");
+        assert!(!stripped.contains("replay_event"), "{stripped}");
+        assert!(stripped.contains("checkout failed"), "{stripped}");
     }
 
     #[tokio::test]
@@ -2009,23 +2559,27 @@ mod tests {
         db.execute_unprepared("DROP TRIGGER synthetic_telemetry_abort ON otel_log_events; DROP FUNCTION synthetic_telemetry_abort()").await.unwrap();
         let recovered = server.post(&url).text(envelope.clone()).await;
         recovered.assert_status_ok();
-        for signal in ["errors", "spans", "metrics"] {
+        for signal in ["spans", "metrics"] {
             assert_eq!(
                 recovered.header(&format!("x-temps-sentry-{signal}-stored")),
                 "0"
             );
         }
-        assert_eq!(recovered.header("x-temps-sentry-errors-duplicates"), "1");
+        // Errors are acknowledged once spooled; the digester drops the
+        // repeat by its SDK event id (counted below).
+        assert_eq!(recovered.header("x-temps-sentry-errors-stored"), "1");
         assert_eq!(recovered.header("x-temps-sentry-logs-stored"), "1");
         // Simulate a successful response being lost; replay the complete request.
         let retry = server.post(&url).text(envelope.clone()).await;
         retry.assert_status_ok();
-        for signal in ["errors", "spans", "metrics", "logs"] {
+        for signal in ["spans", "metrics", "logs"] {
             assert_eq!(
                 retry.header(&format!("x-temps-sentry-{signal}-stored")),
                 "0"
             );
         }
+        let digested = ctx.digest().await;
+        assert_eq!((digested.written, digested.duplicates), (1, 2));
         let counts=db.query_one(Statement::from_sql_and_values(DbBackend::Postgres,"SELECT (SELECT count(*) FROM error_events WHERE project_id=$1) AS errors,(SELECT count(*) FROM otel_spans WHERE project_id=$1) AS spans,(SELECT count(*) FROM otel_log_events WHERE project_id=$1) AS logs,(SELECT sum(value)::float8 FROM otel_metrics WHERE project_id=$1) AS metric_total,(SELECT span_count FROM otel_trace_summaries WHERE project_id=$1 AND trace_id=$2) AS summary_count",[ctx.project_id.into(),trace.into()])).await.unwrap().unwrap();
         for signal in ["errors", "spans", "logs", "summary_count"] {
             assert_eq!(counts.try_get::<i64>("", signal).unwrap(), 1);
@@ -2139,17 +2693,38 @@ mod tests {
             "1"
         );
 
-        // The report commits first, then the error store fails. Replaying the
-        // whole mixed envelope must not increment the report a second time.
+        // The report commits at ingest; the error is only spooled, so a
+        // failing error store no longer fails the envelope. The digester
+        // keeps the event until the store is back, and ingest keeps
+        // accepting meanwhile. The store fails as a server refusing
+        // connections does (57P03); a lost race (40001) is retried instead
+        // and never stalls ingest.
         let mixed = format!("{{\"event_id\":\"4234567890abcdef1234567890abcdef\"}}\n{report}{{\"type\":\"event\"}}\n{{\"message\":\"Synthetic partial outcome\",\"platform\":\"javascript\",\"level\":\"error\"}}\n");
-        ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_error_after_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic error abort' USING ERRCODE='40001'; END $$; CREATE TRIGGER synthetic_error_after_outcome BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_error_after_outcome()").await.unwrap();
-        let failed = server.post(&url).text(mixed.clone()).await;
-        assert_eq!(failed.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_error_after_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic error abort' USING ERRCODE='57P03'; END $$; CREATE TRIGGER synthetic_error_after_outcome BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_error_after_outcome()").await.unwrap();
+        let accepted = server.post(&url).text(mixed.clone()).await;
+        accepted.assert_status_ok();
         assert_eq!(
-            failed.header("x-temps-sentry-client-outcomes-accepted"),
+            accepted.header("x-temps-sentry-client-outcomes-accepted"),
+            "1"
+        );
+        assert_eq!(accepted.header("x-temps-sentry-errors-stored"), "1");
+        assert!(
+            ctx.digest().await.stalled,
+            "the failing store stalls the digester"
+        );
+        let repeated = server.post(&url).text(mixed.clone()).await;
+        repeated.assert_status_ok();
+        assert_eq!(
+            repeated.header("x-temps-sentry-client-outcomes-duplicates"),
             "1"
         );
         ctx._db.connection().execute_unprepared("DROP TRIGGER synthetic_error_after_outcome ON error_events; DROP FUNCTION synthetic_error_after_outcome()").await.unwrap();
+        let digested = ctx.digest().await;
+        assert_eq!(digested.written, 1);
+        assert_eq!(
+            digested.duplicates, 1,
+            "the repeat sent during the outage is the same event"
+        );
         let retried = server.post(&url).text(mixed).await;
         retried.assert_status_ok();
         assert_eq!(
@@ -2160,6 +2735,7 @@ mod tests {
             retried.header("x-temps-sentry-client-outcomes-duplicates"),
             "1"
         );
+        assert_eq!(ctx.digest().await.duplicates, 1);
         assert_eq!(retried.header("x-temps-sentry-errors-stored"), "1");
         assert_eq!(
             ctx.app_state
@@ -2674,13 +3250,19 @@ mod tests {
             .assert_status_unauthorized();
     }
 
+    /// A burst of error envelopes larger than the ingest permits OTel shares
+    /// is accepted while the spool has room: those permits bound requests
+    /// that write synchronously, and an envelope with a log still needs one.
     #[tokio::test]
     #[serial_test::serial]
-    async fn shared_ingest_permits_reject_before_body_buffering() {
+    async fn an_error_burst_past_the_shared_ingest_permits_is_accepted() {
+        use futures::StreamExt;
         let Some(ctx) = conformance_test_context().await else {
             return;
         };
-        let permits: Vec<_> = (0..8)
+        // Every shared permit is taken, as by slow OTLP exports.
+        let permits: Vec<_> = (0
+            ..temps_otel::services::otel_service::DEFAULT_MAX_CONCURRENT_INGEST_REQUESTS)
             .map(|_| {
                 ctx.app_state
                     .otel_service
@@ -2689,21 +3271,66 @@ mod tests {
             })
             .collect();
         let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let burst = 64_usize;
+        let statuses = futures::stream::iter(0..burst)
+            .map(|i| {
+                let i = i + 1;
+                let body = format!(
+                    "{{\"event_id\":\"{i:032x}\"}}\n{{\"type\":\"event\"}}\n\
+                     {{\"event_id\":\"{i:032x}\",\"platform\":\"javascript\",\"level\":\"error\",\
+                     \"exception\":{{\"values\":[{{\"type\":\"Error\",\"value\":\"Synthetic burst\"}}]}}}}\n"
+                );
+                let request = server.post(&url).text(body);
+                async move {
+                    let response = request.await;
+                    (response.status_code(), response.text())
+                }
+            })
+            .buffer_unordered(burst)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            statuses.iter().all(|(status, _)| *status == StatusCode::OK),
+            "{statuses:?}"
+        );
+        assert_eq!(ctx.digest().await.written, burst as u64);
+
+        // Telemetry is written on the request, so it still waits for a permit.
+        let log = server.post(&url).bytes(synthetic_log_envelope()).await;
+        log.assert_status_service_unavailable();
+        drop(permits);
+        server
+            .post(&url)
+            .bytes(synthetic_log_envelope())
+            .await
+            .assert_status_ok();
+    }
+
+    /// The parse budget refuses before Axum buffers the body: a body past
+    /// the size limit is answered 503, not 413, while the budget is spent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_spent_parse_budget_refuses_before_body_buffering() {
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        let budget = &ctx.app_state.parse_budget;
+        let mut held = Vec::new();
+        while let Ok(permit) = budget.try_admit(0) {
+            held.push(permit);
+        }
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
         let response = server
-            .post(&format!(
-                "/{}/envelope/?sentry_key={}",
-                ctx.project_id, ctx.dsn_key
-            ))
+            .post(&url)
             .bytes(Bytes::from(vec![b'x'; SENTRY_INGEST_BODY_LIMIT + 1]))
             .await;
         response.assert_status_service_unavailable();
         assert_eq!(response.header("retry-after"), "1");
-        drop(permits);
+        drop(held);
         server
-            .post(&format!(
-                "/{}/envelope/?sentry_key={}",
-                ctx.project_id, ctx.dsn_key
-            ))
+            .post(&url)
             .bytes(synthetic_log_envelope())
             .await
             .assert_status_ok();
@@ -2997,6 +3624,8 @@ mod tests {
                 output.status.success(),
                 "Official SDK scenario {mode} failed (credential-bearing output suppressed)"
             );
+            // Ingest only spools; store what the SDK sent before reading it.
+            ctx.digest().await;
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             if mode.starts_with("replay") {
                 let browser_trace = report["trace_id"].as_str().unwrap();
@@ -3357,6 +3986,8 @@ mod tests {
                 output.status.success(),
                 "synthetic SDK {mode} failed (credential-bearing output suppressed)"
             );
+            // Ingest only spools; store what the SDK sent before reading it.
+            ctx.digest().await;
             let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             if mode.starts_with("browser") {
                 assert_eq!(summary["deliveries"], serde_json::json!([200]));
@@ -3746,9 +4377,80 @@ mod tests {
         // Retry the whole mixed envelope after its error already committed.
         let retry = server.post(&path).bytes(Bytes::from(mixed)).await;
         retry.assert_status_internal_server_error();
-        assert_eq!(retry.header("x-temps-sentry-errors-stored"), "0");
-        assert_eq!(retry.header("x-temps-sentry-errors-duplicates"), "1");
+        // Spooled again; the digester recognises the SDK event id.
+        assert_eq!(retry.header("x-temps-sentry-errors-stored"), "1");
         assert_eq!(error_event_project_ids(&ctx).await.len(), 1);
+    }
+
+    /// A telemetry rate limit limits only the telemetry categories: a mixed
+    /// envelope still stores its error event and answers 200, an envelope of
+    /// telemetry alone is refused, and both say which categories to stop.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_telemetry_limit_names_its_categories_and_keeps_error_events() {
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let path = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        // Exhaust the project's telemetry budget for this window.
+        let mut exhausted = false;
+        for _ in 0..1_000_000 {
+            if ctx
+                .app_state
+                .otel_service
+                .check_rate_limit(ctx.project_id)
+                .is_err()
+            {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted, "the telemetry rate limit is finite");
+        let expected = format!(
+            "60:{}:project:rate_limited",
+            crate::sentry::rate_limit_header::TELEMETRY_CATEGORIES.join(";")
+        );
+
+        let mut mixed = b"{\"event_id\":\"22222222222222222222222222222222\"}\n{\"type\":\"event\"}\n{\"level\":\"error\",\"message\":\"Synthetic limited telemetry\",\"platform\":\"other\"}\n".to_vec();
+        mixed.extend_from_slice(&synthetic_log_envelope()[3..]);
+        let response = server.post(&path).bytes(Bytes::from(mixed)).await;
+        response.assert_status_ok();
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(response.header("x-temps-sentry-logs-stored"), "0");
+        assert_eq!(response.header("x-sentry-rate-limits"), expected);
+        assert!(
+            !expected
+                .split(':')
+                .nth(1)
+                .unwrap_or_default()
+                .contains("error"),
+            "errors stay accepted"
+        );
+
+        // The dropped telemetry is not written, so it waits for no permit:
+        // with every permit OTel shares taken, the error is still stored.
+        let permits: Vec<_> = (0
+            ..temps_otel::services::otel_service::DEFAULT_MAX_CONCURRENT_INGEST_REQUESTS)
+            .map(|_| {
+                ctx.app_state
+                    .otel_service
+                    .try_acquire_ingest_permit()
+                    .unwrap()
+            })
+            .collect();
+        let mut busy = b"{\"event_id\":\"33333333333333333333333333333333\"}\n{\"type\":\"event\"}\n{\"level\":\"error\",\"message\":\"Synthetic limited telemetry, busy permits\",\"platform\":\"other\"}\n".to_vec();
+        busy.extend_from_slice(&synthetic_log_envelope()[3..]);
+        let response = server.post(&path).bytes(Bytes::from(busy)).await;
+        response.assert_status_ok();
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(response.header("x-sentry-rate-limits"), expected);
+        drop(permits);
+
+        let logs_only = server.post(&path).bytes(synthetic_log_envelope()).await;
+        assert_eq!(logs_only.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(logs_only.header("x-sentry-rate-limits"), expected);
+        assert_eq!(logs_only.header("x-temps-sentry-logs-stored"), "0");
     }
 
     #[test]
@@ -3773,7 +4475,7 @@ mod tests {
         async fn create_audit_log(
             &self,
             _operation: &dyn temps_core::AuditOperation,
-        ) -> Result<(), anyhow::Error> {
+        ) -> temps_core::AuditResult<()> {
             Ok(())
         }
     }
@@ -3783,8 +4485,20 @@ mod tests {
         project_id: i32,
         project: Arc<temps_entities::projects::Model>,
         dsn_key: String,
-        route_table: Arc<temps_proxy::CachedPeerTable>,
+        route_table: Arc<temps_routes::CachedPeerTable>,
+        /// The background half of the spool, driven by hand so a test can
+        /// write what ingest acknowledged before it reads the database.
+        digester: tokio::sync::Mutex<crate::services::ingest_spool::SpoolDigester>,
+        _spool_dir: tempfile::TempDir,
         _db: TestDatabase, // Keep database alive
+    }
+
+    impl TestContext {
+        /// Write every error event ingest has acknowledged so far.
+        async fn digest(&self) -> crate::services::ingest_spool::DrainReport {
+            self.app_state.error_spool.seal().await;
+            self.digester.lock().await.drain_once().await
+        }
     }
 
     /// Test-only middleware that fills in `Extension<temps_core::RequestMetadata>`
@@ -3840,6 +4554,11 @@ mod tests {
             preset: Set(Preset::NextJs),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
+            // Replay storage and forwarding need a stored visitor id; a new
+            // project would otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db.connection())
@@ -3863,8 +4582,26 @@ mod tests {
 
         let sentry_provider = Arc::new(SentryProvider::new(dsn_service.clone()));
         let audit_service = Arc::new(MockAuditLogger) as Arc<dyn temps_core::AuditLogger>;
-        let route_table = Arc::new(temps_proxy::CachedPeerTable::new(db.connection_arc()));
+        let route_table = Arc::new(temps_routes::CachedPeerTable::new(db.connection_arc()));
 
+        let spool_dir = tempfile::tempdir().expect("spool dir");
+        let (error_spool, digester) = crate::services::ingest_spool::ErrorSpool::open(
+            spool_dir.path(),
+            crate::services::ingest_spool::SpoolLimits {
+                min_free_disk_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .expect("open spool");
+        let digester = digester.with_writer(Arc::new(
+            crate::services::ingest_spool::PostgresErrorEventWriter::new(
+                error_tracking_service.clone(),
+                db.connection_arc(),
+                None,
+                Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+                4,
+            ),
+        ));
         let app_state = Arc::new(AppState {
             sentry_provider,
             session_replay_service: Arc::new(
@@ -3891,12 +4628,22 @@ mod tests {
             ),
             error_tracking_service,
             audit_service,
-            ip_address_service: None,
-            db: None,
+            error_spool,
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
             route_table: route_table.clone(),
             dsn_service: dsn_service.clone(),
             rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
+            forwarder: Arc::new(crate::sentry::forwarding::EnvelopeForwarder::new().0),
+            parse_budget: crate::sentry::parse_budget::ParseBudget::default(),
+            cookieless_identity: Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+                db.connection_arc(),
+                Arc::new(
+                    temps_core::EncryptionService::new(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                    .expect("valid test key"),
+                ),
+            )),
         });
 
         TestContext {
@@ -3905,6 +4652,8 @@ mod tests {
             project: Arc::new(project),
             dsn_key: dsn.public_key,
             route_table,
+            digester: tokio::sync::Mutex::new(digester),
+            _spool_dir: spool_dir,
             _db: db,
         }
     }
@@ -3933,6 +4682,312 @@ mod tests {
 
         // Should successfully ingest the event
         assert_eq!(response.status_code(), StatusCode::OK);
+    }
+
+    fn spool_test_envelope(event_id: &str) -> String {
+        format!(
+            "{{\"event_id\":\"{event_id}\"}}\n{{\"type\":\"event\"}}\n{{\"platform\":\"javascript\",\"level\":\"error\",\"exception\":{{\"values\":[{{\"type\":\"Error\",\"value\":\"spooled failure\"}}]}}}}\n"
+        )
+    }
+
+    async fn error_event_count(ctx: &TestContext) -> u64 {
+        use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+        temps_entities::error_events::Entity::find()
+            .filter(temps_entities::error_events::Column::ProjectId.eq(ctx.project_id))
+            .count(ctx._db.connection())
+            .await
+            .unwrap()
+    }
+
+    /// Ingest answers once the event is durable in the spool and writes
+    /// nothing to the database itself; the digester does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_envelope_is_acknowledged_from_the_spool_without_a_database_write() {
+        let ctx = create_test_context().await;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let response = server
+            .post(&url)
+            .text(spool_test_envelope("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+            .await;
+        response.assert_status_ok();
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(
+            error_event_count(&ctx).await,
+            0,
+            "no write on the request path"
+        );
+        assert_eq!(ctx.app_state.error_spool.status().accepted_events, 1);
+
+        let report = ctx.digest().await;
+        assert_eq!(report.written, 1);
+        assert_eq!(error_event_count(&ctx).await, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_full_spool_answers_503_with_retry_after() {
+        let ctx = create_test_context().await;
+        let spool_dir = tempfile::tempdir().unwrap();
+        let (tiny, _digester) = crate::services::ingest_spool::ErrorSpool::open(
+            spool_dir.path(),
+            crate::services::ingest_spool::SpoolLimits {
+                max_spool_bytes: 64,
+                min_free_disk_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut state = (*ctx.app_state).clone();
+        state.error_spool = tiny;
+        let server = TestServer::new(configure_routes().with_state(Arc::new(state)));
+
+        let envelope = server
+            .post(&format!(
+                "/{}/envelope/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .text(spool_test_envelope("6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"))
+            .await;
+        assert_eq!(envelope.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(envelope.header("retry-after"), "10");
+        assert_eq!(envelope.header("x-temps-sentry-errors-stored"), "0");
+
+        let store = server
+            .post(&format!(
+                "/{}/store/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .json(&serde_json::json!({
+                "event_id": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+                "platform": "javascript",
+                "level": "error",
+                "exception": {"values": [{"type": "Error", "value": "store route"}]}
+            }))
+            .await;
+        assert_eq!(store.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(store.header("retry-after"), "10");
+        assert_eq!(error_event_count(&ctx).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_dsn_check_that_cannot_reach_the_database_answers_503_not_401() {
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        // The DSN lookup fails as it does while Postgres is down.
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns RENAME TO project_dsns_unreachable")
+            .await
+            .unwrap();
+
+        let envelope = server
+            .post(&format!(
+                "/{}/envelope/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .text(spool_test_envelope("8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d"))
+            .await;
+        assert_eq!(envelope.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(envelope.header("retry-after"), "60");
+        assert!(
+            !envelope.text().contains("project_dsns"),
+            "the database error stays in the log: {}",
+            envelope.text()
+        );
+
+        let store = server
+            .post(&format!(
+                "/{}/store/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .json(&serde_json::json!({
+                "event_id": "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e",
+                "platform": "javascript",
+                "level": "error",
+                "exception": {"values": [{"type": "Error", "value": "store route"}]}
+            }))
+            .await;
+        assert_eq!(store.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(store.header("retry-after"), "60");
+
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns_unreachable RENAME TO project_dsns")
+            .await
+            .unwrap();
+        // A key that does not exist is still a 401.
+        server
+            .post(&format!(
+                "/{}/envelope/?sentry_key=0123456789abcdef0123456789abcdef",
+                ctx.project_id
+            ))
+            .text(spool_test_envelope("8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e"))
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_acknowledged_envelope_is_forwarded_with_the_dsn_its_authentication_read() {
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE project_dsns SET forward_dsn_encrypted = 'ciphertext' \
+                 WHERE public_key = '{}'",
+                ctx.dsn_key
+            ))
+            .await
+            .expect("set a forward target");
+        let (forwarder, mut forwarded, _) = crate::sentry::forwarding::EnvelopeForwarder::new();
+        let mut state = (*ctx.app_state).clone();
+        state.forwarder = Arc::new(forwarder);
+        let server = TestServer::new(configure_routes().with_state(Arc::new(state)));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+
+        server
+            .post(&url)
+            .text(spool_test_envelope("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+            .await
+            .assert_status_ok();
+        forwarded
+            .try_recv()
+            .expect("the first envelope is forwarded");
+
+        // The database becomes unreachable right after a request
+        // authenticated. A second DSN lookup for forwarding would fail
+        // here and drop the copy while the SDK got 200.
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns RENAME TO project_dsns_unreachable")
+            .await
+            .unwrap();
+        server
+            .post(&url)
+            .text(spool_test_envelope("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"))
+            .await
+            .assert_status_ok();
+        forwarded
+            .try_recv()
+            .expect("the acknowledged envelope is forwarded, not silently dropped");
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns_unreachable RENAME TO project_dsns")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unreachable_database_is_absorbed_by_the_spool_until_the_digester_reaches_it() {
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        // The server refusing writes the way a restarting Postgres does.
+        ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_admin_shutdown() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic shutdown' USING ERRCODE='57P01'; END $$; CREATE TRIGGER synthetic_admin_shutdown BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_admin_shutdown()").await.unwrap();
+        server
+            .post(&url)
+            .text(spool_test_envelope("8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d"))
+            .await
+            .assert_status_ok();
+        let stalled = ctx.digest().await;
+        assert!(stalled.stalled);
+        assert_eq!(stalled.dead_lettered, 0, "an outage never dead-letters");
+
+        // Still accepted: the spool absorbs the outage within its caps.
+        server
+            .post(&url)
+            .text(spool_test_envelope("9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e"))
+            .await
+            .assert_status_ok();
+
+        ctx._db.connection().execute_unprepared("DROP TRIGGER synthetic_admin_shutdown ON error_events; DROP FUNCTION synthetic_admin_shutdown()").await.unwrap();
+        assert_eq!(
+            ctx.digest().await.written,
+            2,
+            "both acknowledged events survived the outage"
+        );
+        assert_eq!(error_event_count(&ctx).await, 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_inbound_filter_drops_a_matching_envelope_event_before_storage() {
+        use crate::services::inbound_filters::InboundFilterKind;
+        let ctx = create_test_context().await;
+        let tracking = ctx.app_state.error_tracking_service.clone();
+        let rule = tracking
+            .inbound_filters
+            .create(
+                ctx.project_id,
+                InboundFilterKind::ErrorMessage,
+                Some("Error: *noisy widget*".into()),
+                true,
+            )
+            .await
+            .unwrap();
+        let app = configure_routes().with_state(ctx.app_state.clone());
+        let server = TestServer::new(app);
+        let auth_header = format!("Sentry sentry_key={},sentry_version=7", ctx.dsn_key);
+        let send = |event_id: &'static str, message: &'static str| {
+            let body = format!(
+                "{{\"event_id\":\"{event_id}\"}}\n{{\"type\":\"event\"}}\n{{\"platform\":\"javascript\",\"level\":\"error\",\"exception\":{{\"values\":[{{\"type\":\"Error\",\"value\":\"{message}\"}}]}}}}\n"
+            );
+            server
+                .post(&format!("/{}/envelope/", ctx.project_id))
+                .content_type("application/octet-stream")
+                .add_header(
+                    HeaderName::from_static("x-sentry-auth"),
+                    HeaderValue::from_str(&auth_header).unwrap(),
+                )
+                .bytes(Bytes::from(body))
+        };
+
+        let filtered = send(
+            "6f1d2c3b4a5e6f708192a3b4c5d6e7f8",
+            "the noisy widget failed",
+        )
+        .await;
+        assert_eq!(
+            filtered.status_code(),
+            StatusCode::OK,
+            "acknowledged, not rejected"
+        );
+        assert_eq!(filtered.header("x-temps-sentry-errors-filtered"), "1");
+        let kept = send("1a2b3c4d5e6f708192a3b4c5d6e7f809", "checkout failed").await;
+        assert_eq!(kept.status_code(), StatusCode::OK);
+        assert_eq!(kept.header("x-temps-sentry-errors-filtered"), "0");
+        ctx.digest().await;
+
+        let (groups, total) = tracking
+            .list_error_groups(
+                ctx.project_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "only the unfiltered event was stored");
+        assert!(groups[0].title.contains("checkout failed"));
+        let listed = tracking.inbound_filters.list(ctx.project_id).await.unwrap();
+        assert_eq!(listed[0].id, rule.id);
+        assert_eq!(
+            listed[0].dropped_count, 1,
+            "the drop is counted against the rule"
+        );
     }
 
     #[tokio::test]
@@ -3964,30 +5019,237 @@ mod tests {
     #[serial_test::serial]
     async fn test_envelope_endpoint_with_session() {
         let ctx = create_test_context().await;
+        let release_health = ctx.app_state.error_tracking_service.release_health.clone();
         let app = configure_routes().with_state(ctx.app_state);
         let server = TestServer::new(app);
+        let auth_header = format!("Sentry sentry_key={},sentry_version=7", ctx.dsn_key);
+        let envelope = |started: chrono::DateTime<chrono::Utc>| {
+            format!(
+                "{{\"event_id\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\"}}\n{{\"type\":\"session\"}}\n\
+                 {{\"sid\":\"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\",\"init\":true,\"started\":\"{}\",\
+                 \"status\":\"ok\",\"attrs\":{{\"release\":\"1.0.0\",\"environment\":\"production\"}}}}\n",
+                started.to_rfc3339()
+            )
+        };
+        let post = |body: String| {
+            server
+                .post(&format!("/{}/envelope/", ctx.project_id))
+                .content_type("application/octet-stream")
+                .add_header(
+                    HeaderName::from_static("x-sentry-auth"),
+                    HeaderValue::from_str(&auth_header).unwrap(),
+                )
+                .bytes(Bytes::from(body))
+        };
 
-        // Create a valid session envelope
-        let envelope_data = "{\"event_id\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\"}\n{\"type\":\"session\"}\n{\"sid\":\"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6\",\"init\":true,\"started\":\"2023-06-28T14:30:00.000Z\",\"status\":\"ok\",\"attrs\":{\"release\":\"1.0.0\",\"environment\":\"production\"}}\n";
+        // A session is counted into release health (ADR 111, D3), no longer
+        // reported as unsupported.
+        let response = post(envelope(chrono::Utc::now())).await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        assert_eq!(response.header("x-temps-sentry-sessions-queued"), "1");
+        assert_eq!(response.header("x-temps-sentry-sessions-dropped"), "0");
+        assert_eq!(response.header("x-temps-sentry-unsupported-items"), "0");
+
+        // One that started too long ago is acknowledged but not counted.
+        let response = post(envelope(chrono::Utc::now() - chrono::TimeDelta::days(30))).await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        assert_eq!(response.header("x-temps-sentry-sessions-queued"), "0");
+        assert_eq!(response.header("x-temps-sentry-sessions-dropped"), "1");
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(release_health.recorder_stats().queued.load(Relaxed), 1);
+        assert_eq!(release_health.recorder_stats().rejected.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn envelope_attachments_are_stored_with_their_event_and_native_ones_are_unsupported() {
+        use crate::services::attachments::{tests::MemoryStore, AttachmentOwner};
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        let attachments = ctx.app_state.error_tracking_service.attachments.clone();
+        let store = Arc::new(MemoryStore::default());
+        attachments.set_store(store.clone());
+        attachments.start();
+        let db = ctx._db.connection_arc();
+        let project_id = ctx.project_id;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let auth_header = format!("Sentry sentry_key={},sentry_version=7", ctx.dsn_key);
+        let post = |body: Vec<u8>| {
+            server
+                .post(&format!("/{project_id}/envelope/"))
+                .content_type("application/octet-stream")
+                .add_header(
+                    HeaderName::from_static("x-sentry-auth"),
+                    HeaderValue::from_str(&auth_header).unwrap(),
+                )
+                .bytes(Bytes::from(body))
+        };
+        let event_id = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7";
+        let log = b"request failed\n";
+        let mut envelope = format!(
+            "{{\"event_id\":\"{event_id}\"}}\n{{\"type\":\"event\"}}\n\
+             {{\"event_id\":\"{event_id}\",\"timestamp\":{},\"platform\":\"javascript\",\
+             \"level\":\"error\",\"exception\":{{\"values\":[{{\"type\":\"TypeError\",\"value\":\"x is undefined\"}}]}}}}\n\
+             {{\"type\":\"attachment\",\"length\":{},\"filename\":\"logs/app.log\",\
+             \"content_type\":\"text/plain\",\"attachment_type\":\"event.attachment\"}}\n",
+            chrono::Utc::now().timestamp(),
+            log.len()
+        )
+        .into_bytes();
+        envelope.extend_from_slice(log);
+        envelope.extend_from_slice(
+            b"\n{\"type\":\"attachment\",\"length\":4,\"filename\":\"crash.dmp\",\"attachment_type\":\"event.minidump\"}\nMDMP\n",
+        );
+
+        let response = post(envelope).await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(response.header("x-temps-sentry-attachments-queued"), "1");
+        assert_eq!(response.header("x-temps-sentry-attachments-dropped"), "0");
+        // The minidump belongs to native crash support, not to D4.
+        assert_eq!(response.header("x-temps-sentry-unsupported-items"), "1");
+        // The event is written by the spool digester; its attachment waits
+        // for it in the uploader.
+        ctx.digest().await;
+
+        let stored_event: i64 = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id FROM error_events WHERE project_id = $1",
+                [project_id.into()],
+            ))
+            .await
+            .expect("query")
+            .expect("event row")
+            .try_get("", "id")
+            .expect("id");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let listed = loop {
+            let listed = attachments
+                .list(project_id, AttachmentOwner::Error(stored_event))
+                .await
+                .expect("list");
+            if !listed.is_empty() || std::time::Instant::now() > deadline {
+                break listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(listed.len(), 1, "the uploader stored the attachment");
+        assert_eq!(listed[0].filename, "app.log");
+        let (_, bytes) = attachments
+            .content(project_id, listed[0].id)
+            .await
+            .expect("content");
+        assert_eq!(&bytes[..], &log[..]);
+
+        // An attachment with no event or feedback to belong to is
+        // acknowledged and reported unsupported, never rejected.
+        let response = post(
+            b"{}\n{\"type\":\"attachment\",\"length\":1,\"filename\":\"a.txt\"}\nx\n".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        assert_eq!(response.header("x-temps-sentry-attachments-queued"), "0");
+        assert_eq!(response.header("x-temps-sentry-unsupported-items"), "1");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_feedback_screenshot_in_an_envelope_is_stored_with_its_feedback() {
+        use crate::services::attachments::{tests::MemoryStore, AttachmentOwner};
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        let attachments = ctx.app_state.error_tracking_service.attachments.clone();
+        let store = Arc::new(MemoryStore::default());
+        attachments.set_store(store.clone());
+        attachments.start();
+        let db = ctx._db.connection_arc();
+        let project_id = ctx.project_id;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state));
         let auth_header = format!("Sentry sentry_key={},sentry_version=7", ctx.dsn_key);
 
+        // What the browser SDK's feedback widget sends: the feedback item
+        // and its screenshot, an image, in one envelope.
+        let feedback_id = "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8";
+        let png: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic";
+        let feedback = format!(
+            "{{\"event_id\":\"{feedback_id}\",\"type\":\"feedback\",\"timestamp\":{},\
+             \"contexts\":{{\"feedback\":{{\"message\":\"The checkout button does nothing\",\
+             \"source\":\"widget\"}}}}}}",
+            chrono::Utc::now().timestamp()
+        );
+        let mut envelope = format!(
+            "{{\"event_id\":\"{feedback_id}\"}}\n{{\"type\":\"feedback\",\"length\":{}}}\n{feedback}\n\
+             {{\"type\":\"attachment\",\"length\":{},\"filename\":\"screenshot.png\",\
+             \"content_type\":\"image/png\"}}\n",
+            feedback.len(),
+            png.len()
+        )
+        .into_bytes();
+        envelope.extend_from_slice(png);
+        envelope.push(b'\n');
+
         let response = server
-            .post(&format!("/{}/envelope/", ctx.project_id))
+            .post(&format!("/{project_id}/envelope/"))
             .content_type("application/octet-stream")
             .add_header(
                 HeaderName::from_static("x-sentry-auth"),
                 HeaderValue::from_str(&auth_header).unwrap(),
             )
-            .bytes(Bytes::from(envelope_data))
+            .bytes(Bytes::from(envelope))
             .await;
-
-        // Session items are accepted but not processed yet (returns OK or validation error)
-        assert!(
-            response.status_code() == StatusCode::OK
-                || response.status_code() == StatusCode::BAD_REQUEST,
-            "Expected 200 or 400, got {}",
-            response.status_code()
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
         );
+        assert_eq!(response.header("x-temps-sentry-feedback-stored"), "1");
+        assert_eq!(response.header("x-temps-sentry-attachments-queued"), "1");
+        assert_eq!(response.header("x-temps-sentry-unsupported-items"), "0");
+
+        let stored_feedback: i64 = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id FROM project_feedback WHERE project_id = $1 AND source_id = $2",
+                [project_id.into(), feedback_id.into()],
+            ))
+            .await
+            .expect("query")
+            .expect("feedback row")
+            .try_get("", "id")
+            .expect("id");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let listed = loop {
+            let listed = attachments
+                .list(project_id, AttachmentOwner::Feedback(stored_feedback))
+                .await
+                .expect("list");
+            if !listed.is_empty() || std::time::Instant::now() > deadline {
+                break listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(listed.len(), 1, "the uploader stored the screenshot");
+        assert_eq!(
+            (listed[0].filename.as_str(), listed[0].content_type.as_str()),
+            ("screenshot.png", "image/png")
+        );
+        let (_, bytes) = attachments
+            .content(project_id, listed[0].id)
+            .await
+            .expect("content");
+        assert_eq!(&bytes[..], png);
     }
 
     #[tokio::test]
@@ -4266,7 +5528,7 @@ mod tests {
 
     /// Non-loopback peer with X-Forwarded-For: resolved IP must be the peer, not the XFF value.
     ///
-    /// This verifies the ingest path delegates to `temps_auth::resolve_client_ip`, which
+    /// This verifies the ingest path delegates to `temps_core::resolve_client_ip`, which
     /// ignores client-supplied XFF headers when the direct TCP peer is not a trusted proxy.
     #[test]
     fn test_xff_spoof_rejected_for_non_loopback_peer() {
@@ -4277,7 +5539,7 @@ mod tests {
         );
         // Non-loopback peer: attacker connected directly, not via a trusted proxy
         let peer: SocketAddr = "8.8.8.8:443".parse().unwrap();
-        let resolved = temps_auth::resolve_client_ip(&headers, Some(peer));
+        let resolved = temps_core::resolve_client_ip(&headers, Some(peer));
         // Must be the peer address, NOT the spoofed XFF value
         assert_eq!(
             resolved, "8.8.8.8",
@@ -4298,7 +5560,7 @@ mod tests {
             HeaderValue::from_static("1.2.3.4, 5.6.7.8"),
         );
         let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        let resolved = temps_auth::resolve_client_ip(&headers, Some(peer));
+        let resolved = temps_core::resolve_client_ip(&headers, Some(peer));
         // Rightmost XFF entry is the one appended by our trusted proxy
         assert_eq!(
             resolved, "5.6.7.8",
@@ -4830,6 +6092,8 @@ mod tests {
 
     async fn error_event_project_ids(ctx: &TestContext) -> Vec<i32> {
         use sea_orm::{EntityTrait, QueryOrder};
+        // Ingest only spooled the events; write them before reading.
+        ctx.digest().await;
         temps_entities::error_events::Entity::find()
             .order_by_asc(temps_entities::error_events::Column::Id)
             .all(ctx._db.connection())
@@ -5337,6 +6601,10 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(INGEST_RETRY_AFTER_SECONDS)
         );
+        assert_eq!(
+            rate_limited.header("x-sentry-rate-limits"),
+            "60::key:unknown_key_budget"
+        );
     }
 
     /// `/envelope/` and `/store/` answer a 429 the same way the tunnel route
@@ -5381,6 +6649,11 @@ mod tests {
                         .and_then(|v| v.to_str().ok()),
                     Some(INGEST_RETRY_AFTER_SECONDS),
                     "a 429 must tell the client when to retry"
+                );
+                assert_eq!(
+                    response.header("x-sentry-rate-limits"),
+                    "60::project:rate_limited",
+                    "every category of the project is limited for the window"
                 );
                 return;
             }
@@ -5516,12 +6789,17 @@ mod tests {
                 Some(expected),
                 "Official SDK fixture failed; credential-bearing output suppressed"
             );
+            // Ingest acknowledges once an event is spooled; write what the SDK
+            // sent before any assertion reads the database.
+            self.ctx.digest().await;
             let stdout = std::str::from_utf8(&output.stdout).expect("SDK summary is not UTF8");
             serde_json::from_str(stdout.lines().last().expect("SDK summary missing"))
                 .expect("SDK summary is not JSON")
         }
         async fn events(&self, run: &str) -> Vec<(i32, serde_json::Value)> {
             use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            // Ingest only spools; store what was sent before reading it.
+            self.ctx.digest().await;
             self.ctx._db.connection().query_all(Statement::from_sql_and_values(DbBackend::Postgres,
                 "SELECT error_group_id,data FROM error_events WHERE project_id=$1 AND data #>> '{sentry,tags,synthetic.run}'=$2 ORDER BY id",
                 [self.ctx.project_id.into(),run.into()])).await.unwrap().into_iter().map(|r|(r.try_get("","error_group_id").unwrap(),r.try_get("","data").unwrap())).collect()

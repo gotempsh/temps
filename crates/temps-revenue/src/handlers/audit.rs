@@ -7,7 +7,6 @@
 //! structs serialize to JSON and are persisted by `temps-audit` through the
 //! shared `AuditLogger` trait.
 
-use anyhow::Result;
 use serde::Serialize;
 use temps_core::{AuditContext, AuditOperation};
 
@@ -17,6 +16,9 @@ pub struct RevenueIntegrationCreatedAudit {
     pub integration_id: i32,
     pub project_id: i32,
     pub provider: String,
+    /// False when the integration was created to get its webhook URL first
+    /// and is waiting for the signing secret.
+    pub has_secret: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +43,9 @@ pub struct RevenueIntegrationSecretRotatedAudit {
     pub integration_id: i32,
     pub project_id: i32,
     pub provider: String,
+    /// True when this was the integration's first secret, false when it
+    /// replaced one.
+    pub first_secret: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,9 +92,8 @@ macro_rules! impl_audit_operation {
                 &self.context.user_agent
             }
 
-            fn serialize(&self) -> Result<String> {
-                serde_json::to_string(self)
-                    .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation: {}", e))
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
             }
         }
     };

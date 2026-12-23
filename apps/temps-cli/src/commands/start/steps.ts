@@ -18,6 +18,11 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import {
   BUNDLED_SKILL,
+  CLICKHOUSE_CONTAINER,
+  CLICKHOUSE_DATABASE,
+  CLICKHOUSE_IMAGE,
+  CLICKHOUSE_USER,
+  CLICKHOUSE_VOLUME,
   DB_CONTAINER,
   DB_IMAGE,
   DB_NAME,
@@ -28,7 +33,13 @@ import {
   RELEASE_REPO,
   StartError,
   binaryPath,
+  clickhouseEnv,
+  clickhouseOf,
+  cosignVerifyArgs,
   databaseUrl,
+  attestationBuiltFromTag,
+  ghAttestationArgs,
+  manualVerifyCommands,
   isLocalServerCommand,
   isLocalState,
   localUrls,
@@ -37,6 +48,7 @@ import {
   parseLocalServerPids,
   pickRelease,
   releaseAssetUrl,
+  releaseIdentity,
   skillTargets,
   type Channel,
   type LocalPaths,
@@ -63,16 +75,17 @@ function appendCapped(text: string, chunk: Buffer): string {
 
 /**
  * Run a command to completion. Secrets go in `env`, never in `args`. Keeps
- * at most the last `MAX_CAPTURED_OUTPUT` characters of each stream.
+ * at most the last `MAX_CAPTURED_OUTPUT` characters of each stream. `env` is
+ * added to this process's environment; `exactEnv` replaces it.
  */
 export function run(
   command: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; exactEnv?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      env: { ...process.env, ...options.env },
+      env: options.exactEnv ?? { ...process.env, ...options.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -95,6 +108,19 @@ export function run(
 
 function lastLines(text: string, count = 8): string {
   return text.trim().split('\n').slice(-count).join('\n')
+}
+
+/**
+ * The end of a failed server command's output, safe to show. `temps setup` and
+ * `temps api-key` print the password or key they were given or made, and an
+ * error here reaches the terminal, or the transcript of the agent that ran us.
+ */
+function failureOutput(result: RunResult, state: LocalState): string {
+  let text = result.stderr.trim() ? result.stderr : result.stdout
+  for (const secret of [state.adminPassword, state.dbPassword, state.clickhousePassword]) {
+    if (secret) text = text.replaceAll(secret, '***').replaceAll(encodeURIComponent(secret), '***')
+  }
+  return lastLines(text.replace(/\b(tk|dt)_[A-Za-z0-9_-]+/g, '$1_***'))
 }
 
 // ── State ────────────────────────────────────────────────────────────────
@@ -374,6 +400,215 @@ async function sha256File(path: string): Promise<string> {
 }
 
 /**
+ * How the origin of a downloaded archive was established. A checksum from
+ * the same release proves integrity only: whoever can replace the archive
+ * can replace its checksum too.
+ */
+export type OriginCheck =
+  /** The Sigstore bundle verified with cosign, or the build attestation with gh. */
+  | { kind: 'cosign' | 'gh'; identity: string }
+  /** Signed, but neither cosign nor an authenticated gh is installed to check it. */
+  | { kind: 'unverified'; identity: string }
+  /** No signature published, accepted because of --allow-unsigned. */
+  | { kind: 'unsigned' }
+
+/**
+ * The warning to print when the archive just installed was not checked for
+ * origin, or null when it was. It goes to stderr whatever the output mode,
+ * so `--json` and quiet runs cannot hide it, and names the digest that was
+ * installed so the manual check can be tied to it.
+ */
+export function originWarning(
+  version: string,
+  target: string,
+  origin: OriginCheck | undefined,
+  sha256: string | undefined,
+): string | null {
+  const digest = sha256 ? ` (SHA-256 ${sha256})` : ''
+  if (origin?.kind === 'unsigned') {
+    return (
+      `Warning: Temps ${version} publishes no Sigstore signature; it was installed${digest} on its checksum alone ` +
+      'because --allow-unsigned was passed. Its origin was NOT verified.'
+    )
+  }
+  if (origin?.kind !== 'unverified') return null
+  return [
+    `Warning: the origin of Temps ${version} was NOT verified; only its checksum was${digest}. ` +
+      'Neither cosign nor a signed-in gh was available to check its signature.',
+    'Verify it yourself; the last command must print the same SHA-256:',
+    ...manualVerifyCommands(version, target).map((command) => `  ${command}`),
+  ].join('\n')
+}
+
+export interface OriginDeps {
+  /** The bundle body, or null when the release does not publish one (404). */
+  fetchBundle(url: string): Promise<string | null>
+  /** Run a tool; resolves null when it is not installed. */
+  runTool(command: string, args: readonly string[]): Promise<RunResult | null>
+}
+
+export interface BundleFetchOptions {
+  /** Attempts in total; transient failures (network, 408, 429, 5xx) are retried. */
+  attempts?: number
+  /** First pause between attempts, doubled each retry. */
+  baseDelayMs?: number
+  /** Deadline for each attempt, body included. */
+  timeoutMs?: number
+  /** A bundle larger than this is refused rather than buffered. */
+  maxBytes?: number
+}
+
+/** A bundle is about 10 KB; anything near this is not a Sigstore bundle. */
+export const MAX_BUNDLE_BYTES = 1024 * 1024
+
+/**
+ * Download a Sigstore bundle: null on 404 (the release publishes none),
+ * otherwise its body, read in chunks and refused past `maxBytes`. Network
+ * errors, timeouts and HTTP 408/429/5xx are retried with exponential
+ * backoff; any other status, or an oversized body, fails at once.
+ */
+export async function fetchSigstoreBundle(url: string, options: BundleFetchOptions = {}): Promise<string | null> {
+  const { attempts = 3, baseDelayMs = 1000, timeoutMs = 30_000, maxBytes = MAX_BUNDLE_BYTES } = options
+  let failure: StartError | undefined
+  for (let attempt = 0; attempt < Math.max(1, attempts); attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1)))
+    let response: Response
+    try {
+      response = await fetch(url, {
+        headers: { 'User-Agent': 'temps-cli' },
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'follow',
+      })
+    } catch (error) {
+      failure = new StartError('download', 'network', `Could not reach ${url}: ${(error as Error).message}`)
+      continue
+    }
+    if (response.status === 404) return null
+    if (!response.ok) {
+      const error = new StartError('download', 'http_error', `GET ${url} returned HTTP ${response.status}.`)
+      if (response.status >= 500 || response.status === 408 || response.status === 429) {
+        failure = error
+        continue
+      }
+      throw error
+    }
+    try {
+      return await readBounded(response, url, maxBytes)
+    } catch (error) {
+      if (error instanceof StartError) throw error
+      failure = new StartError('download', 'network', `Could not read ${url}: ${(error as Error).message}`)
+    }
+  }
+  throw new StartError(
+    'download',
+    failure?.reason ?? 'network',
+    `${failure?.message ?? `Could not download ${url}.`} Gave up after ${Math.max(1, attempts)} attempts.`,
+  )
+}
+
+async function readBounded(response: Response, url: string, maxBytes: number): Promise<string> {
+  const chunks: Uint8Array[] = []
+  let size = 0
+  if (response.body) {
+    const reader = response.body.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > maxBytes) {
+        await reader.cancel()
+        throw new StartError('download', 'bundle_too_large', `${url} is larger than ${maxBytes} bytes; refusing it as a signature bundle.`)
+      }
+      chunks.push(value)
+    }
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+const originDeps: OriginDeps = {
+  fetchBundle: (url) => fetchSigstoreBundle(url),
+  async runTool(command, args) {
+    try {
+      return await run(command, args, { timeoutMs: 120_000 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  },
+}
+
+/**
+ * Check who published `archive`, the same way install.sh does. The release
+ * must publish a Sigstore bundle unless `allowUnsigned` (only releases from
+ * before signing lack one). cosign verifies it with the identity pinned to
+ * the release workflow at `version`; without cosign an authenticated `gh`
+ * verifies the build attestation; with neither, the result says the origin
+ * was not verified. Any check that runs and fails throws, `allowUnsigned`
+ * or not.
+ */
+export async function verifyArchiveOrigin(
+  archive: string,
+  version: string,
+  target: string,
+  allowUnsigned: boolean,
+  deps: OriginDeps = originDeps,
+): Promise<OriginCheck> {
+  const asset = `${target}.tar.gz`
+  const identity = releaseIdentity(version)
+  const bundleText = await deps.fetchBundle(releaseAssetUrl(version, target, '.tar.gz.sigstore.json'))
+  if (bundleText === null) {
+    if (allowUnsigned) return { kind: 'unsigned' }
+    throw new StartError(
+      'download',
+      'unsigned_release',
+      `Release ${version} publishes no Sigstore signature for ${asset} (no ${asset}.sigstore.json asset), ` +
+        'so its origin cannot be verified. Nothing was installed. Releases published before signing was ' +
+        `introduced have none; to run one anyway on its checksum alone: temps start --runtime-version ${version} --allow-unsigned`,
+    )
+  }
+  const bundle = `${archive}.sigstore.json`
+  await writeFile(bundle, bundleText, { mode: 0o600 })
+  try {
+    const cosign = await deps.runTool('cosign', cosignVerifyArgs(archive, bundle, version))
+    if (cosign) {
+      if (cosign.code !== 0) {
+        throw new StartError(
+          'download',
+          'signature_failed',
+          `The ${asset} archive for ${version} is not signed by ${identity}; it may have been tampered with. ` +
+            `Nothing was installed. cosign said: ${lastLines(cosign.stderr || cosign.stdout, 4)}`,
+        )
+      }
+      return { kind: 'cosign', identity }
+    }
+  } finally {
+    await rm(bundle, { force: true })
+  }
+  const auth = await deps.runTool('gh', ['auth', 'status'])
+  if (auth && auth.code === 0) {
+    const gh = await deps.runTool('gh', ghAttestationArgs(archive, version))
+    if (!gh || gh.code !== 0) {
+      throw new StartError(
+        'download',
+        'signature_failed',
+        `The ${asset} archive for ${version} has no build attestation from ${identity}; it may have been ` +
+          `tampered with. Nothing was installed. gh said: ${lastLines(gh?.stderr || gh?.stdout || '', 4)}`,
+      )
+    }
+    if (!attestationBuiltFromTag(gh.stdout, version)) {
+      throw new StartError(
+        'download',
+        'signature_failed',
+        `The ${asset} archive for ${version} is attested by ${identity}, but not as built from ` +
+          `refs/tags/${version}; it may have been tampered with. Nothing was installed.`,
+      )
+    }
+    return { kind: 'gh', identity }
+  }
+  return { kind: 'unverified', identity }
+}
+
+/**
  * Download, verify and unpack the server binary for `version`. A version
  * already on disk is reused, so later starts need no network.
  */
@@ -381,7 +616,8 @@ export async function ensureBinary(
   paths: LocalPaths,
   version: string,
   target: string,
-): Promise<{ path: string; downloaded: boolean; bytes: number }> {
+  allowUnsigned = false,
+): Promise<{ path: string; downloaded: boolean; bytes: number; origin?: OriginCheck; sha256?: string }> {
   const bin = binaryPath(paths, version)
   if (existsSync(bin)) return { path: bin, downloaded: false, bytes: 0 }
 
@@ -407,6 +643,7 @@ export async function ensureBinary(
         `The ${target} archive for ${version} failed its checksum (expected ${expected}, got ${actual}). Nothing was installed.`,
       )
     }
+    const origin = await verifyArchiveOrigin(archive, version, target, allowUnsigned)
     const untar = await run('tar', ['-xzf', archive, '-C', staging], { timeoutMs: 120_000 })
     if (untar.code !== 0) {
       throw new StartError('download', 'extract_failed', `Could not unpack ${archive}: ${lastLines(untar.stderr, 3)}`)
@@ -418,7 +655,7 @@ export async function ensureBinary(
     await chmod(join(staging, 'temps'), 0o755)
     await rm(dir, { recursive: true, force: true })
     await rename(staging, dir)
-    return { path: bin, downloaded: true, bytes: statSync(bin).size }
+    return { path: bin, downloaded: true, bytes: statSync(bin).size, origin, sha256: actual }
   } catch (error) {
     await rm(staging, { recursive: true, force: true })
     throw error
@@ -427,12 +664,16 @@ export async function ensureBinary(
 
 // ── Database ─────────────────────────────────────────────────────────────
 
-async function docker(args: readonly string[], options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<RunResult> {
-  return run('docker', args, { timeoutMs: 60_000, ...options })
-}
+/** Runs one `docker` command. Tests pass a stand-in. */
+export type DockerRunner = (
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+) => Promise<RunResult>
 
-export async function containerState(name: string): Promise<'missing' | 'running' | 'stopped'> {
-  const result = await docker(['inspect', '--format', '{{.State.Running}}', name], { timeoutMs: 15_000 })
+const docker: DockerRunner = (args, options = {}) => run('docker', args, { timeoutMs: 60_000, ...options })
+
+export async function containerState(name: string, dockerRun: DockerRunner = docker): Promise<'missing' | 'running' | 'stopped'> {
+  const result = await dockerRun(['inspect', '--format', '{{.State.Running}}', name], { timeoutMs: 15_000 })
   if (result.code !== 0) return 'missing'
   return result.stdout.trim() === 'true' ? 'running' : 'stopped'
 }
@@ -495,18 +736,123 @@ export async function ensureDatabase(state: LocalState): Promise<{ created: bool
   )
 }
 
+/** Whether ClickHouse answers a query on `port` with `password`. Tests pass a stand-in. */
+export type ClickHouseProbe = (port: number, password: string) => Promise<boolean>
+
+/**
+ * Ask ClickHouse's HTTP port on the host for `SELECT 1`, as the server will
+ * connect. A probe inside the container is not enough: on a first start the
+ * image runs a temporary server there to create the user and database, which
+ * answers before the published port does. The password travels in a header.
+ */
+export const clickhouseAnswers: ClickHouseProbe = async (port, password) => {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/?database=${CLICKHOUSE_DATABASE}&query=SELECT%201`, {
+      headers: { 'X-ClickHouse-User': CLICKHOUSE_USER, 'X-ClickHouse-Key': password },
+      signal: AbortSignal.timeout(3_000),
+    })
+    return response.ok && (await response.text()).trim() === '1'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Start the local ClickHouse, creating it on first run, and wait until its
+ * published port answers a query. Like the database, its password reaches
+ * `docker run` through the environment only.
+ */
+export async function ensureClickHouse(
+  state: LocalState,
+  dockerRun: DockerRunner = docker,
+  wait: { timeoutMs: number; pollMs: number } = { timeoutMs: 90_000, pollMs: 250 },
+  probe: ClickHouseProbe = clickhouseAnswers,
+): Promise<{ created: boolean; pulled: boolean }> {
+  const clickhouse = clickhouseOf(state)
+  if (!clickhouse) {
+    throw new StartError('clickhouse', 'no_settings', 'The state file has no ClickHouse port or password.')
+  }
+  const current = await containerState(CLICKHOUSE_CONTAINER, dockerRun)
+  let created = false
+  let pulled = false
+  if (current === 'stopped') {
+    const started = await dockerRun(['start', CLICKHOUSE_CONTAINER])
+    if (started.code !== 0) {
+      throw new StartError('clickhouse', 'start_failed', `Could not start ${CLICKHOUSE_CONTAINER}: ${lastLines(started.stderr, 3)}`)
+    }
+  } else if (current === 'missing') {
+    const image = await dockerRun(['image', 'inspect', CLICKHOUSE_IMAGE], { timeoutMs: 15_000 })
+    if (image.code !== 0) {
+      const pull = await dockerRun(['pull', '--quiet', CLICKHOUSE_IMAGE], { timeoutMs: 20 * 60_000 })
+      if (pull.code !== 0) {
+        throw new StartError('clickhouse', 'pull_failed', `Could not pull ${CLICKHOUSE_IMAGE}: ${lastLines(pull.stderr, 3)}`)
+      }
+      pulled = true
+    }
+    const result = await dockerRun(
+      [
+        'run', '-d',
+        '--name', CLICKHOUSE_CONTAINER,
+        '--label', 'sh.temps.local=clickhouse',
+        '--restart', 'unless-stopped',
+        '--ulimit', 'nofile=262144:262144',
+        '-e', `CLICKHOUSE_USER=${CLICKHOUSE_USER}`,
+        '-e', `CLICKHOUSE_DB=${CLICKHOUSE_DATABASE}`,
+        '-e', 'CLICKHOUSE_PASSWORD',
+        '-v', `${CLICKHOUSE_VOLUME}:/var/lib/clickhouse`,
+        '-p', `127.0.0.1:${clickhouse.port}:8123`,
+        CLICKHOUSE_IMAGE,
+      ],
+      { env: { CLICKHOUSE_PASSWORD: clickhouse.password } },
+    )
+    if (result.code !== 0) {
+      throw new StartError('clickhouse', 'run_failed', `Could not create ${CLICKHOUSE_CONTAINER}: ${lastLines(result.stderr, 3)}`)
+    }
+    created = true
+  }
+
+  const deadline = Date.now() + wait.timeoutMs
+  do {
+    if (await probe(clickhouse.port, clickhouse.password)) return { created, pulled }
+    await new Promise((resolve) => setTimeout(resolve, wait.pollMs))
+  } while (Date.now() < deadline)
+  const logs = await dockerRun(['logs', '--tail', '20', CLICKHOUSE_CONTAINER])
+  throw new StartError(
+    'clickhouse',
+    'not_ready',
+    `${CLICKHOUSE_CONTAINER} did not answer within ${Math.round(wait.timeoutMs / 1000)}s. Last log lines:\n${lastLines(logs.stdout + logs.stderr)}`,
+  )
+}
+
 // ── Platform setup and API key ───────────────────────────────────────────
 
 /**
  * Environment for every invocation of the server binary. The network name
  * scopes this install's containers (see `DOCKER_NETWORK`).
  */
-function serverEnv(state: LocalState, paths: LocalPaths): NodeJS.ProcessEnv {
+export function serverEnv(state: LocalState, paths: LocalPaths): NodeJS.ProcessEnv {
   return {
     TEMPS_DATABASE_URL: databaseUrl(state),
     TEMPS_DATA_DIR: paths.data,
     TEMPS_NETWORK_NAME: DOCKER_NETWORK,
+    ...clickhouseEnv(state),
   }
+}
+
+/**
+ * The whole environment of a `temps` process run for this install: this
+ * process's, without any ClickHouse settings, then `serverEnv`. A shell that
+ * exports `TEMPS_CLICKHOUSE_*` would otherwise point an install without
+ * ClickHouse (`--no-clickhouse`, or one made before `start` ran it) at that
+ * ClickHouse, away from the history it keeps in TimescaleDB.
+ */
+export function serverProcessEnv(
+  state: LocalState,
+  paths: LocalPaths,
+  inherited: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const kept = Object.entries(inherited).filter(([name]) => !name.startsWith('TEMPS_CLICKHOUSE_'))
+  return { ...Object.fromEntries(kept), ...serverEnv(state, paths) }
 }
 
 /**
@@ -527,7 +873,7 @@ export async function runSetup(bin: string, state: LocalState, paths: LocalPaths
       '--output-format', 'json',
     ],
     {
-      env: { ...serverEnv(state, paths), TEMPS_ADMIN_PASSWORD: state.adminPassword },
+      exactEnv: { ...serverProcessEnv(state, paths), TEMPS_ADMIN_PASSWORD: state.adminPassword },
       timeoutMs: 5 * 60_000,
     },
   )
@@ -535,7 +881,7 @@ export async function runSetup(bin: string, state: LocalState, paths: LocalPaths
     throw new StartError(
       'setup',
       'setup_failed',
-      `\`temps setup\` exited with ${result.code}:\n${lastLines(result.stderr || result.stdout)}`,
+      `\`temps setup\` exited with ${result.code}:\n${failureOutput(result, state)}`,
     )
   }
   const output = parseJsonOutput<{ success?: boolean; message?: string }>(result.stdout, 'setup')
@@ -558,10 +904,10 @@ export async function mintApiKey(bin: string, state: LocalState, paths: LocalPat
     bin,
     // No --email: older releases lack it, and the local admin is the only user.
     ['api-key', '--name', name, '--role', 'admin', '--output-format', 'json'],
-    { env: serverEnv(state, paths), timeoutMs: 60_000 },
+    { exactEnv: serverProcessEnv(state, paths), timeoutMs: 60_000 },
   )
   if (result.code !== 0) {
-    throw new StartError('api_key', 'mint_failed', `\`temps api-key\` exited with ${result.code}:\n${lastLines(result.stderr || result.stdout)}`)
+    throw new StartError('api_key', 'mint_failed', `\`temps api-key\` exited with ${result.code}:\n${failureOutput(result, state)}`)
   }
   const output = parseJsonOutput<{ api_key?: string; key_prefix?: string }>(result.stdout, 'api-key')
   if (!output.api_key) {
@@ -593,7 +939,7 @@ export async function startServer(bin: string, state: LocalState, paths: LocalPa
       {
         detached: true,
         stdio: ['ignore', log, log],
-        env: { ...process.env, ...serverEnv(state, paths) },
+        env: serverProcessEnv(state, paths),
       },
     )
     if (!child.pid) {
@@ -719,6 +1065,15 @@ export async function stopDatabase(): Promise<boolean> {
   const result = await docker(['stop', DB_CONTAINER])
   if (result.code !== 0) {
     throw new StartError('database', 'stop_failed', `Could not stop ${DB_CONTAINER}: ${lastLines(result.stderr, 3)}`)
+  }
+  return true
+}
+
+export async function stopClickHouse(dockerRun: DockerRunner = docker): Promise<boolean> {
+  if ((await containerState(CLICKHOUSE_CONTAINER, dockerRun)) !== 'running') return false
+  const result = await dockerRun(['stop', CLICKHOUSE_CONTAINER])
+  if (result.code !== 0) {
+    throw new StartError('clickhouse', 'stop_failed', `Could not stop ${CLICKHOUSE_CONTAINER}: ${lastLines(result.stderr, 3)}`)
   }
   return true
 }
@@ -865,15 +1220,20 @@ export async function sandboxContainers(): Promise<string[]> {
 }
 
 /**
- * Remove the database container, its volume and everything in
- * `~/.temps/local` except the downloaded binaries (so starting fresh does
+ * Remove the database and ClickHouse containers, their volumes and everything
+ * in `~/.temps/local` except the downloaded binaries (so starting fresh does
  * not download Temps again) and the lock the caller holds.
  */
-export async function deleteLocalData(paths: LocalPaths): Promise<void> {
-  await docker(['rm', '-f', DB_CONTAINER])
-  const volume = await docker(['volume', 'rm', DB_VOLUME])
-  if (volume.code !== 0 && !/no such volume/i.test(volume.stderr)) {
-    throw new StartError('database', 'volume_rm_failed', `Could not remove volume ${DB_VOLUME}: ${lastLines(volume.stderr, 3)}`)
+export async function deleteLocalData(paths: LocalPaths, dockerRun: DockerRunner = docker): Promise<void> {
+  for (const [container, volumeName] of [
+    [DB_CONTAINER, DB_VOLUME],
+    [CLICKHOUSE_CONTAINER, CLICKHOUSE_VOLUME],
+  ] as const) {
+    await dockerRun(['rm', '-f', container])
+    const volume = await dockerRun(['volume', 'rm', volumeName])
+    if (volume.code !== 0 && !/no such volume/i.test(volume.stderr)) {
+      throw new StartError('database', 'volume_rm_failed', `Could not remove volume ${volumeName}: ${lastLines(volume.stderr, 3)}`)
+    }
   }
   if (!existsSync(paths.root)) return
   for (const entry of await readdir(paths.root)) {

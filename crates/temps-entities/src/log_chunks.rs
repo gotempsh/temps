@@ -64,6 +64,10 @@ pub struct Model {
     pub deleted_at: Option<DBDateTime>,
     /// ADR-047: when the chunk's lines were accepted by the line index.
     pub indexed_at: Option<DBDateTime>,
+    /// The source chunks of a merged chunk whose compaction swap has not
+    /// finished; `None` once the sources are retired, and for every chunk
+    /// that is not a merge.
+    pub merged_from: Option<Vec<Uuid>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

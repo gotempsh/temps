@@ -51,6 +51,27 @@ export function sentryPairs(value: unknown): Array<[string, string]> {
     ])
 }
 
+/**
+ * The text of a captured message: the rendered `logentry`, or its template
+ * when the SDK sent no rendered one, or the legacy top-level `message`.
+ */
+export function sentryMessage(event: SentryEvent): string | null {
+  const { message, logentry } = event.sentry
+  const legacy =
+    typeof message === 'string'
+      ? message
+      : message?.formatted || message?.message
+  return legacy || logentry?.formatted || logentry?.message || null
+}
+
+/** What an event says: its exception's value, else its message. */
+export function sentryEventTitle(
+  event: SentryEvent,
+  mainException?: { value?: string | null }
+): string {
+  return mainException?.value || sentryMessage(event) || 'Event'
+}
+
 /** Use native stack normalization without modifying the original source event. */
 export function sentryExceptions(event: SentryEvent): SentryException[] {
   const source = Array.isArray(event.sentry.exception)
@@ -60,16 +81,10 @@ export function sentryExceptions(event: SentryEvent): SentryException[] {
     ? { frames: event.stack_trace }
     : event.sentry.stacktrace
   if (source.length === 0 && fallback?.frames.length) {
-    const message = event.sentry.message
     return [
       {
         type: 'Message',
-        value:
-          typeof message === 'string'
-            ? message
-            : (message?.formatted ??
-              event.sentry.logentry?.formatted ??
-              'Message'),
+        value: sentryMessage(event) ?? 'Message',
         stacktrace: fallback,
       },
     ]

@@ -14,15 +14,15 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, Set};
 use std::path::PathBuf;
 use std::sync::Arc;
-use temps_database::test_utils::TestDatabase;
 use temps_deployer::{docker::DockerRuntime, ContainerDeployer, ImageBuilder};
+use temps_deployment_logs::LogService;
 use temps_deployments::services::{WorkflowExecutionService, WorkflowPlanner};
 use temps_deployments::CronConfigService;
 use temps_entities::upstream_config::UpstreamList;
 use temps_entities::{deployment_containers, deployments, environments, preset::Preset, projects};
 use temps_git::{GitProviderManagerError, GitProviderManagerTrait, RepositoryInfo};
-use temps_logs::LogService;
 use temps_screenshots::ScreenshotService;
+use temps_test_utils::TestDatabase;
 
 /// Mock GitProviderManager that copies from local fixture directory
 struct LocalFixtureGitProvider {
@@ -475,6 +475,15 @@ async fn test_workflow_execution_service_with_real_jobs() {
         screenshot_service.clone(),
         Arc::new(temps_deployments::jobs::DeploymentCaptureGuard::default()),
         docker,
+        Arc::new(
+            temps_deployments::services::ci_dispatch::CiDispatchService::new(
+                db.clone(),
+                encryption_service.clone(),
+                config_service.data_dir(),
+            )
+            .expect("CI dispatch service"),
+        ),
+        temps_registry_logins::NoRegistryLogins::source(),
     ));
 
     // Execute the workflow

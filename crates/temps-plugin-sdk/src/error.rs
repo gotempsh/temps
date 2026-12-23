@@ -33,7 +33,13 @@ pub enum PluginSdkError {
     ChannelClosed,
 
     #[error("Platform returned error ({code}): {message}")]
-    PlatformError { code: String, message: String },
+    PlatformError {
+        code: String,
+        message: String,
+        /// Which step of the authorization refused the call, when the
+        /// platform says: see [`PluginSdkError::denial_reason`].
+        reason: Option<temps_plugin_protocol::DenialReason>,
+    },
 
     #[error("Failed to deserialize platform response: {reason}")]
     Deserialization { reason: String },
@@ -55,7 +61,7 @@ pub enum PluginSdkError {
     #[error(
         "No platform actor is available for this call. Platform API calls must be made while \
          serving a request from a signed-in user, and the plugin manifest must declare an \
-         api_read or api_write capability."
+         api_read or api_write capability, or request a platform permission."
     )]
     NoActor,
 
@@ -86,4 +92,15 @@ pub enum PluginSdkError {
         path: String,
         body: String,
     },
+}
+
+impl PluginSdkError {
+    /// Why the platform refused a call, so a plugin can tell its user what to
+    /// do: ask an administrator for a grant, or pick another project.
+    pub fn denial_reason(&self) -> Option<temps_plugin_protocol::DenialReason> {
+        match self {
+            Self::PlatformError { reason, .. } => *reason,
+            _ => None,
+        }
+    }
 }

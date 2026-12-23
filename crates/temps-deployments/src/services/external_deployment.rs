@@ -11,6 +11,8 @@ use tracing::{debug, error, info};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalImage {
     pub id: String,
+    /// The project it was pushed to; no other project sees it.
+    pub project_id: i32,
     pub image_ref: String,
     pub digest: Option<String>,
     pub size: Option<u64>,
@@ -173,12 +175,16 @@ impl ExternalDeploymentManager {
             .write()
             .map_err(|e| format!("Failed to acquire write lock: {}", e))?;
 
-        // Check if image already exists
+        // Only this project's images: whether another project registered the
+        // same reference is not this caller's to know.
         if images
-            .iter()
-            .any(|(_, img)| img.image_ref == image.image_ref)
+            .values()
+            .any(|img| img.project_id == image.project_id && img.image_ref == image.image_ref)
         {
-            let msg = format!("Image {} already registered", image.image_ref);
+            let msg = format!(
+                "Image {} already registered in project {}",
+                image.image_ref, image.project_id
+            );
             error!("{}", msg);
             return Err(msg);
         }
@@ -189,30 +195,27 @@ impl ExternalDeploymentManager {
         Ok(image)
     }
 
-    /// Get a registered external image by ID
-    pub fn get_image(&self, image_id: &str) -> Option<ExternalImage> {
+    /// Get an image registered in `project_id`
+    pub fn get_image(&self, project_id: i32, image_id: &str) -> Option<ExternalImage> {
         self.images
             .read()
             .ok()
             .and_then(|images| images.get(image_id).cloned())
+            .filter(|image| image.project_id == project_id)
     }
 
-    /// Get image by image reference string
-    pub fn get_image_by_ref(&self, image_ref: &str) -> Option<ExternalImage> {
-        self.images.read().ok().and_then(|images| {
-            images
-                .iter()
-                .find(|(_, img)| img.image_ref == image_ref)
-                .map(|(_, img)| img.clone())
-        })
-    }
-
-    /// List all registered external images
-    pub fn list_images(&self) -> Vec<ExternalImage> {
+    /// List the images registered in `project_id`
+    pub fn list_images(&self, project_id: i32) -> Vec<ExternalImage> {
         self.images
             .read()
             .ok()
-            .map(|images| images.values().cloned().collect())
+            .map(|images| {
+                images
+                    .values()
+                    .filter(|image| image.project_id == project_id)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -307,51 +310,57 @@ mod tests {
         );
     }
 
+    fn image(id: &str, project_id: i32, image_ref: &str) -> ExternalImage {
+        ExternalImage {
+            id: id.to_string(),
+            project_id,
+            image_ref: image_ref.to_string(),
+            digest: None,
+            size: None,
+            pushed_at: Utc::now(),
+            metadata: None,
+        }
+    }
+
     #[test]
     fn test_push_and_retrieve_image() {
         let manager = ExternalDeploymentManager::new();
-        let image = ExternalImage {
-            id: "img_1".to_string(),
-            image_ref: "myapp:v1.0".to_string(),
-            digest: Some("sha256:abc123".to_string()),
-            size: Some(1024 * 1024),
-            pushed_at: Utc::now(),
-            metadata: None,
-        };
+        manager
+            .push_image(image("img_1", 3, "myapp:v1.0"))
+            .expect("the image is new");
 
-        let result = manager.push_image(image.clone());
-        assert!(result.is_ok());
-
-        let retrieved = manager.get_image("img_1");
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().image_ref, "myapp:v1.0");
+        let retrieved = manager.get_image(3, "img_1").expect("it was pushed");
+        assert_eq!(retrieved.image_ref, "myapp:v1.0");
     }
 
     #[test]
     fn test_duplicate_image_rejection() {
         let manager = ExternalDeploymentManager::new();
-        let image = ExternalImage {
-            id: "img_1".to_string(),
-            image_ref: "myapp:v1.0".to_string(),
-            digest: None,
-            size: None,
-            pushed_at: Utc::now(),
-            metadata: None,
-        };
+        manager.push_image(image("img_1", 3, "myapp:v1.0")).unwrap();
 
-        manager.push_image(image.clone()).unwrap();
+        let error = manager
+            .push_image(image("img_2", 3, "myapp:v1.0"))
+            .unwrap_err();
+        assert!(error.contains("myapp:v1.0"), "{error}");
+    }
 
-        let duplicate = ExternalImage {
-            id: "img_2".to_string(),
-            image_ref: "myapp:v1.0".to_string(),
-            digest: None,
-            size: None,
-            pushed_at: Utc::now(),
-            metadata: None,
-        };
+    #[test]
+    fn images_of_another_project_are_invisible() {
+        let manager = ExternalDeploymentManager::new();
+        manager.push_image(image("img_1", 3, "myapp:v1.0")).unwrap();
 
-        let result = manager.push_image(duplicate);
-        assert!(result.is_err());
+        assert!(manager.get_image(4, "img_1").is_none());
+        assert!(manager.list_images(4).is_empty());
+        // Neither can a push tell which references other projects registered.
+        manager
+            .push_image(image("img_2", 4, "myapp:v1.0"))
+            .expect("another project's reference is not a duplicate");
+
+        for (project_id, id) in [(3, "img_1"), (4, "img_2")] {
+            let listed = manager.list_images(project_id);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, id);
+        }
     }
 
     fn record(operation: DeploymentOperation, status: OperationStatus) -> OperationResult {

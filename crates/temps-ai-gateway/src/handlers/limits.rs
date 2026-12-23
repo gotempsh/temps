@@ -8,7 +8,6 @@
 //! instance-wide defaults, which override the built-in default. In every
 //! request/response a `null` limit inherits and `0` means unlimited.
 
-use anyhow::Result as AnyhowResult;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -18,13 +17,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::RequireAuth;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard};
+use temps_authz::RequireAuth;
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard};
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
+use crate::error::AiGatewayError;
 use crate::handlers::types::AiGatewayAppState;
 use crate::services::limits_service::{
     EffectiveLimits, LimitScope, LimitSettings, DEFAULT_MAX_REQUESTS_PER_MINUTE,
@@ -178,15 +178,14 @@ impl AuditOperation for AiGatewayLimitsUpdatedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> AnyhowResult<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation: {e}"))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
 async fn audit_limits_change(
     app_state: &AiGatewayAppState,
-    auth: &temps_auth::AuthContext,
+    auth: &temps_authz::AuthContext,
     metadata: &RequestMetadata,
     scope: String,
     settings: LimitSettings,
@@ -213,7 +212,7 @@ async fn audit_limits_change(
 /// Limits and spend are an operator view over every project. `AiGatewayRead`
 /// is held by ordinary users and readers, and would expose other projects'
 /// limits and month-to-date spend, so reads require an administrator.
-fn require_limits_reader(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
+fn require_limits_reader(auth: &temps_authz::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, SystemAdmin);
     Ok(())
 }
@@ -223,7 +222,7 @@ fn require_limits_reader(auth: &temps_auth::AuthContext) -> Result<(), Problem> 
 /// to one project, and a limit write on any project (or the instance default
 /// every project inherits) would let it raise its own spend cap or zero
 /// another project's.
-fn require_limits_writer(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
+fn require_limits_writer(auth: &temps_authz::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, AiGatewayWrite);
     permission_guard!(auth, SystemAdmin);
     Ok(())
@@ -251,7 +250,7 @@ async fn get_limits_overview(
 ) -> Result<impl IntoResponse, Problem> {
     require_limits_reader(&auth)?;
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let instance = app_state
         .limits_service
@@ -308,10 +307,19 @@ async fn update_instance_limits(
     Ok(Json(LimitSettingsBody::from(saved)))
 }
 
-async fn project_limits_response(
+pub(crate) async fn project_limits_response(
     app_state: &AiGatewayAppState,
     project_id: i32,
 ) -> Result<ProjectLimitsResponse, Problem> {
+    Ok(read_project_limits(app_state, project_id).await?)
+}
+
+/// [`project_limits_response`] with the service's typed error, for callers
+/// that decide themselves what a failure shows.
+pub(crate) async fn read_project_limits(
+    app_state: &AiGatewayAppState,
+    project_id: i32,
+) -> Result<ProjectLimitsResponse, AiGatewayError> {
     let stored = app_state
         .limits_service
         .get_settings(LimitScope::Project(project_id))
@@ -321,7 +329,10 @@ async fn project_limits_response(
         .limits_service
         .effective_limits(project_id)
         .await?;
-    let month_spend_microcents = app_state.limits_service.month_spend(project_id).await?;
+    let month_spend_microcents = app_state
+        .limits_service
+        .reported_month_spend(project_id)
+        .await?;
     Ok(ProjectLimitsResponse {
         project_id,
         stored: stored.into(),
@@ -437,8 +448,8 @@ async fn reset_project_limits(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use temps_auth::permissions::Role;
-    use temps_auth::AuthContext;
+    use temps_authz::permissions::Role;
+    use temps_authz::AuthContext;
     use temps_entities::users;
 
     fn test_auth(role: Role) -> AuthContext {
@@ -493,8 +504,8 @@ mod tests {
     #[test]
     fn custom_ai_gateway_write_without_system_admin_cannot_write_limits() {
         let mut auth = test_auth(Role::Reader);
-        auth.custom_permissions = Some(vec![temps_auth::permissions::Permission::AiGatewayWrite]);
-        assert!(auth.has_permission(&temps_auth::permissions::Permission::AiGatewayWrite));
+        auth.custom_permissions = Some(vec![temps_authz::permissions::Permission::AiGatewayWrite]);
+        assert!(auth.has_permission(&temps_authz::permissions::Permission::AiGatewayWrite));
         let err = require_limits_writer(&auth)
             .expect_err("ai_gateway:write alone is not an operator grant");
         assert_eq!(err.status_code, StatusCode::FORBIDDEN);

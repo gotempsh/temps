@@ -15,12 +15,10 @@ use axum::http::HeaderName;
 use pingora::server::RunArgs;
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::listeners::TlsAccept;
+use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
-use pingora_openssl::pkey::PKey;
-use pingora_openssl::ssl::NameType;
-use pingora_openssl::x509::X509;
+use pingora_openssl::ssl::{NameType, SslContextBuilder};
 use pingora_proxy::ProxyServiceBuilder;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +28,7 @@ use temps_config::ServerConfig;
 use temps_core::plugin::{ServiceRegistrationContext, TempsPlugin};
 use temps_database::DbConnection;
 use temps_routes::CachedPeerTable;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use async_trait::async_trait;
 use std::future::Future;
@@ -40,6 +38,54 @@ use std::pin::Pin;
 /// two seconds bounds the delay after an admin save without querying on traffic.
 const FORWARDED_IP_TRUST_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Bytes a downstream connection buffers before writing to the socket.
+///
+/// Pingora's default is 1,460 (one MSS). The response header goes into that
+/// buffer, and a body longer than what is left flushes the header on its
+/// own, so every response over about 1.2 KB cost two sends to the client.
+/// At 4 KiB the header and a small body leave in one send. A larger body
+/// bypasses the buffer exactly as before, and a body written in small
+/// pieces is flushed by Pingora at the end of the response, as before.
+/// Cost: 2.6 KB more per open connection than Pingora's default.
+const DOWNSTREAM_WRITE_BUFFER: usize = 4 * 1024;
+
+/// Bytes a client connection buffers in front of its reads: none.
+///
+/// Pingora's default gives every connection a 64 KiB read buffer, allocated
+/// at accept and held for the connection's life, idle or not: 64 GB for a
+/// million keep-alive connections.
+///
+/// Over plain HTTP it buys little. Pingora reads request headers and bodies
+/// into its own buffers, and a read larger than the buffer bypasses it
+/// anyway, so without one a read goes straight into Pingora's buffer, one
+/// copy fewer.
+///
+/// Over TLS a buffer saves a `recv`: OpenSSL asks for a record's 5-byte
+/// header and then for its body. But OpenSSL has a record-sized buffer of its
+/// own, which it frees while the connection has nothing to read, and
+/// [`read_records_in_one_recv`] makes it fill that from the socket in one go.
+/// That is the saving without a second buffer held on every open connection.
+const DOWNSTREAM_READ_BUFFER: usize = 0;
+
+/// Buffering for a client-facing listener.
+fn downstream_l4_buffer() -> L4BufferSettings {
+    L4BufferSettings::new(DOWNSTREAM_READ_BUFFER, DOWNSTREAM_WRITE_BUFFER)
+}
+
+/// Make OpenSSL read whatever the socket has ready, up to its record buffer,
+/// instead of exactly the bytes it needs next: one `recv` for a record's
+/// header and body, and often for several records, where it otherwise makes
+/// two for each. TLS listeners depend on it: they have no read buffer of their
+/// own ([`DOWNSTREAM_READ_BUFFER`]).
+fn read_records_in_one_recv(context: &mut SslContextBuilder) {
+    context.set_read_ahead(true);
+}
+
+/// A plain TCP client-facing listener.
+fn downstream_tcp_listener(address: &str) -> ListenerConfig {
+    ListenerConfig::tcp(address).l4_buffer(downstream_l4_buffer())
+}
+
 /// Apply setup's TLS ownership before accepting requests. External proxies
 /// reach the origin over HTTP even when the public origin is HTTPS. Reuse the
 /// global redirect gate so project overrides and cached certificates cannot
@@ -48,13 +94,19 @@ async fn load_https_redirect_policy(
     config_service: &temps_config::ConfigService,
     explicitly_disabled: bool,
 ) -> Result<bool> {
-    let external_tls = config_service
+    Ok(explicitly_disabled || load_external_tls(config_service).await?)
+}
+
+/// Whether TLS ends in front of this proxy. Kept apart from the redirect gate
+/// because an explicit `console_force_https` outranks the operator's
+/// `--disable-https-redirect` switch, but never this.
+async fn load_external_tls(config_service: &temps_config::ConfigService) -> Result<bool> {
+    config_service
         .external_tls_enabled()
         .await
         .map_err(|error| {
             anyhow::anyhow!("Cannot start proxy: failed to load external TLS policy: {error}")
-        })?;
-    Ok(explicitly_disabled || external_tls)
+        })
 }
 
 /// `None` means the settings read failed. Keep the last known value until a
@@ -73,13 +125,14 @@ fn apply_forwarded_ip_trust_refresh(
 /// ignored and loopback is used as the client IP for IP-based controls.
 async fn load_initial_forwarded_ip_trust(
     config_service: &temps_config::ConfigService,
-) -> Result<(bool, Option<Arc<HeaderName>>)> {
+) -> Result<(bool, Option<Arc<HeaderName>>, bool)> {
     let settings = config_service.get_settings().await.map_err(|error| {
         anyhow::anyhow!("Cannot start proxy: failed to load forwarded-IP trust setting: {error}")
     })?;
     Ok((
         settings.trust_loopback_forwarded_ip(),
         loopback_ja4_header(&settings),
+        settings.expose_platform_identity(),
     ))
 }
 
@@ -88,6 +141,7 @@ async fn load_initial_forwarded_ip_trust(
 #[derive(Debug)]
 struct LoopbackTrust {
     forwarded_ip: Arc<AtomicBool>,
+    expose_platform_identity: Arc<AtomicBool>,
     /// The header such a peer sends the visitor's JA4 in (ADR 066, D4).
     ja4_header: Arc<ArcSwapOption<HeaderName>>,
 }
@@ -96,9 +150,9 @@ struct LoopbackTrust {
 /// can be written by other means; a name the rule refuses is ignored rather
 /// than trusted, so the proxy never strips a header such as `Authorization`
 /// from every request.
-fn loopback_ja4_header(settings: &temps_core::AppSettings) -> Option<Arc<HeaderName>> {
+fn loopback_ja4_header(settings: &temps_config::AppSettings) -> Option<Arc<HeaderName>> {
     let stored = settings.loopback_ja4_header.as_deref()?;
-    let name = match temps_core::normalize_loopback_ja4_header(Some(stored)) {
+    let name = match temps_config::normalize_loopback_ja4_header(Some(stored)) {
         Ok(name) => name?,
         Err(error) => {
             tracing::warn!(%error, "Ignoring the stored loopback JA4 header");
@@ -130,7 +184,7 @@ fn start_forwarded_ip_trust_refresh(
     // (the outer runtime is only driving synchronous setup at this point), but this
     // adds to the same "runtime nesting" issue `integration_test.rs` is `#[ignore]`d
     // for — worth knowing before attempting to un-ignore those tests.
-    let (initial, initial_ja4_header) =
+    let (initial, initial_ja4_header, initial_identity) =
         runtime.block_on(load_initial_forwarded_ip_trust(&config_service))?;
     info!(
         enabled = initial,
@@ -138,9 +192,11 @@ fn start_forwarded_ip_trust_refresh(
         "Loaded loopback forwarded-IP trust before proxy startup"
     );
     let trust = LoopbackTrust {
+        expose_platform_identity: Arc::new(AtomicBool::new(initial_identity)),
         forwarded_ip: Arc::new(AtomicBool::new(initial)),
         ja4_header: Arc::new(ArcSwapOption::new(initial_ja4_header)),
     };
+    let identity = Arc::downgrade(&trust.expose_platform_identity);
     let snapshot = Arc::downgrade(&trust.forwarded_ip);
     let ja4_header = Arc::downgrade(&trust.ja4_header);
     runtime.spawn(async move {
@@ -159,6 +215,9 @@ fn start_forwarded_ip_trust_refresh(
                 info!(enabled, "Updated loopback forwarded-IP trust from platform settings");
             }
             if let Some(settings) = &settings {
+                if let Some(identity) = identity.upgrade() {
+                    identity.store(settings.expose_platform_identity(), Ordering::Relaxed);
+                }
                 let header = loopback_ja4_header(settings);
                 let name = header.as_deref().map(HeaderName::as_str).map(str::to_owned);
                 if apply_loopback_ja4_header_refresh(&ja4_header, header) {
@@ -211,6 +270,24 @@ fn sni_cert_policy(route_table: &CachedPeerTable, sni: &str) -> SniCertPolicy {
     }
 }
 
+/// Hand the connection its certificate chain and key. The objects are
+/// reference counted, so this adds references to the cached ones instead of
+/// copying or parsing anything.
+fn use_identity(
+    ssl: &mut pingora_openssl::ssl::SslRef,
+    identity: &crate::tls_cert_loader::TlsIdentity,
+) -> Result<(), pingora_openssl::error::ErrorStack> {
+    use pingora_openssl::ext;
+    let mut chain = identity.chain.iter();
+    if let Some(leaf) = chain.next() {
+        ext::ssl_use_certificate(ssl, leaf)?;
+    }
+    for cert in chain {
+        ext::ssl_add_chain_cert(ssl, cert)?;
+    }
+    ext::ssl_use_private_key(ssl, &identity.key)
+}
+
 /// Dynamic certificate callback for TLS
 struct DynamicCertLoader {
     cert_loader: Arc<CertificateLoader>,
@@ -230,7 +307,6 @@ struct DynamicCertLoader {
 #[async_trait]
 impl TlsAccept for DynamicCertLoader {
     async fn certificate_callback(&self, ssl_ref: &mut TlsRef) -> () {
-        use pingora_openssl::ext;
         use pingora_openssl::ssl::SslRef;
 
         // TlsRef is a type alias for SslRef when using OpenSSL
@@ -254,50 +330,23 @@ impl TlsAccept for DynamicCertLoader {
             return;
         }
 
-        match self.cert_loader.load_certificate(&sni).await {
-            Ok(Some((certs, key))) => {
-                debug!("Loading {} certificate(s) for {}", certs.len(), sni);
-
-                // Convert rustls certificates to OpenSSL X509
-                for (i, cert_der) in certs.iter().enumerate() {
-                    match X509::from_der(cert_der.as_ref()) {
-                        Ok(cert) => {
-                            if i == 0 {
-                                // First certificate is the leaf certificate
-                                if let Err(e) = ext::ssl_use_certificate(ssl, &cert) {
-                                    debug!("Failed to set certificate for {}: {}", sni, e);
-                                    return;
-                                }
-                            } else {
-                                // Subsequent certificates are chain certificates
-                                if let Err(e) = ext::ssl_add_chain_cert(ssl, &cert) {
-                                    debug!(
-                                        "Failed to add chain certificate {} for {}: {}",
-                                        i, sni, e
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Failed to parse certificate {} for {}: {}", i, sni, e);
-                            return;
-                        }
-                    }
-                }
-
-                // Convert rustls private key to OpenSSL PKey
-                match PKey::private_key_from_der(key.secret_der()) {
-                    Ok(pkey) => {
-                        if let Err(e) = ext::ssl_use_private_key(ssl, &pkey) {
-                            debug!("Failed to set private key for {}: {}", sni, e);
-                            return;
-                        }
-                    }
+        match self.cert_loader.load_cached(&sni).await {
+            Ok(Some(cached)) => {
+                let identity = match cached.openssl_identity() {
+                    Ok(identity) => identity,
                     Err(e) => {
-                        debug!("Failed to parse private key for {}: {}", sni, e);
+                        debug!("Failed to parse the certificate or key for {}: {}", sni, e);
                         return;
                     }
+                };
+                debug!(
+                    "Loading {} certificate(s) for {}",
+                    identity.chain.len(),
+                    sni
+                );
+                if let Err(e) = use_identity(ssl, identity) {
+                    debug!("Failed to set the certificate for {}: {}", sni, e);
+                    return;
                 }
 
                 debug!("Successfully configured TLS for {}", sni);
@@ -309,10 +358,11 @@ impl TlsAccept for DynamicCertLoader {
                 // through and return `Ok(None)` immediately. We never block the
                 // handshake here — the first request fails fast; the client's
                 // retry succeeds once the cert is `active`. The gate (zone +
-                // route + dedup + backoff + rate caps) is O(1) and runs inline.
-                // Peer IP isn't readily available in the OpenSSL TLS callback, so
-                // the per-IP novelty limiter is passed `None`; the zone, route,
-                // dedup, backoff, and global hourly-cap checks remain in force.
+                // route + one job per host + backoff) is O(1), does no I/O and
+                // runs inline. Peer IP isn't readily available in the OpenSSL
+                // TLS callback, so the per-IP novelty limiter is passed `None`.
+                // The global hourly cap applies to certificate orders, in the
+                // issuance job, not to handshakes.
                 if policy == SniCertPolicy::Default {
                     if let Some(ref manager) = self.on_demand_cert_manager {
                         let _ = manager.try_enqueue(&sni, None);
@@ -371,7 +421,7 @@ async fn setup_proxy_plugins(
     context.register_service(db.clone());
 
     // Register ConfigPlugin for configuration services
-    let config_plugin = Box::new(temps_config::ConfigPlugin::new(config.clone()));
+    let config_plugin = Box::new(temps_config_handlers::ConfigPlugin::new(config.clone()));
     config_plugin
         .register_services(&context)
         .await
@@ -389,10 +439,25 @@ async fn setup_proxy_plugins(
     Ok(context)
 }
 
+/// What a resolved [`ProxyShutdownSignal`] asks Pingora to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyShutdownKind {
+    /// Stop now. Pingora closes the listeners and the process goes away.
+    Fast,
+    /// Hand every listening socket to the process waiting on
+    /// [`GracefulUpgrade::socket_path`], then drain in-flight requests
+    /// (ADR-130). The ports never close: the successor is already accepting
+    /// on the same sockets.
+    GracefulUpgrade,
+}
+
 /// Custom shutdown signal trait that callers can implement
 pub trait ProxyShutdownSignal: Send + Sync {
-    /// Wait for the shutdown signal to be triggered
-    fn wait_for_signal(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Wait for the shutdown signal to be triggered, and say what it asks
+    /// for. Returning [`ProxyShutdownKind::GracefulUpgrade`] without a
+    /// successor listening on the upgrade socket costs the upgrade, not the
+    /// process: Pingora logs the failed transfer and shuts down anyway.
+    fn wait_for_signal(&self) -> Pin<Box<dyn Future<Output = ProxyShutdownKind> + Send>>;
 }
 
 /// Bridge between our custom trait and Pingora's ShutdownSignalWatch
@@ -409,8 +474,10 @@ impl ShutdownSignalBridge {
 #[async_trait]
 impl pingora::server::ShutdownSignalWatch for ShutdownSignalBridge {
     async fn recv(&self) -> pingora::server::ShutdownSignal {
-        self.signal.wait_for_signal().await;
-        pingora::server::ShutdownSignal::FastShutdown
+        match self.signal.wait_for_signal().await {
+            ProxyShutdownKind::Fast => pingora::server::ShutdownSignal::FastShutdown,
+            ProxyShutdownKind::GracefulUpgrade => pingora::server::ShutdownSignal::GracefulUpgrade,
+        }
     }
 }
 
@@ -488,6 +555,50 @@ fn shared_runtime(
     }
 }
 
+/// Run startup work that may use the shared pool on a runtime that lasts as
+/// long as the process.
+///
+/// A connection stays registered with the runtime that opened it, and goes back
+/// into the pool when released. Had this work run on a temporary runtime, a
+/// connection it opened would outlive that runtime, and the next acquire to pick
+/// it would hang on its health check until the acquire timeout. Whether that
+/// happens depends on whether the console has left an idle connection at that
+/// moment, so it shows up as an occasional failed startup.
+///
+/// Anything the work spawns also keeps running, such as the `settings_change`
+/// listener `ConfigPlugin` starts, which stops when its `ConfigService` is dropped.
+fn block_on_refresh_runtime<F: Future>(future: F) -> Result<F::Output> {
+    Ok(refresh_runtime()?.block_on(future))
+}
+
+/// Loads every project's edge rules (ADR-089) and starts the loops that keep
+/// them current and record their match counts. The initial load must
+/// succeed: serving a project without the rules its operator saved would
+/// silently drop its protections.
+fn start_edge_rules(
+    db: Arc<DbConnection>,
+) -> Result<(
+    Arc<crate::edge_rules::EdgeRuleGate>,
+    Option<Arc<temps_geo::GeoIpService>>,
+)> {
+    let gate = crate::edge_rules::EdgeRuleGate::start_blocking(db, &security_refresh_runtime()?)
+        .map_err(|e| anyhow::anyhow!("Failed to load project edge rules at startup: {e}"))?;
+    // The same process-wide database the request log's enrichment uses; a
+    // missing one only means geography conditions never match.
+    let geo = match temps_geo::GeoIpService::new() {
+        Ok(geo) => Some(Arc::new(geo)),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "No GeoIP database for edge rules; country, continent, ASN and hosting \
+                 network conditions will not match"
+            );
+            None
+        }
+    };
+    Ok((gate, geo))
+}
+
 /// Setup and configure the proxy server with all services
 #[allow(clippy::too_many_arguments)]
 pub fn setup_proxy_server(
@@ -530,24 +641,19 @@ pub fn setup_proxy_server(
     // pointing at "port 80 was already in use at startup". Checking here,
     // before any of the setup below runs, turns that into an ordinary
     // startup error the existing callers already log and exit on.
-    preflight_check_listen_addresses(&proxy_config)?;
+    // Not in a successor: the process this one is taking over from is still
+    // listening on exactly these addresses, which is the point. Checking them
+    // would refuse to start precisely when the handoff is working.
+    if !proxy_config
+        .graceful_upgrade
+        .as_ref()
+        .is_some_and(|upgrade| upgrade.receive)
+    {
+        preflight_check_listen_addresses(&proxy_config)?;
+    }
 
     // Setup plugin system (async operation in sync context)
-    // A `current_thread` runtime is enough here: plugin registration awaits a
-    // bounded file-existence poll and otherwise does sync work, so a worker
-    // thread per core would be stood up and torn down purely to drive that.
-    //
-    // Registration is not entirely free of spawns: `ConfigPlugin` starts the
-    // `settings_change` LISTEN/NOTIFY task with `tokio::spawn`. That task does
-    // not survive this runtime being dropped at the end of the statement, and
-    // did not survive the previous multi-threaded one either -- the settings
-    // cache falls back to its 5s TTL, which is the documented non-fatal
-    // behaviour. This is pre-existing and unchanged here; it is called out so
-    // the lifetime is not mistaken for something this runtime guarantees.
-    let context = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(setup_proxy_plugins(db.clone(), config.clone()))?;
+    let context = block_on_refresh_runtime(setup_proxy_plugins(db.clone(), config.clone()))??;
 
     // Create service implementations
     let lb_service = Arc::new(LbService::new(db.clone()));
@@ -560,6 +666,9 @@ pub fn setup_proxy_server(
     // LbService and never reach this object directly. Route changes become
     // visible to real traffic within at most 60 seconds via that loop.
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
+    refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),
@@ -599,12 +708,18 @@ pub fn setup_proxy_server(
     let proxy_log_writer = proxy_log_writer.with_metrics(proxy_metrics.clone());
     let proxy_log_handle = proxy_log_handle.with_metrics(proxy_metrics.clone());
 
-    // Spawn the batch writer background task
+    // Spawn the batch writer background task. The runtime is built here so a
+    // failure stops startup with an error instead of panicking the thread.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create tokio runtime for proxy log batch writer: {}",
+                e
+            )
+        })?;
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create tokio runtime for proxy log batch writer");
         rt.block_on(proxy_log_writer.run());
     });
 
@@ -626,9 +741,14 @@ pub fn setup_proxy_server(
     let challenge_gate = Arc::new(crate::shield::challenge_gate(&encryption_service));
 
     // ADR 066: the reputation lists, the built-in baseline until the loader
-    // finds a compiled snapshot in `shield_snapshots`.
+    // finds a compiled snapshot in `shield_snapshots`; the bypass tokens;
+    // and the event store, written in batches off the request path.
     let shield_lists = Arc::new(crate::shield::ShieldLists::default());
     shield_lists.spawn_loader(db.clone(), &security_refresh_runtime()?);
+    let (edge_rules, edge_geo) = start_edge_rules(db.clone())?;
+    let shield_bypass = Arc::new(crate::shield::BypassTokens::default());
+    shield_bypass.spawn(db.clone(), &security_refresh_runtime()?);
+    let shield_events = spawn_shield_event_store(&config, db.clone(), &config_service)?;
 
     let project_context_resolver = Arc::new(ProjectContextResolverImpl::new(route_table.clone()))
         as Arc<dyn ProjectContextResolver>;
@@ -685,6 +805,7 @@ pub fn setup_proxy_server(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let mut lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -699,11 +820,26 @@ pub fn setup_proxy_server(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
+    .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
     .with_proxy_metrics(proxy_metrics.clone())
     .with_request_policy_gate(request_policy_gate)
     .with_shield_lists(shield_lists)
+    .with_edge_rules(edge_rules, edge_geo)
+    .with_shield_bypass_tokens(shield_bypass)
+    .with_shield_events(shield_events)
+    .with_netwatch(spawn_netwatch()?)
+    .with_tunnel_origin(proxy_config.tunnel_origin.clone())
+    // ADR-115 D3: node 0's private addresses, from their own view of the
+    // route table, only on the consented private address.
+    .with_private_ingress(proxy_config.private_ingress.clone().map(|runtime| {
+        Arc::new(crate::proxy::PrivateIngressPath::new(
+            runtime,
+            route_table.private_view(),
+        ))
+    }))
     // Signed-in addresses (ADR 065 D8). The proxy redeems sign-in codes in
     // process, so it needs the database and the gate key's sealing key; in
     // split topology both are available here as they are to the console.
@@ -771,11 +907,16 @@ pub fn setup_proxy_server(
         } else {
             temps_metrics::NodeMetricsScope::Process
         };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to create tokio runtime for proxy metrics sampler: {}",
+                    e
+                )
+            })?;
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("Failed to create tokio runtime for proxy metrics sampler");
             rt.block_on(async move {
                 let store = crate::service::metrics_sampler::build_metrics_store(
                     &sampler_config_service,
@@ -802,10 +943,18 @@ pub fn setup_proxy_server(
         info!("Proxy and node metrics samplers enabled");
     }
 
-    // Setup Pingora server with explicit configuration
-    // Disable upgrade mode to avoid "Console API failed to start: channel closed" error
+    // Setup Pingora server with explicit configuration.
+    //
+    // `upgrade` is on only in a successor started by a self-update handoff
+    // (ADR-130): bootstrap then takes the listening sockets from the process
+    // that already holds them, over `upgrade_sock`, instead of binding its
+    // own. Every other start binds, so a failed or absent handoff can never
+    // leave the ports to a process that is not there.
+    let graceful_upgrade = proxy_config.graceful_upgrade.clone();
     let opt = Opt {
-        upgrade: false,   // Don't try to upgrade from old process
+        upgrade: graceful_upgrade
+            .as_ref()
+            .is_some_and(|upgrade| upgrade.receive),
         daemon: false,    // Don't daemonize (systemd handles this)
         nocapture: false, // Not running under cargo test
         test: false,      // Not in test mode
@@ -816,14 +965,35 @@ pub fn setup_proxy_server(
     // which caps the whole data plane at one core (~20k req/s) while the rest
     // of the machine idles. Size the work-stealing runtime to the host, capped
     // so the proxy doesn't starve the console/background services on big boxes.
+    let default_server_conf = pingora_core::server::configuration::ServerConf::default();
     let conf = pingora_core::server::configuration::ServerConf {
         threads: std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(4),
-        ..Default::default()
+        // Both halves of a handoff must name the same socket: the outgoing
+        // process sends its listeners to it, the successor receives them on
+        // it. Left at Pingora's default (a path in /tmp) when no handoff is
+        // configured, where nothing ever connects to it.
+        upgrade_sock: graceful_upgrade
+            .as_ref()
+            .map(|upgrade| upgrade.socket_path.clone())
+            .unwrap_or_else(|| default_server_conf.upgrade_sock.clone()),
+        ..default_server_conf
     };
     info!("Proxy data plane worker threads: {}", conf.threads);
     let mut server = pingora_core::server::Server::new_with_opt_and_conf(Some(opt), conf);
+    // The successor tells its predecessor it is at the socket from here, and
+    // not a moment earlier: `bootstrap` binds the upgrade socket and then
+    // waits a bounded number of seconds for the transfer, so a predecessor
+    // that started sending while this process was still loading would give
+    // up before it arrived.
+    if let Some(before_receive) = graceful_upgrade
+        .as_ref()
+        .filter(|upgrade| upgrade.receive)
+        .and_then(|upgrade| upgrade.before_receive.clone())
+    {
+        before_receive();
+    }
     server.bootstrap();
 
     // Create HTTP proxy service using the builder (Pingora 0.8.0)
@@ -839,7 +1009,29 @@ pub fn setup_proxy_server(
         .server_options(server_options)
         .build();
 
-    proxy_service.add_tcp(&proxy_config.address);
+    proxy_service.add_listener(downstream_tcp_listener(&proxy_config.address));
+    // ADR-107 D3: the control plane's tunnel origin. Pingora cannot add a
+    // listener once it runs, so it is bound now whether or not a tunnel runs
+    // here yet.
+    if let Some(origin) = proxy_config.tunnel_origin.as_deref() {
+        // In a successor, the address the predecessor holds — claimed by
+        // address, so the inherited socket is the one this process serves on
+        // (ADR-130). Otherwise the first candidate that binds.
+        let inherited = graceful_upgrade
+            .as_ref()
+            .filter(|upgrade| upgrade.receive)
+            .and_then(|upgrade| upgrade.inherited_tunnel_origin);
+        if let Some(address) = inherited.or_else(|| {
+            first_bindable_tunnel_origin(tunnel_origin_candidates_for(
+                &proxy_config,
+                temps_core::tunnel_origin::tunnel_origin_candidates(),
+            ))
+        }) {
+            proxy_service.add_listener(downstream_tcp_listener(&address.to_string()));
+            origin.mark_bound(address.port());
+            info!(%address, "Tunnel origin listener configured for the control plane's tunnels");
+        }
+    }
     // Add TLS if configured
     if let Some(ref tls_address) = proxy_config.tls_address {
         debug!("Adding TLS service on {}", tls_address);
@@ -865,18 +1057,31 @@ pub fn setup_proxy_server(
         });
 
         // Create TLS settings with dynamic certificate callback and HTTP/2 support
-        let mut tls_settings = TlsSettings::with_callbacks(tls_callbacks)
+        let tls_settings = public_tls_settings(tls_callbacks)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS settings: {}", e))?;
 
-        // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
-        tls_settings.enable_h2();
-
-        proxy_service.add_tls_with_settings(tls_address, None, tls_settings);
+        // HTTP/2 via ALPN and read-ahead are set in `public_tls_settings`.
+        proxy_service.add_listener(
+            ListenerConfig::tcp(tls_address)
+                .tls(tls_settings)
+                .l4_buffer(downstream_l4_buffer()),
+        );
         // Runs only on TLS endpoints: Pingora calls it before the handshake.
         proxy_service.endpoints().set_pre_tls_callback(ja4_hook);
         debug!(
             "TLS listener configured on {} with HTTP/2 support",
             tls_address
+        );
+    }
+
+    // ADR-115 D3: what the listeners bound decides whether a private
+    // address can be served here; Pingora binds them only now.
+    if let Some(private) = proxy_config.private_ingress.as_deref() {
+        private.set_proxy_listeners(
+            std::iter::once(proxy_config.address.as_str())
+                .chain(proxy_config.tls_address.as_deref())
+                .filter_map(|address| address.parse().ok())
+                .collect(),
         );
     }
 
@@ -887,7 +1092,12 @@ pub fn setup_proxy_server(
     proxy_service.set_connection_filter(tcp_filter);
     debug!("TCP connection filter configured for early IP blocking");
 
-    server.add_service(proxy_service);
+    // A panic in the service (its listeners cannot bind) ends the process
+    // instead of one thread, so the service manager sees it (issue #2251).
+    server.add_service(crate::fatal_service::ExitOnPanic::new(
+        proxy_service,
+        proxy_config.listeners_bound.clone().unwrap_or_default(),
+    ));
 
     info!("Starting proxy server on {}", proxy_config.address);
     if let Some(ref tls_addr) = proxy_config.tls_address {
@@ -901,6 +1111,32 @@ pub fn setup_proxy_server(
 
     Ok(())
 }
+
+/// The TLS settings of the public HTTPS listener: the certificate is chosen
+/// per handshake by `callbacks`, HTTP/2 is offered through ALPN, and OpenSSL
+/// reads whole records per `recv` ([`read_records_in_one_recv`]).
+///
+/// No key exchange group list is set, on purpose: the listener then offers
+/// what the linked OpenSSL offers by default, which for the vendored OpenSSL
+/// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
+/// (ADR-129). `public_tls_tests` holds both halves of that against a real
+/// listener, so setting a group list here, or linking an OpenSSL without the
+/// hybrid, fails a test instead of silently dropping it.
+fn public_tls_settings(
+    callbacks: Box<dyn TlsAccept + Send + Sync>,
+) -> pingora::Result<TlsSettings> {
+    let mut tls_settings = TlsSettings::with_callbacks(callbacks)?;
+    // HTTP/2 via ALPN (Application-Layer Protocol Negotiation).
+    tls_settings.enable_h2();
+    // The listener has no read buffer of its own (`DOWNSTREAM_READ_BUFFER`).
+    read_records_in_one_recv(&mut tls_settings);
+    Ok(tls_settings)
+}
+
+#[cfg(test)]
+mod graceful_upgrade_tests;
+#[cfg(test)]
+mod public_tls_tests;
 
 /// Bind every configured proxy listener address, holding all of them open
 /// simultaneously until every check has run, so a port conflict is reported
@@ -924,6 +1160,70 @@ fn preflight_check_listen_addresses(proxy_config: &ProxyConfig) -> Result<()> {
         let _tls_listener = bind_or_report(tls_address, "TEMPS_TLS_ADDRESS")?;
     }
     Ok(())
+}
+
+/// `candidates` without the ports this process's own listeners use (HTTP,
+/// TLS, the console's): they are not bound yet when the tunnel origin is
+/// chosen, so probing would find them free. Compared by port alone, so a
+/// wildcard listener (`0.0.0.0:7481`) excludes its loopback form too.
+fn tunnel_origin_candidates_for(
+    proxy_config: &ProxyConfig,
+    candidates: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    let own: Vec<u16> = [
+        Some(proxy_config.address.as_str()),
+        proxy_config.tls_address.as_deref(),
+        Some(proxy_config.console_address.as_str()),
+        proxy_config.console_ingress_address.as_deref(),
+        proxy_config.internal_dns_sync_address.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|address| address.rsplit_once(':')?.1.parse().ok())
+    .collect();
+    candidates
+        .into_iter()
+        .filter(|candidate| !own.contains(&candidate.port()))
+        .collect()
+}
+
+/// The first of `candidates` the control plane's tunnel origin can listen
+/// on (ADR-107 D3). The first is the default `edge_port`, which a worker
+/// agent on the same machine holds for its own connectors; the control
+/// plane then takes the next free one. Unlike the main listeners, none being
+/// free is not fatal: the proxy serves without it, and a tunnel placed on
+/// the control plane reports why it cannot start.
+fn first_bindable_tunnel_origin(
+    candidates: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Option<std::net::SocketAddr> {
+    let mut tried = Vec::new();
+    for address in candidates {
+        match std::net::TcpListener::bind(address) {
+            Ok(_) => {
+                if !tried.is_empty() {
+                    tracing::warn!(
+                        %address,
+                        taken = ?tried,
+                        "the control plane's tunnel origin listens on a later port because the \
+                         first is taken (often by a worker agent on this machine); tunnels placed \
+                         only on the control plane follow it"
+                    );
+                }
+                return Some(address);
+            }
+            Err(error) => {
+                debug!(%address, %error, "tunnel origin port taken; trying the next one");
+                tried.push(address);
+            }
+        }
+    }
+    tracing::warn!(
+        taken = ?tried,
+        "the control plane's tunnel origin could not listen on any of its ports, so tunnels \
+         cannot run on the control plane until one is free and Temps restarts \
+         (`ss -ltnp` shows what holds them)"
+    );
+    None
 }
 
 /// Test-only convenience wrapper around `bind_or_report` for exercising a
@@ -972,6 +1272,39 @@ fn bind_failure_message(
     }
 }
 
+/// The node's netwatch exchange (ADR 066 D12), on the shared refresh
+/// runtime. Off unless `TEMPS_NETWATCH` turns it on.
+fn spawn_netwatch() -> Result<temps_shield::netwatch::Netwatch> {
+    let config = temps_shield::netwatch::NetwatchConfig::from_env();
+    if config.enabled {
+        tracing::info!(
+            ?config,
+            "Shield: reading netwatch bans and reporting requests to it"
+        );
+    }
+    let runtime = security_refresh_runtime()?;
+    let _entered = runtime.enter();
+    Ok(temps_shield::netwatch::spawn(config))
+}
+
+/// The proxy's Shield event store (ADR 066, I8), writing on the shared
+/// refresh runtime: events arrive in batches and a slow write only drops
+/// events, never delays a request.
+fn spawn_shield_event_store(
+    config: &ServerConfig,
+    db: Arc<DbConnection>,
+    config_service: &temps_config::ConfigService,
+) -> Result<Arc<dyn temps_shield::EventSink>> {
+    let (store, writer) =
+        crate::shield::ShieldEventStore::new(crate::shield::EventBackend::from_config(
+            Some(config),
+            db,
+            config_service.clickhouse_compression(),
+        ));
+    refresh_runtime()?.spawn(writer.run());
+    Ok(store)
+}
+
 /// Create a proxy service with the given configuration
 pub fn create_proxy_service(
     db: Arc<DbConnection>,
@@ -983,14 +1316,7 @@ pub fn create_proxy_service(
     project_ip_gate: Arc<dyn temps_core::ProjectIpGate>,
 ) -> Result<LoadBalancer> {
     // Setup plugin system (async operation in sync context)
-    // A `current_thread` runtime is enough here: plugin registration awaits a
-    // bounded file-existence poll and does sync work, and it spawns nothing
-    // that outlives this call. `Runtime::new()` would stand up (and tear down)
-    // one worker thread per core purely to drive that.
-    let context = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(setup_proxy_plugins(db.clone(), config.clone()))?;
+    let context = block_on_refresh_runtime(setup_proxy_plugins(db.clone(), config.clone()))??;
 
     // Create service implementations
     let lb_service = Arc::new(LbService::new(db.clone()));
@@ -998,6 +1324,9 @@ pub fn create_proxy_service(
     // Keep the custom-route snapshot in memory so `has_custom_route` and
     // `has_route_for_host` never query Postgres on the request hot path (WS6-G).
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
+    refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),
@@ -1037,12 +1366,18 @@ pub fn create_proxy_service(
     let proxy_log_writer = proxy_log_writer.with_metrics(proxy_metrics.clone());
     let proxy_log_handle = proxy_log_handle.with_metrics(proxy_metrics.clone());
 
-    // Spawn the batch writer background task
+    // Spawn the batch writer background task. The runtime is built here so a
+    // failure stops startup with an error instead of panicking the thread.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create tokio runtime for proxy log batch writer: {}",
+                e
+            )
+        })?;
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("Failed to create tokio runtime for proxy log batch writer");
         rt.block_on(proxy_log_writer.run());
     });
 
@@ -1066,6 +1401,10 @@ pub fn create_proxy_service(
     ));
     let shield_lists = Arc::new(crate::shield::ShieldLists::default());
     shield_lists.spawn_loader(db.clone(), &security_refresh_runtime()?);
+    let (edge_rules, edge_geo) = start_edge_rules(db.clone())?;
+    let shield_bypass = Arc::new(crate::shield::BypassTokens::default());
+    shield_bypass.spawn(db.clone(), &security_refresh_runtime()?);
+    let shield_events = spawn_shield_event_store(&config, db.clone(), &config_service)?;
 
     let project_context_resolver = Arc::new(ProjectContextResolverImpl::new(route_table.clone()))
         as Arc<dyn ProjectContextResolver>;
@@ -1075,6 +1414,7 @@ pub fn create_proxy_service(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -1089,12 +1429,60 @@ pub fn create_proxy_service(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
+    .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
     .with_proxy_metrics(proxy_metrics)
-    .with_shield_lists(shield_lists);
+    .with_shield_lists(shield_lists)
+    .with_edge_rules(edge_rules, edge_geo)
+    .with_shield_bypass_tokens(shield_bypass)
+    .with_shield_events(shield_events)
+    .with_netwatch(spawn_netwatch()?);
 
     Ok(lb)
+}
+
+#[cfg(test)]
+mod plugin_setup_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_opened_during_setup_stays_usable_afterwards() {
+        let other_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _context = other_runtime.enter();
+        let database = match other_runtime.block_on(temps_test_utils::TestDatabase::new()) {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping plugin setup runtime test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("plugin setup runtime test database failed: {error}"),
+        };
+        // One connection, so the acquire below must get the one setup opened.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect_lazy(&database.database_url)
+            .unwrap();
+
+        let setup_pool = pool.clone();
+        block_on_refresh_runtime(async move {
+            drop(setup_pool.acquire().await.unwrap());
+            // Gives the connection time to go back into the pool.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        })
+        .unwrap();
+
+        other_runtime
+            .block_on(pool.acquire())
+            .expect("a connection opened during setup must stay usable");
+    }
 }
 
 #[cfg(test)]
@@ -1102,7 +1490,7 @@ mod preflight_bind_tests {
     use super::*;
     use chrono::Utc;
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
-    use temps_core::AppSettings;
+    use temps_config::AppSettings;
     use temps_entities::settings;
 
     fn test_config() -> Arc<ServerConfig> {
@@ -1147,6 +1535,27 @@ mod preflight_bind_tests {
         }
     }
 
+    /// The startup read that feeds `LoadBalancer::with_external_tls` is the
+    /// settings value alone: the operator's `--disable-https-redirect` flag
+    /// must not leak into it, or `console_force_https` could never tell "TLS
+    /// ends in front" apart from "redirect switched off".
+    #[tokio::test]
+    async fn startup_external_tls_is_the_setting_and_not_the_kill_switch() {
+        for stored in [true, false] {
+            let row = settings::Model {
+                id: 1,
+                data: serde_json::json!({ "external_tls": stored }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[row]])
+                .into_connection();
+            let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+            assert_eq!(load_external_tls(&service).await.unwrap(), stored);
+        }
+    }
+
     #[tokio::test]
     async fn external_tls_policy_must_be_loaded_before_the_proxy_starts() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1159,12 +1568,23 @@ mod preflight_bind_tests {
         assert!(error
             .to_string()
             .contains("Cannot start proxy: failed to load external TLS policy"));
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("settings unavailable".to_string())])
+            .into_connection();
+        let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+        assert!(load_external_tls(&service)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot start proxy: failed to load external TLS policy"));
     }
 
     #[test]
     fn initial_forwarded_ip_trust_loads_saved_admin_choice() {
         let settings = AppSettings {
             trust_loopback_forwarded_ip: Some(true),
+            expose_platform_identity: Some(true),
             ..AppSettings::default()
         };
         let row = settings::Model {
@@ -1184,6 +1604,7 @@ mod preflight_bind_tests {
         let trust = start_forwarded_ip_trust_refresh(service)
             .expect("saved admin opt-in must apply at startup");
         assert!(trust.forwarded_ip.load(Ordering::Relaxed));
+        assert!(trust.expose_platform_identity.load(Ordering::Relaxed));
         assert!(
             trust.ja4_header.load().is_none(),
             "no JA4 header configured"
@@ -1332,6 +1753,65 @@ mod preflight_bind_tests {
         );
     }
 
+    /// A response header plus a small body must fit the write buffer, so
+    /// they reach the client in one send rather than two.
+    #[test]
+    fn a_header_and_a_small_body_fit_one_downstream_write() {
+        let header = 400;
+        let small_body = 2_500;
+        assert!(downstream_l4_buffer().write_capacity() >= header + small_body);
+    }
+
+    /// An idle connection holds no read buffer, over plain HTTP or TLS,
+    /// instead of Pingora's 64 KiB on every one.
+    #[test]
+    fn idle_connections_hold_no_read_buffer() {
+        assert_eq!(downstream_l4_buffer().read_capacity(), 0);
+        assert!(L4BufferSettings::default().read_capacity() > 0);
+    }
+
+    /// Pingora allocates the future that serves a request when the
+    /// connection is accepted, and holds it while the connection sits idle.
+    /// The proxy context lives inside that future unless it is boxed, which
+    /// doubled what every idle connection held.
+    #[tokio::test]
+    async fn an_idle_connection_holds_no_request_context() {
+        use pingora_core::apps::HttpServerApp;
+        use pingora_core::protocols::http::ServerSession;
+        use pingora_core::upstreams::peer::HttpPeer;
+        use pingora_proxy::{ProxyHttp, Session};
+
+        struct SameContext;
+        #[async_trait]
+        impl ProxyHttp for SameContext {
+            type CTX = <crate::proxy::LoadBalancer as ProxyHttp>::CTX;
+            fn new_ctx(&self) -> Self::CTX {
+                unreachable!("the request future is measured, never polled")
+            }
+            async fn upstream_peer(
+                &self,
+                _: &mut Session,
+                _: &mut Self::CTX,
+            ) -> pingora_core::Result<Box<HttpPeer>> {
+                unreachable!("the request future is measured, never polled")
+            }
+        }
+
+        let conf = Arc::new(pingora_core::server::configuration::ServerConf::default());
+        let proxy = Arc::new(pingora_proxy::http_proxy(&conf, SameContext));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let session = ServerSession::new_http1(Box::new(std::io::Cursor::new(Vec::<u8>::new())));
+        let request = proxy.process_new_http(session, &shutdown);
+
+        let held = std::mem::size_of_val(&*request);
+        assert!(
+            held <= 8 * 1024,
+            "an idle connection holds a {held}-byte request future; \
+             a {}-byte context inline would add to it",
+            std::mem::size_of::<crate::proxy::ProxyContext>()
+        );
+    }
+
     #[test]
     fn check_address_bindable_succeeds_on_free_port() {
         // Bind to an OS-assigned ephemeral port, then release it immediately so
@@ -1393,6 +1873,67 @@ mod preflight_bind_tests {
             "error should name the env var to reconfigure: {message}"
         );
 
+        drop(held);
+    }
+
+    /// ADR-107 D3: a taken tunnel origin port (a worker agent on the same
+    /// machine holds the default) moves the origin to the next free one;
+    /// none free does not stop the proxy, the origin stays unbound.
+    #[test]
+    fn a_taken_tunnel_origin_port_moves_to_the_next_free_one() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
+        let free = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        assert_eq!(first_bindable_tunnel_origin([taken, free]), Some(free));
+        assert_eq!(first_bindable_tunnel_origin([taken]), None);
+        drop(held);
+        assert_eq!(first_bindable_tunnel_origin([taken, free]), Some(taken));
+    }
+
+    /// ADR-107 D3: the fallback never takes a port the proxy's own HTTP or
+    /// TLS listener (or the console's) is configured on, wildcard included:
+    /// they are bound after the choice, so the probe would find them free.
+    #[test]
+    fn the_tunnel_origin_never_takes_the_proxy_listener_ports() {
+        let candidates: Vec<std::net::SocketAddr> = (7480..=7485)
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let proxy_config = ProxyConfig {
+            address: "0.0.0.0:7481".to_string(),
+            tls_address: Some("127.0.0.1:7482".to_string()),
+            console_address: "[::]:7483".to_string(),
+            ..Default::default()
+        };
+        let ports: Vec<u16> = tunnel_origin_candidates_for(&proxy_config, candidates)
+            .iter()
+            .map(|address| address.port())
+            .collect();
+        assert_eq!(ports, vec![7480, 7484, 7485]);
+
+        // The case reported: a worker agent holds the first port and the TLS
+        // listener is configured on the next, still unbound. The origin skips
+        // both.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
+        let (tls, next) = {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            (first.local_addr().unwrap(), second.local_addr().unwrap())
+        };
+        let proxy_config = ProxyConfig {
+            tls_address: Some(tls.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            first_bindable_tunnel_origin(tunnel_origin_candidates_for(
+                &proxy_config,
+                [taken, tls, next]
+            )),
+            Some(next)
+        );
         drop(held);
     }
 
@@ -1477,3 +2018,8 @@ mod sni_cert_policy_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tls_identity_tests;
+#[cfg(test)]
+mod tls_read_tests;

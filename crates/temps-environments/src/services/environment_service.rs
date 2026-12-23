@@ -8,6 +8,7 @@ use sea_orm::{
 use serde::Serialize;
 use slug::slugify;
 use std::sync::Arc;
+use temps_config::deployment_config::DeploymentConfigExt;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
 use temps_core::{
@@ -74,6 +75,9 @@ pub enum EnvironmentError {
     #[error("{0}")]
     NotFound(String),
 
+    #[error("Project {project_id} not found")]
+    ProjectNotFound { project_id: i32 },
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
@@ -113,6 +117,14 @@ pub enum EnvironmentError {
         binding_ids: Vec<i32>,
     },
 
+    #[error("Environment '{name}' already exists in project {project_id}")]
+    NameAlreadyExists { project_id: i32, name: String },
+
+    /// The requested name cannot be stored, or cannot form the
+    /// `<project>-<environment>` host label the environment is reached at.
+    #[error("Invalid environment name in project {project_id}: {reason}")]
+    InvalidName { project_id: i32, reason: String },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -133,6 +145,9 @@ impl From<EnvironmentError> for Problem {
         match error {
             EnvironmentError::NotFound(msg) => {
                 temps_core::error_builder::not_found().detail(msg).build()
+            }
+            EnvironmentError::ProjectNotFound { project_id } => {
+                temps_core::api_problems::project_not_found(project_id)
             }
             EnvironmentError::InvalidInput(msg) => {
                 temps_core::error_builder::bad_request().detail(msg).build()
@@ -158,8 +173,17 @@ impl From<EnvironmentError> for Problem {
                     .detail("A database error occurred while processing the request")
                     .build()
             }
+            EnvironmentError::InvalidName { .. } => temps_core::error_builder::bad_request()
+                .title("Invalid Environment Name")
+                .detail(error.to_string())
+                .value("field", "name")
+                .build(),
             EnvironmentError::BranchAlreadyInUse { .. } => temps_core::error_builder::bad_request()
                 .title("Branch Already In Use")
+                .detail(error.to_string())
+                .build(),
+            EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
+                .title("Environment Already Exists")
                 .detail(error.to_string())
                 .build(),
             EnvironmentError::DeliveryBindingsExist { .. } => temps_core::error_builder::conflict()
@@ -216,6 +240,43 @@ fn format_public_url(host: &str, external_url: Option<&str>, proxy_port: u16) ->
 const MAX_HOSTNAME_LEN: usize = 253;
 /// Longest legal DNS label.
 const MAX_LABEL_LEN: usize = 63;
+
+/// Longest environment name. The host label it becomes is bounded separately,
+/// by [`environment_host_label_fits`].
+const MAX_ENVIRONMENT_NAME_LEN: usize = 100;
+
+/// Refuse a new environment whose `<project>-<environment>` subdomain would
+/// be empty on the environment side or longer than one DNS label, either of
+/// which leaves the environment with an address nothing can resolve.
+fn environment_host_label_fits(
+    project_id: i32,
+    project_slug: &str,
+    name: &str,
+    env_slug: &str,
+    subdomain: &str,
+) -> Result<(), EnvironmentError> {
+    if env_slug.is_empty() {
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} has no letters or digits to build the environment's subdomain from"
+            ),
+        });
+    }
+    if subdomain.len() > MAX_LABEL_LEN {
+        let room = MAX_LABEL_LEN.saturating_sub(project_slug.len() + 1);
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} makes the subdomain '{subdomain}' {} characters long; a DNS label \
+                 is at most {MAX_LABEL_LEN}, which leaves {room} characters for the environment \
+                 after '{project_slug}-'",
+                subdomain.len()
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// Normalize and validate a hostname destined for the proxy route table.
 ///
@@ -294,6 +355,8 @@ pub struct EnvironmentService {
     db: Arc<temps_database::DbConnection>,
     config_service: Arc<temps_config::ConfigService>,
     queue_service: Option<Arc<dyn JobQueue>>,
+    /// Whether the control plane itself runs workloads.
+    local_workloads_enabled: bool,
 }
 
 impl EnvironmentService {
@@ -305,7 +368,13 @@ impl EnvironmentService {
             db,
             config_service,
             queue_service: None,
+            local_workloads_enabled: true,
         }
+    }
+
+    pub fn with_local_workloads(mut self, enabled: bool) -> Self {
+        self.local_workloads_enabled = enabled;
+        self
     }
 
     pub fn with_queue_service(mut self, queue_service: Arc<dyn JobQueue>) -> Self {
@@ -385,7 +454,10 @@ impl EnvironmentService {
         txn: &DatabaseTransaction,
         project_id: i32,
     ) -> Result<projects::Model, EnvironmentError> {
+        // A soft-deleted project is as gone as a missing one: no environment
+        // may be created, restored or changed under it.
         projects::Entity::find_by_id(project_id)
+            .filter(projects::Column::IsDeleted.eq(false))
             .lock_exclusive()
             .one(txn)
             .await
@@ -394,7 +466,7 @@ impl EnvironmentService {
                     "Could not lock project {project_id} for environment mutation: {error}"
                 ),
             })?
-            .ok_or_else(|| EnvironmentError::NotFound(format!("Project {project_id} not found")))
+            .ok_or(EnvironmentError::ProjectNotFound { project_id })
     }
 
     /// Reconcile only the generated hostname row; custom domain rows survive.
@@ -576,6 +648,17 @@ impl EnvironmentService {
         }
 
         Ok(environment)
+    }
+
+    /// Fails with [`EnvironmentError::ProjectNotFound`] unless the project
+    /// exists and is not deleted. API listings call it first, so a missing
+    /// project is a 404 instead of an empty list.
+    pub async fn require_project(&self, project_id: i32) -> Result<(), EnvironmentError> {
+        if projects::live_project_exists(self.db.as_ref(), project_id).await? {
+            Ok(())
+        } else {
+            Err(EnvironmentError::ProjectNotFound { project_id })
+        }
     }
 
     pub async fn get_environments(
@@ -769,39 +852,95 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
     ) -> Result<environments::Model, EnvironmentError> {
+        let submitted = name;
+        // The rules for a new environment name. They are applied only once no
+        // deleted environment stored under exactly the submitted name is found
+        // below, so one saved before names were checked can still be restored.
+        let checked = temps_core::names::display_name("name", &submitted, MAX_ENVIRONMENT_NAME_LEN)
+            .map_err(|error| EnvironmentError::InvalidName {
+                project_id,
+                reason: error.to_string(),
+            });
+        if let Some(replicas) = replicas {
+            temps_config::deployment_config::validate_replicas(replicas).map_err(|e| {
+                EnvironmentError::InvalidInput(format!(
+                    "Invalid replicas for a new environment in project {project_id}: {e}"
+                ))
+            })?;
+        }
+
         // Verify project exists
         let txn = self.db.begin().await?;
         let project = self.lock_project(&txn, project_id).await?;
 
-        // Check if an active environment with same name already exists
+        // The active-name conflict check below compares both the name as it
+        // would be stored and the name as submitted, so an environment stored
+        // before names were trimmed (`" staging "`) still conflicts. An
+        // unusable name is refused after the restore lookup.
+        let name = match &checked {
+            Ok(name) => name.clone(),
+            Err(_) => submitted.clone(),
+        };
+        let mut conflicting_names = vec![name.to_lowercase()];
+        if submitted.to_lowercase() != conflicting_names[0] {
+            conflicting_names.push(submitted.to_lowercase());
+        }
+
+        // Check if an active environment with same name already exists. The
+        // read-then-insert cannot race: `lock_project` above holds the project
+        // row `FOR UPDATE` until this transaction ends, so every concurrent
+        // create/restore/rename in the project waits. No unique index is added:
+        // existing projects may already hold names differing only by case, and
+        // a migration would fail on them.
         let existing_env = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Name.eq(&name))
+            .filter(
+                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                    sea_orm::sea_query::Expr::col(environments::Column::Name),
+                ))
+                .is_in(conflicting_names),
+            )
             .filter(environments::Column::DeletedAt.is_null())
             .one(&txn)
             .await
             .map_err(|e| EnvironmentError::Other(e.to_string()))?;
 
         if existing_env.is_some() {
-            return Err(EnvironmentError::Other(
-                "Environment with this name already exists".to_string(),
-            ));
+            return Err(EnvironmentError::NameAlreadyExists { project_id, name });
         }
 
         // Multiple environments can track the same branch (Vercel-like model:
         // e.g. "main" can deploy to both production and staging environments).
 
-        // Check if a soft-deleted environment with this name exists — restore it
-        if let Some(deleted_env) = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Name.eq(&name))
-            .filter(environments::Column::DeletedAt.is_not_null())
-            .one(&txn)
+        // A soft-deleted environment with this name is restored rather than
+        // recreated. The exact submitted name is tried first, so one stored
+        // before names were trimmed and checked is still found.
+        let deleted_named = |name: String| {
+            environments::Entity::find()
+                .filter(environments::Column::ProjectId.eq(project_id))
+                .filter(environments::Column::Name.eq(name))
+                .filter(environments::Column::DeletedAt.is_not_null())
+                .one(&txn)
+        };
+        let exact = deleted_named(submitted.clone())
             .await
-            .map_err(|e| EnvironmentError::Other(e.to_string()))?
-        {
+            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+        let (name, deleted) = match (checked, exact) {
+            (_, Some(deleted_env)) => (submitted, Some(deleted_env)),
+            (Ok(name), None) if name != submitted => {
+                let deleted = deleted_named(name.clone())
+                    .await
+                    .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+                (name, deleted)
+            }
+            (Ok(name), None) => (name, None),
+            (Err(error), None) => return Err(error),
+        };
+
+        // Restore the soft-deleted environment found above, if any.
+        if let Some(deleted_env) = deleted {
             info!(
-                "Restoring soft-deleted environment {} ('{}') in project {}",
+                "Restoring soft-deleted environment {} ({:?}) in project {}",
                 deleted_env.id, name, project_id
             );
             let deleted_env_id = deleted_env.id;
@@ -838,6 +977,7 @@ impl EnvironmentService {
 
         // Create main_url using project_slug-env_slug format
         let main_url = format!("{}-{}", project.slug, env_slug).to_ascii_lowercase();
+        environment_host_label_fits(project_id, &project.slug, &name, &env_slug, &main_url)?;
 
         // Create the new environment
         let new_environment = environments::ActiveModel {
@@ -964,12 +1104,79 @@ impl EnvironmentService {
     /// exceed them, so the check would be theatre for them. Everyone else is
     /// held to `AppSettings.tenant_resource_ceilings`, which is unenforced
     /// until an operator configures it.
+    /// What to tell the operator when this environment's replicas can't all get a
+    /// node of their own. Advisory, so a failed lookup means no warning, not a
+    /// failed request. Settings resolve the way a deployment resolves them, and the
+    /// count applies the scheduler's node filters, except architecture, which depends
+    /// on the image and only the deploy log can report.
+    pub async fn placement_warning(
+        &self,
+        environment: &temps_entities::environments::Model,
+    ) -> Option<String> {
+        let environment_config = environment.deployment_config.as_ref();
+        if environment_config.is_some_and(|config| !spreads_replicas(config)) {
+            return None;
+        }
+        let project = projects::Entity::find_by_id(environment.project_id)
+            .one(self.db.as_ref())
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    environment_id = environment.id,
+                    project_id = environment.project_id,
+                    "Could not read the project for the placement warning: {}",
+                    error
+                );
+            })
+            .ok()?;
+        let project_config = project
+            .as_ref()
+            .and_then(|project| project.deployment_config.as_ref());
+        let config = environment_config.or(project_config)?;
+        if !spreads_replicas(config) {
+            return None;
+        }
+
+        let targets = environment_config
+            .and_then(|config| config.configured_target_nodes())
+            .or_else(|| project_config.and_then(|config| config.configured_target_nodes()));
+        let labels = environment_config
+            .and_then(|config| config.configured_target_labels())
+            .or_else(|| project_config.and_then(|config| config.configured_target_labels()));
+
+        let heartbeat_cutoff = chrono::Utc::now()
+            - chrono::Duration::seconds(temps_entities::nodes::PLACEMENT_HEARTBEAT_THRESHOLD_SECS);
+        let mut query = temps_entities::nodes::Entity::find()
+            .filter(temps_entities::nodes::Column::Status.eq("active"))
+            .filter(temps_entities::nodes::Column::LastHeartbeat.gte(heartbeat_cutoff));
+        if let Some(targets) = targets {
+            query = query.filter(temps_entities::nodes::Column::Id.is_in(targets.iter().copied()));
+        }
+        let nodes = query
+            .all(self.db.as_ref())
+            .await
+            .inspect_err(|error| {
+                warn!(
+                    environment_id = environment.id,
+                    "Could not count eligible nodes for the placement warning: {}", error
+                );
+            })
+            .ok()?;
+        let eligible = eligible_placement_nodes(
+            nodes.iter().map(|node| &node.labels),
+            targets,
+            labels,
+            self.local_workloads_enabled,
+        );
+        anti_affinity_shortfall(config.replicas, eligible)
+    }
+
     pub async fn update_environment_settings(
         &self,
         project_id_param: i32,
         env_id: i32,
         settings: crate::handlers::UpdateEnvironmentSettingsRequest,
-        ceiling_enforcement: temps_core::CeilingEnforcement,
+        ceiling_enforcement: temps_config::CeilingEnforcement,
     ) -> Result<environments::Model, EnvironmentError> {
         // Everything that does not need the environment row happens before
         // the transaction below, so it never holds the placement lock (and
@@ -978,7 +1185,7 @@ impl EnvironmentService {
         // concurrent saves queued on the lock would otherwise hold every
         // connection it could use. Hashing is CPU-bound and gains nothing
         // from the lock either.
-        let tenant_ceilings = if ceiling_enforcement == temps_core::CeilingEnforcement::Enforce {
+        let tenant_ceilings = if ceiling_enforcement == temps_config::CeilingEnforcement::Enforce {
             let app_settings = self.config_service.get_settings().await.map_err(|e| {
                 EnvironmentError::Other(format!(
                     "Failed to read instance settings to check resource ceilings for environment {env_id}: {e}"
@@ -988,6 +1195,15 @@ impl EnvironmentService {
         } else {
             None
         };
+        // ADR 066 D7: refuse a pattern the proxy would not read the way it
+        // is written, with the parser's own explanation.
+        if let Some(paths) = &settings.shield_exempt_paths {
+            temps_shield::ExemptPaths::parse(paths).map_err(|e| {
+                EnvironmentError::InvalidInput(format!(
+                    "Invalid shield_exempt_paths for environment {env_id}: {e}"
+                ))
+            })?;
+        }
         let password_hash = match settings.password.as_ref().map(SecretString::expose) {
             Some(password) if !password.is_empty() => {
                 use argon2::{Argon2, PasswordHasher};
@@ -1060,6 +1276,11 @@ impl EnvironmentService {
         if let Some(session_recording_enabled) = settings.session_recording_enabled {
             deployment_config.session_recording_enabled = session_recording_enabled;
         }
+        // `Some(None)` is an explicit `null`: authorized by the handler like a
+        // value, and a no-op here.
+        if let Some(Some(container_exec_enabled)) = settings.container_exec_enabled {
+            deployment_config.container_exec_enabled = container_exec_enabled;
+        }
         if let Some(mut security) = settings.security {
             // Preserve existing password_protection — it's managed separately via the `password` field
             if security.password_protection.is_none() {
@@ -1082,6 +1303,9 @@ impl EnvironmentService {
                 }
             });
             deployment_config.security = Some(security);
+        }
+        if let Some(policy) = settings.load_balancing {
+            deployment_config.load_balancing = policy;
         }
         if let Some(target_nodes) = settings.target_nodes {
             Self::ensure_target_nodes_exist(&txn, env_id, &target_nodes).await?;
@@ -1134,6 +1358,9 @@ impl EnvironmentService {
         if let Some(timeout) = settings.health_check_timeout_seconds {
             deployment_config.health_check_timeout_seconds = Some(timeout);
         }
+        if let Some(stop_timeout_seconds) = settings.stop_timeout_seconds {
+            deployment_config.stop_timeout_seconds = stop_timeout_seconds;
+        }
         // Validate the deployment config
         deployment_config.validate().map_err(|e| {
             EnvironmentError::InvalidInput(format!("Invalid deployment config: {}", e))
@@ -1160,7 +1387,9 @@ impl EnvironmentService {
         // Multiple environments can track the same branch (Vercel-like model).
 
         active_model.deployment_config = Set(Some(deployment_config));
-        active_model.branch = Set(settings.branch);
+        if let Some(branch) = settings.branch {
+            active_model.branch = Set(branch);
+        }
         if let Some(protected) = settings.protected {
             active_model.protected = Set(protected);
         }
@@ -1168,8 +1397,43 @@ impl EnvironmentService {
         // deployment_config). `Some(inner)` applies the change: inner `None`
         // clears the override (NULL → inherit project), inner `Some(b)` sets it.
         // Outer `None` leaves the column unchanged.
-        if let Some(attack_mode) = settings.attack_mode {
+        //
+        // ADR 066: `shield_mode` replaces it, and both are written together
+        // for one release (see `shield_mode::environment_shield_write`).
+        let project_mode = if settings.shield_mode.is_none()
+            && settings.attack_mode == Some(Some(false))
+            && environment.shield_mode.is_none()
+        {
+            // Only a legacy "attack off" on an inheriting environment needs
+            // to know whether the project is in attack mode.
+            let project = projects::Entity::find_by_id(project_id_param)
+                .one(&txn)
+                .await?
+                .ok_or_else(|| {
+                    EnvironmentError::NotFound(format!("Project {project_id_param} not found"))
+                })?;
+            temps_shield::ShieldMode::effective(
+                None,
+                &project.shield_mode,
+                None,
+                project.attack_mode,
+            )
+        } else {
+            temps_shield::ShieldMode::default()
+        };
+        if let Some((shield_mode, attack_mode)) = super::shield_mode::environment_shield_write(
+            settings.shield_mode,
+            settings.attack_mode,
+            crate::handlers::stored_shield_mode(environment.shield_mode.as_deref()),
+            || project_mode,
+        ) {
+            active_model.shield_mode = Set(shield_mode.map(|mode| mode.as_str().to_string()));
             active_model.attack_mode = Set(attack_mode);
+        }
+        if let Some(paths) = &settings.shield_exempt_paths {
+            let paths = paths.iter().map(|path| path.trim().to_string()).collect();
+            active_model.shield_exempt_paths =
+                Set(temps_entities::environments::ShieldExemptPaths(paths));
         }
         // force_https follows the same tri-state contract as attack_mode.
         if let Some(force_https) = settings.force_https {
@@ -1204,7 +1468,9 @@ impl EnvironmentService {
             || settings.idle_timeout_seconds.is_some()
             || settings.wake_timeout_seconds.is_some()
             || settings.force_https.is_some()
-            || settings.attack_mode.is_some();
+            || settings.attack_mode.is_some()
+            || settings.shield_mode.is_some()
+            || settings.shield_exempt_paths.is_some();
         if routing_relevant_changed {
             // "NOTIFY route_table_changes" is a fully hardcoded string — no
             // user-controlled data is interpolated. Statement::from_string is
@@ -1455,10 +1721,13 @@ impl EnvironmentService {
             .get_settings()
             .await
             .map_err(|e| EnvironmentError::DatabaseConnectionError(e.to_string()))?;
-        if settings.is_reserved_hostname(&normalized) {
-            return Err(EnvironmentError::InvalidInput(format!(
+        let reserved = || {
+            EnvironmentError::InvalidInput(format!(
                 "'{normalized}' is reserved by this Temps instance and cannot be attached to an environment"
-            )));
+            ))
+        };
+        if settings.is_reserved_hostname(&normalized) {
+            return Err(reserved());
         }
         for zone in [
             Some(settings.preview_domain.as_str()),
@@ -1513,6 +1782,14 @@ impl EnvironmentService {
         let txn = self.db.begin().await?;
         let inserted = async {
             temps_entities::status_page_domains::lock_hostname_claim(&txn, &normalized).await?;
+            // Again now the lock is held: the console or the ingress may have
+            // taken the name since the check above, which reads a cache.
+            if temps_config::ConfigService::settings_on(&txn)
+                .await?
+                .is_reserved_hostname(&normalized)
+            {
+                return Err(reserved());
+            }
             if temps_entities::status_page_domains::attached_hostname_conflict(&txn, &normalized)
                 .await?
             {
@@ -1567,6 +1844,22 @@ impl EnvironmentService {
             "Environment {} not found",
             env_id
         )))
+    }
+
+    /// The project's live preview environments that track `branch`.
+    pub async fn branch_previews(
+        &self,
+        project_id: i32,
+        branch: &str,
+    ) -> Result<Vec<environments::Model>, EnvironmentError> {
+        Ok(environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::IsPreview.eq(true))
+            .filter(environments::Column::Branch.eq(branch))
+            .filter(environments::Column::DeletedAt.is_null())
+            .order_by_asc(environments::Column::Id)
+            .all(self.db.as_ref())
+            .await?)
     }
 
     /// Soft-delete an environment by setting its `deleted_at` timestamp.
@@ -1693,6 +1986,18 @@ impl EnvironmentService {
             });
         }
 
+        // Recreating this environment must not resurrect its old credentials.
+        // Creation takes a shared environment lock, so it cannot race past this
+        // transaction's exclusive lock and escape revocation.
+        temps_entities::api_keys::Entity::update_many()
+            .col_expr(
+                temps_entities::api_keys::Column::IsActive,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .filter(temps_entities::api_keys::Column::EnvironmentId.eq(env_id))
+            .exec(txn)
+            .await?;
+
         // Soft-delete: set deleted_at and clear current_deployment_id
         let environment_name = environment.name.clone();
         let mut active_env: environments::ActiveModel = environment.into();
@@ -1703,8 +2008,209 @@ impl EnvironmentService {
     }
 }
 
+/// Whether this configuration asks for replicas on separate nodes.
+fn spreads_replicas(config: &temps_entities::deployment_config::DeploymentConfig) -> bool {
+    config.anti_affinity && config.replicas > 1
+}
+
+/// Whether placement would consider a node with these labels. Build-only nodes never
+/// run workloads, and dedicated ones only for environments that pin them by ID.
+fn takes_replicas(labels: &serde_json::Value, pinned_by_id: bool) -> bool {
+    match labels.get("temps.sh/role").and_then(|role| role.as_str()) {
+        Some("builder") => false,
+        Some("dedicated") => pinned_by_id,
+        _ => true,
+    }
+}
+
+/// How many nodes replicas can spread over, given the labels of the nodes that are
+/// active, recently heard from and allowed by `targets`. The control plane counts when
+/// it runs workloads, isn't excluded by `targets`, and no label selector is set: it
+/// has no operator labels, so a selector never matches it.
+fn eligible_placement_nodes<'a>(
+    node_labels: impl Iterator<Item = &'a serde_json::Value>,
+    targets: Option<&[i32]>,
+    selector: Option<&serde_json::Value>,
+    local_workloads_enabled: bool,
+) -> u64 {
+    let workers = node_labels
+        .filter(|labels| takes_replicas(labels, targets.is_some()))
+        .filter(|labels| {
+            selector
+                .is_none_or(|selector| temps_entities::nodes::node_matches_labels(labels, selector))
+        })
+        .count() as u64;
+    let control_plane = local_workloads_enabled
+        && selector.is_none()
+        && targets.is_none_or(|targets| targets.contains(&CONTROL_PLANE_NODE_ID));
+    workers.saturating_add(u64::from(control_plane))
+}
+
+/// Warning for `replicas` under anti-affinity with `eligible_nodes` to spread over.
+fn anti_affinity_shortfall(replicas: i32, eligible_nodes: u64) -> Option<String> {
+    let requested = u64::try_from(replicas).ok()?;
+    if requested <= 1 {
+        return None;
+    }
+    if eligible_nodes == 0 {
+        return Some(format!(
+            "No eligible node can run these {requested} replicas, so a deployment will fail. \
+             Add or bring back a node, or change the target nodes or labels."
+        ));
+    }
+    (requested > eligible_nodes).then(|| {
+        format!(
+            "Anti-affinity is on, but {requested} replicas can only spread over \
+             {eligible_nodes} eligible node(s), so some will share a node and a single node \
+             failure takes out more than one. Add a node or target, or lower the replicas."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn more_replicas_than_eligible_nodes_warns_with_both_numbers() {
+        use super::anti_affinity_shortfall;
+        let warning = anti_affinity_shortfall(5, 3).expect("5 replicas don't fit on 3 nodes");
+        assert!(warning.contains("5 replicas"), "{warning}");
+        assert!(warning.contains("3 eligible"), "{warning}");
+        assert!(anti_affinity_shortfall(3, 3).is_none());
+        assert!(anti_affinity_shortfall(1, 0).is_none());
+    }
+
+    #[test]
+    fn no_eligible_node_says_a_deployment_will_fail_not_that_replicas_share() {
+        let warning = super::anti_affinity_shortfall(2, 0).expect("nowhere to run");
+        assert!(warning.contains("will fail"), "{warning}");
+        assert!(!warning.contains("share"), "{warning}");
+    }
+
+    #[test]
+    fn eligible_nodes_follow_the_schedulers_filters() {
+        use super::eligible_placement_nodes;
+        use serde_json::json;
+
+        let gpu = json!({"gpu": "true"});
+        let plain = json!({});
+        let builder = json!({"temps.sh/role": "builder"});
+        let dedicated = json!({"temps.sh/role": "dedicated"});
+        let selector = json!({"gpu": "true"});
+        let count = |nodes: &[&serde_json::Value], targets, selector, local| {
+            eligible_placement_nodes(nodes.iter().copied(), targets, selector, local)
+        };
+
+        // Two workers, one matching the selector: replicas would stack on it.
+        assert_eq!(count(&[&gpu, &plain], None, Some(&selector), false), 1);
+        // A selector also keeps the control plane out.
+        assert_eq!(count(&[&gpu], None, Some(&selector), true), 1);
+        // Without one it counts, unless targets leave it out.
+        assert_eq!(count(&[&plain], None, None, true), 2);
+        assert_eq!(count(&[&plain], Some(&[4]), None, true), 1);
+        assert_eq!(count(&[&plain], Some(&[0, 4]), None, true), 2);
+        assert_eq!(count(&[&plain], None, None, false), 1);
+        // Build-only never counts; dedicated only when pinned by ID.
+        assert_eq!(count(&[&builder, &dedicated], None, None, false), 0);
+        assert_eq!(count(&[&dedicated], Some(&[4]), None, false), 1);
+    }
+
+    fn environment_inheriting_placement() -> environments::Model {
+        let mut environment = make_env_model(false, false);
+        environment.deployment_config = None;
+        environment
+    }
+
+    fn project_with(
+        config: temps_entities::deployment_config::DeploymentConfig,
+    ) -> projects::Model {
+        let mut project = hosting_project(temps_entities::source_type::SourceType::Git);
+        project.deployment_config = Some(config);
+        project
+    }
+
+    async fn inherited_placement_warning(
+        config: temps_entities::deployment_config::DeploymentConfig,
+        local_workloads: bool,
+    ) -> (Option<String>, String) {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![project_with(config)]])
+                .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service)
+            .with_local_workloads(local_workloads);
+        let warning = service
+            .placement_warning(&environment_inheriting_placement())
+            .await;
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        (warning, format!("{log:?}"))
+    }
+
+    /// With no settings of its own an environment deploys with the project's, so its
+    /// warning has to come from them too.
+    #[tokio::test]
+    async fn placement_warning_uses_the_projects_settings_when_the_environment_has_none() {
+        let (warning, sql) = inherited_placement_warning(
+            temps_entities::deployment_config::DeploymentConfig {
+                replicas: 3,
+                target_nodes: Some(vec![42]),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let warning = warning.expect("the project asks for 3 replicas");
+        assert!(warning.contains('3'), "{warning}");
+        assert!(sql.contains("42"), "the project's targets apply: {sql}");
+        assert!(
+            sql.contains("last_heartbeat"),
+            "stale nodes don't count: {sql}"
+        );
+    }
+
+    /// The control plane has no labels, so a project's selector rules it out.
+    #[tokio::test]
+    async fn placement_warning_applies_the_projects_label_selector() {
+        let (warning, _) = inherited_placement_warning(
+            temps_entities::deployment_config::DeploymentConfig {
+                replicas: 2,
+                target_labels: Some(serde_json::json!({"gpu": "true"})),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        assert!(warning.expect("nothing matches").contains("will fail"));
+    }
+
+    #[tokio::test]
+    async fn placement_warning_stays_quiet_when_the_project_asks_for_one_replica() {
+        let (warning, _) = inherited_placement_warning(
+            temps_entities::deployment_config::DeploymentConfig {
+                replicas: 1,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        assert_eq!(warning, None);
+    }
 
     /// The 409 must name both what a user recognises (hostname) and what an
     /// administrator removes (binding id), and say who can remove it.
@@ -1882,6 +2388,105 @@ mod tests {
         EnvironmentService::new(Arc::new(db), config_service)
     }
 
+    /// #2097: a missing (or deleted) project is `ProjectNotFound` naming it, so
+    /// listing its environments is a 404 instead of an empty 200.
+    #[tokio::test]
+    async fn require_project_names_a_missing_project() {
+        let missing = make_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+                ])
+                .into_connection(),
+        );
+        assert!(matches!(
+            missing.require_project(42).await,
+            Err(EnvironmentError::ProjectNotFound { project_id: 42 })
+        ));
+        let problem =
+            temps_core::problemdetails::Problem::from(EnvironmentError::ProjectNotFound {
+                project_id: 42,
+            });
+        assert_eq!(problem.status_code, axum::http::StatusCode::NOT_FOUND);
+
+        let present = make_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "id".to_string(),
+                    sea_orm::Value::from(42),
+                )])]])
+                .into_connection(),
+        );
+        present
+            .require_project(42)
+            .await
+            .expect("the project exists");
+    }
+
+    /// #2432: a duplicate environment name (any letter case) is a typed
+    /// conflict naming the project and name, mapped to 409, not a 500. The
+    /// stored name is `staging` and the request says `Staging`: the query
+    /// must compare lower-cased on both sides, which the logged SQL proves
+    /// (a case-sensitive `name = $2` would not carry `LOWER(` nor the
+    /// lower-cased parameter).
+    #[tokio::test]
+    async fn create_new_environment_rejects_a_duplicate_name_with_a_conflict() {
+        let project = hosting_project(temps_entities::source_type::SourceType::Git);
+        let mut existing = make_env_model(false, false);
+        existing.name = "staging".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![project]])
+                .append_query_results(vec![vec![existing]])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        let error = service
+            .create_new_environment(10, "Staging".to_string(), "main".to_string(), None)
+            .await
+            .expect_err("the name is taken");
+        assert!(
+            matches!(
+                &error,
+                EnvironmentError::NameAlreadyExists { project_id: 10, name } if name == "Staging"
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Environment 'Staging' already exists in project 10"
+        );
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+
+        drop(service);
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the service dropped its handle");
+        };
+        let log = db.into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(
+            sql.contains("LOWER(") && sql.contains("\"staging\""),
+            "the name match must be case-insensitive, got: {sql}"
+        );
+        assert!(
+            !sql.contains("\"Staging\""),
+            "the requested name must be lower-cased before binding: {sql}"
+        );
+    }
+
     #[tokio::test]
     async fn delete_environment_persists_idempotent_deployment_fence() {
         let environment = environments::Model {
@@ -1903,8 +2508,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         };
         let mut fenced = environment.clone();
         fenced.deleted_at = Some(chrono::Utc::now());
@@ -1915,6 +2525,10 @@ mod tests {
             .append_query_results(vec![
                 Vec::<temps_entities::domain_delivery_bindings::Model>::new(),
             ])
+            .append_exec_results([MockExecResult {
+                rows_affected: 0,
+                last_insert_id: 0,
+            }])
             .append_query_results(vec![vec![fenced.clone()]])
             .append_query_results(vec![vec![fenced]])
             .into_connection();
@@ -1922,6 +2536,77 @@ mod tests {
 
         service.delete_environment(3, 7).await.unwrap();
         service.delete_environment(3, 7).await.unwrap();
+    }
+
+    /// Only live previews of the branch are ever torn down: a staging or
+    /// production environment tracking the same branch must not match.
+    #[tokio::test]
+    async fn branch_previews_selects_only_live_previews_of_the_branch() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![Vec::<environments::Model>::new()])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        assert!(service
+            .branch_previews(3, "feature/login")
+            .await
+            .unwrap()
+            .is_empty());
+
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("the service held the only other handle");
+        let columns = [
+            "id",
+            "name",
+            "slug",
+            "subdomain",
+            "last_deployment",
+            "host",
+            "upstreams",
+            "created_at",
+            "updated_at",
+            "project_id",
+            "current_deployment_id",
+            "branch",
+            "deleted_at",
+            "deployment_config",
+            "is_preview",
+            "protected",
+            "sleeping",
+            "attack_mode",
+            "shield_mode",
+            "shield_exempt_paths",
+            "force_https",
+            "last_activity_at",
+            "ingress_mode",
+            "workload_mode",
+            "egress_recording",
+        ]
+        .map(|column| format!(r#""environments"."{column}""#))
+        .join(", ");
+        assert_eq!(
+            db.into_transaction_log(),
+            vec![sea_orm::Transaction::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    r#"SELECT {columns} FROM "environments" WHERE "environments"."project_id" = $1 AND "environments"."is_preview" = $2 AND "environments"."branch" = $3 AND "environments"."deleted_at" IS NULL ORDER BY "environments"."id" ASC"#
+                ),
+                [3.into(), true.into(), "feature/login".into()],
+            )]
+        );
     }
 
     #[test]
@@ -2023,8 +2708,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         };
 
         // Query sequence:
@@ -2053,9 +2743,12 @@ mod tests {
                 10,
                 1,
                 crate::handlers::UpdateEnvironmentSettingsRequest {
+                    load_balancing: None,
+
+                    branch: Some(Some("main".to_string())),
                     health: None,
                     health_check_timeout_seconds: None,
-                    branch: Some("main".to_string()),
+                    stop_timeout_seconds: None,
                     cpu_request: None,
                     cpu_limit: None,
                     memory_request: None,
@@ -2065,6 +2758,7 @@ mod tests {
                     automatic_deploy: None,
                     performance_metrics_enabled: None,
                     session_recording_enabled: None,
+                    container_exec_enabled: None,
                     security: None,
                     target_nodes: None,
                     target_labels: None,
@@ -2073,6 +2767,8 @@ mod tests {
                     build_location: None,
                     protected: None,
                     attack_mode: None,
+                    shield_mode: None,
+                    shield_exempt_paths: None,
                     force_https: None,
                     on_demand: None,
                     idle_timeout_seconds: None,
@@ -2085,7 +2781,7 @@ mod tests {
                 },
                 // These fixtures assert merge/persistence behaviour, not policy;
                 // bypassing the ceiling check keeps their mock query sequence intact.
-                temps_core::CeilingEnforcement::Bypass,
+                temps_config::CeilingEnforcement::Bypass,
             )
             .await;
 
@@ -2094,6 +2790,63 @@ mod tests {
             "Should allow keeping the same branch: {:?}",
             result.err()
         );
+    }
+
+    #[tokio::test]
+    async fn routing_only_update_preserves_branch_and_explicit_null_clears_it() {
+        for (json, writes_branch) in [
+            (
+                r#"{"load_balancing":{"strategy":"preferred_nodes"}}"#,
+                false,
+            ),
+            (r#"{"load_balancing":null,"branch":null}"#, true),
+        ] {
+            let environment = make_env_model(false, false);
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![environment.clone()]])
+                .append_query_results(vec![vec![environment]])
+                .append_exec_results(vec![MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection();
+            let svc = make_service(db);
+            let db = svc.db.clone();
+            let settings = serde_json::from_str(json).unwrap();
+            svc.update_environment_settings(
+                10,
+                1,
+                settings,
+                temps_config::CeilingEnforcement::Bypass,
+            )
+            .await
+            .unwrap();
+            drop(svc);
+            let statements: Vec<_> = Arc::try_unwrap(db)
+                .unwrap()
+                .into_transaction_log()
+                .into_iter()
+                .flat_map(|transaction| transaction.statements().to_vec())
+                .collect();
+            let update = statements
+                .iter()
+                .find(|s| s.sql.starts_with("UPDATE"))
+                .unwrap();
+            // Only inspect SET: RETURNING legitimately includes the branch column.
+            let set = update.sql.split(" RETURNING ").next().unwrap();
+            assert_eq!(set.contains("\"branch\" ="), writes_branch, "{update:?}");
+            if writes_branch {
+                assert!(
+                    update
+                        .values
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .contains(&sea_orm::Value::String(None)),
+                    "{update:?}"
+                );
+            }
+        }
     }
 
     /// Double-Option clearing (`Some(None)`) must actually remove the override
@@ -2124,8 +2877,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         };
         let updated_env = environments::Model {
             deployment_config: Some(temps_entities::deployment_config::DeploymentConfig {
@@ -2162,8 +2920,11 @@ mod tests {
                 10,
                 1,
                 crate::handlers::UpdateEnvironmentSettingsRequest {
+                    load_balancing: None,
+
                     health: None,
                     health_check_timeout_seconds: None,
+                    stop_timeout_seconds: None,
                     branch: None,
                     cpu_request: None,
                     cpu_limit: None,
@@ -2174,6 +2935,7 @@ mod tests {
                     automatic_deploy: None,
                     performance_metrics_enabled: None,
                     session_recording_enabled: None,
+                    container_exec_enabled: None,
                     security: None,
                     target_nodes: None,
                     target_labels: None,
@@ -2182,6 +2944,8 @@ mod tests {
                     build_location: None,
                     protected: None,
                     attack_mode: None,
+                    shield_mode: None,
+                    shield_exempt_paths: None,
                     force_https: None,
                     on_demand: None,
                     idle_timeout_seconds: None,
@@ -2197,7 +2961,7 @@ mod tests {
                 },
                 // These fixtures assert merge/persistence behaviour, not policy;
                 // bypassing the ceiling check keeps their mock query sequence intact.
-                temps_core::CeilingEnforcement::Bypass,
+                temps_config::CeilingEnforcement::Bypass,
             )
             .await;
         assert!(
@@ -2221,8 +2985,10 @@ mod tests {
     /// can set exactly the one field it is about.
     fn empty_settings_request() -> crate::handlers::UpdateEnvironmentSettingsRequest {
         crate::handlers::UpdateEnvironmentSettingsRequest {
+            load_balancing: None,
             health: None,
             health_check_timeout_seconds: None,
+            stop_timeout_seconds: None,
             branch: None,
             cpu_request: None,
             cpu_limit: None,
@@ -2233,6 +2999,7 @@ mod tests {
             automatic_deploy: None,
             performance_metrics_enabled: None,
             session_recording_enabled: None,
+            container_exec_enabled: None,
             security: None,
             target_nodes: None,
             target_labels: None,
@@ -2241,6 +3008,8 @@ mod tests {
             build_location: None,
             protected: None,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: None,
             force_https: None,
             on_demand: None,
             idle_timeout_seconds: None,
@@ -2304,7 +3073,7 @@ mod tests {
                         health: change,
                         ..empty_settings_request()
                     },
-                    temps_core::CeilingEnforcement::Bypass,
+                    temps_config::CeilingEnforcement::Bypass,
                 )
                 .await
                 .unwrap();
@@ -2324,11 +3093,229 @@ mod tests {
         }
     }
 
+    /// #1806: an environment sets, keeps or clears (back to the project's
+    /// value) its stop timeout, and an out-of-range one is refused.
+    #[tokio::test]
+    async fn stop_timeout_override_is_set_kept_cleared_and_validated() {
+        use temps_entities::deployment_config::DeploymentConfig;
+        for (change, expected) in [
+            (None, Some(60)),
+            (Some(Some(45)), Some(45)),
+            (Some(None), None),
+        ] {
+            let current = environments::Model {
+                deployment_config: Some(DeploymentConfig {
+                    stop_timeout_seconds: Some(60),
+                    ..Default::default()
+                }),
+                ..env_for_ceiling_test()
+            };
+            let updated = environments::Model {
+                deployment_config: Some(DeploymentConfig {
+                    stop_timeout_seconds: expected,
+                    ..Default::default()
+                }),
+                ..current.clone()
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![current]])
+                    .append_query_results([vec![updated]])
+                    .append_exec_results([MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let service = service_with_ceilings(db.clone(), Default::default());
+            service
+                .update_environment_settings(
+                    10,
+                    1,
+                    crate::handlers::UpdateEnvironmentSettingsRequest {
+                        stop_timeout_seconds: change,
+                        ..empty_settings_request()
+                    },
+                    temps_config::CeilingEnforcement::Bypass,
+                )
+                .await
+                .unwrap();
+            drop(service);
+            let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+            // Check the UPDATE payload rather than only the canned mock reply.
+            match expected {
+                Some(seconds) => assert!(
+                    log.contains("stopTimeoutSeconds") && log.contains(&seconds.to_string()),
+                    "{log}"
+                ),
+                None => assert!(!log.contains("stopTimeoutSeconds"), "{log}"),
+            }
+        }
+
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![env_for_ceiling_test()]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db, Default::default());
+        let error = service
+            .update_environment_settings(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    stop_timeout_seconds: Some(Some(0)),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+            )
+            .await
+            .expect_err("a zero stop timeout is refused");
+        assert!(error.to_string().contains("Stop timeout 0"), "{error}");
+    }
+
+    /// ADR 066 I10: a Shield mode is stored with the attack-mode column the
+    /// older consoles read, and the exempt paths as sent.
+    #[tokio::test]
+    async fn a_shield_mode_is_written_with_attack_mode_and_exempt_paths() {
+        let current = env_for_ceiling_test();
+        let updated = environments::Model {
+            shield_mode: Some("attack".into()),
+            attack_mode: Some(true),
+            shield_exempt_paths: temps_entities::environments::ShieldExemptPaths(vec![
+                "/api/*".into()
+            ]),
+            ..current.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results([vec![current]])
+                .append_query_results([vec![updated]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+        let result = service
+            .update_environment_settings(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    shield_mode: Some(Some(temps_shield::ShieldMode::Attack)),
+                    shield_exempt_paths: Some(vec![" /api/* ".into()]),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.shield_mode.as_deref(), Some("attack"));
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        // The UPDATE carries the mode, attack mode and the trimmed paths,
+        // and the proxy is told to reload.
+        assert!(log.contains(r#"String(Some("attack"))"#), "{log}");
+        assert!(log.contains("Bool(Some(true))"), "{log}");
+        assert!(log.contains(r#"String("/api/*")"#), "{log}");
+        assert!(log.contains("NOTIFY route_table_changes"), "{log}");
+    }
+
+    /// An older console that turns attack mode off on an environment that
+    /// inherits a project in attack mode must take it out of attack, so the
+    /// environment stops inheriting and runs in `log`.
+    #[tokio::test]
+    async fn a_legacy_attack_mode_off_takes_an_inheriting_environment_out_of_attack() {
+        let current = env_for_ceiling_test();
+        let mut project = hosting_project(temps_entities::source_type::SourceType::Git);
+        project.shield_mode = "attack".into();
+        project.attack_mode = true;
+        let updated = environments::Model {
+            shield_mode: Some("log".into()),
+            attack_mode: Some(false),
+            ..current.clone()
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results([vec![current]])
+                .append_query_results([vec![project]])
+                .append_query_results([vec![updated]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = service_with_ceilings(db.clone(), Default::default());
+        service
+            .update_environment_settings(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    attack_mode: Some(Some(false)),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+            )
+            .await
+            .unwrap();
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(log.contains(r#"FROM \"projects\""#), "{log}");
+        assert!(log.contains(r#"String(Some("log"))"#), "{log}");
+        assert!(log.contains("Bool(Some(false))"), "{log}");
+    }
+
+    /// A pattern the proxy would read differently from how it is written is
+    /// refused with the parser's explanation, before anything is read or
+    /// written.
+    #[tokio::test]
+    async fn invalid_exempt_paths_are_refused_before_any_write() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = service_with_ceilings(db.clone(), Default::default());
+        let error = service
+            .update_environment_settings(
+                10,
+                1,
+                crate::handlers::UpdateEnvironmentSettingsRequest {
+                    shield_exempt_paths: Some(vec!["/ok/*".into(), "api/*".into()]),
+                    ..empty_settings_request()
+                },
+                temps_config::CeilingEnforcement::Bypass,
+            )
+            .await
+            .unwrap_err();
+        match error {
+            EnvironmentError::InvalidInput(message) => {
+                assert!(message.contains("environment 1"), "{message}");
+                assert!(message.contains("`api/*` is not a path"), "{message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        drop(service);
+        assert!(Arc::try_unwrap(db)
+            .unwrap()
+            .into_transaction_log()
+            .is_empty());
+    }
+
     fn service_with_ceilings(
         db: Arc<sea_orm::DatabaseConnection>,
-        ceilings: temps_core::TenantResourceCeilings,
+        ceilings: temps_config::TenantResourceCeilings,
     ) -> EnvironmentService {
-        let app_settings = temps_core::AppSettings {
+        let app_settings = temps_config::AppSettings {
             tenant_resource_ceilings: ceilings,
             ..Default::default()
         };
@@ -2433,8 +3420,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         }
     }
 
@@ -2456,7 +3448,7 @@ mod tests {
         );
         let svc = service_with_ceilings(
             db,
-            temps_core::TenantResourceCeilings {
+            temps_config::TenantResourceCeilings {
                 max_memory_limit_mb: 2048,
                 ..Default::default()
             },
@@ -2469,10 +3461,11 @@ mod tests {
                 crate::handlers::UpdateEnvironmentSettingsRequest {
                     health: None,
                     health_check_timeout_seconds: None,
+                    stop_timeout_seconds: None,
                     memory_limit: Some(Some(0)),
                     ..empty_settings_request()
                 },
-                temps_core::CeilingEnforcement::Enforce,
+                temps_config::CeilingEnforcement::Enforce,
             )
             .await
             .expect_err("unlimited memory must be refused under a ceiling");
@@ -2507,7 +3500,7 @@ mod tests {
         );
         let svc = service_with_ceilings(
             db,
-            temps_core::TenantResourceCeilings {
+            temps_config::TenantResourceCeilings {
                 max_memory_limit_mb: 2048,
                 ..Default::default()
             },
@@ -2520,10 +3513,11 @@ mod tests {
                 crate::handlers::UpdateEnvironmentSettingsRequest {
                     health: None,
                     health_check_timeout_seconds: None,
+                    stop_timeout_seconds: None,
                     memory_limit: Some(Some(0)),
                     ..empty_settings_request()
                 },
-                temps_core::CeilingEnforcement::Bypass,
+                temps_config::CeilingEnforcement::Bypass,
             )
             .await;
 
@@ -2555,9 +3549,56 @@ mod tests {
             protected: false,
             sleeping,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn deleting_environment_deactivates_its_scoped_api_keys_before_fencing() {
+        use sea_orm::{MockExecResult, TransactionTrait};
+        let env = make_env_model(false, false);
+        let mut deleted = env.clone();
+        deleted.deleted_at = Some(chrono::Utc::now());
+        deleted.current_deployment_id = None;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![env]])
+            .append_query_results([Vec::<temps_entities::domain_delivery_bindings::Model>::new()])
+            .append_exec_results([MockExecResult {
+                rows_affected: 2,
+                last_insert_id: 0,
+            }])
+            .append_query_results([vec![deleted]])
+            .into_connection();
+        let txn = db.begin().await.unwrap();
+        assert_eq!(
+            EnvironmentService::soft_delete_locked_environment(&txn, 10, 1)
+                .await
+                .unwrap(),
+            Some("staging".into())
+        );
+        txn.commit().await.unwrap();
+        let log = db.into_transaction_log();
+        let statements: Vec<_> = log
+            .iter()
+            .flat_map(|txn| txn.statements())
+            .map(|statement| statement.sql.as_str())
+            .collect();
+        let revoke = statements
+            .iter()
+            .position(|sql| sql.starts_with("UPDATE \"api_keys\""))
+            .unwrap();
+        let fence = statements
+            .iter()
+            .position(|sql| sql.starts_with("UPDATE \"environments\""))
+            .unwrap();
+        assert!(revoke < fence);
+        assert!(statements[revoke].contains("environment_id"));
     }
 
     #[tokio::test]
@@ -2700,7 +3741,7 @@ mod tests {
             "repo_name": "", "repo_owner": "", "directory": "/",
             "main_branch": "main", "preset": "nixpacks", "pull_only_root_directory": false,
             "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
-            "is_deleted": false, "is_public_repo": false, "attack_mode": false, "ai_write_actions_enabled": false,
+            "is_deleted": false, "is_public_repo": false, "attack_mode": false, "shield_mode": "log", "ai_write_actions_enabled": false,
             "error_source_context_enabled": false, "vulnerability_scanning_enabled": false,
             "enable_preview_environments": false, "preview_envs_on_demand": false,
             "preview_envs_idle_timeout_seconds": 300, "preview_envs_wake_timeout_seconds": 30,
@@ -3051,8 +4092,10 @@ mod tests {
         target_nodes: Vec<i32>,
     ) -> crate::handlers::UpdateEnvironmentSettingsRequest {
         crate::handlers::UpdateEnvironmentSettingsRequest {
+            load_balancing: None,
             health: None,
             health_check_timeout_seconds: None,
+            stop_timeout_seconds: None,
             branch: None,
             cpu_request: None,
             cpu_limit: None,
@@ -3063,6 +4106,7 @@ mod tests {
             automatic_deploy: None,
             performance_metrics_enabled: None,
             session_recording_enabled: None,
+            container_exec_enabled: None,
             security: None,
             target_nodes: Some(target_nodes),
             target_labels: None,
@@ -3071,6 +4115,8 @@ mod tests {
             build_location: None,
             protected: None,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: None,
             force_https: None,
             on_demand: None,
             idle_timeout_seconds: None,
@@ -3083,6 +4129,384 @@ mod tests {
         }
     }
 
+    /// The console takes the name after the claim's first check and before it
+    /// holds the hostname lock.
+    #[tokio::test]
+    async fn a_domain_the_console_takes_meanwhile_is_refused() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping domain claim race test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("domain claim race test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Claim race".to_string()),
+            slug: Set("claim-race".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let staging = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.race.example.test".to_string()),
+            subdomain: Set("staging-race".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert environment");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        let host = "console.environment-race.example.com";
+        let result = temps_test_utils::claim_while_console_moves_to(
+            db.as_ref(),
+            host,
+            service.add_environment_domain(project.id, staging.id, host.to_string()),
+        )
+        .await
+        .expect("drive the race");
+        assert!(
+            matches!(&result, Err(EnvironmentError::InvalidInput(msg)) if msg.contains("reserved")),
+            "{result:?}"
+        );
+    }
+
+    /// #2097: a deleted project takes no new environment, neither a fresh one
+    /// nor the restore of a soft-deleted one with the same name; both are the
+    /// project-not-found 404 that listing its environments answers.
+    #[tokio::test]
+    async fn a_deleted_project_takes_no_new_or_restored_environment() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping deleted project test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("deleted project test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Deleted project".to_string()),
+            slug: Set("deleted-project".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            is_deleted: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let staging = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.deleted.example.test".to_string()),
+            subdomain: Set("staging-deleted".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            deleted_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert soft-deleted environment");
+
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        for name in ["staging", "preview"] {
+            let result = service
+                .create_new_environment(project.id, name.to_string(), "main".to_string(), None)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(EnvironmentError::ProjectNotFound { project_id }) if project_id == project.id
+                ),
+                "creating {name} under a deleted project must be ProjectNotFound, got {:?}",
+                result.map(|e| e.id)
+            );
+        }
+        let rows = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("read environments");
+        assert_eq!(rows.len(), 1, "no environment may be inserted");
+        assert_eq!(rows[0].id, staging.id);
+        assert!(
+            rows[0].deleted_at.is_some(),
+            "the soft-deleted environment must stay deleted"
+        );
+    }
+
+    /// A blank or unusable environment name (#2466) is refused before
+    /// anything is written, and so is one whose `<project>-<environment>`
+    /// subdomain would not fit in one DNS label.
+    #[tokio::test]
+    async fn environment_names_that_cannot_form_a_subdomain_are_refused() {
+        use sea_orm::PaginatorTrait;
+        use temps_entities::preset::Preset;
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment name test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment name test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        // "shop-" leaves 58 characters for the environment.
+        let longest = "a".repeat(58);
+        let too_long = "a".repeat(59);
+        for name in [
+            "",
+            "   ",
+            "!!!",
+            "qa\nfake",
+            "qa\u{202E}",
+            too_long.as_str(),
+            &"a".repeat(200),
+        ] {
+            let result = service
+                .create_new_environment(project.id, name.to_string(), "main".to_string(), None)
+                .await;
+            assert!(
+                matches!(&result, Err(EnvironmentError::InvalidName { project_id, .. }) if *project_id == project.id),
+                "{name:?} must be refused, got {:?}",
+                result.map(|environment| environment.subdomain)
+            );
+            let problem = Problem::from(result.unwrap_err());
+            assert_eq!(problem.status_code, axum::http::StatusCode::BAD_REQUEST);
+        }
+        let stored = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await
+            .expect("count environments");
+        assert_eq!(stored, 0, "a refused name must write nothing");
+
+        let created = service
+            .create_new_environment(
+                project.id,
+                format!("  {longest}  "),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect("a name that fits the label is accepted");
+        assert_eq!(created.name, longest);
+        assert_eq!(created.subdomain, format!("shop-{longest}"));
+        assert_eq!(created.subdomain.len(), MAX_LABEL_LEN);
+    }
+
+    /// A deleted environment stored before names were trimmed and checked is
+    /// restored when it is created again under exactly its stored name, not
+    /// replaced by a new environment or refused.
+    #[tokio::test]
+    async fn a_deleted_environment_with_an_old_name_is_restored_by_that_name() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment restore test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment restore test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let mut deleted = Vec::new();
+        for (name, subdomain) in [
+            (" staging ", "shop-staging-old"),
+            ("qa\u{1b}[1m", "shop-qa-old"),
+        ] {
+            let environment = environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(name.to_string()),
+                slug: Set(subdomain.to_string()),
+                host: Set(String::new()),
+                subdomain: Set(subdomain.to_string()),
+                upstreams: Set(UpstreamList::default()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+                deleted_at: Set(Some(chrono::Utc::now())),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert soft-deleted environment");
+            deleted.push(environment);
+        }
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        for old in &deleted {
+            let restored = service
+                .create_new_environment(project.id, old.name.clone(), "main".to_string(), None)
+                .await
+                .expect("the deleted environment is restored by its stored name");
+            assert_eq!(restored.id, old.id, "{:?}", old.name);
+            assert_eq!(restored.name, old.name);
+            assert_eq!(restored.subdomain, old.subdomain);
+            assert!(restored.deleted_at.is_none());
+        }
+        let count = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("read environments")
+            .len();
+        assert_eq!(count, 2, "nothing new was created by the restores");
+
+        // An active environment stored with surrounding spaces still
+        // conflicts with the same name submitted again, in any case.
+        environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set(" prod ".to_string()),
+            slug: Set("shop-prod-old".to_string()),
+            host: Set(String::new()),
+            subdomain: Set("shop-prod-old".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert active environment");
+        for submitted in [" prod ", " PROD "] {
+            let error = service
+                .create_new_environment(project.id, submitted.to_string(), "main".to_string(), None)
+                .await
+                .expect_err("the name is taken");
+            assert!(
+                matches!(error, EnvironmentError::NameAlreadyExists { .. }),
+                "{submitted:?}: {error:?}"
+            );
+        }
+
+        // A new name with a control character is still refused.
+        let error = service
+            .create_new_environment(
+                project.id,
+                "qa\u{1b}[2m".to_string(),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect_err("a new name with ESC");
+        assert!(
+            matches!(error, EnvironmentError::InvalidName { .. }),
+            "{error:?}"
+        );
+    }
+
     /// A settings save racing a node removal: the removal holds the node
     /// placement lock and deletes the node; the save must wait for it and
     /// then reject the ID, instead of validating before the removal and
@@ -3090,8 +4514,8 @@ mod tests {
     #[tokio::test]
     async fn a_save_racing_a_node_removal_waits_and_then_rejects_the_removed_node() {
         use sea_orm::TransactionTrait;
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
         use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(database) => database,
@@ -3172,7 +4596,7 @@ mod tests {
                     project_id,
                     environment_id,
                     settings_with_target_nodes(vec![0, node_id]),
-                    temps_core::CeilingEnforcement::Bypass,
+                    temps_config::CeilingEnforcement::Bypass,
                 )
                 .await
         });
@@ -3220,8 +4644,8 @@ mod tests {
     /// read before the transaction starts.
     #[tokio::test]
     async fn a_ceiling_checked_save_needs_only_one_pooled_connection() {
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
         use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(database) => database,
@@ -3295,7 +4719,7 @@ mod tests {
                 project.id,
                 environment.id,
                 request,
-                temps_core::CeilingEnforcement::Enforce,
+                temps_config::CeilingEnforcement::Enforce,
             ),
         )
         .await

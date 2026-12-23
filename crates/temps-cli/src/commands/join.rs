@@ -60,7 +60,11 @@ pub struct JoinCommand {
     #[arg(long, env = "TEMPS_RELAY_URL")]
     pub relay_url: Option<String>,
 
-    /// Labels for node scheduling (key=value pairs)
+    /// Labels for node scheduling (key=value pairs). `temps.sh/role=builder`
+    /// makes a build-only node, `temps.sh/role=dedicated` a dedicated one,
+    /// `temps.sh/role=edge` an edge that only takes public traffic (add
+    /// `region=<name>` to say where it is).
+    /// Change them later with `temps agent labels set`
     #[arg(long, value_delimiter = ',')]
     pub labels: Vec<String>,
 
@@ -120,6 +124,20 @@ pub struct JoinCommand {
     #[arg(long)]
     pub force: bool,
 
+    /// Restart Docker during the join if that is what applies its new
+    /// address pool. Every container on this machine stops; those without a
+    /// restart policy stay stopped until started again.
+    /// Without it, Docker is restarted only when it has no containers, or
+    /// after a yes on the terminal
+    #[arg(long, conflicts_with = "skip_docker_address_pools")]
+    pub restart_docker: bool,
+
+    /// Leave Docker's daemon.json alone. By default the join adds an address
+    /// pool (10.204.0.0/14 in /24 networks) when Docker runs on its built-in
+    /// pools, which run out after about 31 networks
+    #[arg(long)]
+    pub skip_docker_address_pools: bool,
+
     /// The control-plane address given on the command line, kept for
     /// `agent.json` after a mesh join replaces `target` with the mesh address.
     #[arg(skip)]
@@ -136,12 +154,30 @@ pub struct JoinCommand {
     #[arg(skip)]
     plane_match: super::host_preflight::PlaneMatch,
 
+    /// The identity preflight verified for the target control plane
+    /// ([`plane_key`]): a staged agent token is reused only for the same one
+    /// (F-node-9, `join_staged_token`).
+    #[arg(skip)]
+    target_plane: Option<String>,
+
+    /// The control plane address the staged agent token is kept under
+    /// ([`Self::staging_key`]): the one the join was given. An outbound join
+    /// later registers at the control plane's mesh address, but a retry
+    /// looks its staged entry up before the mesh is up.
+    #[arg(skip)]
+    staging_target: Option<String>,
+
     /// An outbound join sends the saved agent token only to a control plane
     /// that proved it is this node's: one pinned to the cluster CA this
     /// machine trusts, or one that answered the rejoin proof. Set when the
     /// mesh enrollment showed neither (ADR 060).
     #[arg(skip)]
     withhold_prior_token: bool,
+
+    /// On a Mac: the Docker app whose VM holds this worker's containers and
+    /// its end of the mesh (ADR 090), found before anything else runs.
+    #[arg(skip)]
+    mac: Option<super::mac_worker::MacJoinContext>,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +202,58 @@ struct RegisterResponse {
     #[serde(default)]
     ca_cert_pem: Option<String>,
 }
+
+/// The control plane refused a registration because another node holds the
+/// name and this machine did not prove it is that node (F-node-9).
+#[derive(Debug)]
+struct NameHeldByAnotherNode {
+    /// The control plane's explanation.
+    detail: String,
+    /// A name no node holds yet, when the control plane offered one.
+    suggested_name: Option<String>,
+}
+
+impl NameHeldByAnotherNode {
+    /// The refusal in a registration answer of `status` with `body`, if it is
+    /// one: a 409 problem titled "Node Identity Conflict".
+    fn from_response(status: reqwest::StatusCode, body: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Problem {
+            title: Option<String>,
+            detail: Option<String>,
+            suggested_name: Option<String>,
+        }
+        if status != reqwest::StatusCode::CONFLICT {
+            return None;
+        }
+        let problem: Problem = serde_json::from_str(body).ok()?;
+        (problem.title.as_deref() == Some("Node Identity Conflict")).then(|| Self {
+            detail: problem.detail.unwrap_or_else(|| body.to_string()),
+            suggested_name: problem
+                .suggested_name
+                .filter(|name| temps_deployments::services::node_service::is_valid_node_name(name)),
+        })
+    }
+}
+
+impl std::fmt::Display for NameHeldByAnotherNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Failed to register with control plane (409): {}",
+            self.detail
+        )?;
+        if let Some(name) = &self.suggested_name {
+            write!(
+                f,
+                " Run `temps join` again with `--name {name}` to join as a new node."
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NameHeldByAnotherNode {}
 
 /// Generated mTLS material to send + save during join (ADR-020 WS-2.1).
 struct NodeTlsMaterial {
@@ -252,10 +340,10 @@ impl RelayRegistrationTrust {
     /// The trust the agent keeps for the control plane after this join: a
     /// control plane verified against the pinned cluster CA stays verified
     /// against it alone.
-    fn agent_trust(&self) -> temps_agent::ControlPlaneTrust {
+    fn agent_trust(&self) -> temps_node_agent::ControlPlaneTrust {
         match self {
-            Self::RelayHost => temps_agent::ControlPlaneTrust::PublicRoots,
-            Self::PinnedCa(_) => temps_agent::ControlPlaneTrust::ClusterCa,
+            Self::RelayHost => temps_node_agent::ControlPlaneTrust::PublicRoots,
+            Self::PinnedCa(_) => temps_node_agent::ControlPlaneTrust::ClusterCa,
         }
     }
 }
@@ -283,7 +371,7 @@ async fn occupied_ranges_for_registration(
     match temps_network::occupied::collect(
         docker.as_ref(),
         &owned_devices,
-        &config.docker_network_name,
+        &[config.docker_network_name.as_str()],
     )
     .await
     {
@@ -302,7 +390,7 @@ async fn occupied_ranges_for_registration(
 /// keeps for it afterwards (persisted in `agent.json`).
 struct ControlPlaneClient {
     client: reqwest::Client,
-    trust: temps_agent::ControlPlaneTrust,
+    trust: temps_node_agent::ControlPlaneTrust,
 }
 
 /// The relay receives the join token, so it is only contacted over HTTPS.
@@ -436,12 +524,40 @@ fn outbound_enroll_client(enroll_url: &str) -> anyhow::Result<reqwest::Client> {
              private network."
         ),
     }
-    Ok(reqwest::Client::builder()
+    Ok(temps_core::http_client::client_builder()
         .https_only(!loopback)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(OUTBOUND_ENROLL_CONNECT_TIMEOUT)
         .timeout(OUTBOUND_ENROLL_TIMEOUT)
         .build()?)
+}
+
+/// The client for a direct join (`--private-address`). The join token goes to
+/// the URL the operator typed, and the control plane answers every current
+/// CLI with a per-node mTLS identity, which the agent only accepts alongside
+/// an `https://` control plane. Plain HTTP is refused before anything is
+/// sent, loopback included: it would leak the token on the way and leave an
+/// agent that cannot start.
+fn direct_control_plane_client(control_plane_url: &str) -> anyhow::Result<ControlPlaneClient> {
+    let url = url::Url::parse(control_plane_url).map_err(|error| {
+        anyhow::anyhow!("'{control_plane_url}' is not a valid control plane URL: {error}")
+    })?;
+    if url.scheme() != "https" {
+        anyhow::bail!(
+            "Joining with --private-address needs an https:// control plane URL (got {}://): \
+             the join token is sent to it, and the agent refuses a control plane it cannot reach \
+             over TLS. Use the https:// URL shown in the console, or, when the control plane has \
+             no certificate, join over the WireGuard mesh with --pair <code> from the Worker \
+             Nodes page.",
+            url.scheme()
+        );
+    }
+    Ok(ControlPlaneClient {
+        client: temps_core::http_client::client_builder()
+            .https_only(true)
+            .build()?,
+        trust: temps_node_agent::ControlPlaneTrust::PublicRoots,
+    })
 }
 
 /// Bounds on the outbound enrollment request: a control plane that accepts
@@ -455,10 +571,10 @@ const OUTBOUND_ENROLL_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// does after the join, rather than by the URL's host: the cluster CA also
 /// signs every worker's leaf for its own addresses.
 fn cluster_ca_client(ca_der: &[u8]) -> anyhow::Result<reqwest::Client> {
-    let trust = temps_agent::ControlPlaneCa::from_der(ca_der)
+    let trust = temps_node_agent::ControlPlaneCa::from_der(ca_der)
         .map_err(|error| anyhow::anyhow!("the pinned cluster CA is unusable: {error}"))?;
-    Ok(temps_agent::with_control_plane_trust(
-        reqwest::Client::builder().https_only(true),
+    Ok(temps_node_agent::with_control_plane_trust(
+        temps_core::http_client::client_builder().https_only(true),
         Some(trust),
     )
     .build()?)
@@ -539,7 +655,7 @@ async fn presented_chain_named(
 
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(temps_core::tls_provider::crypto_provider);
     let capture = Arc::new(Capture {
         chain: Mutex::new(Vec::new()),
         provider,
@@ -569,7 +685,7 @@ async fn presented_chain_named(
     Ok(chain)
 }
 
-fn load_saved_agent_config() -> Option<temps_agent::AgentConfig> {
+fn load_saved_agent_config() -> Option<temps_node_agent::AgentConfig> {
     let config_path = crate::commands::agent::agent_data_dir().join("agent.json");
     let data = std::fs::read_to_string(config_path).ok()?;
     serde_json::from_str(&data).ok()
@@ -580,11 +696,11 @@ fn load_saved_agent_config() -> Option<temps_agent::AgentConfig> {
 /// same one (ADR 060), or, when that is unknown, at the saved address. A
 /// control plane known to be another never gets this node's credential.
 fn saved_config_for_reenrollment<'a>(
-    saved: Option<&'a temps_agent::AgentConfig>,
+    saved: Option<&'a temps_node_agent::AgentConfig>,
     node_name: &str,
     control_plane_url: &str,
     plane: PlaneMatch,
-) -> Option<&'a temps_agent::AgentConfig> {
+) -> Option<&'a temps_node_agent::AgentConfig> {
     let saved = saved?;
     let same_control_plane = match plane {
         PlaneMatch::Same => true,
@@ -596,8 +712,61 @@ fn saved_config_for_reenrollment<'a>(
     (saved.node_name == node_name && same_control_plane).then_some(saved)
 }
 
+/// The key a staged agent token is bound to: the control plane's cluster
+/// CA fingerprint, or else its mesh key; `None` when it announced neither.
+fn plane_key(identity: &super::host_preflight::PlaneIdentity) -> Option<String> {
+    identity
+        .ca_fingerprint
+        .as_ref()
+        .map(|ca| format!("ca:{ca}"))
+        .or_else(|| {
+            identity
+                .control_plane_wg_public_key
+                .as_ref()
+                .map(|key| format!("wg:{key}"))
+        })
+}
+
+/// The name a join without `--name` uses:
+///
+/// 1. `staged`, the name the last join to this control plane registered
+///    with when its answer may have been lost (see `join_staged_token`): the
+///    control plane may hold it now, with the staged token;
+/// 2. the saved node's, when this machine is already a node of this control
+///    plane (a name the control plane chose for it, such as `web-1-2` when
+///    another node held `web-1`, stays its name);
+/// 3. the hostname.
+fn default_join_name(
+    staged: Option<String>,
+    saved: Option<&temps_node_agent::AgentConfig>,
+    control_plane_url: &str,
+    plane: PlaneMatch,
+    hostname: Option<String>,
+) -> String {
+    // A staged entry is newer than `agent.json`: every saved join clears
+    // its own entry. A refused or invalid one never gets here
+    // (`latest_staged_name`).
+    staged
+        .filter(|_| plane != PlaneMatch::Different)
+        .or_else(|| {
+            saved
+                .filter(|saved| !saved.node_name.is_empty() && !saved.token.is_empty())
+                .and_then(|saved| {
+                    saved_config_for_reenrollment(
+                        Some(saved),
+                        &saved.node_name,
+                        control_plane_url,
+                        plane,
+                    )
+                })
+                .map(|saved| saved.node_name.clone())
+        })
+        .or(hostname)
+        .unwrap_or_else(|| "worker".to_string())
+}
+
 fn prior_token_for_reenrollment(
-    saved: Option<&temps_agent::AgentConfig>,
+    saved: Option<&temps_node_agent::AgentConfig>,
     node_name: &str,
     control_plane_url: &str,
     plane: PlaneMatch,
@@ -610,23 +779,127 @@ fn prior_token_for_reenrollment(
 /// agent config (ADR 060): sent unless the control plane is known to be
 /// another one. It is bound to this enrollment's `join_token`, so unlike the
 /// agent token it is no use to a control plane it was sent to by mistake.
+///
+/// `staged`, a token an earlier join of `node_name` staged for this control
+/// plane and was not refused, comes first: when that registration committed
+/// and its answer was lost, the control plane holds it and `agent.json`
+/// still has the one before (or none, on a first join).
 fn rejoin_proof_for(
-    saved: Option<&temps_agent::AgentConfig>,
+    staged: Option<&str>,
+    saved: Option<&temps_node_agent::AgentConfig>,
     node_name: &str,
     plane: PlaneMatch,
     wg_public_key: &str,
     join_token: &str,
 ) -> Option<String> {
-    let saved = saved?;
-    if plane == PlaneMatch::Different || saved.node_name != node_name || saved.token.is_empty() {
-        return None;
-    }
+    let token = match staged.filter(|token| !token.is_empty()) {
+        Some(staged) => staged,
+        None => {
+            let saved = saved?;
+            if plane == PlaneMatch::Different
+                || saved.node_name != node_name
+                || saved.token.is_empty()
+            {
+                return None;
+            }
+            saved.token.as_str()
+        }
+    };
     temps_core::node_pki::rejoin_proof(
-        &temps_core::node_pki::agent_token_hash(&saved.token),
+        &temps_core::node_pki::agent_token_hash(token),
         node_name,
         wg_public_key,
         join_token,
     )
+}
+
+/// The identity a pairing's registration stages its token under: the
+/// cluster CA its code pins.
+fn paired_plane(ca_fingerprint: &str) -> String {
+    format!("ca:{}", ca_fingerprint.trim())
+}
+
+/// The identity an outbound join's registration over the mesh stages its
+/// token under. A token staged for one control plane identity (`plane`,
+/// from preflight) is sent only to that one: the CA the enrollment answer
+/// announces (`ca_fingerprint`, which the registration pins) must be that
+/// CA, or for a mesh-key identity the answer's mesh key must be that key.
+/// A join preflight could not identify binds to the pinned CA, so no token
+/// staged without an identity is sent.
+fn outbound_registration_plane(
+    plane: Option<&str>,
+    ca_fingerprint: &str,
+    control_plane_wg_public_key: &str,
+) -> Result<String, String> {
+    let ca_fingerprint = ca_fingerprint.trim();
+    match plane {
+        None => Ok(format!("ca:{ca_fingerprint}")),
+        Some(plane) => {
+            let matches = match (plane.strip_prefix("ca:"), plane.strip_prefix("wg:")) {
+                (Some(ca), _) => ca.trim().eq_ignore_ascii_case(ca_fingerprint),
+                (None, Some(key)) => key == control_plane_wg_public_key,
+                (None, None) => false,
+            };
+            if matches {
+                Ok(plane.to_string())
+            } else {
+                Err(format!(
+                    "The control plane announced cluster CA {ca_fingerprint} at enrollment, but \
+                     preflight identified it as {plane}"
+                ))
+            }
+        }
+    }
+}
+
+/// Why an outbound enrollment request to `enroll_url` got no answer.
+fn enroll_request_error(enroll_url: &str, error: reqwest::Error) -> anyhow::Error {
+    if super::control_plane_tls::refused_certificate_hint(&error).is_some() {
+        super::control_plane_tls::control_plane_request_error(enroll_url, error)
+    } else if error.is_timeout() {
+        anyhow::anyhow!(
+            "The control plane at {enroll_url} did not answer within {}s. No network was set up \
+             on this machine. Check that the control plane is up, then re-run `temps join`; if \
+             the token is refused as already used, create a new one in Worker Nodes → Add node. \
+             A pending enrollment from this machine is resumed, not duplicated.",
+            OUTBOUND_ENROLL_TIMEOUT.as_secs()
+        )
+    } else {
+        anyhow::anyhow!(
+            "Could not reach the control plane at {enroll_url}: {error}. Check the URL and that \
+             this machine can reach it over HTTPS."
+        )
+    }
+}
+
+/// Whether a client error answering a registration refused the request
+/// itself, so its name should not be resumed: not one turned away before
+/// the control plane looked at it (a timeout, too early, rate limited),
+/// which the same join may simply retry.
+fn refuses_name(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::TOO_EARLY
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// Whether a refused mesh enrollment is the control plane saying the rejoin
+/// proof did not match the node's current token (`409 WireGuard Key In
+/// Use`).
+fn rejoin_not_proven(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::CONFLICT
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|problem| {
+                problem
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|title| title == "WireGuard Key In Use")
+            })
+            .unwrap_or(false)
 }
 
 /// Whether an outbound join may send the saved agent token: only to a
@@ -642,7 +915,7 @@ fn prior_token_may_follow(ca_pinned: bool, acknowledged: bool) -> bool {
 /// [`temps_core::node_pki::rejoin_ack`] keyed by the saved agent token's
 /// hash, which only the control plane this node belongs to holds.
 fn rejoin_acknowledged(
-    saved: Option<&temps_agent::AgentConfig>,
+    saved: Option<&temps_node_agent::AgentConfig>,
     proof: Option<&str>,
     ack: Option<&str>,
 ) -> bool {
@@ -657,7 +930,7 @@ fn rejoin_acknowledged(
 }
 
 fn public_ingress_listener_settings(
-    matching_saved: Option<&temps_agent::AgentConfig>,
+    matching_saved: Option<&temps_node_agent::AgentConfig>,
 ) -> (Option<std::net::IpAddr>, u16, u16) {
     matching_saved.map_or((None, 80, 443), |saved| {
         (
@@ -669,8 +942,8 @@ fn public_ingress_listener_settings(
 }
 
 fn apply_saved_public_ingress_settings(
-    config: &mut temps_agent::AgentConfig,
-    matching_saved: Option<&temps_agent::AgentConfig>,
+    config: &mut temps_node_agent::AgentConfig,
+    matching_saved: Option<&temps_node_agent::AgentConfig>,
 ) {
     let (address, http_port, https_port) = public_ingress_listener_settings(matching_saved);
     config.public_ingress_address = address;
@@ -678,24 +951,91 @@ fn apply_saved_public_ingress_settings(
     config.public_ingress_https_port = https_port;
 }
 
-/// How to start the worker once it has joined.
-fn print_start_agent_hint() {
+/// End a join with the agent on the config just saved: restart the managed
+/// service if one runs from this data directory, else say how to start it.
+/// `mac_worker` when this Mac joined with its Docker app (ADR 090). Never
+/// fails the join: the token is spent and the config saved, so a service
+/// that could not be restarted is a warning with the command to run.
+async fn finish_agent_after_join(mac_worker: bool) {
+    use crate::commands::agent_service::{restart_after_join, start_agent_hint, ServiceAfterJoin};
+    let data_dir = crate::commands::agent::agent_data_dir();
+    let outcome = tokio::task::spawn_blocking(move || restart_after_join(&data_dir)).await;
     println!();
-    println!("Start the worker:");
-    println!("  temps agent service install   as a systemd service, restarted on failure and at boot (root)");
-    println!("  temps agent                   in the foreground, or under your own supervisor");
+    match outcome {
+        Ok(ServiceAfterJoin::Restarted(service)) => {
+            println!(
+                "Restarted {}: the worker now runs on this config.",
+                service.name
+            );
+            println!("  temps agent service status    to check it");
+        }
+        Ok(ServiceAfterJoin::NotRestarted {
+            service,
+            reason,
+            fix,
+        }) => {
+            println!(
+                "Warning: {} was not restarted onto this config: {reason}",
+                service.name
+            );
+            println!("Until it runs on this config, this control plane sees the worker offline.");
+            if let Some(fix) = fix {
+                println!("Once that is dealt with, run:");
+                println!("  {fix}");
+            }
+        }
+        Ok(ServiceAfterJoin::Stopped(service)) => {
+            println!(
+                "{} is installed but stopped, so the worker stays offline until it runs:",
+                service.name
+            );
+            println!("  {}", service.start);
+        }
+        Ok(ServiceAfterJoin::NotInstalled) => {
+            for line in start_agent_hint(cfg!(target_os = "macos"), mac_worker) {
+                println!("{line}");
+            }
+            println!(
+                "If `temps agent` already runs under your own supervisor, restart it: it reads \
+                 its config only at start."
+            );
+        }
+        Err(error) => {
+            println!(
+                "Warning: could not check the agent service ({error}). If it is running, restart \
+                 it: it reads its config only at start."
+            );
+            for line in start_agent_hint(cfg!(target_os = "macos"), mac_worker) {
+                println!("{line}");
+            }
+        }
+    }
 }
 
-/// Extract the port `temps agent` will listen on from `--agent-address`.
-/// Uses `SocketAddr::from_str` rather than a manual `.split(':').next_back()`
-/// so a bracketed IPv6 address with no port (e.g. "[::1]") doesn't glue the
-/// closing bracket onto the extracted "port" -- falls back to the default
-/// agent port only when `agent_address` isn't a parsable socket address at
-/// all.
+/// Save the Mac worker's sidecar settings, the last file the agent reads at
+/// start. A failure here comes after agent.json was rewritten and the token
+/// spent, so it says what a running agent is left on.
+fn save_mac_worker(worker: &temps_node_agent::mac_worker::MacWorker) -> anyhow::Result<()> {
+    worker
+        .save(&crate::commands::agent::agent_data_dir())
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{error}. agent.json is already rewritten for this control plane, but a running \
+                 agent keeps its previous config until it restarts: fix this and run `temps join` \
+                 again"
+            )
+        })
+}
+
+/// Read the listener port without resolving a hostname. Parsing the whole
+/// authority keeps the last segment of a bare IPv6 address out of the port.
 fn agent_listen_port(agent_address: &str) -> u16 {
     agent_address
-        .parse::<std::net::SocketAddr>()
-        .map(|addr| addr.port())
+        .trim()
+        .parse::<axum::http::uri::Authority>()
+        .ok()
+        .filter(|addr| !addr.host().is_empty() && !addr.as_str().contains('@'))
+        .and_then(|addr| addr.port_u16())
         .unwrap_or(3100)
 }
 
@@ -872,7 +1212,14 @@ async fn detect_local_platform() -> Option<String> {
 }
 
 impl JoinCommand {
-    pub fn execute(self) -> anyhow::Result<()> {
+    pub fn execute(mut self) -> anyhow::Result<()> {
+        if cfg!(target_os = "macos") && self.uses_docker_app_vm() {
+            let context = super::mac_worker::detect()?;
+            // Everything in this process (the platform check, preflight)
+            // talks to that app's daemon, while still single-threaded.
+            std::env::set_var("DOCKER_HOST", &context.endpoint.host);
+            self.mac = Some(context);
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -881,15 +1228,64 @@ impl JoinCommand {
     }
 
     async fn run(mut self) -> anyhow::Result<()> {
-        let labels = self.parse_labels();
+        let labels = self.parse_labels()?;
+        // Refused before anything is registered: a root join must not save
+        // its config where another user could redirect it.
+        super::agent_labels::check_join_target(
+            &crate::commands::agent::agent_data_dir().join("agent.json"),
+        )?;
+        // F-node-9: one join per data directory at a time, from choosing the
+        // staged token until the config is saved (`join_staged_token`).
+        let lock_path =
+            crate::commands::agent::agent_data_dir().join(super::process_lock::JOIN_LOCK_FILE);
+        let _join_lock = super::process_lock::hold(&lock_path)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "could not take the join lock {}: {error}",
+                    lock_path.display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "another `temps join` for this data directory is running (it holds {}); \
+                     wait for it to finish and run this join again",
+                    lock_path.display()
+                )
+            })?;
 
-        let node_name = self
-            .name
-            .take()
-            .unwrap_or_else(|| gethostname().unwrap_or_else(|| "worker".to_string()));
+        // F-node-9: a name the operator chose is kept as given; a hostname we
+        // picked may be replaced by a free one when a dead node holds it.
+        let name_was_given = self.name.is_some();
+        let given_name = self.name.take();
+        // Refused before anything is staged: a name no node may have would
+        // only be refused by the control plane.
+        if let Some(name) = given_name.as_deref() {
+            if !temps_deployments::services::node_service::is_valid_node_name(name) {
+                anyhow::bail!(
+                    "--name '{name}' is not a valid node name: use at most 63 letters, digits, \
+                     '-', '.' or '_'"
+                );
+            }
+        }
+        // Whether the saved node is of this control plane is known after the
+        // preflight; a default name follows it.
+        self.preflight().await?;
+        let node_name = given_name.unwrap_or_else(|| {
+            default_join_name(
+                super::join_staged_token::latest_staged_name(
+                    &crate::commands::agent::agent_data_dir(),
+                    self.target(),
+                    self.target_plane.as_deref(),
+                ),
+                load_saved_agent_config().as_ref(),
+                self.target(),
+                self.plane_match,
+                gethostname(),
+            )
+        });
 
         println!("Joining Temps cluster as '{}'...", node_name);
-        self.preflight().await?;
+        self.configure_docker_address_pools().await?;
 
         // Report the container platform at join time so the control plane can
         // schedule correctly from the very first deploy, instead of waiting up
@@ -913,19 +1309,41 @@ impl JoinCommand {
             JoinMode::Direct(private_addr) => {
                 // A public control-plane URL: public roots only, now and for
                 // the agent afterwards.
-                let control_plane = ControlPlaneClient {
-                    client: reqwest::Client::builder().build()?,
-                    trust: temps_agent::ControlPlaneTrust::PublicRoots,
-                };
-                self.join_direct(
-                    &node_name,
-                    &private_addr,
-                    &labels,
-                    platform.as_deref(),
-                    control_plane,
-                    None,
-                )
-                .await?;
+                let control_plane = direct_control_plane_client(self.target())?;
+                let joined = self
+                    .join_direct(
+                        &node_name,
+                        &private_addr,
+                        &labels,
+                        platform.as_deref(),
+                        control_plane,
+                        None,
+                    )
+                    .await;
+                if let Err(error) = joined {
+                    let Some(new_name) = (!name_was_given)
+                        .then(|| error.downcast_ref::<NameHeldByAnotherNode>())
+                        .flatten()
+                        .and_then(|taken| taken.suggested_name.clone())
+                    else {
+                        return Err(error);
+                    };
+                    println!(
+                        "A node named '{node_name}' already exists and this machine is not \
+                         it, so it joins as a new node, '{new_name}'. The old node stays as \
+                         it is until you remove it."
+                    );
+                    let control_plane = direct_control_plane_client(self.target())?;
+                    self.join_direct(
+                        &new_name,
+                        &private_addr,
+                        &labels,
+                        platform.as_deref(),
+                        control_plane,
+                        None,
+                    )
+                    .await?;
+                }
             }
             JoinMode::Relay(relay_url) => {
                 self.join_via_relay(&relay_url, &node_name, &labels, platform.as_deref())
@@ -936,6 +1354,10 @@ impl JoinCommand {
                     .await?;
             }
         }
+
+        // Last, after every file the agent reads at start is written (on a
+        // Mac, the sidecar's mac_worker.json follows agent.json).
+        finish_agent_after_join(self.mac.is_some()).await;
 
         Ok(())
     }
@@ -961,14 +1383,24 @@ impl JoinCommand {
             JoinMode::Paired(_) | JoinMode::Relay(_) => None,
         };
         // Who the target is decides whether this is the saved control plane
-        // (ADR 060); asked before the join token goes anywhere.
-        if let (Some(_), Some(target)) = (&facts.saved, target.as_deref()) {
+        // (ADR 060), and which VXLAN network ID its overlay needs (ADR 062);
+        // asked before the join token goes anywhere.
+        if let Some(target) = target.as_deref() {
             facts.target_identity = Some(super::host_preflight::fetch_plane_identity(target).await);
+            self.target_plane = facts
+                .target_identity
+                .as_ref()
+                .and_then(|identity| identity.as_ref().ok())
+                .and_then(plane_key);
         }
         // Without `--ingress` a rejoin keeps the saved mode and a new worker
         // starts `off`.
         let ingress = requested_ingress
-            .or_else(|| saved.as_ref().map(temps_agent::AgentConfig::local_ingress))
+            .or_else(|| {
+                saved
+                    .as_ref()
+                    .map(temps_node_agent::AgentConfig::local_ingress)
+            })
             .unwrap_or_default();
         let (ports, serves_public) = super::host_preflight::served_ports(&ingress);
         let assessment = assess(
@@ -1015,9 +1447,51 @@ impl JoinCommand {
         Ok(())
     }
 
+    /// Give Docker room for more than its built-in ~31 networks before the
+    /// agent starts creating them (one per sandbox and workspace). Runs
+    /// before the join token is spent. A failure to write `daemon.json` is a
+    /// warning: the worker works without it, only with fewer networks. A
+    /// Docker that does not come back from the restart stops the join.
+    async fn configure_docker_address_pools(&self) -> anyhow::Result<()> {
+        use super::docker_pools::{self, DockerPoolsError, EnsureOptions};
+
+        if self.skip_docker_address_pools || self.mac.is_some() || !cfg!(target_os = "linux") {
+            return Ok(());
+        }
+        // `--pair -` reads the code from stdin after this: never ask there.
+        let interactive = docker_pools::stdin_is_terminal() && self.pair.as_deref() != Some("-");
+        let options = EnsureOptions {
+            restart_requested: self.restart_docker,
+            restart_unasked_when_empty: true,
+            interactive,
+        };
+        let ask = || docker_pools::ask(docker_pools::RESTART_QUESTION);
+        match docker_pools::ensure(options, &ask).await {
+            Ok(ensured) => {
+                println!("{}", ensured.describe());
+                Ok(())
+            }
+            Err(error @ DockerPoolsError::Restart { .. }) => {
+                anyhow::bail!("{error}. The join was stopped before the token was used.")
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: {error}. The join goes on; Docker keeps its current address pools."
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// How this machine joins, from the flags: `--pair`, then
     /// `--private-address`, then `--relay-url`; with none of them, outbound
     /// only (ADR 055).
+    /// Whether a Mac join puts its end of the mesh in the Docker app's VM
+    /// (ADR 090): only an outbound join does; a direct one needs no Docker app.
+    fn uses_docker_app_vm(&self) -> bool {
+        matches!(self.mode(), JoinMode::Outbound)
+    }
+
     fn mode(&self) -> JoinMode {
         if let Some(code) = self.pair.clone() {
             JoinMode::Paired(code)
@@ -1031,7 +1505,7 @@ impl JoinCommand {
     }
 
     /// Save agent config to the agent data directory with restrictive permissions (0600).
-    fn save_agent_config(&self, config: &temps_agent::AgentConfig) -> anyhow::Result<()> {
+    fn save_agent_config(&self, config: &temps_node_agent::AgentConfig) -> anyhow::Result<()> {
         let mut config = config.clone();
         self.apply_ingress(&mut config)?;
         let config = &config;
@@ -1047,13 +1521,34 @@ impl JoinCommand {
 
         let config_path = temps_dir.join("agent.json");
         let json = serde_json::to_string_pretty(config)?;
-        std::fs::write(&config_path, &json)?;
-
-        // Set file permissions to 0600 (owner read/write only)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
+        // Owner-only (0600), renamed into place under the lock `temps agent
+        // labels` and `temps agent ingress` take, so an edit overlapping
+        // this join cannot write the old enrollment back over the new one.
+        super::agent_labels::replace_agent_config(&config_path, &json)?;
+        // F-node-9: agent.json holds the registered token now.
+        if let Err(error) = super::join_staged_token::clear_staged_token(
+            &temps_dir,
+            &config.node_name,
+            self.staging_key(),
+            self.target_plane.as_deref(),
+        ) {
+            eprintln!(
+                "Warning: could not remove {}: {error}. Remove it by hand.",
+                temps_dir
+                    .join(super::join_staged_token::STAGED_TOKEN_FILE)
+                    .display()
+            );
+        }
+        // F-node-7: a node removed earlier no longer stops the agent; this
+        // join enrolled it again.
+        if let Err(error) = temps_node_agent::node_removed::clear(&temps_dir) {
+            eprintln!(
+                "Warning: could not remove {}: {error}. Remove it by hand, or the agent will \
+                 not start.",
+                temps_dir
+                    .join(temps_node_agent::node_removed::MARKER_FILE)
+                    .display()
+            );
         }
 
         println!("Agent config saved to {}", config_path.display());
@@ -1061,7 +1556,7 @@ impl JoinCommand {
     }
 
     /// `--ingress`, else what this worker allowed before a rejoin, else off.
-    fn apply_ingress(&self, config: &mut temps_agent::AgentConfig) -> anyhow::Result<()> {
+    fn apply_ingress(&self, config: &mut temps_node_agent::AgentConfig) -> anyhow::Result<()> {
         let Some(ingress) = self.requested_ingress()? else {
             if config.ingress.is_none() {
                 let saved = load_saved_agent_config();
@@ -1107,7 +1602,7 @@ impl JoinCommand {
             IngressFlag::Fixed => IngressMode::Fixed,
             IngressFlag::Delegated => IngressMode::Delegated,
             IngressFlag::Private => {
-                return super::agent_ingress::private(Some(&self.listen), self.tailscale_serve)
+                return super::agent_ingress::private(Some(&self.listen), &[], self.tailscale_serve)
                     .map(Some)
             }
         };
@@ -1145,6 +1640,23 @@ impl JoinCommand {
 
     fn target(&self) -> &str {
         self.target.as_deref().unwrap_or_default()
+    }
+
+    /// Where this join's staged agent token is kept (`join_staged_token`):
+    /// the address the join was given, even once an outbound join
+    /// registers over the mesh.
+    fn staging_key(&self) -> &str {
+        self.staging_target
+            .as_deref()
+            .unwrap_or_else(|| self.target())
+    }
+
+    /// Keep the staged token under the address the join was given, before
+    /// an outbound join switches to the mesh address.
+    fn pin_staging_target(&mut self) {
+        if self.staging_target.is_none() {
+            self.staging_target = Some(self.target().to_string());
+        }
     }
 
     fn token(&self) -> &str {
@@ -1185,8 +1697,31 @@ impl JoinCommand {
             private_address
         );
 
-        // Generate a node token for agent authentication
-        let agent_token = generate_token();
+        // The node token for agent authentication: the one an earlier join of
+        // this node sent, if its answer never arrived, else a new one; on
+        // disk before the request goes out (F-node-9, see
+        // `join_staged_token`).
+        let data_dir = crate::commands::agent::agent_data_dir();
+        let plane = self.target_plane.as_deref();
+        let agent_token =
+            super::join_staged_token::staged_token(&data_dir, node_name, self.staging_key(), plane)
+                .unwrap_or_else(generate_token);
+        super::join_staged_token::stage_token(
+            &data_dir,
+            node_name,
+            self.staging_key(),
+            plane,
+            &agent_token,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "could not write {} before registering node '{node_name}': {error}. Without \
+                     it a registration whose answer is lost could not be retried",
+                data_dir
+                    .join(super::join_staged_token::STAGED_TOKEN_FILE)
+                    .display()
+            )
+        })?;
 
         // Register with the control plane.
         //
@@ -1255,11 +1790,31 @@ impl JoinCommand {
             .post(&register_url)
             .json(&register_body)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                super::control_plane_tls::control_plane_request_error(&register_url, error)
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
+            // The control plane refused this attempt: its token stays staged
+            // (an earlier attempt under this name may have committed), but
+            // the name is not resumed as the next join's default. A request
+            // turned away before it was looked at keeps it.
+            if refuses_name(status) {
+                if let Err(error) = super::join_staged_token::mark_refused(
+                    &data_dir,
+                    node_name,
+                    self.staging_key(),
+                    self.target_plane.as_deref(),
+                ) {
+                    tracing::warn!(%error, node = %node_name, "could not mark the staged join refused");
+                }
+            }
+            if let Some(taken) = NameHeldByAnotherNode::from_response(status, &body) {
+                return Err(taken.into());
+            }
             anyhow::bail!(
                 "Failed to register with control plane ({}): {}",
                 status,
@@ -1281,7 +1836,7 @@ impl JoinCommand {
         let tls_paths = persist_tls(&tls_material, &register_response)?;
 
         // Save config for `temps agent`
-        let mut config = temps_agent::AgentConfig {
+        let mut config = temps_node_agent::AgentConfig {
             listen_address: self.agent_address.clone(),
             token: agent_token,
             node_name: node_name.to_string(),
@@ -1310,8 +1865,6 @@ impl JoinCommand {
         };
         apply_saved_public_ingress_settings(&mut config, matching_saved);
         self.save_agent_config(&config)?;
-
-        print_start_agent_hint();
 
         Ok(())
     }
@@ -1429,7 +1982,7 @@ impl JoinCommand {
 
         // 2. The mesh, with the control plane as the only peer.
         let node_ip = code.node_endpoint.ip().to_string();
-        let mesh_config = temps_agent::AgentConfig {
+        let mesh_config = temps_node_agent::AgentConfig {
             listen_address: self.agent_address.clone(),
             token: String::new(),
             node_name: code.name.clone(),
@@ -1452,15 +2005,15 @@ impl JoinCommand {
             mesh_key_dir: key_dir,
             wg_endpoint: Some(code.node_endpoint.to_string()),
             // Only brings the mesh up; it never calls the control plane.
-            control_plane_trust: Some(temps_agent::ControlPlaneTrust::PublicRoots),
+            control_plane_trust: Some(temps_node_agent::ControlPlaneTrust::PublicRoots),
             control_plane_legacy_cert_path: None,
             join_url: None,
             overlay_network_name: None,
         };
         let cidr = ipnet::Ipv4Net::new(code.node_address, code.prefix_len)?.trunc();
-        temps_agent::network_sync::bootstrap_mesh(
+        temps_node_agent::network_sync::bootstrap_mesh(
             &mesh_config,
-            &temps_agent::network_sync::MeshBootstrap {
+            &temps_node_agent::network_sync::MeshBootstrap {
                 cidr,
                 listen_port: code.listen_port,
                 endpoint: Some(code.node_endpoint),
@@ -1473,7 +2026,10 @@ impl JoinCommand {
         .await
         .map_err(|error| anyhow::anyhow!("could not bring up the WireGuard mesh: {error}"))?;
 
-        // 3. Register over the mesh against the pinned cluster CA.
+        // 3. Register over the mesh against the pinned cluster CA. A token
+        // staged by this join is bound to that CA, so a pairing with
+        // another cluster at the same mesh address never receives it.
+        self.target_plane = Some(paired_plane(&code.ca_fingerprint));
         self.register_over_mesh(
             MeshRegistration {
                 node_api: std::net::SocketAddr::new(
@@ -1516,7 +2072,7 @@ impl JoinCommand {
         // verified against the same pinned cluster CA and nothing else.
         let control_plane = ControlPlaneClient {
             client,
-            trust: temps_agent::ControlPlaneTrust::ClusterCa,
+            trust: temps_node_agent::ControlPlaneTrust::ClusterCa,
         };
         self.join_direct(
             mesh.node_name,
@@ -1527,6 +2083,69 @@ impl JoinCommand {
             mesh.wg_endpoint,
         )
         .await
+    }
+
+    /// The rejoin proof an outbound enrollment sends (ADR 060), and the
+    /// staged token it proves with, if any. When this machine is already a
+    /// node of this control plane it proves so and is updated in place
+    /// instead of refused. A join whose registration answer was lost proves
+    /// it with the token it staged then, which the control plane holds if
+    /// that registration committed (F-node-9); the staged entry is kept
+    /// under the address given, not the mesh address the registration goes
+    /// to.
+    fn outbound_rejoin_proof(
+        &mut self,
+        node_name: &str,
+        wg_public_key: &str,
+    ) -> (Option<String>, Option<String>) {
+        self.pin_staging_target();
+        let staged_token = super::join_staged_token::resumable_staged_token(
+            &crate::commands::agent::agent_data_dir(),
+            node_name,
+            self.staging_key(),
+            self.target_plane.as_deref(),
+        );
+        let proof = rejoin_proof_for(
+            staged_token.as_deref(),
+            load_saved_agent_config().as_ref(),
+            node_name,
+            self.plane_match,
+            wg_public_key,
+            self.token(),
+        );
+        (staged_token, proof)
+    }
+
+    /// The error for a refused outbound enrollment. When the staged token
+    /// did not prove the rejoin, that registration did not commit and the
+    /// control plane still holds the saved token: the staged entry is
+    /// marked refused, so the next join proves with the saved one instead
+    /// of failing the same way.
+    fn enroll_refused(
+        &self,
+        node_name: &str,
+        proved_with_staged: bool,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) -> anyhow::Error {
+        let retry_hint = if proved_with_staged && rejoin_not_proven(status, body) {
+            if let Err(error) = super::join_staged_token::mark_unproven(
+                &crate::commands::agent::agent_data_dir(),
+                node_name,
+                self.staging_key(),
+                self.target_plane.as_deref(),
+            ) {
+                tracing::warn!(%error, node = %node_name, "could not mark the staged join refused");
+            }
+            " The token an earlier join of this machine staged was not the node's; run `temps \
+             join` again, which proves it with the saved one."
+        } else {
+            ""
+        };
+        anyhow::anyhow!(
+            "The control plane refused to enroll this machine ({status}): {}{retry_hint}",
+            problem_detail(body)
+        )
     }
 
     /// Outbound only (ADR 055): no `--private-address`, `--relay-url` or
@@ -1544,14 +2163,26 @@ impl JoinCommand {
     ) -> anyhow::Result<()> {
         use temps_deployments::handlers::nodes::MeshEnrollResponse;
 
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             anyhow::bail!(
                 "With no --private-address, this machine joins over a WireGuard tunnel it \
-                 dials itself, which needs kernel WireGuard: run `temps join` on Linux. On \
-                 another OS, pass --private-address <ip> with an address the control plane can \
-                 reach."
+                 dials itself, which needs Linux kernel WireGuard (or, on a Mac, a Docker \
+                 app's VM): run `temps join` on Linux or macOS. On another OS, pass \
+                 --private-address <ip> with an address the control plane can reach."
             );
         }
+        // A Mac checks its Docker app's VM before the token is spent.
+        let mac = self.mac.clone();
+        let mac_agent_port = match &mac {
+            Some(context) => {
+                let port = super::mac_worker::agent_port(&self.agent_address)?;
+                let checked = context.clone();
+                tokio::task::spawn_blocking(move || super::mac_worker::preflight(&checked))
+                    .await??;
+                Some(port)
+            }
+            None => None,
+        };
         println!(
             "Joining outbound only: this machine dials the control plane and needs no inbound \
              port. (Pass --private-address <ip> to register at an address instead.)"
@@ -1570,15 +2201,7 @@ impl JoinCommand {
         // Public roots, HTTPS only and no redirects: this answer carries the
         // CA fingerprint the rest of the join pins.
         let enroll_url = management_api_url(self.target(), "/internal/nodes/mesh-enroll");
-        // ADR 060: when this machine is already a node of this control plane,
-        // it proves so and is updated in place instead of refused.
-        let rejoin_proof = rejoin_proof_for(
-            load_saved_agent_config().as_ref(),
-            node_name,
-            self.plane_match,
-            key.public_key(),
-            self.token(),
-        );
+        let (staged_token, rejoin_proof) = self.outbound_rejoin_proof(node_name, key.public_key());
         let response = outbound_enroll_client(&enroll_url)?
             .post(&enroll_url)
             .json(&serde_json::json!({
@@ -1590,23 +2213,7 @@ impl JoinCommand {
             }))
             .send()
             .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!(
-                        "The control plane at {enroll_url} did not answer within {}s. No \
-                         network was set up on this machine. Check that the control plane is \
-                         up, then re-run `temps join`; if the token is refused as already used, \
-                         create a new one in Worker Nodes → Add node. A pending enrollment \
-                         from this machine is resumed, not duplicated.",
-                        OUTBOUND_ENROLL_TIMEOUT.as_secs()
-                    )
-                } else {
-                    anyhow::anyhow!(
-                        "Could not reach the control plane at {enroll_url}: {error}. Check the \
-                         URL and that this machine can reach it over HTTPS."
-                    )
-                }
-            })?;
+            .map_err(|error| enroll_request_error(&enroll_url, error))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             anyhow::bail!(
@@ -1630,10 +2237,7 @@ impl JoinCommand {
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "The control plane refused to enroll this machine ({status}): {}",
-                problem_detail(&body)
-            );
+            return Err(self.enroll_refused(node_name, staged_token.is_some(), status, &body));
         }
         let answer: MeshEnrollResponse = response.json().await.map_err(|error| {
             anyhow::anyhow!(
@@ -1665,6 +2269,24 @@ impl JoinCommand {
             }
             println!("Cluster CA fingerprint verified.");
         }
+        // The registration over the mesh pins this answer's CA and may send
+        // a token staged for the identity preflight saw: refused here if the
+        // two differ, before anything is set up.
+        self.target_plane = Some(
+            outbound_registration_plane(
+                self.target_plane.as_deref(),
+                &answer.ca_fingerprint,
+                &answer.control_plane_public_key,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!(
+                    "{reason}. Another control plane may be answering at {target}; nothing was \
+                     set up on this machine and no agent token was sent. Check the address, \
+                     then run `temps join` again.",
+                    target = self.target()
+                )
+            })?,
+        );
         // Only a control plane holding this node's agent token hash can
         // answer the proof: then it is the one this node belongs to. A bare
         // `rejoined_node_id` proves nothing, so it changes nothing.
@@ -1698,10 +2320,29 @@ impl JoinCommand {
             );
         }
 
+        // On a Mac the mesh lives in the Docker app's VM, held by the mesh
+        // sidecar, which also carries the agent's calls to the control plane.
+        let mac_worker = match (&mac, mac_agent_port) {
+            (Some(context), Some(agent_port)) => {
+                temps_wireguard::vm::set_docker_endpoint(context.endpoint.clone())?;
+                Some(
+                    super::mac_worker::start_sidecar(
+                        context,
+                        node_address,
+                        control_plane_address,
+                        answer.node_api_port,
+                        agent_port,
+                    )
+                    .await?,
+                )
+            }
+            _ => None,
+        };
+
         // 2. The mesh, with the control plane as the only peer. No endpoint
         // of our own: the control plane learns it from our handshakes.
         let private_address = node_address.to_string();
-        let mesh_config = temps_agent::AgentConfig {
+        let mesh_config = temps_node_agent::AgentConfig {
             listen_address: self.agent_address.clone(),
             token: String::new(),
             node_name: answer.name.clone(),
@@ -1724,15 +2365,15 @@ impl JoinCommand {
             mesh_key_dir: key_dir,
             wg_endpoint: None,
             // Only brings the mesh up; it never calls the control plane.
-            control_plane_trust: Some(temps_agent::ControlPlaneTrust::PublicRoots),
+            control_plane_trust: Some(temps_node_agent::ControlPlaneTrust::PublicRoots),
             control_plane_legacy_cert_path: None,
             join_url: None,
             overlay_network_name: None,
         };
         let cidr = ipnet::Ipv4Net::new(node_address, answer.prefix_len)?.trunc();
-        temps_agent::network_sync::bootstrap_mesh(
+        temps_node_agent::network_sync::bootstrap_mesh(
             &mesh_config,
-            &temps_agent::network_sync::MeshBootstrap {
+            &temps_node_agent::network_sync::MeshBootstrap {
                 cidr,
                 listen_port: answer.listen_port,
                 endpoint: None,
@@ -1760,13 +2401,23 @@ impl JoinCommand {
             ),
         })?;
 
-        // 3. Register over the mesh, under our own mesh address.
+        // 3. Register over the mesh, under our own mesh address. A Mac
+        // reaches the node API through the sidecar's egress forwarder; TLS
+        // still pins the cluster CA and the control plane's reserved name.
+        let node_api = match &mac_worker {
+            Some(sidecar) => {
+                super::mac_worker::wait_for_egress(&sidecar.worker).await?;
+                let port = sidecar.worker.egress_port;
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
+            }
+            None => std::net::SocketAddr::new(
+                std::net::IpAddr::V4(control_plane_address),
+                answer.node_api_port,
+            ),
+        };
         self.register_over_mesh(
             MeshRegistration {
-                node_api: std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(control_plane_address),
-                    answer.node_api_port,
-                ),
+                node_api,
                 ca_fingerprint: &answer.ca_fingerprint,
                 join_token: &answer.join_token,
                 node_name: &answer.name,
@@ -1776,7 +2427,17 @@ impl JoinCommand {
             labels,
             platform,
         )
-        .await
+        .await?;
+        if let Some(sidecar) = mac_worker {
+            save_mac_worker(&sidecar.worker)?;
+            let worker = sidecar.keep();
+            println!(
+                "This Mac is a worker. Its containers and its end of the mesh run in {}'s VM; \
+                 it suits development and personal use (it goes offline while the Mac sleeps).",
+                worker.docker_app.display_name()
+            );
+        }
+        Ok(())
     }
 
     /// Relay mode: use an operator-run relay for WireGuard key exchange.
@@ -1809,7 +2470,9 @@ impl JoinCommand {
 
         // Step 3: Contact relay to join cluster. HTTPS only, redirects
         // included: the request carries the join token.
-        let client = reqwest::Client::builder().https_only(true).build()?;
+        let client = temps_core::http_client::client_builder()
+            .https_only(true)
+            .build()?;
 
         let join_url = format!("{}/api/relay/clusters/{}/join", relay_url, self.target());
 
@@ -1884,9 +2547,9 @@ impl JoinCommand {
         // is on the relay's host (the one the operator typed), otherwise only
         // the cluster CA pinned with --ca-fingerprint.
         let register_client = match &trust {
-            RelayRegistrationTrust::RelayHost => {
-                reqwest::Client::builder().https_only(true).build()?
-            }
+            RelayRegistrationTrust::RelayHost => temps_core::http_client::client_builder()
+                .https_only(true)
+                .build()?,
             RelayRegistrationTrust::PinnedCa(fingerprint) => {
                 let url = url::Url::parse(&relay_response.control_plane_url)?;
                 let client = pinned_client_for(&url, fingerprint).await?;
@@ -1900,12 +2563,8 @@ impl JoinCommand {
             "/internal/nodes/register",
         );
 
-        let agent_port = self
-            .agent_address
-            .split(':')
-            .next_back()
-            .unwrap_or("3100")
-            .trim();
+        let agent_port = agent_listen_port(&self.agent_address);
+        let agent_url_host = socket_authority(&relay_response.assigned_ip, agent_port);
 
         // Generate per-node mTLS material and send the CSR (ADR-020 WS-2.1).
         // The leaf must be valid for the WG IP the CP connects to.
@@ -1930,7 +2589,7 @@ impl JoinCommand {
             "name": node_name,
             "token": relay_response.agent_token,
             "join_token": self.token(),
-            "address": format!("https://{}:{}", relay_response.assigned_ip, agent_port),
+            "address": format!("https://{}", agent_url_host),
             "private_address": relay_response.assigned_ip,
             "wg_public_key": keypair.public_key,
             "public_endpoint": public_endpoint,
@@ -1954,7 +2613,10 @@ impl JoinCommand {
             .post(&register_url)
             .json(&register_body)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                super::control_plane_tls::control_plane_request_error(&register_url, error)
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -1986,7 +2648,7 @@ impl JoinCommand {
         let tls_paths = persist_tls(&tls_material, &register_response)?;
 
         // Save config for `temps agent`
-        let mut config = temps_agent::AgentConfig {
+        let mut config = temps_node_agent::AgentConfig {
             listen_address: self.agent_address.clone(),
             token: relay_response.agent_token,
             node_name: node_name.to_string(),
@@ -2015,8 +2677,6 @@ impl JoinCommand {
         };
         apply_saved_public_ingress_settings(&mut config, matching_saved);
         self.save_agent_config(&config)?;
-
-        print_start_agent_hint();
 
         Ok(())
     }
@@ -2055,17 +2715,13 @@ impl JoinCommand {
         }
     }
 
-    fn parse_labels(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        for label in &self.labels {
-            if let Some((key, value)) = label.split_once('=') {
-                map.insert(
-                    key.to_string(),
-                    serde_json::Value::String(value.to_string()),
-                );
-            }
-        }
-        serde_json::Value::Object(map)
+    /// `--labels`, checked by the rules `temps agent labels set` applies
+    /// (ADR-091 D2) before anything is registered, so a typo such as
+    /// `temps.sh/role=dedicatd` stops the join instead of doing nothing.
+    fn parse_labels(&self) -> anyhow::Result<serde_json::Value> {
+        let labels = temps_core::node_labels::parse_labels(&self.labels)
+            .map_err(|error| anyhow::anyhow!("--labels: {error}"))?;
+        Ok(temps_core::node_labels::to_json(&labels))
     }
 }
 
@@ -2147,7 +2803,7 @@ fn generate_public_ingress_key() -> Result<(String, String), temps_core::ecies::
 /// Try to detect our public IP and WireGuard port for the endpoint.
 async fn detect_public_endpoint(wg_port: u16) -> Option<String> {
     // Try to get public IP via a simple HTTP service
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .ok()?;
@@ -2168,7 +2824,136 @@ async fn detect_public_endpoint(wg_port: u16) -> Option<String> {
 mod tests {
     #[cfg(unix)]
     use super::write_private_key;
-    use super::{outbound_enroll_client, problem_detail, JoinCommand, JoinMode};
+    use super::{
+        direct_control_plane_client, outbound_enroll_client, problem_detail, JoinCommand, JoinMode,
+        NameHeldByAnotherNode,
+    };
+
+    /// A pairing binds its staged token to the CA its code pins: a later
+    /// pairing with another cluster at the same mesh address and name never
+    /// gets the first cluster's token.
+    #[test]
+    fn a_pairing_binds_its_staged_token_to_the_pinned_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mesh = "https://10.100.0.1:8443";
+        let first = super::paired_plane(" AAAA ");
+        assert_eq!(first, "ca:AAAA");
+        super::super::join_staged_token::stage_token(
+            dir.path(),
+            "web-1",
+            mesh,
+            Some(&first),
+            "first-cluster-token",
+        )
+        .expect("staged");
+        let other = super::paired_plane("bbbb");
+        assert_eq!(
+            super::super::join_staged_token::staged_token(dir.path(), "web-1", mesh, Some(&other)),
+            None
+        );
+        assert_eq!(
+            super::super::join_staged_token::staged_token(dir.path(), "web-1", mesh, Some(&first))
+                .as_deref(),
+            Some("first-cluster-token")
+        );
+    }
+
+    /// A staged token goes only to the control plane it was staged for:
+    /// the CA an outbound enrollment pins must be the identity preflight
+    /// bound it to; a join with no identity binds to the pinned CA.
+    #[test]
+    fn an_outbound_registration_is_bound_to_the_staged_plane() {
+        use super::outbound_registration_plane as plane;
+        assert_eq!(
+            plane(Some("ca:ABCD"), "abcd", "key-1").as_deref(),
+            Ok("ca:ABCD")
+        );
+        assert!(plane(Some("ca:abcd"), "ef01", "key-1").is_err());
+        assert_eq!(
+            plane(Some("wg:key-1"), "abcd", "key-1").as_deref(),
+            Ok("wg:key-1")
+        );
+        assert!(plane(Some("wg:key-1"), "abcd", "key-2").is_err());
+        assert!(plane(Some("other"), "abcd", "key-1").is_err());
+        assert_eq!(plane(None, " abcd ", "key-1").as_deref(), Ok("ca:abcd"));
+    }
+
+    /// A rate-limited or timed-out registration was never looked at: its
+    /// name stays the next join's default. A real refusal is marked.
+    #[test]
+    fn only_a_request_the_control_plane_refused_marks_its_name() {
+        use reqwest::StatusCode;
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(super::refuses_name(status), "{status}");
+        }
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_EARLY,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(!super::refuses_name(status), "{status}");
+        }
+    }
+
+    /// F-node-9: a refusal naming another node's hold on the name is told
+    /// apart from any other registration failure, with the free name offered.
+    #[test]
+    fn a_name_held_by_another_node_is_recognised_with_its_suggested_name() {
+        let body = r#"{"type":"about:blank","title":"Node Identity Conflict","status":409,
+            "detail":"Node 'web-1' (id 4, offline) already exists","suggested_name":"web-1-2"}"#;
+        let taken = NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, body)
+            .expect("an identity conflict");
+        assert_eq!(taken.suggested_name.as_deref(), Some("web-1-2"));
+        let message = taken.to_string();
+        assert!(message.contains("(id 4, offline)"), "{message}");
+        assert!(message.contains("--name web-1-2"), "{message}");
+
+        // Another conflict, another status, or an invalid name is not taken
+        // for one.
+        let other = body.replace("Node Identity Conflict", "Node Identity Already Claimed");
+        assert!(
+            NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, &other).is_none()
+        );
+        assert!(
+            NameHeldByAnotherNode::from_response(reqwest::StatusCode::BAD_REQUEST, body).is_none()
+        );
+        let invalid = body.replace("web-1-2", "web 1/2");
+        let taken = NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, &invalid)
+            .expect("still a conflict");
+        assert_eq!(taken.suggested_name, None);
+        assert!(!taken.to_string().contains("--name"));
+    }
+
+    /// A direct join sends the token to the typed URL and leaves an agent
+    /// that requires an HTTPS control plane, so plain HTTP is refused before
+    /// anything is sent, loopback included, with the two ways forward.
+    #[test]
+    fn a_direct_join_needs_an_https_control_plane() {
+        assert!(direct_control_plane_client("https://cp.example.com").is_ok());
+        assert!(direct_control_plane_client("https://10.0.0.1:8443/").is_ok());
+        for refused in [
+            "http://10.0.0.1:8081",
+            "http://cp.example.com",
+            "http://127.0.0.1:8081",
+            "ftp://cp.example.com",
+        ] {
+            let error = direct_control_plane_client(refused)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(error.contains("https://"), "{refused}: {error}");
+            assert!(error.contains("--pair"), "{refused}: {error}");
+        }
+        assert!(direct_control_plane_client("not a url").is_err());
+    }
 
     /// The outbound enrollment's answer is the join's trust anchor: plain
     /// HTTP is refused except to loopback, so no one on the path can read the
@@ -2248,6 +3033,7 @@ mod tests {
         }
         let join = parse_join(&["https://cp.example.com", "token"]).unwrap();
         assert_eq!(join.mode(), JoinMode::Outbound);
+        assert!(join.uses_docker_app_vm());
         assert_eq!(join.target.as_deref(), Some("https://cp.example.com"));
 
         let join = parse_join(&[
@@ -2258,6 +3044,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(join.mode(), JoinMode::Direct("10.0.0.5".into()));
+        assert!(
+            !join.uses_docker_app_vm(),
+            "a direct Mac join needs no Docker app"
+        );
         let join = parse_join(&[
             "abc123",
             "token",
@@ -2284,11 +3074,12 @@ mod tests {
         assert_eq!(problem_detail("bad gateway"), "bad gateway");
     }
     use super::{
-        agent_listen_port, apply_saved_public_ingress_settings, find_pinned_ca,
+        agent_listen_port, apply_saved_public_ingress_settings, default_join_name, find_pinned_ca,
         generate_public_ingress_key, pinned_client_for, pinned_cluster_ca,
         prior_token_for_reenrollment, prior_token_may_follow, public_ingress_listener_settings,
-        read_code, rejoin_proof_for, relay_registration_trust, require_https_relay,
-        saved_config_for_reenrollment, socket_authority, PlaneMatch, RelayRegistrationTrust,
+        read_code, rejoin_not_proven, rejoin_proof_for, relay_registration_trust,
+        require_https_relay, saved_config_for_reenrollment, socket_authority, PlaneMatch,
+        RelayRegistrationTrust,
     };
     use std::sync::Arc;
 
@@ -2324,7 +3115,7 @@ mod tests {
     /// A TLS server on 127.0.0.1 presenting `chain`, for handshakes only.
     async fn tls_server(pki: &TestPki, chain: Vec<Vec<u8>>) -> std::net::SocketAddr {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let chain = chain.into_iter().map(CertificateDer::from).collect();
         let key: PrivateKeyDer<'static> =
             rustls_pemfile::private_key(&mut pki.leaf_key_pem.as_bytes())
@@ -2561,7 +3352,26 @@ mod tests {
 
     #[test]
     fn agent_listen_port_reads_ipv4_socket_addr() {
-        assert_eq!(agent_listen_port("127.0.0.1:3100"), 3100);
+        assert_eq!(agent_listen_port("127.0.0.1:3201"), 3201);
+    }
+
+    #[test]
+    fn agent_listen_port_reads_hostnames_without_dns() {
+        assert_eq!(agent_listen_port("localhost:3201"), 3201);
+        assert_eq!(agent_listen_port("worker.example.test:443"), 443);
+    }
+
+    #[test]
+    fn agent_listen_port_keeps_the_default_without_a_valid_port() {
+        for address in [
+            "localhost",
+            "fc00::1",
+            "fc00::1:8080",
+            "localhost:65536",
+            "host:bad",
+        ] {
+            assert_eq!(agent_listen_port(address), 3100, "{address}");
+        }
     }
 
     #[test]
@@ -2587,8 +3397,8 @@ mod tests {
         assert_eq!(socket_authority("10.0.5.20", 3100), "10.0.5.20:3100");
     }
 
-    fn saved_config() -> temps_agent::AgentConfig {
-        temps_agent::AgentConfig {
+    fn saved_config() -> temps_node_agent::AgentConfig {
+        temps_node_agent::AgentConfig {
             listen_address: "0.0.0.0:3100".to_string(),
             token: "existing-agent-token".to_string(),
             node_name: "worker-1".to_string(),
@@ -2610,7 +3420,7 @@ mod tests {
             ingress: None,
             mesh_key_dir: std::path::PathBuf::from("/tmp/temps-wireguard"),
             wg_endpoint: None,
-            control_plane_trust: Some(temps_agent::ControlPlaneTrust::PublicRoots),
+            control_plane_trust: Some(temps_node_agent::ControlPlaneTrust::PublicRoots),
             control_plane_legacy_cert_path: None,
             join_url: None,
             overlay_network_name: None,
@@ -2706,7 +3516,7 @@ mod tests {
         produced.public_ingress_private_key = Some(new_private.clone());
         apply_saved_public_ingress_settings(&mut produced, Some(&saved));
         let serialized = serde_json::to_vec(&produced).unwrap();
-        let persisted: temps_agent::AgentConfig = serde_json::from_slice(&serialized).unwrap();
+        let persisted: temps_node_agent::AgentConfig = serde_json::from_slice(&serialized).unwrap();
         let persisted_private = persisted.public_ingress_private_key.as_deref().unwrap();
         assert_eq!(
             persisted.public_ingress_address,
@@ -2785,6 +3595,113 @@ mod tests {
         );
     }
 
+    /// A join without `--name` to the control plane this machine is already
+    /// a node of keeps the node's saved name, such as one the control plane
+    /// chose when another node held the hostname; anywhere else it is the
+    /// hostname.
+    #[test]
+    fn a_staged_token_is_keyed_by_the_cluster_ca_or_else_the_mesh_key() {
+        use super::super::host_preflight::PlaneIdentity;
+        let identity = |ca: Option<&str>, wg: Option<&str>| PlaneIdentity {
+            ca_fingerprint: ca.map(str::to_string),
+            control_plane_wg_public_key: wg.map(str::to_string),
+            vxlan_vni: None,
+            vxlan_port: None,
+        };
+        assert_eq!(
+            super::plane_key(&identity(Some("aa:bb"), Some("key"))).as_deref(),
+            Some("ca:aa:bb")
+        );
+        assert_eq!(
+            super::plane_key(&identity(None, Some("key"))).as_deref(),
+            Some("wg:key")
+        );
+        assert_eq!(super::plane_key(&identity(None, None)), None);
+    }
+
+    #[test]
+    fn a_default_name_rejoin_keeps_the_saved_node_name() {
+        let mut saved = saved_config();
+        saved.node_name = "web-1-2".to_string();
+        let host = || Some("web-1".to_string());
+
+        for plane in [PlaneMatch::Same, PlaneMatch::Unknown] {
+            assert_eq!(
+                default_join_name(
+                    None,
+                    Some(&saved),
+                    "https://control.example.com",
+                    plane,
+                    host()
+                ),
+                "web-1-2"
+            );
+        }
+        assert_eq!(
+            default_join_name(
+                None,
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Different,
+                host()
+            ),
+            "web-1"
+        );
+        assert_eq!(
+            default_join_name(
+                None,
+                Some(&saved),
+                "https://other.example.com",
+                PlaneMatch::Unknown,
+                host()
+            ),
+            "web-1"
+        );
+        assert_eq!(
+            default_join_name(
+                None,
+                None,
+                "https://control.example.com",
+                PlaneMatch::Same,
+                host()
+            ),
+            "web-1"
+        );
+        // The name the last join staged, its answer lost, comes first: the
+        // control plane may already hold it (a suggested `web-1-2`).
+        assert_eq!(
+            default_join_name(
+                Some("web-1-3".to_string()),
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Same,
+                host()
+            ),
+            "web-1-3"
+        );
+        assert_eq!(
+            default_join_name(
+                Some("web-1-3".to_string()),
+                None,
+                "https://control.example.com",
+                PlaneMatch::Different,
+                host()
+            ),
+            "web-1"
+        );
+        saved.token.clear();
+        assert_eq!(
+            default_join_name(
+                None,
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Same,
+                None
+            ),
+            "worker"
+        );
+    }
+
     /// The re-join proof is the node's token hash bound to this join token,
     /// never the token itself, and is not sent to a control plane known to
     /// be another or for another name.
@@ -2792,6 +3709,7 @@ mod tests {
     fn the_rejoin_proof_is_bound_and_never_the_token() {
         let saved = saved_config();
         let proof = rejoin_proof_for(
+            None,
             Some(&saved),
             "worker-1",
             PlaneMatch::Unknown,
@@ -2810,11 +3728,19 @@ mod tests {
             )
         );
         assert_ne!(
-            rejoin_proof_for(Some(&saved), "worker-1", PlaneMatch::Same, "key", "join-2"),
+            rejoin_proof_for(
+                None,
+                Some(&saved),
+                "worker-1",
+                PlaneMatch::Same,
+                "key",
+                "join-2"
+            ),
             Some(proof)
         );
         assert_eq!(
             rejoin_proof_for(
+                None,
                 Some(&saved),
                 "worker-1",
                 PlaneMatch::Different,
@@ -2824,11 +3750,114 @@ mod tests {
             None
         );
         assert_eq!(
-            rejoin_proof_for(Some(&saved), "worker-2", PlaneMatch::Same, "key", "join-1"),
+            rejoin_proof_for(
+                None,
+                Some(&saved),
+                "worker-2",
+                PlaneMatch::Same,
+                "key",
+                "join-1"
+            ),
             None
         );
         assert_eq!(
-            rejoin_proof_for(None, "worker-1", PlaneMatch::Same, "key", "join-1"),
+            rejoin_proof_for(None, None, "worker-1", PlaneMatch::Same, "key", "join-1"),
+            None
+        );
+    }
+
+    /// F-node-9, outbound: a join whose registration committed but whose
+    /// answer was lost left `agent.json` with the old token (or none) while
+    /// the control plane holds the staged one. The retry finds the staged
+    /// entry under the address it was given, though the registration went
+    /// to the mesh address, and proves it is the node with that token; a
+    /// refusal of that proof is recognised, so the next retry falls back to
+    /// the saved token.
+    #[test]
+    fn an_outbound_join_whose_answer_was_lost_recovers_on_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let public = "https://cp.example.com";
+
+        // The first attempt: outbound, so it registers over the mesh.
+        let mut first = parse_join(&[public, "join-1"]).expect("parses");
+        first.pin_staging_target();
+        first.target = Some("https://10.100.0.1:3100".to_string());
+        assert_eq!(first.staging_key(), public);
+        super::super::join_staged_token::stage_token(
+            dir.path(),
+            "worker-1",
+            first.staging_key(),
+            Some("ca:aaaa"),
+            "staged-token",
+        )
+        .expect("staged");
+
+        // The retry looks it up before the mesh is up, under the address
+        // it was given.
+        let retry = parse_join(&[public, "join-2"]).expect("parses");
+        let staged = super::super::join_staged_token::resumable_staged_token(
+            dir.path(),
+            "worker-1",
+            retry.staging_key(),
+            Some("ca:aaaa"),
+        );
+        assert_eq!(staged.as_deref(), Some("staged-token"));
+
+        // It proves with the staged token, the one the control plane holds,
+        // even with the old token (or none) in agent.json.
+        let saved = saved_config();
+        let expected = temps_core::node_pki::rejoin_proof(
+            &temps_core::node_pki::agent_token_hash("staged-token"),
+            "worker-1",
+            "key",
+            "join-2",
+        );
+        assert_eq!(
+            rejoin_proof_for(
+                staged.as_deref(),
+                Some(&saved),
+                "worker-1",
+                PlaneMatch::Same,
+                "key",
+                "join-2"
+            ),
+            expected
+        );
+        assert_eq!(
+            rejoin_proof_for(
+                staged.as_deref(),
+                None,
+                "worker-1",
+                PlaneMatch::Unknown,
+                "key",
+                "join-2"
+            ),
+            expected
+        );
+
+        // Refused as not proven: recognised, and no longer resumed.
+        assert!(rejoin_not_proven(
+            reqwest::StatusCode::CONFLICT,
+            r#"{"title":"WireGuard Key In Use","status":409}"#
+        ));
+        assert!(!rejoin_not_proven(
+            reqwest::StatusCode::CONFLICT,
+            r#"{"title":"Node Identity Conflict","status":409}"#
+        ));
+        super::super::join_staged_token::mark_unproven(
+            dir.path(),
+            "worker-1",
+            public,
+            Some("ca:aaaa"),
+        )
+        .expect("marked");
+        assert_eq!(
+            super::super::join_staged_token::resumable_staged_token(
+                dir.path(),
+                "worker-1",
+                public,
+                Some("ca:aaaa")
+            ),
             None
         );
     }

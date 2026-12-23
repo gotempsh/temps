@@ -18,7 +18,7 @@ use sea_orm::sea_query::{extension::postgres::PgExpr, Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    Set, Statement, TransactionTrait,
+    Set, SqlErr, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -315,7 +315,7 @@ impl BunnyApi {
     fn with_base_url(base_url: String) -> Self {
         // Never follow redirects: reqwest forwards custom headers such as
         // `AccessKey` to the redirect target, which could leak the key.
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
@@ -1276,7 +1276,15 @@ impl DomainDeliveryService {
             ..Default::default()
         }
         .insert(self.db.as_ref())
-        .await?
+        .await
+        .map_err(|error| match error.sql_err() {
+            // Profile names are unique (`delivery_profiles_name_key`); the
+            // constraint also settles two concurrent creates.
+            Some(SqlErr::UniqueConstraintViolation(_)) => DnsError::DeliveryProfileNameTaken {
+                name: name.to_string(),
+            },
+            _ => DnsError::Database(error),
+        })?
         .try_into()
     }
     /// One page of delivery profiles, newest first unless `sort_by`
@@ -1316,7 +1324,9 @@ impl DomainDeliveryService {
         let rows = if page_is_past_end(page, page_size, total) {
             Vec::new()
         } else {
-            paginator.fetch_page(page - 1).await?
+            paginator
+                .fetch_page(temps_core::config::page_index(page))
+                .await?
         };
         let items = rows
             .into_iter()
@@ -1367,7 +1377,7 @@ impl DomainDeliveryService {
             let defaults = settings::Entity::find_by_id(1)
                 .one(self.db.as_ref())
                 .await?
-                .map(|row| temps_core::AppSettings::from_json(row.data))
+                .map(|row| temps_config::AppSettings::from_json(row.data))
                 .unwrap_or_default();
             let default_kind = if defaults.cloudflare_new_projects {
                 Some("cloudflare")
@@ -2977,7 +2987,9 @@ impl DomainDeliveryService {
         let bindings = if page_is_past_end(page, page_size, total) {
             Vec::new()
         } else {
-            paginator.fetch_page(page - 1).await?
+            paginator
+                .fetch_page(temps_core::config::page_index(page))
+                .await?
         };
         // Every profile this page references, in one query rather than one
         // per binding.
@@ -3427,6 +3439,7 @@ mod apply_resume_and_progress_tests {
             gate_access_aud: None,
             private_via: None,
             private_service: None,
+            http_policy: None,
         };
         let request = request();
         assert!(DomainDeliveryService::route_unchanged(&route, 1, &request));
@@ -3866,8 +3879,42 @@ mod tests {
         ));
     }
 
+    /// Creating a second profile with a name already in use is a 409 naming
+    /// the profile, not a 500 carrying the SQL constraint name.
+    #[tokio::test]
+    async fn a_duplicate_profile_name_is_a_conflict_naming_the_profile() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!("Docker/Postgres unavailable; skipping duplicate profile test: {error}");
+                return;
+            }
+        };
+        let service = delivery_service_on(test_db.connection_arc());
+
+        service
+            .create_profile("edge".into(), DeliveryProviderKind::Direct)
+            .await
+            .expect("the first profile is created");
+        let error = service
+            .create_profile("  edge ".into(), DeliveryProviderKind::Direct)
+            .await
+            .expect_err("a second profile with the same name must be refused");
+
+        assert!(
+            matches!(error, DnsError::DeliveryProfileNameTaken { ref name } if name == "edge"),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("delivery_profiles_name_key"));
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+    }
+
     fn mock_delivery_service(db: sea_orm::DatabaseConnection) -> DomainDeliveryService {
-        let db = Arc::new(db);
+        delivery_service_on(Arc::new(db))
+    }
+
+    fn delivery_service_on(db: Arc<sea_orm::DatabaseConnection>) -> DomainDeliveryService {
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
         let providers = Arc::new(crate::services::DnsProviderService::new(
             db.clone(),

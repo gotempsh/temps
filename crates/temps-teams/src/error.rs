@@ -16,13 +16,21 @@ pub enum TeamError {
     #[error("Project {project_id} has no access grant for team {team_id}")]
     ProjectAccessNotFound { project_id: i32, team_id: i32 },
 
+    #[error("Project {project_id} not found")]
+    ProjectNotFound { project_id: i32 },
+
     #[error("Team slug '{slug}' is already taken")]
     SlugConflict { slug: String },
 
     #[error("Team {team_id} already has user {user_id} as a member")]
     DuplicateMember { team_id: i32, user_id: i32 },
 
-    #[error("Project {project_id} already grants access to team {team_id}")]
+    /// A grant is created once; changing its role is a PATCH of that grant,
+    /// so a second POST is refused rather than replacing the role silently.
+    #[error(
+        "Project {project_id} already grants access to team {team_id}; change its role with \
+         PATCH /projects/{project_id}/access/{team_id}"
+    )]
     DuplicateProjectAccess { project_id: i32, team_id: i32 },
 
     #[error("Validation error: {message}")]
@@ -82,6 +90,43 @@ pub enum TeamError {
         reason: String,
     },
 
+    /// Revoking the Temps-login ingress grants an access change
+    /// invalidates failed; the access change was rolled back with it.
+    #[error("Failed to revoke the ingress login grants of {scope}: {reason}")]
+    IngressGrantRevocation { scope: String, reason: String },
+
+    #[error("User {user_id} does not exist")]
+    UserNotFound { user_id: i32 },
+
+    #[error("No user has the {field} '{value}'")]
+    UserLookupNotFound { field: &'static str, value: String },
+
+    #[error("More than one user has the {field} '{value}'; {hint}")]
+    UserLookupAmbiguous {
+        field: &'static str,
+        value: String,
+        /// What to do instead: an email for a shared name; for an email held
+        /// by two accounts in different case, nothing but an administrator.
+        hint: &'static str,
+    },
+
+    #[error("User {user_id} has no direct access to project {project_id}")]
+    DirectAccessNotFound { project_id: i32, user_id: i32 },
+
+    #[error(
+        "User {user_id} already has direct access to project {project_id}; change their role \
+         with PATCH /projects/{project_id}/access/users/{user_id}"
+    )]
+    DuplicateDirectAccess { project_id: i32, user_id: i32 },
+
+    /// Outside instance administrators, nobody may leave a project without
+    /// someone holding `owner` on it.
+    #[error(
+        "This change would leave project {project_id} with no owner. Make someone else an \
+         owner of it first."
+    )]
+    LastOwner { project_id: i32 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -89,9 +134,16 @@ pub enum TeamError {
 impl From<TeamError> for Problem {
     fn from(error: TeamError) -> Self {
         match error {
+            TeamError::ProjectNotFound { project_id } => {
+                temps_core::api_problems::project_not_found(project_id)
+            }
+
             TeamError::NotFound { .. }
             | TeamError::MemberNotFound { .. }
-            | TeamError::ProjectAccessNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
+            | TeamError::ProjectAccessNotFound { .. }
+            | TeamError::UserNotFound { .. }
+            | TeamError::UserLookupNotFound { .. }
+            | TeamError::DirectAccessNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Resource Not Found")
                 .with_detail(error.to_string()),
 
@@ -106,11 +158,41 @@ impl From<TeamError> for Problem {
                 .with_title("Project Access Change Denied")
                 .with_detail(error.to_string()),
 
-            TeamError::SlugConflict { .. }
-            | TeamError::DuplicateMember { .. }
-            | TeamError::DuplicateProjectAccess { .. } => problemdetails::new(StatusCode::CONFLICT)
-                .with_title("Resource Conflict")
+            TeamError::DuplicateProjectAccess {
+                project_id,
+                team_id,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-access-exists")
+                .with_title("Project Access Already Granted")
+                .with_detail(error.to_string())
+                .with_value("project_id", project_id)
+                .with_value("team_id", team_id),
+
+            TeamError::DuplicateDirectAccess {
+                project_id,
+                user_id,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-direct-access-exists")
+                .with_title("Direct Access Already Granted")
+                .with_detail(error.to_string())
+                .with_value("project_id", project_id)
+                .with_value("user_id", user_id),
+
+            TeamError::LastOwner { project_id } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-last-owner")
+                .with_title("Project Needs an Owner")
+                .with_detail(error.to_string())
+                .with_value("project_id", project_id),
+
+            TeamError::UserLookupAmbiguous { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Ambiguous User Lookup")
                 .with_detail(error.to_string()),
+
+            TeamError::SlugConflict { .. } | TeamError::DuplicateMember { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Resource Conflict")
+                    .with_detail(error.to_string())
+            }
 
             // `CorruptStoredRole` and `PermissionResolution` are server-side
             // faults, not caller mistakes — a 4xx here would have an operator
@@ -135,7 +217,9 @@ impl From<TeamError> for Problem {
                     .with_detail("Could not verify project access; please try again")
             }
 
-            TeamError::Database(_) | TeamError::CorruptStoredRole { .. } => {
+            TeamError::Database(_)
+            | TeamError::CorruptStoredRole { .. }
+            | TeamError::IngressGrantRevocation { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
                     .with_detail(error.to_string())

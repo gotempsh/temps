@@ -5,9 +5,12 @@
 
 use std::sync::Arc;
 
-use temps_core::external_plugin::channel::PluginHostPermission;
-use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
-use temps_external_plugins::grants::{GrantError, PluginGrantConfig, PluginGrantService};
+use sea_orm::ConnectionTrait;
+use temps_external_plugins::grants::{
+    GrantError, PluginGrantConfig, PluginGrantService, PluginPermissionScope,
+};
+use temps_plugin_protocol::channel::PluginHostPermission;
+use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
 async fn boot_database() -> Option<TestDatabase> {
     match TestDatabase::with_migrations().await {
@@ -28,6 +31,7 @@ fn configured_grants() -> PluginGrantConfig {
         ],
         ai_daily_call_limit: 3,
         ai_max_output_tokens: 2_048,
+        ..Default::default()
     }
 }
 
@@ -309,12 +313,61 @@ async fn test_consume_ai_call_concurrent_requests_allow_exact_daily_limit() {
 
 #[tokio::test]
 async fn test_actor_migration_rolls_back_populated_tables_and_reapplies() {
-    use temps_migrations::{Migrator, MigratorTrait, SchemaManager};
+    use sea_orm::EntityTrait;
+    use temps_entities::external_plugin_actors;
+    use temps_migrations::{MigrationTrait, Migrator, MigratorTrait, SchemaManager};
 
-    let Some(database) = boot_database().await else {
-        return;
+    const CONSENT: &str = "m20261108_000001_external_plugin_ai_tools";
+
+    // Exercise rollback at the schema version under test. Later migrations
+    // legitimately refer to the actor tables and must keep their foreign keys.
+    struct ActorConsentSchema;
+    impl MigratorTrait for ActorConsentSchema {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            let mut history = Migrator::migrations();
+            let consent = history
+                .iter()
+                .position(|migration| migration.name() == CONSENT)
+                .expect("AI consent migration must be registered");
+            history.truncate(consent + 1);
+            history
+        }
+    }
+    let database = match TestDatabase::with_custom_migrations::<ActorConsentSchema>().await {
+        Ok(database) => database,
+        Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping actor migration rollback: {error}");
+            return;
+        }
+        Err(error) => panic!("historical actor migration database: {error}"),
     };
     let db = database.connection_arc();
+    let manager = SchemaManager::new(db.as_ref());
+    // The grant service reads every current column, so the plugin migrations
+    // after the consent schema are applied before it is used, rolled back in
+    // reverse with the tables they extend, and applied again at the end.
+    let later = || {
+        let mut later = Migrator::migrations()
+            .into_iter()
+            .filter(|migration| {
+                migration.name().contains("external_plugin_")
+                    && migration.name() >= "m20261127_000002_external_plugin_isolation"
+            })
+            .collect::<Vec<_>>();
+        later.sort_by(|a, b| a.name().cmp(b.name()));
+        assert!(
+            later.len() >= 4,
+            "the later plugin migrations are registered"
+        );
+        later
+    };
+    for migration in later() {
+        let name = migration.name().to_string();
+        migration
+            .up(&manager)
+            .await
+            .unwrap_or_else(|error| panic!("apply {name} after the consent schema: {error}"));
+    }
     let service = PluginGrantService::new(db.clone());
     service
         .ensure_actor(
@@ -336,7 +389,22 @@ async fn test_actor_migration_rolls_back_populated_tables_and_reapplies() {
         .into_iter()
         .find(|migration| migration.name() == "m20260916_000001_external_plugin_actors")
         .expect("actor migration must be registered");
-    let manager = SchemaManager::new(db.as_ref());
+    let consent_migration = Migrator::migrations()
+        .into_iter()
+        .find(|migration| migration.name() == CONSENT)
+        .expect("AI consent migration must be registered");
+    // Roll back dependent columns before dropping their owning table.
+    for migration in later().into_iter().rev() {
+        let name = migration.name().to_string();
+        migration
+            .down(&manager)
+            .await
+            .unwrap_or_else(|error| panic!("roll back {name} on populated tables: {error}"));
+    }
+    consent_migration
+        .down(&manager)
+        .await
+        .expect("rollback AI consent before actor tables");
     migration
         .down(&manager)
         .await
@@ -362,6 +430,17 @@ async fn test_actor_migration_rolls_back_populated_tables_and_reapplies() {
         .up(&manager)
         .await
         .expect("reapply actor migration");
+    consent_migration
+        .up(&manager)
+        .await
+        .expect("reapply AI consent before using the current actor service");
+    for migration in later() {
+        let name = migration.name().to_string();
+        migration
+            .up(&manager)
+            .await
+            .unwrap_or_else(|error| panic!("reapply {name}: {error}"));
+    }
     let recreated = service
         .ensure_actor(
             "rollback-plugin",
@@ -371,171 +450,229 @@ async fn test_actor_migration_rolls_back_populated_tables_and_reapplies() {
         .await
         .expect("create actor after migration reapplication");
     assert_ne!(recreated.actor.id, grants.actor.id);
+    let recreated_id =
+        uuid::Uuid::parse_str(&recreated.actor.id).expect("recreated actor has a valid UUID");
+    let persisted = external_plugin_actors::Entity::find_by_id(recreated_id)
+        .one(db.as_ref())
+        .await
+        .expect("read recreated actor consent")
+        .expect("recreated actor is persisted");
+    assert!(!persisted.ai_tools_enabled);
     assert!(recreated.config.permissions.is_empty());
     eprintln!("Actor migration: populated up -> down (all three tables absent, users preserved) -> up passed");
 }
 
-#[tokio::test]
-async fn test_failed_different_source_candidate_preserves_actor_grants_and_usage() {
-    let Some(database) = boot_database().await else {
-        return;
-    };
-    let service = PluginGrantService::new(database.connection_arc());
-    let original = service
-        .ensure_actor(
-            "source-bound-plugin",
-            "sha256:old",
-            "repository:trusted/old",
-        )
-        .await
-        .expect("create original actor");
-    let granted = service
-        .update("source-bound-plugin", configured_grants())
-        .await
-        .expect("grant original actor");
-    assert!(service
-        .consume_ai_call(&granted, 1)
-        .await
-        .expect("consume original actor quota"));
-    assert!(service
-        .consume_ai_call(&granted, 1)
-        .await
-        .expect("consume second original actor quota"));
-    let same_source = service
-        .prepare_actor("source-bound-plugin", "repository:trusted/old")
-        .await
-        .expect("prepare same-source upgrade actor");
-    assert_eq!(same_source.actor.id, original.actor.id);
-    assert_eq!(
-        same_source.config.permissions,
-        configured_grants().permissions
-    );
-
-    let provisional = service
-        .prepare_actor("source-bound-plugin", "repository:trusted/replacement")
-        .await
-        .expect("prepare replacement actor");
-    let failed_commit = service
-        .commit_actor(
-            "source-bound-plugin",
-            "not-a-uuid",
-            "sha256:replacement",
-            "repository:trusted/replacement",
-        )
-        .await;
-    let preserved = service
-        .get("source-bound-plugin")
-        .await
-        .expect("reload original actor after rejected candidate");
-
-    assert_ne!(provisional.actor.id, original.actor.id);
-    assert!(matches!(failed_commit, Err(GrantError::Database { .. })));
-    assert!(!provisional.actor.active);
-    assert!(provisional.config.permissions.is_empty());
-    assert_eq!(preserved.actor.id, original.actor.id);
-    assert_eq!(
-        preserved.config.permissions,
-        configured_grants().permissions
-    );
-    assert!(service
-        .consume_ai_call(&preserved, 1)
-        .await
-        .expect("consume preserved quota after rejected candidate"));
-    assert!(!service
-        .consume_ai_call(&preserved, 1)
-        .await
-        .expect("preserved usage must keep the original daily limit exhausted"));
+fn scope(permission: &str, project_ids: Option<Vec<i32>>) -> PluginPermissionScope {
+    PluginPermissionScope {
+        permission: permission.into(),
+        project_ids,
+    }
 }
 
 #[tokio::test]
-async fn test_successful_different_source_activation_rotates_to_default_deny_actor() {
+async fn test_update_permission_scopes_persist_are_edited_and_survive_a_client_without_them() {
     let Some(database) = boot_database().await else {
         return;
     };
-    let service = PluginGrantService::new(database.connection_arc());
+    let db = database.connection_arc();
+    for id in [101, 102] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, \
+             preset, created_at, updated_at) \
+             VALUES ({id}, 'demo-{id}', 'demo-{id}', 'demo', 'example', '.', 'main', 'static', \
+             NOW(), NOW())"
+        ))
+        .await
+        .expect("project");
+    }
+    let service = PluginGrantService::new(db.clone());
     service
-        .ensure_actor(
-            "rotated-source-plugin",
-            "sha256:old",
-            "repository:trusted/old",
-        )
+        .ensure_actor("scoped-plugin", "sha256:first", "service:scoped")
         .await
-        .expect("create original actor");
-    let original = service
-        .update("rotated-source-plugin", configured_grants())
-        .await
-        .expect("grant original actor");
-    assert!(service
-        .consume_ai_call(&original, 1)
-        .await
-        .expect("consume original quota"));
-    let provisional = service
-        .prepare_actor("rotated-source-plugin", "repository:trusted/replacement")
-        .await
-        .expect("prepare replacement actor");
+        .expect("create plugin actor");
+    let fresh = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(fresh.api_permissions, Some(vec![]), "nothing by default");
+    assert_eq!(fresh.permission_projects, Some(vec![]));
 
-    service
-        .commit_actor(
-            "rotated-source-plugin",
-            &provisional.actor.id,
-            "sha256:new",
-            "repository:trusted/replacement",
-        )
+    let save = |api_permissions, permission_projects| {
+        let service = service.clone();
+        async move {
+            service
+                .update(
+                    "scoped-plugin",
+                    PluginGrantConfig {
+                        api_permissions,
+                        permission_projects,
+                        ..configured_grants()
+                    },
+                )
+                .await
+        }
+    };
+    // Different projects for different permissions.
+    let api = vec![
+        scope("vulnerability_scans:read", Some(vec![101])),
+        scope("emails:read", Some(vec![102])),
+        scope("domains:read", None),
+    ];
+    let limits = vec![scope("projects_read", Some(vec![101]))];
+    save(Some(api.clone()), Some(limits.clone()))
         .await
-        .expect("commit replacement actor");
-    let replacement = service
-        .get("rotated-source-plugin")
-        .await
-        .expect("reload replacement actor");
+        .expect("save scopes");
 
-    assert_eq!(replacement.actor.id, provisional.actor.id);
-    assert!(replacement.config.permissions.is_empty());
-    assert!(!service
-        .consume_ai_call(&original, 1)
+    // A client that predates scopes sends neither list: both stay.
+    save(None, None).await.expect("save without scopes");
+    let kept = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(kept.api_permissions, Some(api.clone()));
+    assert_eq!(kept.permission_projects, Some(limits));
+
+    // Edited, then taken away.
+    let edited = vec![scope("vulnerability_scans:read", Some(vec![101, 102]))];
+    save(Some(edited.clone()), Some(vec![]))
         .await
-        .expect("old actor must be denied after rotation"));
+        .expect("edit scopes");
+    let after = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(after.api_permissions, Some(edited.clone()));
+    assert_eq!(after.permission_projects, Some(vec![]));
+
+    for (what, api_permissions, permission_projects) in [
+        (
+            "a permission no plugin may hold",
+            Some(vec![scope("api_keys:read", None)]),
+            None,
+        ),
+        (
+            "a permission to change",
+            Some(vec![scope("projects:write", None)]),
+            None,
+        ),
+        (
+            "a permission that does not exist",
+            Some(vec![scope("weather:read", None)]),
+            None,
+        ),
+        (
+            "a whole-installation permission limited to a project",
+            Some(vec![scope("settings:read", Some(vec![101]))]),
+            None,
+        ),
+        (
+            "no projects",
+            Some(vec![scope("emails:read", Some(vec![]))]),
+            None,
+        ),
+        (
+            "a project that does not exist",
+            Some(vec![scope("emails:read", Some(vec![999_999]))]),
+            None,
+        ),
+        (
+            "the same project twice",
+            Some(vec![scope("emails:read", Some(vec![101, 101]))]),
+            None,
+        ),
+        (
+            "the same permission twice",
+            Some(vec![
+                scope("emails:read", None),
+                scope("emails:read", Some(vec![101])),
+            ]),
+            None,
+        ),
+        (
+            "a limit on a permission that has none",
+            None,
+            Some(vec![scope("ai_generate", Some(vec![101]))]),
+        ),
+        (
+            "a limit that lists no projects",
+            None,
+            Some(vec![scope("projects_read", None)]),
+        ),
+    ] {
+        assert!(
+            matches!(
+                save(api_permissions, permission_projects).await,
+                Err(GrantError::Invalid { .. })
+            ),
+            "{what} is refused"
+        );
+    }
+    assert_eq!(
+        service
+            .get("scoped-plugin")
+            .await
+            .expect("grants")
+            .config
+            .api_permissions,
+        Some(edited),
+        "a refused change changes nothing"
+    );
 }
 
 #[tokio::test]
-async fn test_stale_same_source_candidate_cannot_commit_unbound_actor() {
+async fn test_a_save_decided_on_grants_changed_since_is_refused() {
     let Some(database) = boot_database().await else {
         return;
     };
     let service = PluginGrantService::new(database.connection_arc());
-    service
-        .ensure_actor(
-            "stale-candidate-plugin",
-            "sha256:old",
-            "repository:trusted/same",
+    let actor = service
+        .ensure_actor("contested-plugin", "sha256:first", "service:contested")
+        .await
+        .expect("create plugin actor");
+    let read = service.get("contested-plugin").await.expect("grants");
+
+    // Two administrators read the same grants. The first saves.
+    let first = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            configured_grants(),
+            Some(&read.revision),
         )
         .await
-        .expect("create current actor");
-    let current = service
-        .update("stale-candidate-plugin", configured_grants())
-        .await
-        .expect("grant current actor");
-    let stale_id = uuid::Uuid::new_v4().to_string();
+        .expect("a save on the current grants");
+    assert_ne!(first.revision, read.revision, "a change moves the revision");
 
-    let result = service
-        .commit_actor(
-            "stale-candidate-plugin",
-            &stale_id,
-            "sha256:stale",
-            "repository:trusted/same",
+    // The second decided on what the first has replaced, and is refused
+    // rather than taking the first one's change back.
+    let stale = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            PluginGrantConfig::default(),
+            Some(&read.revision),
         )
         .await;
-    let preserved = service
-        .get("stale-candidate-plugin")
-        .await
-        .expect("reload current actor");
-
-    assert!(matches!(
-        result,
-        Err(GrantError::ActorChanged { plugin_name }) if plugin_name == "stale-candidate-plugin"
-    ));
-    assert_eq!(preserved.actor.id, current.actor.id);
-    assert_eq!(
-        preserved.config.permissions,
-        configured_grants().permissions
+    assert!(
+        matches!(&stale, Err(GrantError::Stale { plugin_name }) if plugin_name == "contested-plugin"),
+        "{stale:?}"
     );
+    let kept = service.get("contested-plugin").await.expect("grants");
+    assert_eq!(kept.config.permissions, configured_grants().permissions);
+    assert_eq!(kept.revision, first.revision);
+
+    // Saving what is already granted changes nothing, revision included.
+    let same = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            configured_grants(),
+            Some(&first.revision),
+        )
+        .await
+        .expect("a save on the current grants");
+    assert_eq!(same.revision, first.revision);
+
+    // Without a revision, a save replaces whatever is granted, as before.
+    let replaced = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            PluginGrantConfig::default(),
+            None,
+        )
+        .await
+        .expect("a save without a revision");
+    assert!(replaced.config.permissions.is_empty());
 }

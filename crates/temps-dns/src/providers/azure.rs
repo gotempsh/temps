@@ -197,16 +197,12 @@ struct PTRRecord {
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[allow(dead_code)]
-    expires_in: u64,
-    #[allow(dead_code)]
-    token_type: String,
 }
 
 impl AzureProvider {
     /// Create a new Azure DNS provider with the given credentials
     pub fn new(credentials: AzureCredentials) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;
@@ -226,7 +222,7 @@ impl AzureProvider {
         credentials: AzureCredentials,
         base_url: String,
     ) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;
@@ -247,7 +243,7 @@ impl AzureProvider {
         base_url: String,
         token: String,
     ) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A monitor a project admin opted into a status page, with the public name
+//! A monitor opted into a status page, with the public name
 //! shown in place of the monitor's internal name.
 
 use async_trait::async_trait;
@@ -18,7 +18,14 @@ pub struct Model {
     pub status_page_id: i32,
     pub monitor_id: i32,
     pub display_name: String,
+    /// Public name of the group the component is shown in, e.g. "Temps
+    /// Cloud". `None` shows it on its own.
+    pub group_name: Option<String>,
     pub position: i32,
+    /// Show an outage on the page while visitors cannot reach the monitor's
+    /// environment, even though the app answers. Only read for a managed
+    /// monitor of an environment; `false` by default.
+    pub counts_unreachable: bool,
     pub created_at: DBDateTime,
 }
 

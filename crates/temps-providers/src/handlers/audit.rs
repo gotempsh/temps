@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use anyhow::Result;
 use serde::Serialize;
 use temps_core::{AuditContext, AuditOperation};
 
@@ -22,6 +21,33 @@ pub struct ExternalServiceUpdatedAudit {
     pub name: String,
     pub service_type: String,
     pub updated_parameter_names: Vec<String>,
+    /// Environment override names the update set or removed (#2124). Names
+    /// only: values may be credentials.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub env_override_names: Vec<String>,
+    /// The update cleared every environment override (`env: null`).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub env_overrides_cleared: bool,
+}
+
+impl ExternalServiceUpdatedAudit {
+    /// The `env` part of an update request, as `(names, cleared)`.
+    pub fn env_override_changes(
+        parameters: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> (Vec<String>, bool) {
+        match parameters.get(crate::env_overrides::ENV_OVERRIDES_PARAMETER) {
+            None => (Vec::new(), false),
+            Some(serde_json::Value::Null) => (Vec::new(), true),
+            Some(value) => {
+                let mut names: Vec<String> = value
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect())
+                    .unwrap_or_default();
+                names.sort();
+                (names, false)
+            }
+        }
+    }
 }
 
 /// Bucket data copied from one managed S3 service into another. The source is
@@ -104,6 +130,20 @@ pub struct ExternalServiceDeletedAudit {
     pub service_id: i32,
     pub name: String,
     pub service_type: String,
+    /// Containers left on nodes that were offline when the service was
+    /// deleted (`'name' on node 'worker' (id N)`); remove them on that host
+    /// if it still exists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_containers: Vec<String>,
+    /// Projects whose storage credentials on the service were not revoked
+    /// because its node was offline; they work only against the orphaned
+    /// container.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unrevoked_credential_project_ids: Vec<i32>,
+    /// Why the service was deleted when no one asked for it: set when a
+    /// failed create rolled it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,9 +188,8 @@ impl AuditOperation for ExternalServiceLogIngestionUpdatedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -215,14 +254,27 @@ impl AuditOperation for AiRowsReadAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExternalServiceProjectLinkedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub service_name: String,
+    pub project_id: i32,
+    pub database_provisioning_mode: crate::services::DatabaseProvisioningMode,
+    pub custom_database_name: Option<String>,
+    /// Variable aliases set on the link (names only; never values).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_aliases: std::collections::BTreeMap<String, String>,
+}
+
+/// A link now gives its project's apps another database.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceProjectDatabaseChangedAudit {
     pub context: AuditContext,
     pub service_id: i32,
     pub service_name: String,
@@ -262,6 +314,10 @@ pub struct ExternalServiceClusterMemberRemovedAudit {
     pub service_id: i32,
     pub service_name: String,
     pub member_id: i32,
+    /// The member's container, left on its node because the node was
+    /// offline (`'name' on node 'worker' (id N)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphaned_container: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -290,9 +346,8 @@ impl AuditOperation for ExternalServiceCreatedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -313,9 +368,113 @@ impl AuditOperation for ContinuousArchiveSourceRepointedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// An administrator moved a database between `legacy`, `shadow` and
+/// `enforce` (ADR-055 Phase 4). `pending_change_fields` names what a
+/// recreate from the spec would change at the time of the move.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceWorkloadModeChangedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub name: String,
+    pub service_type: String,
+    pub previous_mode: String,
+    pub new_mode: String,
+    pub pending_change_fields: Vec<String>,
+}
+
+impl AuditOperation for ExternalServiceWorkloadModeChangedAudit {
+    fn operation_type(&self) -> String {
+        "EXTERNAL_SERVICE_WORKLOAD_MODE_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// A service's server TLS mode changed (ADR 093). Records both modes; the
+/// certificate and its key are never part of the payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceTlsModeChangedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub name: String,
+    pub service_type: String,
+    pub previous_mode: temps_providers_core::externalsvc::server_tls::ServerTlsMode,
+    pub new_mode: temps_providers_core::externalsvc::server_tls::ServerTlsMode,
+}
+
+impl AuditOperation for ExternalServiceTlsModeChangedAudit {
+    fn operation_type(&self) -> String {
+        "EXTERNAL_SERVICE_TLS_MODE_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// An administrator confirmed, and Temps performed, the recreate of an
+/// `enforce`-mode database's container from its workload spec.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceWorkloadRecreatedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub name: String,
+    pub node_id: Option<i32>,
+    pub confirmed_fingerprint: String,
+    pub applied_change_fields: Vec<String>,
+    pub remaining_change_fields: Vec<String>,
+}
+
+impl AuditOperation for ExternalServiceWorkloadRecreatedAudit {
+    fn operation_type(&self) -> String {
+        "EXTERNAL_SERVICE_WORKLOAD_RECREATED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -336,9 +495,8 @@ impl AuditOperation for ExternalServiceUpdatedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -359,9 +517,8 @@ impl AuditOperation for ExternalServiceS3MigratedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -382,9 +539,8 @@ impl AuditOperation for ExternalServiceParameterRevealedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -405,9 +561,8 @@ impl AuditOperation for ExternalServiceEnvironmentVariableRevealedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -428,9 +583,8 @@ impl AuditOperation for ExternalServiceEnvironmentVariablesRevealedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -451,9 +605,8 @@ impl AuditOperation for ExternalServiceRuntimeCredentialsIssuedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -474,9 +627,8 @@ impl AuditOperation for ExternalServiceDeletedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -497,9 +649,8 @@ impl AuditOperation for ExternalServiceStatusChangedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -520,9 +671,30 @@ impl AuditOperation for ExternalServiceProjectLinkedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+impl AuditOperation for ExternalServiceProjectDatabaseChangedAudit {
+    fn operation_type(&self) -> String {
+        "EXTERNAL_SERVICE_PROJECT_DATABASE_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -543,9 +715,8 @@ impl AuditOperation for ExternalServiceProjectUnlinkedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -566,9 +737,8 @@ impl AuditOperation for ServiceHealthChecked {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -589,9 +759,8 @@ impl AuditOperation for ExternalServiceClusterMemberAddedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -612,9 +781,8 @@ impl AuditOperation for ExternalServiceClusterMemberRemovedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -635,9 +803,8 @@ impl AuditOperation for ExternalServiceClusterMemberPromotedAudit {
         &self.context.user_agent
     }
 
-    fn serialize(&self) -> Result<String> {
-        serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
     }
 }
 
@@ -737,9 +904,8 @@ macro_rules! impl_node_alert_rule_audit {
                 &self.context.user_agent
             }
 
-            fn serialize(&self) -> Result<String> {
-                serde_json::to_string(self)
-                    .map_err(|e| anyhow::anyhow!("Failed to serialize audit operation {}", e))
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
             }
         }
     };
@@ -747,3 +913,134 @@ macro_rules! impl_node_alert_rule_audit {
 
 impl_node_alert_rule_audit!(NodeAlertRuleCreatedAudit, "NODE_ALERT_RULE_CREATED");
 impl_node_alert_rule_audit!(NodeAlertRuleDeletedAudit, "NODE_ALERT_RULE_DELETED");
+
+macro_rules! healthcheck_audit_operation {
+    ($audit:ty, $operation:literal) => {
+        impl AuditOperation for $audit {
+            fn operation_type(&self) -> String {
+                $operation.to_string()
+            }
+
+            fn user_id(&self) -> Option<i32> {
+                Some(self.context.user_id)
+            }
+
+            fn ip_address(&self) -> Option<String> {
+                self.context.ip_address.clone()
+            }
+
+            fn user_agent(&self) -> &str {
+                &self.context.user_agent
+            }
+
+            fn serialize(&self) -> temps_core::AuditResult<String> {
+                temps_core::serialize_audit_operation(self)
+            }
+        }
+    };
+}
+
+/// Operator changed a managed service's Docker healthcheck overrides. Both
+/// ends are recorded (null = inherit). Nothing running changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceHealthcheckUpdatedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub service_name: String,
+    pub previous: temps_providers_core::healthcheck::HealthcheckOverrides,
+    pub current: temps_providers_core::healthcheck::HealthcheckOverrides,
+}
+
+healthcheck_audit_operation!(
+    ExternalServiceHealthcheckUpdatedAudit,
+    "EXTERNAL_SERVICE_HEALTHCHECK_UPDATED"
+);
+
+/// Operator recreated a managed service's container to apply its
+/// healthcheck, which restarts the service briefly.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalServiceHealthcheckAppliedAudit {
+    pub context: AuditContext,
+    pub service_id: i32,
+    pub service_name: String,
+    pub applied: temps_providers_core::healthcheck::HealthcheckTimings,
+}
+
+healthcheck_audit_operation!(
+    ExternalServiceHealthcheckAppliedAudit,
+    "EXTERNAL_SERVICE_HEALTHCHECK_APPLIED"
+);
+
+/// Admin changed the instance-wide default healthcheck of managed service
+/// containers. Both ends are recorded (null = built-in).
+#[derive(Debug, Clone, Serialize)]
+pub struct ManagedServiceHealthcheckDefaultsUpdatedAudit {
+    pub context: AuditContext,
+    pub previous: temps_providers_core::healthcheck::HealthcheckOverrides,
+    pub current: temps_providers_core::healthcheck::HealthcheckOverrides,
+}
+
+healthcheck_audit_operation!(
+    ManagedServiceHealthcheckDefaultsUpdatedAudit,
+    "MANAGED_SERVICE_HEALTHCHECK_DEFAULTS_UPDATED"
+);
+
+#[cfg(test)]
+mod env_override_audit_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn audit(parameters: &HashMap<String, serde_json::Value>) -> serde_json::Value {
+        let (env_override_names, env_overrides_cleared) =
+            ExternalServiceUpdatedAudit::env_override_changes(parameters);
+        let audit = ExternalServiceUpdatedAudit {
+            context: AuditContext {
+                user_id: 1,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            },
+            service_id: 7,
+            name: "assets".to_string(),
+            service_type: "s3".to_string(),
+            updated_parameter_names: parameters.keys().cloned().collect(),
+            env_override_names,
+            env_overrides_cleared,
+        };
+        serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap()
+    }
+
+    /// Overrides are audited by name; their values (possibly bearer tokens)
+    /// never reach the audit log.
+    #[test]
+    fn env_override_update_is_audited_by_name_only() {
+        let record = audit(&HashMap::from([(
+            "env".to_string(),
+            serde_json::json!({
+                "RUSTFS_OBS_USE_STDOUT": "false",
+                "RUSTFS_OBS_ENDPOINT_HEADERS": "Authorization=Bearer%20secret-value",
+            }),
+        )]));
+        assert_eq!(
+            record["env_override_names"],
+            serde_json::json!(["RUSTFS_OBS_ENDPOINT_HEADERS", "RUSTFS_OBS_USE_STDOUT"])
+        );
+        assert!(!record.to_string().contains("secret-value"));
+        assert!(record.get("env_overrides_cleared").is_none());
+    }
+
+    #[test]
+    fn clearing_env_overrides_is_audited_and_other_updates_unchanged() {
+        let cleared = audit(&HashMap::from([(
+            "env".to_string(),
+            serde_json::Value::Null,
+        )]));
+        assert_eq!(cleared["env_overrides_cleared"], serde_json::json!(true));
+
+        let image_only = audit(&HashMap::from([(
+            "docker_image".to_string(),
+            serde_json::json!("rustfs/rustfs:1.0.0"),
+        )]));
+        assert!(image_only.get("env_override_names").is_none());
+        assert!(image_only.get("env_overrides_cleared").is_none());
+    }
+}

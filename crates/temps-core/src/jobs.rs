@@ -23,6 +23,10 @@ pub struct GitPushEventJob {
     /// pre-existing gate behaviour for them.
     #[serde(default)]
     pub manual_trigger: bool,
+    /// Authority established by the producer of a manual trigger. Legacy
+    /// messages have no proof of approval, even when marked manual.
+    #[serde(default)]
+    pub deploy_caller: crate::docker_socket_grant::DeployCaller,
     /// Set to the source deployment's id when this push is a rollback that
     /// rebuilds from source (git projects). The deployment record created by
     /// the pipeline is then marked `is_rollback` / `rolled_back_from_id` so the
@@ -52,6 +56,64 @@ pub struct GitPushEventJob {
     /// treats them as ordinary deployments.
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The commits the push carried, newest last, when the provider's webhook
+    /// lists them. Error tracking reads their messages for "Fixes SLUG-12".
+    /// Empty for manual triggers and for providers that list none.
+    ///
+    /// `#[serde(default)]` keeps jobs queued by older versions compatible.
+    #[serde(default)]
+    pub commits: Vec<PushedCommit>,
+}
+
+impl GitPushEventJob {
+    /// Provider pushes never represent an authenticated deployment request.
+    /// A manual trigger may carry authority, but the flag alone grants none.
+    pub fn effective_deploy_caller(&self) -> crate::docker_socket_grant::DeployCaller {
+        if self.manual_trigger {
+            self.deploy_caller
+        } else {
+            crate::docker_socket_grant::DeployCaller::ProjectWriter
+        }
+    }
+}
+
+/// One commit of a push, as the provider's webhook lists it.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct PushedCommit {
+    pub sha: String,
+    pub message: String,
+}
+
+/// Why a branch's preview environment is no longer needed.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum PreviewBranchCloseReason {
+    /// The branch was deleted from the repository.
+    BranchDeleted,
+    /// A pull/merge request from the branch was closed without merging.
+    PullRequestClosed { number: i64 },
+    /// A pull/merge request from the branch was merged.
+    PullRequestMerged { number: i64 },
+}
+
+impl fmt::Display for PreviewBranchCloseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BranchDeleted => write!(f, "branch deleted"),
+            Self::PullRequestClosed { number } => write!(f, "pull request #{number} closed"),
+            Self::PullRequestMerged { number } => write!(f, "pull request #{number} merged"),
+        }
+    }
+}
+
+/// A webhook reported that `branch` of `project_id`'s repository is done
+/// with (deleted, or its pull request closed). The consumer tears down the
+/// project's preview environment for that branch, if it has one.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct PreviewBranchClosedJob {
+    pub project_id: i32,
+    pub branch: String,
+    pub reason: PreviewBranchCloseReason,
 }
 
 /// Request to deploy a prebuilt Docker image to a project (no build step).
@@ -279,12 +341,29 @@ pub struct VulnerabilityScanCompletedJob {
     pub status: String,
 }
 
+/// A saved `status_checks` row: its place in the monitor's history.
+///
+/// It carries the time as well as the id because `status_checks` is
+/// partitioned by `checked_at`: a read by id alone searches every partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedStatusCheck {
+    pub id: i32,
+    /// `status_checks.checked_at` as stored.
+    pub checked_at: UtcDateTime,
+}
+
 /// Job for when a status check is completed (for outage detection)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusCheckCompletedJob {
     pub monitor_id: i32,
     pub status: String,
     pub error_message: Option<String>,
+    /// The saved check this completion reports, so outage detection reads
+    /// the monitor's history up to that check and not past it. `None` when
+    /// no check row was saved for it (a retired monitor), and for a job
+    /// queued by a version without the field.
+    #[serde(default)]
+    pub check: Option<SavedStatusCheck>,
 }
 
 /// Job for when an alarm is fired (container restart, outage, high resource usage, etc.)
@@ -326,6 +405,44 @@ pub struct ErrorGroupOpenedJob {
     pub regression: bool,
 }
 
+/// A received email was stored for a project (`temps-email-inbound`). The
+/// webhook listener turns it into an `email.received` delivery. The body is
+/// not carried: consumers fetch it from `message_path`, which keeps mail
+/// content out of the job queue and webhook delivery logs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReceivedJob {
+    pub project_id: i32,
+    /// UUID of the stored message.
+    pub message_id: String,
+    pub inbound_domain_id: i32,
+    pub address_id: Option<i32>,
+    /// The address this copy was delivered to.
+    pub recipient: String,
+    /// `tag` of `local+tag@domain`, if any.
+    pub plus_tag: Option<String>,
+    pub from_address: String,
+    pub from_name: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: Option<String>,
+    pub spam_verdict: Option<String>,
+    pub virus_verdict: Option<String>,
+    pub spf_verdict: Option<String>,
+    pub dkim_verdict: Option<String>,
+    pub dmarc_verdict: Option<String>,
+    pub attachments: Vec<EmailReceivedAttachment>,
+    /// API path of the full message, relative to the instance URL.
+    pub message_path: String,
+    pub received_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReceivedAttachment {
+    pub filename: Option<String>,
+    pub content_type: String,
+    pub size_bytes: i64,
+}
+
 /// Job for when an alarm is resolved
 ///
 /// `environment_id` and `deployment_id` are `Option` because service-scoped
@@ -353,6 +470,10 @@ pub struct RouteTableUpdatedJob {
     pub deployment_id: Option<i32>,
     /// Total number of routes loaded in this reload
     pub route_count: usize,
+    /// The [`ForceRouteReloadJob::request_id`] of the request this reload
+    /// answered; `None` for a reload nobody asked for by token.
+    #[serde(default)]
+    pub request_id: Option<uuid::Uuid>,
 }
 
 /// In-process request to reload the proxy's route table.
@@ -375,6 +496,11 @@ pub struct ForceRouteReloadJob {
     pub environment_id: Option<i32>,
     /// The deployment the environment now points to (used to match the confirmation).
     pub deployment_id: Option<i32>,
+    /// Echoed in the [`RouteTableUpdatedJob`] this request produces, so a
+    /// caller can tell its own reload from one that read the table before
+    /// its change.
+    #[serde(default)]
+    pub request_id: Option<uuid::Uuid>,
 }
 
 /// Trigger event for a backup. Published by the HTTP handler or the cron
@@ -488,6 +614,8 @@ pub enum Job {
     ProvisionCertificate(ProvisionCertificateJob),
     CalculateRepositoryPreset(CalculateRepositoryPresetJob),
     GitPushEvent(GitPushEventJob),
+    /// Tear down a branch's preview environment (see [`PreviewBranchClosedJob`]).
+    PreviewBranchClosed(PreviewBranchClosedJob),
     /// Deploy a prebuilt Docker image to a project (no build) — fired by the
     /// template one-click flow when a template carries a prebuilt image.
     DeployImageRequested(DeployImageRequestedJob),
@@ -525,6 +653,8 @@ pub enum Job {
     AutopilotTrigger(AutopilotTriggerJob),
     /// A new or regressed error group (ADR-054).
     ErrorGroupOpened(ErrorGroupOpenedJob),
+    /// A received email was stored (see [`EmailReceivedJob`]).
+    EmailReceived(Box<EmailReceivedJob>),
     // Backup events — the trigger flows through the same JobQueue as
     // deployments: the HTTP handler / cron tick publishes BackupRequested,
     // the `BackupJobProcessor` consumes it and runs the engine in a
@@ -567,6 +697,7 @@ impl fmt::Display for Job {
             Job::ProvisionCertificate(job) => write!(f, "ProvisionCertificate({})", job.domain),
             Job::CalculateRepositoryPreset(job) => write!(f, "CalculateRepositoryPreset(repository_id: {})", job.repository_id),
             Job::GitPushEvent(job) => write!(f, "GitPushEvent(project_id: {}, owner: {}, repo: {}, branch: {:?}, tag: {:?}, commit: {})", job.project_id, job.owner, job.repo, job.branch, job.tag, job.commit),
+            Job::PreviewBranchClosed(job) => write!(f, "PreviewBranchClosed(project_id: {}, branch: {}, reason: {})", job.project_id, job.branch, job.reason),
             Job::DeployImageRequested(job) => write!(f, "DeployImageRequested(project_id: {}, image_ref: {})", job.project_id, job.image_ref),
             Job::RedeploySourceBundleRequested(job) => write!(f, "RedeploySourceBundleRequested(project_id: {}, environment_id: {}, source_deployment_id: {})", job.project_id, job.environment_id, job.source_deployment_id),
             Job::CronInvocationError(job) => write!(f, "CronInvocationError(cron_id: {}, env: {}, error: {})", job.cron_job_id, job.environment_id, job.error_message),
@@ -590,6 +721,11 @@ impl fmt::Display for Job {
             Job::AlarmFired(job) => write!(f, "AlarmFired(id: {}, project: {:?}, type: {}, severity: {})", job.alarm_id, job.project_id, job.alarm_type, job.severity),
             Job::AlarmResolved(job) => write!(f, "AlarmResolved(id: {}, project: {:?}, type: {})", job.alarm_id, job.project_id, job.alarm_type),
             Job::AutopilotTrigger(job) => write!(f, "AutopilotTrigger(project: {}, type: {}, source: {:?})", job.project_id, job.trigger_type, job.trigger_source_id),
+            Job::EmailReceived(job) => write!(
+                f,
+                "EmailReceived(project: {}, message: {})",
+                job.project_id, job.message_id
+            ),
             Job::ErrorGroupOpened(job) => write!(f, "ErrorGroupOpened(project: {}, group: {}, regression: {})", job.project_id, job.error_group_id, job.regression),
             Job::BackupRequested(job) => write!(f, "BackupRequested(backup: {}, engine: {})", job.backup_id, job.engine),
             Job::BackupStarted(job) => write!(f, "BackupStarted(backup: {}, engine: {})", job.backup_id, job.engine),
@@ -690,7 +826,39 @@ pub trait JobReceiver: Send {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeployImageRequestedJob, GitPushEventJob};
+    use super::{
+        DeployImageRequestedJob, GitPushEventJob, SavedStatusCheck, StatusCheckCompletedJob,
+    };
+
+    #[test]
+    fn a_status_check_job_queued_without_its_saved_check_is_still_read() {
+        let job: StatusCheckCompletedJob = serde_json::from_value(serde_json::json!({
+            "monitor_id": 7,
+            "status": "down",
+            "error_message": "refused"
+        }))
+        .expect("a job queued before the field existed");
+        assert_eq!(job.check, None);
+    }
+
+    #[test]
+    fn a_status_check_job_keeps_the_exact_time_of_its_saved_check() {
+        let check = SavedStatusCheck {
+            id: 3,
+            checked_at: chrono::DateTime::from_timestamp_micros(1_760_000_000_123_457)
+                .expect("a valid time"),
+        };
+        let job = StatusCheckCompletedJob {
+            monitor_id: 7,
+            status: "down".into(),
+            error_message: None,
+            check: Some(check),
+        };
+        let queued = serde_json::to_string(&job).expect("job serializes");
+        let read: StatusCheckCompletedJob =
+            serde_json::from_str(&queued).expect("job deserializes");
+        assert_eq!(read.check, Some(check));
+    }
 
     #[test]
     fn test_git_push_event_job_missing_recovery_source_defaults_to_none() {
@@ -714,6 +882,36 @@ mod tests {
 
         // Assert
         assert_eq!(job.recovery_of_deployment_id, None);
+        assert!(!job.effective_deploy_caller().may_deploy_granted_project());
+    }
+
+    #[test]
+    fn queued_git_authority_is_explicit_and_only_applies_to_manual_triggers() {
+        use crate::docker_socket_grant::{
+            deploy_requires_instance_admin, DeployCaller, DockerSocketGrant,
+        };
+        let grant = DockerSocketGrant::parse(Some("infra-service"));
+        for caller in [
+            DeployCaller::InstanceAdmin,
+            DeployCaller::Platform,
+            DeployCaller::ProjectWriter,
+        ] {
+            for manual in [true, false] {
+                let job: GitPushEventJob = serde_json::from_value(serde_json::json!({
+                    "owner": "example", "repo": "demo", "commit": "abc123", "project_id": 7,
+                    "manual_trigger": manual, "deploy_caller": caller
+                }))
+                .unwrap();
+                let authority = job.effective_deploy_caller();
+                assert_eq!(
+                    deploy_requires_instance_admin(&grant, "infra-service", authority),
+                    !manual || caller == DeployCaller::ProjectWriter
+                );
+                assert!(!deploy_requires_instance_admin(
+                    &grant, "ordinary", authority
+                ));
+            }
+        }
     }
 
     #[test]

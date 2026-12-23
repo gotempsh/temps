@@ -95,6 +95,21 @@ pub(crate) fn render(
         }
     }
 
+    // A variable that is not public is a secret: autopack mounts it with
+    // `RUN --mount=type=secret,env=` in its install and build steps, so its
+    // value is never a build argument BuildKit records (#2408).
+    for name in config.build_secrets.into_iter().flatten() {
+        if is_build_arg_name(name) {
+            env.add_secret(name.as_str());
+        } else {
+            warn!(
+                variable = %name.escape_debug(),
+                "autopack: not serving variable to the build step: secret names must be \
+                 letters, digits and underscores, not starting with a digit"
+            );
+        }
+    }
+
     // Map the platform's own build settings onto autopack's configuration
     // surface, so the existing UI keeps working unchanged.
     if let Some(command) = config.install_command {
@@ -215,6 +230,10 @@ pub(crate) fn render(
         }
     }
     let mut analysis = analyze(&app, &env, &registry).map_err(|e| e.to_string())?;
+    // Poetry is installed outside mise: carry it into the runtime image and
+    // apply the version `autopack.lock` pins for it.
+    let lock = autopack_core::Lock::load(app.source()).map_err(|e| e.to_string())?;
+    super::autopack_poetry::carry_poetry(&mut analysis.plan, lock.as_ref())?;
     // A nested application whose build needs the repository root as context
     // (#1342: Python with a root requirements file; Go modules, Cargo
     // crates and Elixir umbrella apps with sibling dependencies, see

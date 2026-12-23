@@ -67,6 +67,19 @@ describe('alarmScopeLinks', () => {
     ])
   })
 
+  test('names the error group by its short ID when the alarm carries it', () => {
+    const links = alarmScopeLinks(
+      alarm({
+        alarm_type: 'error_tracking_threshold',
+        metadata: { group_id: 77, short_id: 'APP-77' },
+      }),
+      'app'
+    )
+    expect(links).toEqual([
+      { label: 'APP-77', href: '/projects/app/errors/77' },
+    ])
+  })
+
   test('reads project-wide when the alarm has no scope', () => {
     expect(alarmScopeLinks(alarm({}), 'app')).toEqual([
       { label: 'project-wide' },
@@ -120,7 +133,7 @@ describe('alarmQuickAction', () => {
         }),
         'app'
       )
-    ).toEqual({ kind: 'autofix', href: '/projects/app/errors/77/autofix' })
+    ).toEqual({ kind: 'autofix', href: '/projects/app/errors/77' })
   })
 
   test('offers nothing for resolved alarms or types without a fix', () => {
@@ -131,4 +144,47 @@ describe('alarmQuickAction', () => {
       null
     )
   })
+})
+
+test('a vault alarm links to the access log it was counted from', () => {
+  expect(
+    alarmScopeLinks(
+      alarm({
+        alarm_type: 'vault_credential_rejected',
+        metadata: {
+          access_service_id: 'svc_1',
+          vault_id: 'vault_1',
+          count: 10,
+        },
+      }),
+      'app'
+    )
+  ).toEqual([
+    { label: 'access log', href: '/vault/vaults/vault_1?tab=access-log' },
+  ])
+  // Refusals open the refusing sandbox's log of refused requests: most of
+  // them matched no rule and so no vault.
+  expect(
+    alarmScopeLinks(
+      alarm({
+        alarm_type: 'vault_access_denied',
+        metadata: {
+          consumer_id: 'consumer_sandbox_42',
+          sandbox_id: 'sbx_fixture',
+          sandbox_name: 'fixture box',
+          count: 20,
+        },
+      }),
+      'app'
+    )
+  ).toEqual([
+    {
+      label: 'access log',
+      href: '/sandboxes/sbx_fixture?tab=access-log&log_outcome=denied',
+    },
+  ])
+  // Other alarms do not grow a link from a stray metadata key.
+  expect(
+    alarmScopeLinks(alarm({ metadata: { vault_id: 'vault_1' } }), 'app')
+  ).toEqual([{ label: 'project-wide' }])
 })

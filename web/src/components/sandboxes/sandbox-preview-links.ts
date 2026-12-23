@@ -56,18 +56,33 @@ export function toPreviewLinkBody(values: PreviewLinkFormValues): {
 export function previewLinkBlockedReason(options: {
   /** Preview URLs are configured on this install. */
   configured: boolean
-  /** The sandbox runs on a worker node, which has no preview URLs yet. */
-  onWorkerNode: boolean
   hasPassword: boolean
   destroyed: boolean
   running: boolean
+  /**
+   * The caller may change this sandbox. A link lets an outsider past the
+   * preview password, so minting one needs write access; a project viewer
+   * can open the preview but not hand it out.
+   */
+  canWrite: boolean
+  /**
+   * The caller reaches this workspace through a project grant. The preview
+   * password stays the creator's to set, so a collaborator cannot fix a
+   * missing one themselves.
+   */
+  shared: boolean
 }): string | null {
   if (options.destroyed) return 'This sandbox has been destroyed.'
-  if (options.onWorkerNode) {
-    return 'Preview URLs are not available yet for sandboxes on worker nodes. Create the sandbox on the control plane to share a preview.'
-  }
   if (!options.configured) {
     return 'Preview URLs are not configured on this install, so there is nothing to link to. Configure a preview domain in the platform settings first.'
+  }
+  if (!options.canWrite) {
+    return 'Your project role lets you open this preview but not share it. Creating a link needs write access (Deployer or above); ask the workspace creator or a project admin.'
+  }
+  if (!options.hasPassword && options.shared) {
+    // A collaborator never sees the hint, so all they can know is whether the
+    // preview is behind a password now; a stored one may just be switched off.
+    return "This workspace's preview is not behind a password, and share links only work while it is. Ask its creator to turn on password access."
   }
   if (!options.hasPassword) {
     return 'Set a preview password first. Share links are minted against it, and without one the preview has nothing to gate.'
@@ -80,17 +95,18 @@ export function previewLinkBlockedReason(options: {
 
 /**
  * When a link stops working, as a wall-clock time. `expires_at` from the API
- * is Unix seconds. An absolute time never goes stale on screen the way a
+ * is an ISO 8601 timestamp. An absolute time never goes stale on screen the way a
  * "in 1 h" label computed once would.
  */
 export function previewLinkExpiry(
-  expiresAt: number,
+  /** ISO 8601, as the API returns it. */
+  expiresAt: string,
   options: { locale?: string; timeZone?: string } = {}
 ): string {
   // Date and time are formatted separately and joined here: a combined
   // `toLocaleString` uses a locale-data-version-dependent connector
   // ("Jan 1, 12:30 PM" in one ICU release, "Jan 1 at 12:30 PM" in another).
-  const at = new Date(expiresAt * 1000)
+  const at = new Date(expiresAt)
   const day = at.toLocaleDateString(options.locale, {
     month: 'short',
     day: 'numeric',

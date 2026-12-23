@@ -34,6 +34,7 @@ async fn main() {
             build_command: None,
             output_dir: None,
             build_vars: None,
+            build_secrets: None,
             project_slug: &slug,
             use_buildkit: true,
         })

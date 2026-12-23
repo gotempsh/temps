@@ -332,7 +332,7 @@ mod tests {
             }
         };
         // Tests don't run the CLI bootstrap that installs the crypto provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
 
         let cert_pem = std::fs::read(&cert).expect("read client cert");
         let key_pem = std::fs::read(&key).expect("read client key");

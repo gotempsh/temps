@@ -38,29 +38,41 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::Stream;
 use futures_util::StreamExt;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::parser::{parse_docker_timestamp, parse_log_line};
 use crate::services::collector::write_drop_notice;
+use crate::services::tail::TailSender;
 use crate::services::{
     Admission, ChunkWriterService, IngestBudget, IngestSource, LogMetadataService, STATS_WINDOW,
 };
-use crate::types::{ContainerContext, LogLine, LogStream};
+use crate::types::{ContainerContext, LogStream};
 
 /// Maximum consecutive stream errors before giving up on a remote container.
 /// Mirrors the local collector; at 30 s max backoff this is ~10 minutes.
 const MAX_CONSECUTIVE_ERRORS: u32 = 20;
 
+/// Whether a stream failure starts a run of them. Only that one is a warning:
+/// a replica that stays unreachable (a stopped microVM, a worker that is
+/// down) fails the same way on every retry for up to ten minutes, and the
+/// repeats say nothing the first one did not. Giving up is logged as an error.
+fn first_of_a_run(consecutive_errors: u32) -> bool {
+    consecutive_errors == 1
+}
+
 /// A running remote container the collector should ship logs for.
 #[derive(Debug, Clone)]
 pub struct RemoteContainerInfo {
-    /// Worker node the container runs on.
-    pub node_id: i32,
+    /// Worker node the container runs on. `None` for a container the control
+    /// plane itself runs but cannot read through its own Docker daemon (a
+    /// microVM replica): its lines are tagged like any local container's.
+    pub node_id: Option<i32>,
     /// Human-readable node name (denormalized into each log line for display).
-    pub node_name: String,
-    /// Docker container ID on the remote node.
+    pub node_name: Option<String>,
+    /// Runtime ID of the container (a Docker container ID on a worker node, a
+    /// VM id for a microVM replica).
     pub container_id: String,
     /// Platform project ID.
     pub project_id: i32,
@@ -87,14 +99,28 @@ pub type RemoteLogStream = Pin<Box<dyn Stream<Item = Result<String, RemoteLogSou
 /// Errors from the remote log source (the adapter that talks to worker agents).
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteLogSourceError {
-    #[error("remote log source error for node {node_id}: {reason}")]
-    Source { node_id: i32, reason: String },
+    #[error("remote log source error for {}: {reason}", node_label(*node_id))]
+    Source {
+        node_id: Option<i32>,
+        reason: String,
+    },
 
-    #[error("remote container {container_id} on node {node_id} not found")]
-    NotFound { node_id: i32, container_id: String },
+    #[error("remote container {container_id} on {} not found", node_label(*node_id))]
+    NotFound {
+        node_id: Option<i32>,
+        container_id: String,
+    },
 
     #[error("remote log source database error: {0}")]
     Database(String),
+}
+
+/// "node 3", or "the control plane" for a container with no node.
+fn node_label(node_id: Option<i32>) -> String {
+    match node_id {
+        Some(id) => format!("node {id}"),
+        None => "the control plane".to_string(),
+    }
 }
 
 /// Port for fetching logs from remote worker nodes.
@@ -114,7 +140,7 @@ pub trait RemoteContainerLogSource: Send + Sync {
     /// remote daemon still retains).
     async fn open_log_stream(
         &self,
-        node_id: i32,
+        node_id: Option<i32>,
         container_id: &str,
         since_unix: i64,
     ) -> Result<RemoteLogStream, RemoteLogSourceError>;
@@ -133,7 +159,7 @@ pub struct RemoteLogCollectorService {
     ingest_budget: Arc<IngestBudget>,
     /// Shared with the local collector so remote lines also reach the live
     /// SSE tail — the structured `/logs/tail` becomes multi-node complete.
-    tail_tx: broadcast::Sender<LogLine>,
+    tail_tx: TailSender,
     /// Active streaming tasks per remote container_id.
     active: Mutex<HashMap<String, StreamTask>>,
 }
@@ -144,7 +170,7 @@ impl RemoteLogCollectorService {
         chunk_writer: Arc<ChunkWriterService>,
         metadata_service: Arc<LogMetadataService>,
         ingest_budget: Arc<IngestBudget>,
-        tail_tx: broadcast::Sender<LogLine>,
+        tail_tx: TailSender,
     ) -> Self {
         Self {
             source,
@@ -256,7 +282,7 @@ impl RemoteLogCollectorService {
         source: Arc<dyn RemoteContainerLogSource>,
         chunk_writer: Arc<ChunkWriterService>,
         ingest_budget: Arc<IngestBudget>,
-        tail_tx: broadcast::Sender<LogLine>,
+        tail_tx: TailSender,
         info: RemoteContainerInfo,
         resume_after: i64,
     ) {
@@ -279,8 +305,8 @@ impl RemoteLogCollectorService {
         // Kept across reconnects, like the local collector's.
         let mut limiter = ingest_budget.limiter(IngestSource {
             ctx: ctx.clone(),
-            node_id: Some(info.node_id),
-            node_name: Some(info.node_name.clone()),
+            node_id: info.node_id,
+            node_name: info.node_name.clone(),
         });
 
         loop {
@@ -290,7 +316,7 @@ impl RemoteLogCollectorService {
             {
                 Ok(s) => s,
                 Err(RemoteLogSourceError::NotFound { .. }) => {
-                    info!(container_id = %info.container_id, node_id = info.node_id,
+                    info!(container_id = %info.container_id, node_id = ?info.node_id,
                         "Remote container gone, stopping log stream");
                     break;
                 }
@@ -301,9 +327,15 @@ impl RemoteLogCollectorService {
                             "Max consecutive errors opening remote stream, giving up");
                         break;
                     }
-                    warn!(container_id = %info.container_id, error = %e,
-                        retry_delay_secs = retry_delay.as_secs(),
-                        "Failed to open remote log stream, retrying");
+                    if first_of_a_run(consecutive_errors) {
+                        warn!(container_id = %info.container_id, error = %e,
+                            retry_delay_secs = retry_delay.as_secs(),
+                            "Failed to open remote log stream, retrying");
+                    } else {
+                        debug!(container_id = %info.container_id, error = %e,
+                            consecutive_errors, retry_delay_secs = retry_delay.as_secs(),
+                            "Failed to open remote log stream again, retrying");
+                    }
                     tokio::time::sleep(retry_delay).await;
                     retry_delay = std::cmp::min(retry_delay * 2, max_retry_delay);
                     continue;
@@ -346,14 +378,14 @@ impl RemoteLogCollectorService {
                         }
                         // Over budget: live tail only, and only parsed when
                         // someone is tailing.
-                        if admission != Admission::Admit && tail_tx.receiver_count() == 0 {
+                        if admission != Admission::Admit && !tail_tx.has_subscribers() {
                             continue;
                         }
                         let mut line = parse_log_line(msg, ts, LogStream::Stdout, &ctx);
-                        line.node_id = Some(info.node_id);
-                        line.node_name = Some(info.node_name.clone());
+                        line.node_id = info.node_id;
+                        line.node_name = info.node_name.clone();
 
-                        let _ = tail_tx.send(line.clone());
+                        tail_tx.publish(&line);
                         if admission != Admission::Admit {
                             continue;
                         }
@@ -368,9 +400,14 @@ impl RemoteLogCollectorService {
                     Err(e) => {
                         clean_eof = false;
                         consecutive_errors += 1;
-                        warn!(container_id = %info.container_id, error = %e,
-                            consecutive_errors,
-                            "Remote log stream error, will reconnect");
+                        if first_of_a_run(consecutive_errors) {
+                            warn!(container_id = %info.container_id, error = %e,
+                                "Remote log stream error, will reconnect");
+                        } else {
+                            debug!(container_id = %info.container_id, error = %e,
+                                consecutive_errors,
+                                "Remote log stream error again, will reconnect");
+                        }
                         break;
                     }
                 }
@@ -405,6 +442,13 @@ impl RemoteLogCollectorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_failure_of_a_run_is_a_warning() {
+        assert!(first_of_a_run(1));
+        assert!(!first_of_a_run(2));
+        assert!(!first_of_a_run(MAX_CONSECUTIVE_ERRORS - 1));
+    }
     use crate::services::ChunkWriterService;
     use crate::storage::{FilesystemStorage, LogStorage};
     use std::sync::Mutex as StdMutex;
@@ -427,7 +471,7 @@ mod tests {
         }
         async fn open_log_stream(
             &self,
-            _node_id: i32,
+            _node_id: Option<i32>,
             _container_id: &str,
             _since_unix: i64,
         ) -> Result<RemoteLogStream, RemoteLogSourceError> {
@@ -441,8 +485,8 @@ mod tests {
 
     fn info(container_id: &str) -> RemoteContainerInfo {
         RemoteContainerInfo {
-            node_id: 1,
-            node_name: "worker-1".into(),
+            node_id: Some(1),
+            node_name: Some("worker-1".into()),
             container_id: container_id.into(),
             project_id: 42,
             env: "1".into(),
@@ -495,7 +539,7 @@ mod tests {
             .append_query_results(vec![Vec::<temps_entities::log_chunks::Model>::new(); 8])
             .into_connection();
         let metadata = Arc::new(LogMetadataService::new(Arc::new(db)));
-        let (tail_tx, _) = broadcast::channel(16);
+        let tail_tx = TailSender::new(16);
         (
             RemoteLogCollectorService::new(
                 source,
@@ -595,6 +639,63 @@ mod tests {
         assert_eq!(entry.node_id, Some(1));
         assert_eq!(entry.node_name.as_deref(), Some("worker-1"));
         assert_eq!(entry.project_id, Some(42));
+    }
+
+    // A microVM replica runs on the control plane itself: its source has no
+    // node, and the pipeline must carry that through rather than invent one.
+    #[tokio::test]
+    async fn test_a_control_plane_container_carries_no_node() {
+        let offered = 300usize;
+        let mut local = info("vm-local");
+        local.node_id = None;
+        local.node_name = None;
+        let source = Arc::new(MockSource {
+            containers: StdMutex::new(vec![local]),
+            lines: (0..offered)
+                .map(|i| format!("2026-10-25T10:00:00.{i:09}Z guest line {i}"))
+                .collect(),
+        });
+        let budget = Arc::new(IngestBudget::new(crate::services::IngestLimits {
+            lines_per_sec: 10,
+            bytes_per_sec: 0,
+        }));
+        let (collector, _writer) = collector_with_budget(source, budget.clone()).await;
+        collector.reconcile().await.unwrap();
+
+        let mut throttled = Vec::new();
+        for _ in 0..100 {
+            throttled = budget.throttled_sources();
+            if !throttled.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        collector.stop_all().await;
+
+        let entry = throttled.first().expect("the container is over budget");
+        assert_eq!(entry.container_id, "vm-local");
+        assert_eq!(entry.node_id, None);
+        assert_eq!(entry.node_name, None);
+    }
+
+    #[test]
+    fn test_errors_name_the_node_or_the_control_plane() {
+        let remote = RemoteLogSourceError::NotFound {
+            node_id: Some(4),
+            container_id: "c1".into(),
+        };
+        assert_eq!(
+            remote.to_string(),
+            "remote container c1 on node 4 not found"
+        );
+        let local = RemoteLogSourceError::Source {
+            node_id: None,
+            reason: "guest unreachable".into(),
+        };
+        assert_eq!(
+            local.to_string(),
+            "remote log source error for the control plane: guest unreachable"
+        );
     }
 
     // A worker reconnecting after a restart replays its backlog as fast as

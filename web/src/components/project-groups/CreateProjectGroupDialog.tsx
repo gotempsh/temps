@@ -102,6 +102,9 @@ function CreateProjectGroupForm({
           description: values.description.trim() || null,
           project_ids: selected.map((s) => s.id),
         },
+        // What the picker told the user: a service of another project
+        // moves to the new one.
+        query: selected.some((s) => s.moves) ? { move: true } : undefined,
       })
       await invalidate()
       toast.success(`Project “${group.name}” created`)

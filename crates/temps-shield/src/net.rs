@@ -112,19 +112,37 @@ pub(crate) fn collapse<T: Copy + Ord>(
     contains: impl Fn((T, u8), T) -> bool,
 ) {
     networks.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut kept: Vec<(T, u8)> = Vec::with_capacity(networks.len());
-    for &network in networks.iter() {
-        if kept.last().is_some_and(|&last| contains(last, network.0)) {
-            continue;
-        }
-        kept.push(network);
-    }
-    *networks = kept;
+    // `dedup_by` hands over the candidate first, then the last one kept.
+    networks.dedup_by(|next, last| contains(*last, next.0));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsing_drops_what_a_kept_network_covers_and_nothing_else() {
+        let start = |text: &str| u32::from(text.parse::<std::net::Ipv4Addr>().unwrap());
+        let mut networks = vec![
+            (start("192.0.2.0"), 24),
+            (start("10.1.0.0"), 16),
+            (start("10.0.0.0"), 8),
+            (start("10.0.0.0"), 8),
+            (start("10.255.255.255"), 32),
+            (start("11.0.0.0"), 32),
+        ];
+        collapse(&mut networks, |(start, prefix), x| {
+            x & mask4(prefix) == start
+        });
+        assert_eq!(
+            networks,
+            [
+                (start("10.0.0.0"), 8),
+                (start("11.0.0.0"), 32),
+                (start("192.0.2.0"), 24),
+            ]
+        );
+    }
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()

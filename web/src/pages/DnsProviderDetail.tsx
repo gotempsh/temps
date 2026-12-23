@@ -17,7 +17,6 @@ import {
   verifyManagedDomain,
   type HostnamePreviewResponse,
   type ManagedDomainResponse,
-  type UpdateDnsProviderRequest,
 } from '@/api/client'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -102,9 +101,20 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { RecordScopeField } from '@/components/dns/RecordScopeField'
+import {
+  type ProviderEditFormData,
+  providerUpdateBody,
+  useProviderEditForm,
+} from '@/components/dns/use-provider-edit-form'
+import {
+  describeRecordScope,
+  recordScopeUnsupportedReason,
+} from '@/lib/record-scope'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { PowerDnsIcon } from '@/components/icons/DnsProviderIcons'
 
 // Helper function to get provider icon
 function getProviderIcon(providerType: string, className = 'h-5 w-5') {
@@ -121,6 +131,8 @@ function getProviderIcon(providerType: string, className = 'h-5 w-5') {
       return <Cloud className={`${className} text-orange-500`} />
     case 'desec':
       return <Umbrella className={className} />
+    case 'powerdns':
+      return <PowerDnsIcon className={className} />
     default:
       return <Globe className={className} />
   }
@@ -137,19 +149,12 @@ function formatProviderType(type: string): string {
       return 'Namecheap'
     case 'desec':
       return 'deSEC'
+    case 'powerdns':
+      return 'PowerDNS'
     default:
       return type.charAt(0).toUpperCase() + type.slice(1)
   }
 }
-
-// Edit form schema
-const editFormSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
-  description: z.string().optional(),
-  is_active: z.boolean(),
-})
-
-type EditFormData = z.infer<typeof editFormSchema>
 
 // Add domain form schema
 const addDomainFormSchema = z.object({
@@ -180,10 +185,17 @@ function providerVerdict(provider: {
 }
 
 function providerFacts(
-  provider: { provider_type: string; is_active: boolean; created_at: string },
+  provider: {
+    provider_type: string
+    is_active: boolean
+    created_at: string
+    record_scope?: string[]
+  },
   managedDomainsCount: number | undefined,
-  zonesCount: number | undefined
+  zonesCount: number | undefined,
+  onEditScope: () => void
 ): DetailFact[] {
+  const scoped = (provider.record_scope ?? []).length > 0
   return [
     {
       label: 'Type',
@@ -197,6 +209,22 @@ function providerFacts(
     {
       label: 'Managed zones',
       value: managedDomainsCount !== undefined ? managedDomainsCount : '—',
+    },
+    {
+      label: 'Temps may change',
+      value: (
+        <span className="[overflow-wrap:anywhere]">
+          {describeRecordScope(provider.record_scope)}{' '}
+          <button
+            type="button"
+            className="text-primary underline-offset-4 hover:underline"
+            onClick={onEditScope}
+            title="Only manage records under a subdomain, such as apps.example.com"
+          >
+            {scoped ? 'Change' : 'Limit scope'}
+          </button>
+        </span>
+      ),
     },
     {
       label: 'Available zones',
@@ -313,12 +341,14 @@ export default function DnsProviderDetail() {
 
   // Mutations
   const updateProviderMut = useMutation({
-    mutationFn: async (data: Partial<EditFormData>) => {
-      const body: UpdateDnsProviderRequest = {
-        name: data.name,
-        description: data.description,
-        is_active: data.is_active,
-      }
+    mutationFn: async ({
+      draft,
+      openedScope,
+    }: {
+      draft: ProviderEditFormData
+      openedScope: string | undefined
+    }) => {
+      const body = providerUpdateBody(draft, openedScope)
       const response = await updateProvider({ path: { id: providerId }, body })
       return requireDeliveryData(response)
     },
@@ -607,14 +637,7 @@ export default function DnsProviderDetail() {
   })
 
   // Forms
-  const editForm = useForm<EditFormData>({
-    resolver: zodResolver(editFormSchema),
-    defaultValues: {
-      name: provider?.name || '',
-      description: provider?.description || '',
-      is_active: provider?.is_active ?? true,
-    },
-  })
+  const editForm = useProviderEditForm(provider, isEditDialogOpen)
 
   const addDomainForm = useForm<AddDomainFormData>({
     resolver: zodResolver(addDomainFormSchema),
@@ -625,21 +648,10 @@ export default function DnsProviderDetail() {
     },
   })
 
-  // Update form values when provider loads
-  useEffect(() => {
-    if (provider) {
-      editForm.reset({
-        name: provider.name,
-        description: provider.description || '',
-        is_active: provider.is_active,
-      })
-    }
-  }, [provider, editForm])
-
   useEffect(() => {
     if (provider) {
       setBreadcrumbs([
-        { label: 'DNS Providers', href: '/dns-providers' },
+        { label: 'DNS providers', href: '/dns-providers' },
         { label: provider.name },
       ])
     }
@@ -694,7 +706,7 @@ export default function DnsProviderDetail() {
               busyLabel="Testing…"
             >
               <TestTube2 className="mr-2 size-4" />
-              Test Connection
+              Test connection
             </Button>
             <Button
               variant="outline"
@@ -717,7 +729,8 @@ export default function DnsProviderDetail() {
         facts={providerFacts(
           provider,
           managedDomains?.length,
-          zones?.zones.length
+          zones?.zones.length,
+          () => setIsEditDialogOpen(true)
         )}
         main={
           <>
@@ -804,7 +817,7 @@ export default function DnsProviderDetail() {
                                 className="flex items-center gap-1"
                               >
                                 <XCircle className="h-3 w-3" />
-                                Not Verified
+                                Not verified
                               </Badge>
                             )}
                             {domain.auto_manage && (
@@ -1004,7 +1017,7 @@ export default function DnsProviderDetail() {
             {zones && zones.zones.length > 0 && (
               <Card>
                 <CardHeader>
-                  <CardTitle>Available Zones</CardTitle>
+                  <CardTitle>Available zones</CardTitle>
                   <CardDescription>
                     DNS zones available in this provider account
                   </CardDescription>
@@ -1184,13 +1197,16 @@ export default function DnsProviderDetail() {
       <Dialog open={isEditDialogOpen} onOpenChange={setIsEditDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Edit DNS Provider</DialogTitle>
+            <DialogTitle>Edit DNS provider</DialogTitle>
             <DialogDescription>Update the provider settings</DialogDescription>
           </DialogHeader>
           <Form {...editForm}>
             <form
-              onSubmit={editForm.handleSubmit((data) =>
-                updateProviderMut.mutate(data)
+              onSubmit={editForm.handleSubmit((draft) =>
+                updateProviderMut.mutate({
+                  draft,
+                  openedScope: editForm.formState.defaultValues?.record_scope,
+                })
               )}
               className="space-y-4"
             >
@@ -1219,6 +1235,13 @@ export default function DnsProviderDetail() {
                     </FormControl>
                     <FormMessage />
                   </FormItem>
+                )}
+              />
+
+              <RecordScopeField
+                control={editForm.control}
+                unsupportedReason={recordScopeUnsupportedReason(
+                  provider.provider_type
                 )}
               />
 
@@ -1287,7 +1310,7 @@ export default function DnsProviderDetail() {
                   busy={updateProviderMut.isPending}
                   busyLabel="Saving…"
                 >
-                  Save Changes
+                  Save
                 </Button>
               </DialogFooter>
             </form>

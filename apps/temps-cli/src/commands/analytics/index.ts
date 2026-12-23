@@ -3,6 +3,7 @@
 
 import type { Command } from 'commander'
 import { overview } from './overview.js'
+import { BREAKDOWN_FILTERS, ENVIRONMENT_FILTER, FUNNEL_FILTERS, SCOPE_FILTERS } from './scope.js'
 import { breakdown } from './breakdown.js'
 import { funnelsOverview } from './funnels.js'
 import { aiAgents } from './ai-agents.js'
@@ -20,6 +21,22 @@ import {
 import { performanceInsights } from './performance.js'
 import { enrichVisitorAction } from './enrich.js'
 import { registerAnalyticsKeysCommands } from './keys.js'
+import { registerAnalyticsConversionsCommands } from './conversions.js'
+import { registerAnalyticsIdentityCommands } from './identity.js'
+import { registerAnalyticsPersonsCommands } from './persons.js'
+import { registerAnalyticsImpactCommands } from './impact.js'
+import { registerAnalyticsDropOffCommands } from './drop-off.js'
+import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
+import { registerAnalyticsAiCostCommands } from './ai-cost.js'
+import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
+import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
+import { registerAnalyticsCompareCommands } from './compare.js'
+import { registerAnalyticsRetentionCommands } from './retention.js'
+import { registerAnalyticsSavedCommands } from './saved.js'
+import { registerAnalyticsExportCommands } from './export.js'
+import { registerAnalyticsExperimentsCommands } from './experiments.js'
+import { identifyVisitorAction } from './identify.js'
+import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value]
@@ -32,46 +49,105 @@ export function registerAnalyticsCommands(program: Command): void {
     .description('View project analytics')
 
   registerAnalyticsKeysCommands(analytics)
+  registerAnalyticsConversionsCommands(analytics)
+  registerAnalyticsIdentityCommands(analytics)
+  registerAnalyticsPersonsCommands(analytics)
+  registerAnalyticsImpactCommands(analytics)
+  registerAnalyticsDropOffCommands(analytics)
+  registerAnalyticsErrorImpactCommands(analytics)
+  registerAnalyticsExperimentsCommands(analytics)
+  registerAnalyticsAiCostCommands(analytics)
+  registerAnalyticsIncidentImpactCommands(analytics)
+  registerAnalyticsWhatChangedCommands(analytics)
+  registerAnalyticsCompareCommands(analytics)
+  registerAnalyticsRetentionCommands(analytics)
+  registerAnalyticsSavedCommands(analytics)
+  registerAnalyticsExportCommands(analytics)
 
-  analytics
-    .command('overview')
-    .alias('o')
-    .description('Show analytics dashboard overview')
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
-      '24h',
-    )
-    .option('--json', 'Output in JSON format')
-    .action(overview)
+  SCOPE_FILTERS.addTo(
+    analytics
+      .command('overview')
+      .alias('o')
+      .description('Show analytics dashboard overview')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '24h',
+      )
+      .option('--json', 'Output in JSON format')
+  ).action(overview)
 
-  analytics
-    .command('top <dimension>')
-    .description(
-      'Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign',
-    )
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
-      '24h',
-    )
-    .option('--limit <n>', 'Number of results (default: 20, max: 100)')
-    .option('--json', 'Output in JSON format')
-    .action(breakdown)
+  BREAKDOWN_FILTERS.addTo(
+    analytics
+      .command('top <dimension>')
+      .description(
+        'Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign',
+      )
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '24h',
+      )
+      .option('--limit <n>', 'Number of results (default: 20, max: 100)')
+      .option('--json', 'Output in JSON format')
+  ).action(breakdown)
 
-  analytics
-    .command('funnels')
-    .description('Show funnel conversion metrics for all funnels')
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
-      '7d',
-    )
-    .option('--json', 'Output in JSON format')
-    .action(funnelsOverview)
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('outbound')
+      .description('Show the outbound links visitors clicked (outbound_click events)')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '7d',
+      )
+      .option('--limit <n>', 'Number of results (default: 20, max: 100)')
+      .option('--json', 'Output in JSON format')
+  ).action(outboundLinks)
+
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('downloads')
+      .description('Show the files visitors downloaded (file_download events)')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '7d',
+      )
+      .option('--limit <n>', 'Number of results (default: 20, max: 100)')
+      .option('--json', 'Output in JSON format')
+  ).action(fileDownloads)
+
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('not-found')
+      .description('Show pages visitors could not find: 404s Temps answered and not_found events')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '7d',
+      )
+      .option('--limit <n>', 'Number of results (default: 20, max: 100)')
+      .option('--json', 'Output in JSON format')
+  ).action(notFound)
+
+  FUNNEL_FILTERS.addTo(
+    analytics
+      .command('funnels')
+      .description('Show funnel conversion metrics for all funnels')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
+        '7d',
+      )
+      .option('--json', 'Output in JSON format')
+  ).action(funnelsOverview)
 
   analytics
     .command('performance')
@@ -111,64 +187,67 @@ export function registerAnalyticsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(performanceInsights)
 
-  analytics
-    .command('ai-agents')
-    .description(
-      'Show AI crawler / provider breakdown (web /analytics/ai-agents)',
-    )
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
-      '24h',
-    )
-    .option('--limit <n>', 'Number of rows to fetch (default: 20, max: 100)')
-    .option(
-      '--group-by <mode>',
-      'Group rows by "agent" (default) or "provider"',
-      'agent',
-    )
-    .option('--path <path>', 'Restrict to one URL path (e.g. /docs)')
-    .option('--json', 'Output in JSON format')
-    .action(aiAgents)
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('ai-agents')
+      .description(
+        'Show AI crawler / provider breakdown (web /analytics/ai-agents)',
+      )
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
+        '24h',
+      )
+      .option('--limit <n>', 'Number of rows to fetch (default: 20, max: 100)')
+      .option(
+        '--group-by <mode>',
+        'Group rows by "agent" (default) or "provider"',
+        'agent',
+      )
+      .option('--path <path>', 'Restrict to one URL path (e.g. /docs)')
+      .option('--json', 'Output in JSON format')
+  ).action(aiAgents)
 
-  analytics
-    .command('ai-pages')
-    .description('Show pages crawled by AI agents, with distinct-agent counts')
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
-      '24h',
-    )
-    .option('--limit <n>', 'Number of pages to fetch (default: 20, max: 100)')
-    .option('--path <path>', 'Restrict to one URL path (returns just that row)')
-    .option(
-      '--with-agents',
-      'Also fetch and render the per-agent split for each page (slower)',
-    )
-    .option('--json', 'Output in JSON format')
-    .action(aiPages)
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('ai-pages')
+      .description('Show pages crawled by AI agents, with distinct-agent counts')
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
+        '24h',
+      )
+      .option('--limit <n>', 'Number of pages to fetch (default: 20, max: 100)')
+      .option('--path <path>', 'Restrict to one URL path (returns just that row)')
+      .option(
+        '--with-agents',
+        'Also fetch and render the per-agent split for each page (slower)',
+      )
+      .option('--json', 'Output in JSON format')
+  ).action(aiPages)
 
-  analytics
-    .command('ai-page <path>')
-    .description(
-      'Show which agents/providers crawled a single page (e.g. /docs)',
-    )
-    .option('-p, --project <project>', 'Project slug or ID')
-    .option(
-      '--period <period>',
-      'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
-      '24h',
-    )
-    .option('--limit <n>', 'Number of rows to fetch (default: 50, max: 100)')
-    .option(
-      '--group-by <mode>',
-      'Group rows by "agent" (default) or "provider"',
-      'agent',
-    )
-    .option('--json', 'Output in JSON format')
-    .action(aiPage)
+  ENVIRONMENT_FILTER.addTo(
+    analytics
+      .command('ai-page <path>')
+      .description(
+        'Show which agents/providers crawled a single page (e.g. /docs)',
+      )
+      .option('-p, --project <project>', 'Project slug or ID')
+      .option(
+        '--period <period>',
+        'Time period: today, <n>h, <n>d, <n>m (e.g. 24h, 7d, 30d)',
+        '24h',
+      )
+      .option('--limit <n>', 'Number of rows to fetch (default: 50, max: 100)')
+      .option(
+        '--group-by <mode>',
+        'Group rows by "agent" (default) or "provider"',
+        'agent',
+      )
+      .option('--json', 'Output in JSON format')
+  ).action(aiPage)
 
   analytics
     .command('api-overview')
@@ -308,6 +387,7 @@ export function registerAnalyticsCommands(program: Command): void {
       'Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 6h, 48h, 7d, 30d, 3m)',
       '24h',
     )
+    .option('--refresh', 'Generate a fresh summary instead of the cached one')
     .option('--json', 'Output in JSON format')
     .action(apiSummary)
 
@@ -354,6 +434,31 @@ Examples:
     )
     .action(enrichVisitorAction)
 
+  analytics
+    .command('identify <visitor-id>')
+    .description(
+      "Label a visitor with your app's user id, as your backend would (browser identify cannot replace it)",
+    )
+    .option('-p, --project <project>', 'Project slug or ID')
+    .requiredOption('--user-id <id>', "Your app's id for this person (at most 256 characters)")
+    .option('-d, --data <json>', 'Traits as a JSON object, e.g. \'{"plan":"pro"}\'')
+    .option('--set <key=value>', 'Set one trait to a string value (repeatable)', collect, [])
+    .option('--unset <key>', 'Remove one trait (repeatable; sends null)', collect, [])
+    .option('--json', 'Output in JSON format')
+    .addHelpText(
+      'after',
+      `
+The visitor ID is the visitor GUID or the sealed enc_... ID from the
+_temps_visitor_id cookie. Traits merge into the visitor's attributes like
+\`temps analytics enrich\`, and both they and the user id are marked as set by
+the server. In a cookieless project nothing is stored.
+
+Examples:
+  $ temps analytics identify enc_AbC123 -p my-site --user-id user_123
+  $ temps analytics identify enc_AbC123 -p my-site --user-id user_123 --set plan=pro --json`,
+    )
+    .action(identifyVisitorAction)
+
   // Default: no subcommand shows help with available commands
   analytics.addHelpText(
     'after',
@@ -396,6 +501,60 @@ Examples:
   $ temps analytics enrich enc_AbC123 --data '{"user_id":"user_123","email":"ada@example.com"}'
   $ temps analytics enrich 4821 --set plan=pro --set segment=enterprise
   $ temps analytics enrich enc_AbC123 --unset trial_ends_at --json
+
+  Conversions (events or pages that count as success):
+  $ temps analytics conversions list -p my-site --period 30d
+  $ temps analytics conversions create -p my-site --name Signup --event signup
+  $ temps analytics conversions create -p my-site --name Purchase --event purchase --revenue-property amount --currency EUR
+  $ temps analytics conversions breakdown -p my-site --goal-id 3 --by channel
+
+  Visitor identity (stored ids or cookieless):
+  $ temps analytics identity show -p my-site
+  $ temps analytics identity set -p my-site --mode cookieless
+  $ temps analytics identity set -p my-site --browser-identify refuse
+  $ temps analytics identify enc_AbC123 -p my-site --user-id user_123
+
+  Persons (every visitor identified with one user id):
+  $ temps analytics persons search ada@example.com -p my-site
+  $ temps analytics persons show -p my-site --user-id user_123
+  $ temps analytics persons timeline -p my-site --user-id user_123 --limit 50
+  $ temps analytics capabilities -p my-site
+
+  Why a metric moved (start here):
+  $ temps analytics what-changed -p my-site --metric conversion
+
+  Impact of a change (before and after, with a verdict):
+  $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency
+  $ temps analytics impact -p my-site --at 2026-11-20T10:00:00Z --metrics conversion --goal-id 3
+  $ temps analytics deploy-impact -p my-site --metric conversion --goal-id 3
+  $ temps analytics incident-impact -p my-site --alarm 88
+
+  Why sessions leave a funnel at a step:
+  $ temps analytics drop-off 3 -p my-site --step 2
+
+  Errors by who they reach, and whether slow pages convert less:
+  $ temps analytics error-impact -p my-site --page-size 10
+  $ temps analytics page-speed -p my-site --goal-id 3
+
+  Experiments on a flag's variants, with safety checks:
+  $ temps analytics experiments create -p my-site --name "New button" --flag checkout-button --control control --goal-id 3
+  $ temps analytics experiments start 5 -p my-site
+  $ temps analytics experiments results 5 -p my-site
+  $ temps analytics experiments safety-set -p my-site --auto-stop on
+
+  Weekly retention, split by a flag variant:
+  $ temps analytics retention -p my-site --start-event signup --split flag_variant --flag-key checkout-button
+
+  Save a question to run again, then read the path that answers it now:
+  $ temps analytics saved create -p my-site --name "Errors this week" --definition '{"kind":"what_changed","metric":"error_rate","window_hours":168}'
+  $ temps analytics saved list -p my-site
+
+  Download as CSV (streamed, safe to open in a spreadsheet):
+  $ temps analytics export events -p my-site --start 2026-11-01T00:00:00Z -o events.csv
+  $ temps analytics export breakdown country -p my-site --level visitors -o countries.csv
+
+  AI cost per customer and plan (gateway requests tagged user:<user id>):
+  $ temps analytics ai-cost -p my-site --plan pro
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

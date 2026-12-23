@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 import type {
   AgentRunResponse,
   OperationEntry,
@@ -39,16 +40,13 @@ function autofix(status: 'running' | 'waiting' | 'succeeded'): OperationEntry {
   }
 }
 
-test('creating an Autofix PR appears as running before the push request returns', async ({
+// A run of the earlier autofixer stays readable. Its pull request is no longer
+// created from the console (autofix runs as an incident now), so the page
+// offers no "Create PR"; a run that is still pushing is found by the page and
+// shows in the tray as running.
+test('an earlier autofix run that is pushing is readable, offers no PR button and shows as running', async ({
   page,
 }) => {
-  let status = 'fix_ready'
-  let runRequests = 0
-  let pushReturned = false
-  let releasePush!: () => void
-  const push = new Promise<void>((resolve) => {
-    releasePush = resolve
-  })
   const project = {
     id: 3,
     slug: 'review-app',
@@ -65,15 +63,7 @@ test('creating an Autofix PR appears as running before the push request returns'
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url())
     const path = url.pathname.replace(/^\/api/, '')
-    let json: unknown = []
-    if (path.endsWith('/create-pr')) {
-      status = 'pushing'
-      await push
-      status = 'completed'
-      pushReturned = true
-      await route.fulfill({ json: { url: 'https://example.test/pulls/1' } })
-      return
-    }
+    let json: unknown = emptyShellBody(url) ?? []
     if (path.endsWith('/stream')) {
       await route.fulfill({ contentType: 'text/event-stream', body: '' })
       return
@@ -95,12 +85,11 @@ test('creating an Autofix PR appears as running before the push request returns'
     ) {
       json = project
     } else if (path === '/projects/3/agents/runs/8') {
-      runRequests += 1
       const run: AgentRunResponse = {
         id: 8,
         project_id: 3,
-        status,
-        phase: status === 'completed' ? 'completed' : 'fix_ready',
+        status: 'pushing',
+        phase: 'fix_ready',
         trigger_type: 'autofixer',
         trigger_source_type: 'error_group',
         source: 'committed',
@@ -113,23 +102,13 @@ test('creating an Autofix PR appears as running before the push request returns'
       }
       json = { run, logs: [] }
     } else if (path === '/operations') {
-      const op = autofix(
-        status === 'pushing'
-          ? 'running'
-          : status === 'completed'
-            ? 'succeeded'
-            : 'waiting'
-      )
+      const op = autofix('running')
       const filter = url.searchParams.get('status')
-      const operations =
-        filter === op.status ||
-        (filter === 'finished' && op.status === 'succeeded')
-          ? [op]
-          : []
+      const operations = filter === op.status ? [op] : []
       json = {
         operations,
         total: operations.length,
-        running_count: status === 'pushing' ? 1 : 0,
+        running_count: 1,
         page: 1,
         page_size: Number(url.searchParams.get('page_size') ?? 20),
       } satisfies OperationsListResponse
@@ -142,19 +121,15 @@ test('creating an Autofix PR appears as running before the push request returns'
     await route.fulfill({ json })
   })
   await page.goto('/projects/review-app/agents/8')
-  const createPr = page.getByRole('button', { name: 'Create PR', exact: true })
-  await expect(createPr).toBeVisible({ timeout: 45_000 })
+  await expect(page.getByText('Autofix now runs as an incident')).toBeVisible({
+    timeout: 45_000,
+  })
+  await expect(
+    page.getByRole('button', { name: 'Create PR', exact: true })
+  ).toHaveCount(0)
+
   const trigger = page.getByRole('button', { name: /^Operations(?: \(|$)/ })
-  await expect(trigger).toHaveAccessibleName('Operations')
-  await page.clock.install()
-  await createPr.click()
-  await expect.poll(() => status).toBe('pushing')
-  await expect(createPr).toBeDisabled()
-  // The tray is closed and its previous running count was zero. The detail
-  // query must discover pushing while the create-PR response stays pending.
-  await page.clock.runFor(5_100)
   await expect(trigger).toHaveAccessibleName('Operations (1 running)')
-  expect(pushReturned).toBe(false)
   await trigger.click()
   await expect(
     page.getByRole('region', { name: 'Running', exact: true })
@@ -162,13 +137,6 @@ test('creating an Autofix PR appears as running before the push request returns'
   await expect(
     page.getByRole('region', { name: 'Needs review', exact: true })
   ).toHaveCount(0)
-  await page.keyboard.press('Escape')
-  releasePush()
-  await expect(trigger).toHaveAccessibleName('Operations')
-  await expect(createPr).toHaveCount(0)
-  const settledRequests = runRequests
-  await page.clock.runFor(30_000)
-  expect(runRequests).toBe(settledRequests)
 })
 
 for (const initialStatus of ['waiting', 'running'] as const) {

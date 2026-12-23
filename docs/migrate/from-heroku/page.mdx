@@ -176,7 +176,7 @@ Test the app on its generated Temps URL before you move the domain. If the deplo
 1. Add the domain to the production environment in Temps. See [Add a custom domain](/docs/add-a-custom-domain).
 2. At your DNS provider, replace the `CNAME` to Heroku's DNS target with an `A` record pointing at your Temps server's IP address. For a root domain, replace the `ALIAS`/`ANAME` record the same way.
 3. Once DNS points at Temps, Temps obtains a Let's Encrypt certificate. HTTP-01 validation needs port 80 open on the server.
-4. When traffic arrives at Temps and the app works, scale the Heroku app down. Keep it, and its database backup, for a few days so you can switch back by restoring the old DNS record.
+4. When traffic arrives at Temps and the app works, scale the Heroku app down. Keep it, and its database backup, for a few days. Once Temps has accepted writes, restoring the old DNS record isn't enough to switch back: copy or reconcile the new data first.
 
 ---
 

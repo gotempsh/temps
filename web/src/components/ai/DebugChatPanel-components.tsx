@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { MarkdownCodeBlock } from '@/components/ui/markdown-code-block'
 import { useQueryClient } from '@tanstack/react-query'
 import { FOCUS_COMPOSER_HINT } from './assistant-view'
 import { uploadChatAttachment } from './chat-attachment-upload'
@@ -79,10 +78,12 @@ import { GeneratedDeploymentCard } from '@/components/ai/GeneratedDeploymentCard
 import { BlueprintProposalCard } from '@/components/ai/BlueprintProposalCard'
 import {
   CHAT_CONTINUE_EVENT,
+  CHAT_WATCH_DELIVERY_EVENT,
   isProposeBlueprintTool,
   parseBlueprintProposal,
   type BlueprintProposalReceipt,
   type ChatContinueDetail,
+  type WatchRefreshDetail,
 } from '@/components/ai/chat-blueprint'
 import { GeneratedProjectCollection } from '@/components/ai/GeneratedProjectCollection'
 import { AiHarnessLogo } from '@/components/ui/ai-harness-logo'
@@ -137,6 +138,7 @@ import {
   UntrustedInlineCode,
   untrustedMarkdownLink,
 } from '@/components/markdown/untrusted'
+import { markdownTable } from '@/components/markdown/table'
 import { ProjectChip, useProjectReference } from './ProjectReference'
 import { QueuedMessages } from './QueuedMessages'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -162,7 +164,10 @@ import { toast } from 'sonner'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useAiAssistant } from './AiAssistantContext'
-import { AskBeforeChangesToggle } from './AskBeforeChangesToggle'
+import { AssistantPermissionSelect } from './AssistantPermissionSelect'
+import { AssistantCodeBlock } from './views/AssistantCodeBlock'
+import { viewsAsMarkdown } from './views/view-markdown'
+import { ViewStreamingContext } from './views/view-streaming'
 import { AssistantModelChip } from './AssistantModelPicker'
 import {
   assistantRuntimeSelection,
@@ -218,7 +223,6 @@ import {
 } from './chat-message-parts'
 import {
   failedToolCount,
-  standaloneResultId,
   groupAssistantParts,
   liveWorkSegmentKey,
   liveWorkStatus,
@@ -233,17 +237,12 @@ import {
   restoredHistoryScrollTop,
   shouldLoadEarlierMessages,
 } from './chat-history-pagination'
-import {
-  isTempsReadTool,
-  projectCollectionFromApplicationProjectWrite,
-  projectCollectionFromTool,
-} from './tool-result-presentation'
+import { projectCollectionFromApplicationProjectWrite } from './tool-result-presentation'
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
   WORKSPACE_ATTACHMENT_LIMITS,
   assistantAttachTitle,
   assistantImageError,
-  attachHint,
   attachmentSelectionError,
   createPendingAttachment,
   revokeAttachmentPreviews,
@@ -493,11 +492,14 @@ function dropOptimisticTurn(setMessages: SetMessages, turnId: string) {
  */
 function messageCopyText(m: ChatMessage): string {
   if (m.role === 'user') return m.content
-  return assistantParts(m)
-    .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('\n')
-    .trim()
+  // A view is copied as the Markdown that says the same thing, not as the
+  // patch lines it was drawn from.
+  return viewsAsMarkdown(
+    assistantParts(m)
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+      .map((p) => p.text)
+      .join('\n')
+  ).trim()
 }
 
 const toolBlockClasses =
@@ -695,38 +697,6 @@ function SandboxDeployToolPart({
   )
 }
 
-/** Deterministic native presentations for trusted read operations. Unknown
- * operations keep the transparent generic tool card instead of guessing. */
-function ReadToolResultCard({ tool }: { tool: ToolCall }) {
-  const projectCollection = projectCollectionFromTool(tool)
-  if (!projectCollection) return <ToolCard tool={tool} />
-
-  return (
-    <div className="min-w-0 overflow-hidden rounded-lg border border-border bg-background text-xs">
-      <GeneratedProjectCollection
-        presentation={projectCollection}
-        framed={false}
-      />
-      <details className="group border-t">
-        <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground sm:px-4">
-          <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-          Request details
-        </summary>
-        <div className="min-w-0 space-y-2 border-t px-3 py-2.5 sm:px-4">
-          <div className="min-w-0 space-y-1">
-            <div className="font-medium text-muted-foreground">Arguments</div>
-            <ToolBlock value={tool.arguments} />
-          </div>
-          <div className="min-w-0 space-y-1">
-            <div className="font-medium text-muted-foreground">Result</div>
-            <ToolBlock value={tool.result ?? ''} />
-          </div>
-        </div>
-      </details>
-    </div>
-  )
-}
-
 /** Parse a `temps_write` tool result into a proposal, or null when it's help /
  *  validation text (rendered as a plain tool card instead). */
 function parseProposal(result?: string | null): Proposal | null {
@@ -862,7 +832,7 @@ function PendingActionCard({
     return (
       <div className="min-w-0 overflow-hidden rounded-lg border border-green-500/30 bg-green-500/5 text-xs">
         <GeneratedProjectCollection
-          title="Application services"
+          title="Application projects"
           presentation={committedApplicationProjects}
           framed={false}
         />
@@ -1720,13 +1690,15 @@ const ChatInlineCode: NonNullable<Components['code']> = (props) => {
 }
 
 const markdownComponents: Components = {
-  // Give horizontally-scrolling code blocks a thin, subtle scrollbar instead of
-  // the chunky default OS bar over the dark code surface.
-  pre: MarkdownCodeBlock,
+  // A block fenced as a view is drawn with the console's components; every
+  // other block is code, with a thin, subtle scrollbar instead of the chunky
+  // default OS bar over the dark code surface.
+  pre: AssistantCodeBlock,
   // SECURITY: cross-origin images from model output never auto-load. Shared
   // with every other renderer of untrusted Markdown — see the module for why.
   ...untrustedMarkdownImage,
   ...untrustedMarkdownLink,
+  ...markdownTable,
   code: ChatInlineCode,
 }
 
@@ -2075,13 +2047,8 @@ export function AssistantBody({
       <TurnActivity label={activityLabel} startedAt={turnStartedAt} />
     ) : null
   }
-  const standaloneResult = standaloneResultId(
-    parts,
-    (tool) => isTempsReadTool(tool.name),
-    (tool) => projectCollectionFromTool(tool) !== null
-  )
   const segments = groupAssistantParts(parts, (tool) =>
-    isFoldableTool(tool, conversationPublicId, standaloneResult)
+    isFoldableTool(tool, conversationPublicId)
   )
   const liveWorkKey = liveWorkSegmentKey(segments, streaming)
 
@@ -2142,14 +2109,14 @@ export function AssistantBody({
           isSandboxScopedTool(part.tool.name)) &&
         conversationPublicId ? (
         <Fragment key={part.tool.id}>
-          <ReadToolResultCard tool={part.tool} />
+          <ToolCard tool={part.tool} />
           <SandboxStatusRefresher
             conversationPublicId={conversationPublicId}
             done={part.tool.result != null}
           />
         </Fragment>
       ) : (
-        <ReadToolResultCard key={part.tool.id} tool={part.tool} />
+        <ToolCard key={part.tool.id} tool={part.tool} />
       )
     ) : part.type === 'permission' ? (
       answeredQuestions.has(part.permission.id) ? null : (
@@ -2168,7 +2135,9 @@ export function AssistantBody({
     )
 
   return (
-    <>
+    // A view in this answer fills in while it is written and falls back to
+    // its source only once the answer has settled.
+    <ViewStreamingContext.Provider value={streaming}>
       {segments.map((segment) =>
         segment.kind === 'work' ? (
           <AssistantWorkGroup
@@ -2187,20 +2156,18 @@ export function AssistantBody({
         liveWorkKey === null && (
           <TurnActivity label={activityLabel} startedAt={turnStartedAt} />
         )}
-    </>
+    </ViewStreamingContext.Provider>
   )
 }
 
 /**
  * Whether a tool's card can fold into a work group: everything except the
- * cards that ask the user for something, and the project list an answer that
- * only looked things up stands on. A project list looked up mid-build is the
- * model's own check, not news for the user, so it folds with the work.
+ * cards that ask the user for something. What a lookup found is told by the
+ * answer's own text, so every read folds with the work, a project list too.
  */
 function isFoldableTool(
   tool: ToolCall,
-  conversationPublicId: string | null,
-  standaloneResult: string | null
+  conversationPublicId: string | null
 ): boolean {
   if (isTempsWriteToolName(tool.name)) return false
   if (isAskUserTool(tool.name)) return false
@@ -2217,10 +2184,7 @@ function isFoldableTool(
     parseSecretRequest(tool.result)
   )
     return false
-  if (isSandboxOfferTool(tool.name) && conversationPublicId) return false
-  return (
-    projectCollectionFromTool(tool) === null || tool.id !== standaloneResult
-  )
+  return !(isSandboxOfferTool(tool.name) && conversationPublicId)
 }
 
 /**
@@ -2391,7 +2355,7 @@ function useConversationStream(
     let resyncRequestRevision = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
-    const resync = async () => {
+    const resync = async (onApplied?: () => void) => {
       const requestedAtRevision = liveEventRevision
       const requestRevision = ++resyncRequestRevision
       try {
@@ -2423,6 +2387,7 @@ function useConversationStream(
           setTurnStartedAt(running ? (data.turn_started_at ?? null) : null)
           setError(conversationFailure(data))
           setContextUsage(data.context_usage ?? null)
+          onApplied?.()
           return running
         }
       } catch {
@@ -2582,7 +2547,19 @@ function useConversationStream(
     }
 
     connect()
+    const onWatchNotification = (event: Event) => {
+      const detail = (event as CustomEvent<WatchRefreshDetail>).detail
+      if (detail?.conversationPublicId !== publicId) return
+      let applied = false
+      detail.respond(
+        resync(() => {
+          applied = true
+        }).then(() => applied)
+      )
+    }
+    window.addEventListener(CHAT_WATCH_DELIVERY_EVENT, onWatchNotification)
     return () => {
+      window.removeEventListener(CHAT_WATCH_DELIVERY_EVENT, onWatchNotification)
       cancelled = true
       if (reconnectTimer) clearTimeout(reconnectTimer)
       resyncRef.current = null
@@ -2661,6 +2638,7 @@ function DebugChatPanelBody({
   runtimeUpdateRequired = false,
   initialMessage,
   initialAttachments,
+  initialDraft,
 }: DebugChatPanelProps) {
   const chatDetail = useChatDetail()
   const platformFeatures = usePlatformFeatures()
@@ -2756,9 +2734,9 @@ function DebugChatPanelBody({
   const attachmentInputRef = useRef<HTMLInputElement>(null)
   const [input, setInput] = useState(() => {
     try {
-      return localStorage.getItem(draftKey) ?? ''
+      return localStorage.getItem(draftKey) ?? initialDraft ?? ''
     } catch {
-      return ''
+      return initialDraft ?? ''
     }
   })
   const [streaming, setStreaming] = useState(false)
@@ -4112,7 +4090,10 @@ function DebugChatPanelBody({
   const pendingContinueRef = useRef<string | null>(null)
   const [continueRequests, setContinueRequests] = useState(0)
   const continueWith = useCallback((message: string) => {
-    pendingContinueRef.current = message
+    // Keep every request made from the header while the current turn finishes.
+    pendingContinueRef.current = [pendingContinueRef.current, message]
+      .filter(Boolean)
+      .join('\n\n')
     setContinueRequests((count) => count + 1)
   }, [])
   const continueAfterSecrets = useCallback(
@@ -4126,12 +4107,16 @@ function DebugChatPanelBody({
     const onContinue = (event: Event) => {
       const detail = (event as CustomEvent<ChatContinueDetail>).detail
       if (detail?.conversationPublicId === publicId && detail.message) {
-        continueWith(detail.message)
+        if (detail.respond) {
+          detail.respond(send(detail.message, undefined, []))
+        } else {
+          continueWith(detail.message)
+        }
       }
     }
     window.addEventListener(CHAT_CONTINUE_EVENT, onContinue)
     return () => window.removeEventListener(CHAT_CONTINUE_EVENT, onContinue)
-  }, [publicId, continueWith])
+  }, [publicId, continueWith, send])
   useEffect(() => {
     const message = pendingContinueRef.current
     if (!message || turnActive || starting || !publicId) {
@@ -4602,11 +4587,6 @@ function DebugChatPanelBody({
             void uploadAttachments(event.clipboardData.files)
           }}
         >
-          {userScoped && publicId && persistentAttachments && (
-            <p className="hidden truncate px-3 pt-2 text-xs text-muted-foreground @[32rem]:block">
-              {attachHint(isAssistantChat, modelImageSupport, attachmentLimits)}
-            </p>
-          )}
           {(pendingAttachments.length > 0 || attachmentUploads > 0) && (
             <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
               <ChatAttachments
@@ -4757,7 +4737,7 @@ function DebugChatPanelBody({
                       }}
                     />
                     {runtimeSelection.permissionModeId !== null ? (
-                      <AskBeforeChangesToggle
+                      <AssistantPermissionSelect
                         permissionModeId={runtimeSelection.permissionModeId}
                         disabled={starting || turnActive}
                         onChange={(permissionModeId) =>

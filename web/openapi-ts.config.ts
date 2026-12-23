@@ -43,9 +43,15 @@ export default {
         // consumer yet; exclude until real SSE consumption is built and
         // this can be revisited.
         exclude: [
+          // Each installed plugin owns /x/<name>. Only the host management
+          // routes are part of the console's portable SDK.
+          '/^[A-Z]+ /x/(?!plugins(?:/|$))/',
           // The OpenAI-compatible operation has mixed JSON/SSE media. Use the
           // explicit /responses/json and /responses/stream generated bindings.
           'POST /ai/v1/responses',
+          // Anthropic's Messages API answers JSON or SSE by `stream`; it is
+          // for Anthropic SDKs and Claude Code, not the console.
+          'POST /ai/v1/messages',
           'POST /projects/{project_id}/ai/structured-output/stream',
           'POST /settings/sandbox-rebuild',
         ],

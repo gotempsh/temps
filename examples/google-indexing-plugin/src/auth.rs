@@ -205,12 +205,10 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use rsa::pkcs8::EncodePrivateKey;
-    use rsa::RsaPrivateKey;
 
     /// Generate a test service account key with an in-memory RSA private key.
     fn test_service_account_key() -> ServiceAccountKey {
-        let mut rng = rsa::rand_core::OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+        let private_key = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("generate RSA key");
         let pem = private_key
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
             .expect("encode PEM");

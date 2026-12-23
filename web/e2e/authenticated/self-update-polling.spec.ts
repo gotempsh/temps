@@ -38,12 +38,22 @@ for (const outcome of [
         channel: 'stable',
         channel_is_pinned: false,
         current_version: 'v0.1.0',
+        worker_install: { kind: 'release', tag: 'v0.1.0' },
         manual_command: 'temps upgrade',
         phase: started && !completed ? 'downloading' : 'idle',
         restart_mode:
           outcome.status === 'installed_pending_restart'
             ? 'manual'
             : 'automatic',
+        // No supervisor, so no socket handoff: this install installs the
+        // binary and waits for the operator (ADR-130).
+        update_path:
+          outcome.status === 'installed_pending_restart'
+            ? 'install'
+            : 'restart',
+        update_path_reason:
+          'No process supervisor was detected, so nothing would adopt the second process the handoff starts.',
+        handoff_blocker: 'supervisor_cannot_follow',
         supervisor: 'none',
         last_attempt: started
           ? {

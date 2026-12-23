@@ -49,6 +49,8 @@ pub enum CloudServiceError {
     Database(#[from] sea_orm::DbErr),
     #[error("Could not persist the managed Cloud backup credential: {0}")]
     ManagedBackupCredential(#[from] temps_entities::s3_sources::S3SourceCredentialError),
+    #[error("Managing the Cloud backup destination requires an instance administrator with backup permissions")]
+    ManagedBackupAdminRequired,
     #[error("Could not set up the backup schedule for the managed destination: {0}")]
     ManagedBackupSchedule(#[from] temps_core::ManagedBackupScheduleError),
     #[error("Could not provision the managed console-access OIDC provider: {0}")]
@@ -202,6 +204,8 @@ pub struct CloudService {
     backup_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     backup_credential_rotation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     heartbeat_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// ADR-094: the Temps Cloud console session re-check.
+    console_session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     lifecycle_notify_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// ADR-045 §3: the console-proxy connection task and its own stop
     /// switch. Separate from `cancel` because the worker owns a dedicated
@@ -216,6 +220,8 @@ pub struct CloudService {
     allow_loopback_development: bool,
     configuration_issue: RwLock<Option<String>>,
     managed_backup_setup: RwLock<Option<ManagedBackupSetup>>,
+    /// Serialize destination changes with consent, credential replacement,
+    /// rotation and disconnect. Acquire after the feature or enrollment lock.
     managed_backup_reconcile_lock: AsyncMutex<()>,
     /// Serializes everything that decides *which backend this instance is
     /// linked to*: [`Self::enroll_link`], [`Self::enroll_link_if_unlinked`]
@@ -287,6 +293,7 @@ impl CloudService {
             backup_task: Mutex::new(None),
             backup_credential_rotation_task: Mutex::new(None),
             heartbeat_task: Mutex::new(None),
+            console_session_task: Mutex::new(None),
             lifecycle_notify_task: Mutex::new(None),
             console_proxy_task: Mutex::new(None),
             backup_mirror_wake: Arc::new(Notify::new()),
@@ -324,7 +331,7 @@ impl CloudService {
     /// Publish `settings.cloud.console_access_enabled` to
     /// [`Self::console_access_enabled_rx`]. A no-op send when the value has
     /// not changed, so subscribers only wake on a real transition.
-    fn apply_console_access_from_settings(&self, settings: &temps_core::AppSettings) {
+    fn apply_console_access_from_settings(&self, settings: &temps_config::AppSettings) {
         let enabled = settings.cloud.console_access_enabled;
         self.console_access_tx.send_if_modified(|current| {
             if *current == enabled {
@@ -344,6 +351,7 @@ impl CloudService {
     pub async fn apply_console_oidc_bootstrap_file(
         &self,
         path: &std::path::Path,
+        route_table: &dyn temps_core::route_table::RouteTableRefresher,
     ) -> Result<
         crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome,
         crate::console_oidc_bootstrap::ConsoleOidcBootstrapError,
@@ -355,11 +363,20 @@ impl CloudService {
             .await?;
         if let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
             telemetry,
+            external_url,
             ..
         } = &mut outcome
         {
             if *telemetry == crate::console_oidc_bootstrap::TelemetryConsent::Requested {
                 *telemetry = self.apply_bootstrap_telemetry_consent().await;
+            }
+            if let crate::SuppliedExternalUrl::Requested { url } = external_url {
+                *external_url = crate::bootstrap_external_url::apply_supplied_external_url(
+                    &self.config,
+                    route_table,
+                    url,
+                )
+                .await;
             }
         }
         Ok(outcome)
@@ -535,6 +552,9 @@ impl CloudService {
             );
         }
         let _guard = self.managed_backup_reconcile_lock.lock().await;
+        if !self.link.feature_switches().backups {
+            return Ok(default_managed_backup_setup(false));
+        }
         let setup = match self.managed_backup_setup() {
             Some(setup) => setup,
             None if self.has_managed_backup_source().await? => ready_managed_backup_setup(),
@@ -672,13 +692,7 @@ impl CloudService {
     /// working the moment the instance links and goes quiet (cheaply) the
     /// moment it disconnects, with no separate start/stop wiring needed.
     ///
-    /// This same connection also negotiates `Capability::InstanceStatusReporting`
-    /// (ADR-039), but no `StatusProvider` is wired up here yet: counting
-    /// deployments/services/projects and reading resource usage needs
-    /// database and system access this crate does not have reason to hold
-    /// just for this. Passing `None` is a deliberately silent no-op — the
-    /// capability is still offered, and status reporting activates with no
-    /// further wiring once a provider is registered.
+    /// Reports the worker count from the local database in the background.
     pub fn start_heartbeat_sender(&self) {
         let mut task = self
             .heartbeat_task
@@ -688,12 +702,50 @@ impl CloudService {
             tracing::info!("Cloud service launching heartbeat sender task");
             let link = self.link.clone();
             let cancel = self.cancel.subscribe();
+            let provider = Arc::new(temps_cloud_client::status_provider::WorkerStatusProvider(
+                self.db.clone(),
+            ));
+            // ADR-094: with an auth plugin, this instance applies Cloud's
+            // signed console logouts and says so in its `Hello`.
+            let console_logout = self.oidc_provisioner.get().map(|oidc| {
+                Arc::new(crate::console_sessions::ConsoleLogoutAdapter::new(
+                    oidc.clone(),
+                )) as Arc<dyn temps_cloud_client::ConsoleLogoutSink>
+            });
             *task = Some(tokio::spawn(async move {
-                temps_cloud_client::heartbeat::run(link, cancel, None).await;
+                temps_cloud_client::heartbeat::run_with_console_logout(
+                    link,
+                    cancel,
+                    Some(provider),
+                    console_logout,
+                )
+                .await;
             }));
         } else {
             tracing::debug!("Cloud heartbeat sender task is already registered");
         }
+    }
+
+    /// ADR-094: re-check Temps Cloud console sessions with Cloud every minute
+    /// and end the ones Cloud no longer vouches for. Safe to start
+    /// unconditionally: without the Cloud-managed provider each pass is one
+    /// local query that finds nothing to do.
+    pub fn start_console_session_checker(&self) {
+        let mut task = self
+            .console_session_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if task.is_some() {
+            return;
+        }
+        let Some(oidc) = self.oidc_provisioner.get().cloned() else {
+            tracing::debug!("no OidcService registered; no Temps Cloud console sessions to check");
+            return;
+        };
+        let cancel = self.cancel.subscribe();
+        *task = Some(tokio::spawn(crate::console_sessions::run_session_checker(
+            oidc, cancel,
+        )));
     }
 
     /// Launch the backup lifecycle notifier: subscribes to the job queue and
@@ -987,9 +1039,8 @@ impl CloudService {
         .await
     }
 
-    /// `authority` only matters when turning backups on provisions the
-    /// managed destination for the first time: its nightly schedule is
-    /// created for an instance administrator and withheld otherwise (NV1).
+    /// Only an explicit backup change may reconcile the managed source.
+    /// Updating unrelated settings must never implicitly rotate its credentials.
     pub async fn patch_feature_switches(
         &self,
         telemetry: Option<bool>,
@@ -998,17 +1049,29 @@ impl CloudService {
         console_access: Option<bool>,
         authority: BackupScheduleAuthority,
     ) -> Result<CloudStatus, CloudServiceError> {
+        if backups.is_some() && !authority.is_instance_admin() {
+            return Err(CloudServiceError::ManagedBackupAdminRequired);
+        }
         let _update = self.feature_update_lock.lock().await;
+        let backup_guard = if backups.is_some() {
+            Some(self.managed_backup_reconcile_lock.lock().await)
+        } else {
+            None
+        };
         let updated = self
             .config
             .update_cloud_features(telemetry, backups, notifications, console_access)
             .await?;
         let switches = self.publish_cloud_switches(&updated)?;
-        if switches.backups {
-            self.reconcile_managed_backup_source(authority).await?;
-        } else {
-            self.set_managed_backup_setup(default_managed_backup_setup(false));
+        if backups.is_some() {
+            if switches.backups {
+                let outcome = self.provision_managed_backup_source(authority).await;
+                self.set_managed_backup_setup(managed_backup_setup_from_outcome(&outcome));
+            } else {
+                self.set_managed_backup_setup(default_managed_backup_setup(false));
+            }
         }
+        drop(backup_guard);
         // ADR-045 §5: "Toggling off does the reverse [of toggling on]:
         // symmetric with disconnect" -- the managed OIDC provider row (and
         // its sessions) must not survive an operator turning console access
@@ -1028,7 +1091,7 @@ impl CloudService {
     /// through [`ConfigService::update_cloud_features`].
     fn publish_cloud_switches(
         &self,
-        updated: &temps_core::AppSettings,
+        updated: &temps_config::AppSettings,
     ) -> Result<CloudFeatureSwitches, CloudServiceError> {
         let switches = CloudFeatureSwitches {
             telemetry: updated.cloud.telemetry_enabled,
@@ -1222,15 +1285,15 @@ impl CloudService {
     /// effect that belongs to linking — ADR-042's purchase-triggered telemetry
     /// activation — does not fire it on an ordinary credential recovery.
     ///
-    /// `authority` decides only the nightly schedule for a newly created
-    /// managed destination (NV1): enrollment itself, and the destination,
-    /// succeed for any `settings:write` holder.
+    /// A settings writer can link an instance without managed backups.
+    /// Replacing a link that controls a destination requires backup authority
+    /// before the credential is redeemed, including when export is paused.
     pub async fn enroll(
         &self,
         code: &str,
         authority: BackupScheduleAuthority,
     ) -> Result<(CloudStatus, ManagedBackupOutcome, EnrollmentKind), CloudServiceError> {
-        let enrollment = self.enroll_link(code).await?;
+        let enrollment = self.enroll_link(code, authority).await?;
         let backup_outcome = self
             .provision_managed_backups_after_enrollment(authority)
             .await;
@@ -1252,9 +1315,14 @@ impl CloudService {
     /// `cloud.backend_url`, pointing the link at it, and redeeming the code --
     /// so a concurrent `TEMPS_CLOUD_BACKEND_URL` bootstrap cannot repoint the
     /// settings row at a different backend halfway through.
-    pub async fn enroll_link(&self, code: &str) -> Result<EnrollmentKind, CloudServiceError> {
+    pub async fn enroll_link(
+        &self,
+        code: &str,
+        authority: BackupScheduleAuthority,
+    ) -> Result<EnrollmentKind, CloudServiceError> {
         let _enrollment = self.enrollment_lock.lock().await;
-        self.configure_link_for_enrollment().await?;
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
+        self.configure_link_for_enrollment(authority).await?;
         self.link
             .enroll(code)
             .await
@@ -1281,7 +1349,9 @@ impl CloudService {
         if self.link.is_linked() {
             return Ok(FirstLinkEnrollment::AlreadyLinked);
         }
-        self.configure_link_for_enrollment().await?;
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
+        self.configure_link_for_enrollment(BackupScheduleAuthority::InstanceAdmin)
+            .await?;
         self.link
             .enroll_if_unlinked(code)
             .await
@@ -1339,8 +1409,18 @@ impl CloudService {
     /// Point the link at the configured backend and apply the feature
     /// switches from settings, so the enrollment that follows persists a
     /// credential for the right origin with the right exports enabled.
-    async fn configure_link_for_enrollment(&self) -> Result<(), CloudServiceError> {
+    async fn configure_link_for_enrollment(
+        &self,
+        authority: BackupScheduleAuthority,
+    ) -> Result<(), CloudServiceError> {
         let settings = self.config.get_settings().await?;
+        // Rotation uses the persisted link without an operator present. Refuse
+        // a scoped caller before that link can be redirected to another tenant.
+        if !authority.is_instance_admin()
+            && (settings.cloud.backups_enabled || self.has_managed_backup_source().await?)
+        {
+            return Err(CloudServiceError::ManagedBackupAdminRequired);
+        }
         let backend = parse_backend(
             &settings.cloud.backend_url,
             self.allow_loopback_development || self.link.allows_loopback_development(),
@@ -1370,9 +1450,23 @@ impl CloudService {
         &self,
         authority: BackupScheduleAuthority,
     ) -> ManagedBackupOutcome {
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
+        if !self.link.feature_switches().backups {
+            let disabled = default_managed_backup_setup(false);
+            self.set_managed_backup_setup(disabled);
+            return ManagedBackupOutcome::NotConfigured { reason: None };
+        }
         let backup_outcome = self.provision_managed_backup_source(authority).await;
         self.set_managed_backup_setup(managed_backup_setup_from_outcome(&backup_outcome));
         backup_outcome
+    }
+
+    /// Existing destinations may still hold restorable data after opt-out.
+    /// Keep their credentials fresh without creating or retargeting a source.
+    pub(crate) async fn rotate_managed_backup_credentials(&self) {
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
+        self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
+            .await;
     }
 
     /// Fetch (or refresh) the tenant's managed backup credential and upsert
@@ -1380,14 +1474,18 @@ impl CloudService {
     /// [`ManagedBackupOutcome::Unavailable`] rather than propagated — a
     /// linked instance must never lose its link over this.
     ///
-    /// When the destination is created for the first time it also gets its
-    /// nightly schedule -- but only for [`BackupScheduleAuthority::InstanceAdmin`].
-    /// For a scoped caller the schedule is withheld and the console keeps
-    /// offering "Create nightly schedule" to an administrator (NV1).
-    pub(crate) async fn provision_managed_backup_source(
+    /// The caller holds the backup reconciliation lock. Only rotation can
+    /// reach here with export disabled, and then only for an existing source.
+    async fn provision_managed_backup_source(
         &self,
         authority: BackupScheduleAuthority,
     ) -> ManagedBackupOutcome {
+        let allow_provisioning = self.link.backups_enabled();
+        if !authority.is_instance_admin()
+            || (!allow_provisioning && !self.link.managed_backup_destination())
+        {
+            return ManagedBackupOutcome::NotConfigured { reason: None };
+        }
         let capability = match self.link.managed_backup_credentials().await {
             Ok(capability) => capability,
             Err(error) => {
@@ -1417,7 +1515,9 @@ impl CloudService {
                 return ManagedBackupOutcome::Unavailable(reason);
             }
         };
-        let upserted = self.upsert_managed_backup_source(credentials).await;
+        let upserted = self
+            .upsert_managed_backup_source(credentials, allow_provisioning)
+            .await;
         if upserted.is_ok() {
             // The destination now exists, so every completed backup written to
             // it must be declared to Cloud from here on.
@@ -1430,14 +1530,7 @@ impl CloudService {
                 // nightly schedule the offer promises (ADR-044). Best effort
                 // here; the console shows the gap and offers the same action
                 // if this does not happen.
-                if !authority.is_instance_admin() {
-                    tracing::info!(
-                        "created the Temps Cloud backup destination but withheld its nightly \
-                         schedule: it backs up every database and the control plane, which \
-                         only an instance administrator may set up. An administrator can create \
-                         it from Settings -> Temps Cloud."
-                    );
-                } else if let Some(provisioner) = self.schedule_provisioner.get() {
+                if let Some(provisioner) = self.schedule_provisioner.get() {
                     if let Ok(Some(source_id)) = self.managed_backup_source_id().await {
                         // The capability was read just above, so the plan's
                         // retention is loaded.
@@ -1489,11 +1582,25 @@ impl CloudService {
     async fn upsert_managed_backup_source(
         &self,
         credentials: temps_entities::s3_sources::S3SourceCredentials,
+        allow_provisioning: bool,
     ) -> Result<UpsertOutcome, CloudServiceError> {
         let existing = temps_entities::s3_sources::Entity::find()
             .filter(temps_entities::s3_sources::Column::ManagedByCloud.eq(true))
             .one(self.db.as_ref())
             .await?;
+        if !allow_provisioning
+            && !existing.as_ref().is_some_and(|row| {
+                row.bucket_name == credentials.bucket_name
+                    && row.bucket_path == credentials.bucket_path
+                    && row.region == credentials.region
+                    && row.endpoint == credentials.endpoint
+                    && row.force_path_style == credentials.force_path_style
+            })
+        {
+            return Err(CloudServiceError::Client(CloudError::FeatureDisabled {
+                feature: "managed backup provisioning",
+            }));
+        }
         match existing {
             Some(row) => {
                 let previous_bucket_name = row.bucket_name.clone();
@@ -1539,8 +1646,15 @@ impl CloudService {
     /// Disconnects this instance, releasing everything the link provisioned.
     /// Returns `(status, backup_credential_revoked, console_oidc_revoked)` so
     /// the caller can audit each independently.
-    pub async fn disconnect(&self) -> Result<(CloudStatus, bool, bool), CloudServiceError> {
+    pub async fn disconnect(
+        &self,
+        authority: BackupScheduleAuthority,
+    ) -> Result<(CloudStatus, bool, bool), CloudServiceError> {
+        if !authority.is_instance_admin() {
+            return Err(CloudServiceError::ManagedBackupAdminRequired);
+        }
         let _update = self.feature_update_lock.lock().await;
+        let _backup = self.managed_backup_reconcile_lock.lock().await;
         if !self.link.is_linked() {
             // Nothing to revoke, so nothing to release either: the answer
             // `revoke` would give, before any schedule is touched.
@@ -1591,12 +1705,14 @@ impl CloudService {
             > 0)
     }
 
-    /// `authority` gates only the nightly schedule a first-time destination
-    /// would get (see [`Self::provision_managed_backup_source`]).
+    /// Replacing the managed destination affects every schedule targeting it.
     pub async fn reconcile_managed_backup_source(
         &self,
         authority: BackupScheduleAuthority,
     ) -> Result<ManagedBackupSetup, CloudServiceError> {
+        if !authority.is_instance_admin() {
+            return Err(CloudServiceError::ManagedBackupAdminRequired);
+        }
         let _guard = self.managed_backup_reconcile_lock.lock().await;
         if !self.link.feature_switches().backups {
             let setup = default_managed_backup_setup(false);
@@ -1635,14 +1751,21 @@ impl CloudService {
             .filter(temps_entities::backups::Column::S3SourceId.eq(source.id))
             .count(self.db.as_ref())
             .await?;
-        if schedule_count > 0 || backup_count > 0 {
+        // Per-database dumps keep only their key: without the source they
+        // could no longer be downloaded, restored or deleted from storage.
+        let database_backup_count = temps_entities::database_backups::Entity::find()
+            .filter(temps_entities::database_backups::Column::S3SourceId.eq(source.id))
+            .count(self.db.as_ref())
+            .await?;
+        if schedule_count > 0 || backup_count > 0 || database_backup_count > 0 {
             tracing::warn!(
                 s3_source_id = source.id,
                 schedule_count,
                 backup_count,
-                "Cloud-managed S3 source is still referenced by backup schedules or records; \
-                 leaving it in place on disconnect instead of cascading away backup history. \
-                 Remove the schedules, then delete the source manually."
+                database_backup_count,
+                "Cloud-managed S3 source is still referenced by backup schedules, backup \
+                 records or per-database dumps; leaving it in place on disconnect instead of \
+                 cascading away backup history. Remove them, then delete the source manually."
             );
             return Ok(false);
         }
@@ -1704,6 +1827,19 @@ impl CloudService {
             .take();
         if let Some(task) = heartbeat_task {
             await_task_shutdown(task, "Cloud heartbeat sender", SHUTDOWN_TASK_TIMEOUT).await;
+        }
+        let console_session_task = self
+            .console_session_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = console_session_task {
+            await_task_shutdown(
+                task,
+                "Temps Cloud console session checker",
+                SHUTDOWN_TASK_TIMEOUT,
+            )
+            .await;
         }
         let console_proxy_task = self
             .console_proxy_task
@@ -2153,9 +2289,45 @@ mod tests {
             managed_by_cloud: true,
             lifecycle_reconcile_failed_at: None,
             lifecycle_reconcile_generation: 0,
+            worker_credentials: "scoped".to_string(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_a_managed_source_that_holds_per_database_dumps() {
+        let count_row = |count: i64| {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(count)));
+            row
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![managed_row(4, "temps-cloud-tenant-abc")]])
+                // No schedules, no whole-server backups, two per-database dumps.
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(2)]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db.clone());
+
+        let removed = service
+            .remove_managed_backup_source()
+            .await
+            .expect("the lookups succeed");
+
+        assert!(!removed, "the source still holds per-database dumps");
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("service must release the mock database");
+        assert!(
+            !db.into_transaction_log()
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.starts_with("DELETE")),
+            "the source must not be deleted"
+        );
     }
 
     #[tokio::test]
@@ -2170,11 +2342,33 @@ mod tests {
         let service = test_cloud_service(db);
 
         let outcome = service
-            .upsert_managed_backup_source(test_credentials("temps-cloud-tenant-abc"))
+            .upsert_managed_backup_source(test_credentials("temps-cloud-tenant-abc"), false)
             .await
             .expect("rotation against the same bucket should succeed");
 
         assert!(matches!(outcome, UpsertOutcome::SameBucket));
+    }
+
+    #[tokio::test]
+    async fn rotation_without_export_consent_cannot_create_or_retarget_a_source() {
+        let mut moved = managed_row(1, "existing-bucket");
+        moved.bucket_path = "different-prefix".to_string();
+        for existing in [vec![], vec![moved], vec![managed_row(1, "other-bucket")]] {
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([existing])
+                    .into_connection(),
+            );
+            let service = test_cloud_service(db);
+            assert!(matches!(
+                service
+                    .upsert_managed_backup_source(test_credentials("existing-bucket"), false)
+                    .await,
+                Err(CloudServiceError::Client(
+                    CloudError::FeatureDisabled { .. }
+                ))
+            ));
+        }
     }
 
     #[tokio::test]
@@ -2189,7 +2383,10 @@ mod tests {
         let service = test_cloud_service(db);
 
         let outcome = service
-            .upsert_managed_backup_source(test_credentials("temps-cloud-tenant-XYZ-different"))
+            .upsert_managed_backup_source(
+                test_credentials("temps-cloud-tenant-XYZ-different"),
+                true,
+            )
             .await
             .expect("the credential should still be rotated even when the bucket changed");
 
@@ -2249,6 +2446,70 @@ mod tests {
         ));
         let encryption = Arc::new(EncryptionService::new_from_password("cloud-service-test"));
         (temp, CloudService::new(link, config, db, encryption, true))
+    }
+
+    #[tokio::test]
+    async fn scoped_backup_changes_are_refused_before_any_mutation() {
+        // No database responses queued. A release, configuration write or
+        // source update reached before checking authority would fail the test.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let (_dir, service) = linked_cloud_service(db);
+        let scoped = BackupScheduleAuthority::Scoped;
+        assert!(matches!(
+            service.disconnect(scoped).await,
+            Err(CloudServiceError::ManagedBackupAdminRequired)
+        ));
+        assert!(service.link.is_linked());
+        for enabled in [true, false] {
+            assert!(matches!(
+                service
+                    .patch_feature_switches(None, Some(enabled), None, None, scoped)
+                    .await,
+                Err(CloudServiceError::ManagedBackupAdminRequired)
+            ));
+        }
+        assert!(matches!(
+            service.reconcile_managed_backup_source(scoped).await,
+            Err(CloudServiceError::ManagedBackupAdminRequired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn enrollment_and_rotation_respect_disabled_backups_even_for_admins() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let (_dir, service) = linked_cloud_service(db);
+        let admin = BackupScheduleAuthority::InstanceAdmin;
+        assert!(!service.link.feature_switches().backups);
+        assert!(matches!(
+            service
+                .provision_managed_backups_after_enrollment(admin)
+                .await,
+            ManagedBackupOutcome::NotConfigured { .. }
+        ));
+        assert_eq!(
+            service.managed_backup_setup().unwrap().status,
+            ManagedBackupSetupStatus::Disabled
+        );
+        assert_eq!(
+            service
+                .reconcile_managed_backup_source(admin)
+                .await
+                .unwrap()
+                .status,
+            ManagedBackupSetupStatus::Disabled
+        );
+        assert_eq!(
+            service
+                .ensure_managed_backup_schedule(admin)
+                .await
+                .unwrap()
+                .status,
+            ManagedBackupSetupStatus::Disabled
+        );
     }
 
     #[tokio::test]
@@ -2332,7 +2593,7 @@ mod tests {
     async fn explicit_disable_retries_failed_provider_revocation() {
         let row = temps_entities::settings::Model {
             id: 1,
-            data: temps_core::AppSettings::default().to_json(),
+            data: temps_config::AppSettings::default().to_json(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
@@ -2401,7 +2662,7 @@ mod tests {
     fn bootstrap_settings_row() -> temps_entities::settings::Model {
         temps_entities::settings::Model {
             id: 1,
-            data: temps_core::AppSettings::default().to_json(),
+            data: temps_config::AppSettings::default().to_json(),
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -2421,9 +2682,10 @@ mod tests {
             group_claim: "temps_cloud_instance_role".into(),
             role_claim: "temps_cloud_instance_role".into(),
             default_role: "user".into(),
-            trust_idp_email: true,
+            trust_idp_email: false,
             managed_by_cloud: true,
             admin_only_role_required: true,
+            cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
@@ -2467,7 +2729,7 @@ mod tests {
         Arc::new(db.into_connection())
     }
 
-    fn settings_db_accepting_consent_writes(writes: usize) -> Arc<sea_orm::DatabaseConnection> {
+    fn consent_writes_mock(writes: usize) -> sea_orm::MockDatabase {
         let row = bootstrap_settings_row();
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
         for _ in 0..writes {
@@ -2479,16 +2741,17 @@ mod tests {
                 vec![row.clone()],
             ]);
         }
-        Arc::new(
-            db.append_exec_results(vec![
-                sea_orm::MockExecResult {
-                    last_insert_id: 1,
-                    rows_affected: 1,
-                };
-                writes
-            ])
-            .into_connection(),
-        )
+        db.append_exec_results(vec![
+            sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            };
+            writes
+        ])
+    }
+
+    fn settings_db_accepting_consent_writes(writes: usize) -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(consent_writes_mock(writes).into_connection())
     }
 
     /// Every `cloud.console_access_enabled` value that was actually written
@@ -2548,6 +2811,14 @@ mod tests {
         )
     }
 
+    /// The row a provider revoke reads back: how many sessions and ingress
+    /// grants its delete-and-revoke statement ended.
+    fn revoked_counts_row() -> std::collections::BTreeMap<String, sea_orm::Value> {
+        ["sessions", "grants"]
+            .map(|column| (column.to_string(), sea_orm::Value::BigInt(Some(1))))
+            .into()
+    }
+
     /// Mock DB for a successful first upsert followed by a revoke that finds
     /// and deletes the row it just created.
     fn oidc_db_upserting_then_revoking() -> Arc<sea_orm::DatabaseConnection> {
@@ -2558,14 +2829,15 @@ mod tests {
         }
         Arc::new(
             db.append_query_results(vec![vec![managed_provider_row()]])
-                // upsert: delete old mappings; revoke: login states, sessions,
-                // mappings, provider.
+                .append_query_results([vec![revoked_counts_row()]])
+                // upsert: delete old mappings; revoke: login states, session
+                // lock, late ingress grants, mappings, provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    5
+                    6
                 ])
                 .into_connection(),
         )
@@ -2583,6 +2855,40 @@ mod tests {
                 ),
             )),
         )));
+    }
+
+    /// A route table that serves no application.
+    struct NoApplications;
+
+    #[async_trait::async_trait]
+    impl temps_core::route_table::RouteTableRefresher for NoApplications {
+        async fn refresh_routes(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn application_serving_host(
+            &self,
+            _host: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+    }
+
+    /// A route table that serves one application, at this host.
+    struct ServesApplication(&'static str);
+
+    #[async_trait::async_trait]
+    impl temps_core::route_table::RouteTableRefresher for ServesApplication {
+        async fn refresh_routes(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(1)
+        }
+
+        async fn application_serving_host(
+            &self,
+            host: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok((host == self.0).then(|| "a deployed application".to_string()))
+        }
     }
 
     const BOOTSTRAP_FILE: &str = r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh"}"#;
@@ -2606,7 +2912,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed on an unlinked, switched-off instance");
 
@@ -2653,7 +2959,7 @@ mod tests {
         .expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed");
 
@@ -2686,7 +2992,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed");
 
@@ -2698,6 +3004,154 @@ mod tests {
             }
         ));
         assert!(!service.feature_switches().telemetry);
+    }
+
+    /// The address in the file becomes `external_url`, after console access.
+    #[tokio::test]
+    async fn bootstrap_file_naming_an_address_sets_the_external_url() {
+        let row = bootstrap_settings_row();
+        let none = Vec::<temps_entities::project_custom_domains::Model>::new;
+        // Console access is already on, so only the address is written: the
+        // row, the hostname-claim lock and its four checks, the row written,
+        // and the cache reload.
+        let settings_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([none(), none(), none(), none()])
+                .append_query_results([vec![row.clone()], vec![row]])
+                .append_exec_results(vec![
+                    sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    };
+                    2
+                ])
+                .into_connection(),
+        );
+        let service = test_cloud_service(settings_db.clone());
+        attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+        service.console_access_tx.send_replace(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"https://plane.console.example.com"}"#,
+        )
+        .expect("fixture");
+
+        let outcome = service
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
+            .await
+            .expect("the bootstrap must succeed");
+
+        let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+            external_url,
+            ..
+        } = outcome
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            external_url,
+            crate::SuppliedExternalUrl::Applied {
+                previous: None,
+                url: "https://plane.console.example.com".to_string()
+            }
+        );
+        assert!(!path.exists(), "the file is consumed");
+    }
+
+    /// The route table is asked about the address's host, and one it serves
+    /// an application under is not taken. The sign-in half still applies.
+    #[tokio::test]
+    async fn bootstrap_file_naming_an_applications_address_leaves_it_alone() {
+        // Only the row is read: nothing is written.
+        let settings_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![bootstrap_settings_row()]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(settings_db);
+        attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+        service.console_access_tx.send_replace(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"https://plane.console.example.com"}"#,
+        )
+        .expect("fixture");
+
+        let outcome = service
+            .apply_console_oidc_bootstrap_file(
+                &path,
+                &ServesApplication("plane.console.example.com"),
+            )
+            .await
+            .expect("the bootstrap must succeed");
+
+        let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+            external_url,
+            ..
+        } = outcome
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            external_url,
+            crate::SuppliedExternalUrl::HostnameInUse {
+                hostname: "plane.console.example.com".to_string(),
+                claimed_by: "a deployed application".to_string(),
+            }
+        );
+        assert!(!path.exists(), "the file is consumed");
+    }
+
+    /// An address that cannot be used, or saved, never costs the sign-in.
+    #[tokio::test]
+    async fn bootstrap_file_with_an_unusable_address_still_provisions_sign_in() {
+        for (url, saved) in [
+            ("http://plane.console.example.com", false),
+            ("https://plane.console.example.com", true),
+        ] {
+            // No settings query is queued: reaching the row fails.
+            let service = test_cloud_service(settings_db_accepting_consent_writes(0));
+            attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+            service.console_access_tx.send_replace(true);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"{url}"}}"#
+                ),
+            )
+            .expect("fixture");
+
+            let outcome = service
+                .apply_console_oidc_bootstrap_file(&path, &NoApplications)
+                .await
+                .expect("the bootstrap must succeed");
+
+            let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+                external_url,
+                ..
+            } = outcome
+            else {
+                panic!("expected Applied");
+            };
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Failed { .. }),
+                saved,
+                "{external_url:?}"
+            );
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Refused { .. }),
+                !saved,
+                "{external_url:?}"
+            );
+            assert!(!path.exists(), "the file is consumed");
+        }
     }
 
     #[tokio::test]
@@ -2712,7 +3166,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("bootstrap on an already-enabled instance must succeed");
 
@@ -2747,7 +3201,7 @@ mod tests {
         let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("a missing file is not an error");
 
@@ -2786,7 +3240,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing upsert must fail the bootstrap");
 
@@ -2822,7 +3276,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing consent write must fail the bootstrap");
 
@@ -2868,7 +3322,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing consent write must fail the bootstrap");
 
@@ -2948,27 +3402,39 @@ mod tests {
     /// invalidate its sessions and login states.
     #[tokio::test]
     async fn disabling_console_access_after_bootstrap_still_removes_the_provider() {
-        let service = test_cloud_service(settings_db_accepting_consent_writes(1));
+        // A console-only patch leaves backup setup untouched. With no cached
+        // setup, status() counts the existing managed destinations after
+        // reloading settings. Model one destination that must stay available.
+        let count = std::collections::BTreeMap::from([(
+            "num_items".to_string(),
+            sea_orm::Value::BigInt(Some(1)),
+        )]);
+        let service = test_cloud_service(Arc::new(
+            consent_writes_mock(1)
+                .append_query_results([vec![count]])
+                .into_connection(),
+        ));
         service.console_access_tx.send_replace(true);
         let oidc_db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(vec![
-                    vec![managed_provider_row()],
-                    // The provider is gone by the second look.
-                    vec![],
-                ])
+                .append_query_results([vec![managed_provider_row()]])
+                .append_query_results([vec![revoked_counts_row()]])
+                // The provider is gone by the second look.
+                .append_query_results([Vec::<temps_entities::oidc_providers::Model>::new()])
+                // Login states, session lock, late ingress grants, mappings,
+                // provider.
                 .append_exec_results(vec![
                     sea_orm::MockExecResult {
                         last_insert_id: 0,
                         rows_affected: 1,
                     };
-                    4
+                    5
                 ])
                 .into_connection(),
         );
         attach_oidc(&service, oidc_db);
 
-        service
+        let status = service
             .patch_feature_switches(
                 None,
                 None,
@@ -2979,6 +3445,8 @@ mod tests {
             .await
             .expect("disabling must succeed and revoke the provider");
 
+        assert!(!status.console_access_enabled);
+        assert!(status.managed_backup_setup.ready);
         assert!(!service.console_access_enabled());
         assert!(!service.feature_switches().console_access);
         // The first revoke deleted the row; a second finds nothing to do.
@@ -2990,13 +3458,11 @@ mod tests {
 
     // ---- Real-Postgres tests (skip when no container runtime is available) ----
 
-    async fn postgres_or_skip(name: &str) -> Option<temps_database::test_utils::TestDatabase> {
-        match temps_database::test_utils::TestDatabase::with_migrations().await {
+    async fn postgres_or_skip(name: &str) -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => Some(database),
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Docker unavailable; skipping {name}: {error}");
                 None
@@ -3020,7 +3486,7 @@ mod tests {
             .expect("settings row query")
         {
             Some(row) => {
-                temps_core::AppSettings::from_json(row.data)
+                temps_config::AppSettings::from_json(row.data)
                     .cloud
                     .console_access_enabled
             }
@@ -3056,7 +3522,7 @@ mod tests {
         let path = write_bootstrap_file(&dir);
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("bootstrap against a real database");
 
@@ -3080,7 +3546,10 @@ mod tests {
             provider.admin_only_role_required,
             "only owners/admins may sign in through the managed provider"
         );
-        assert!(provider.trust_idp_email);
+        assert!(
+            !provider.trust_idp_email,
+            "Cloud must supply verified email provenance on every login"
+        );
         assert_eq!(provider.issuer_url, "https://cloud.example.com");
         let mappings = temps_entities::oidc_role_mappings::Entity::find()
             .filter(temps_entities::oidc_role_mappings::Column::ProviderId.eq(provider.id))
@@ -3102,7 +3571,7 @@ mod tests {
         let service = real_service(db.clone());
         let dir = tempfile::tempdir().expect("tempdir");
         service
-            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir))
+            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir), &NoApplications)
             .await
             .expect("bootstrap");
 
@@ -3157,7 +3626,7 @@ mod tests {
         let path = write_bootstrap_file(&dir);
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a shadowing provider must fail the bootstrap");
 
@@ -3185,7 +3654,7 @@ mod tests {
         let service = real_service(db.clone());
         let dir = tempfile::tempdir().expect("tempdir");
         service
-            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir))
+            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir), &NoApplications)
             .await
             .expect("bootstrap");
         assert_eq!(managed_provider_count(&db).await, 1);
@@ -3236,7 +3705,7 @@ mod tests {
             let path = write_bootstrap_file(&dir);
 
             let (bootstrap, disable) = tokio::join!(
-                service.apply_console_oidc_bootstrap_file(&path),
+                service.apply_console_oidc_bootstrap_file(&path, &NoApplications),
                 service.patch_feature_switches(
                     None,
                     None,
@@ -3301,7 +3770,7 @@ mod tests {
         service.set_oidc_service(oidc);
 
         let error = service
-            .disconnect()
+            .disconnect(BackupScheduleAuthority::InstanceAdmin)
             .await
             .expect_err("a failed console-provider revocation must fail the disconnect");
         assert!(
@@ -3328,7 +3797,7 @@ mod bootstrap_backend_url_tests {
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
     use temps_cloud_client::CloudLink;
     use temps_cloud_protocol::EnrollRequest;
-    use temps_core::AppSettings;
+    use temps_config::AppSettings;
 
     use super::*;
 
@@ -3435,6 +3904,57 @@ mod bootstrap_backend_url_tests {
         (link, directory)
     }
 
+    #[tokio::test]
+    async fn settings_only_enrollment_requires_disabled_backups_and_no_managed_source() {
+        let Some(backend) = serve(Stub::default()).await else {
+            return;
+        };
+        for (enabled, existing) in [(false, false), (false, true), (true, false)] {
+            let (link, _directory) = unlinked_link();
+            let mut settings = AppSettings::default();
+            settings.cloud.backend_url = backend.clone();
+            settings.cloud.backups_enabled = enabled;
+            let row = temps_entities::settings::Model {
+                data: settings.to_json(),
+                ..settings_row(&backend)
+            };
+            let config = config_service(Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![row]])
+                    .into_connection(),
+            ));
+            let count = std::collections::BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::BigInt(Some(i64::from(existing))),
+            )]);
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![count]])
+                    .into_connection(),
+            );
+            let service = CloudService::new(
+                Arc::clone(&link),
+                config,
+                db,
+                Arc::new(EncryptionService::new_from_password("enrollment-test")),
+                true,
+            );
+            let result = service
+                .enroll_link("test-enrollment", BackupScheduleAuthority::Scoped)
+                .await;
+            if existing || enabled {
+                assert!(matches!(
+                    result,
+                    Err(CloudServiceError::ManagedBackupAdminRequired)
+                ));
+                assert!(!link.is_linked());
+            } else {
+                result.expect("linking without managed backups remains available");
+                assert!(link.is_linked());
+            }
+        }
+    }
+
     async fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
         for _ in 0..2_000 {
             if condition() {
@@ -3513,7 +4033,11 @@ mod bootstrap_backend_url_tests {
 
         let operator = tokio::spawn({
             let service = Arc::clone(&service);
-            async move { service.enroll_link("SLOW-operator-code").await }
+            async move {
+                service
+                    .enroll_link("SLOW-operator-code", BackupScheduleAuthority::InstanceAdmin)
+                    .await
+            }
         });
         assert!(
             wait_until(|| stub.parked.load(Ordering::SeqCst) == 1).await,

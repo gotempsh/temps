@@ -69,7 +69,7 @@ impl EdgeProxy {
         let origin_tls = parsed.scheme() == "https";
         let origin_port = parsed.port().unwrap_or(if origin_tls { 443 } else { 80 });
 
-        let origin_client = reqwest::Client::builder()
+        let origin_client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|e| panic!("EdgeProxy::new failed to create HTTP client: {}", e));
@@ -112,31 +112,10 @@ impl EdgeProxy {
         cacheable_extensions.iter().any(|ext| path.ends_with(ext))
     }
 
-    /// Infer content type from file extension.
+    /// Infer content type from file extension, with the table static
+    /// deployments use too ([`temps_core::static_files::static_content_type`]).
     fn infer_content_type(path: &str) -> &'static str {
-        let ext = path.rsplit('.').next().unwrap_or("");
-        match ext {
-            "js" | "mjs" => "application/javascript; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "html" | "htm" => "text/html; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "ico" => "image/x-icon",
-            "webp" => "image/webp",
-            "avif" => "image/avif",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "eot" => "application/vnd.ms-fontobject",
-            "map" => "application/json",
-            "txt" => "text/plain; charset=utf-8",
-            "xml" => "application/xml; charset=utf-8",
-            "wasm" => "application/wasm",
-            _ => "application/octet-stream",
-        }
+        temps_core::static_files::static_content_type(path)
     }
 
     /// Generate ETag from content bytes.
@@ -402,6 +381,12 @@ impl ProxyHttp for EdgeProxy {
     where
         Self::CTX: Send + Sync,
     {
+        if temps_core::workflow_ingress::blocks_workflow_executor(session.req_header().uri.path()) {
+            ctx.cache_status = "BLOCKED";
+            session.respond_error(404).await?;
+            return Ok(true);
+        }
+
         // Check if we have a route for this domain
         if !self.route_table.contains(&ctx.host) {
             debug!("No route for domain: {}", ctx.host);
@@ -563,6 +548,51 @@ mod tests {
             analytics,
             None,
         )
+    }
+
+    /// The edge cache answers the same types as static deployments,
+    /// whatever the extension's case.
+    #[test]
+    fn cached_assets_use_the_shared_content_type_table() {
+        for (path, expected) in [
+            ("/docs/SKILL.md", "text/markdown; charset=utf-8"),
+            ("/pkg/Module.WASM", "application/wasm"),
+            ("/site.webmanifest", "application/manifest+json"),
+            ("/intro.mp4", "video/mp4"),
+            ("/export.csv", "text/csv; charset=utf-8"),
+            ("/assets/app.js", "application/javascript; charset=utf-8"),
+            ("/assets/app.js.map", "application/json"),
+            ("/LICENSE", "application/octet-stream"),
+        ] {
+            assert_eq!(EdgeProxy::infer_content_type(path), expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_executor_block_precedes_route_lookup_and_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy = test_proxy();
+        for path in [
+            "/.well-known/temps/workflows/manifest",
+            "/%252ewell-known/temps/workflows/invoke",
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            client.write_all(format!("POST {path} HTTP/1.1\r\nHost: app.example\r\nAuthorization: Bearer forged\r\nX-Temps-Internal: true\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            let mut session =
+                pingora_proxy::Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+            assert!(session.read_request().await.unwrap());
+            let mut ctx = proxy.new_ctx();
+            proxy
+                .early_request_filter(&mut session, &mut ctx)
+                .await
+                .unwrap();
+            assert!(proxy.request_filter(&mut session, &mut ctx).await.unwrap());
+            assert_eq!(ctx.cache_status, "BLOCKED");
+            drop(session);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        }
     }
 
     #[test]

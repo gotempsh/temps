@@ -4,10 +4,13 @@
 import type { Command } from 'commander'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import * as tty from 'node:tty'
 import { requireAuth } from '../../config/store.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveEnvVarValues, resolveEnvVarValuesOneByOne } from './values.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
   createEnvironment,
@@ -17,18 +20,42 @@ import {
   deleteEnvironmentVariable,
   updateEnvironmentVariable,
   updateEnvironmentSettings,
-  getEnvironmentVariableValue,
-  getProjectBySlug,
   getEnvironmentCrons,
   getCronById,
   getCronExecutions,
+  adminExplainEnvironmentPlacement,
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronExecutionInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { promptText, promptConfirm, promptSelect, promptCheckbox } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput } from '../../ui/output.js'
+import { promptText, promptPassword, promptConfirm, promptSelect, promptCheckbox } from '../../ui/prompts.js'
+import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput, failure, cancelled } from '../../ui/output.js'
 import { formatMicrocores, parseMillicores } from '../../lib/cpu.js'
+import { registerEnvironmentWorkloadCommands } from './workload.js'
+import { registerEnvironmentRecordingCommands } from './recording.js'
+import { addValueSourceOptions, resolveValueSource, valueSourceInput, type ValueSourceIO } from '../../lib/value-source.js'
+
+const SET_VAR_EXAMPLES = `
+Examples:
+  # Store a secret from a file (recommended: nothing lands in shell history)
+  $ temps environments vars set DB_PASSWORD --secret --value-file ./db-password.txt
+
+  # Pipe a secret from a password manager (\`op read -n\` omits its trailing
+  # newline; environments are picked on the terminal, or pass --environments in CI)
+  $ op read op://vault/db/password | temps environments vars set DB_PASSWORD --secret --value-stdin
+
+  # A file written by an editor or echo usually ends in a newline; drop it
+  $ temps environments vars set API_TOKEN --secret --value-file ./token.txt --trim-trailing-newline
+
+  # A plain, non-secret value can still be passed inline
+  $ temps environments vars set LOG_LEVEL debug --environments production
+
+  # Let the server generate a random secret (32 bytes, hex); it is never shown
+  $ temps environments vars set SESSION_SECRET --generate-secret --environments production
+
+  # Laravel's APP_KEY gets the base64: key its cipher needs
+  $ temps environments vars set APP_KEY --generate-secret --environments production
+`
 
 export function registerEnvironmentsCommands(program: Command): void {
   const environments = program
@@ -89,14 +116,23 @@ export function registerEnvironmentsCommands(program: Command): void {
       return getEnvVar(projectSlug, key, options)
     })
 
-  vars
+  const setVar = vars
     .command('set <key> [value]')
-    .description('Set an environment variable')
+    .description(
+      'Set an environment variable. For a secret, read the value from a file or stdin (--value-file, --value-stdin) so it stays out of shell history and `ps`; the CLI never prints it'
+    )
     .option('-e, --environments <names>', 'Comma-separated environment names (interactive if not provided)')
     .option('--preview', 'Also include in current and future preview environments')
     .option('--no-preview', 'Exclude from preview environments')
     .option('--update', 'Update existing variable instead of creating new')
     .option('--secret', 'Store as a secret: the value is masked in the UI and never returned by the API. One-way — to make a secret readable again you must delete the variable and create it anew')
+    .option(
+      '--generate-secret [bytes|laravel]',
+      'Have the server generate a random secret of this many bytes (16 to 64, 32 by default, hex), stored as a secret and never shown; for a new variable, instead of a value. `laravel`, the default for APP_KEY, makes a Laravel application key (base64:, 32 bytes)'
+    )
+  addValueSourceOptions(setVar, { what: 'the value' })
+  setVar
+    .addHelpText('after', SET_VAR_EXAMPLES)
     .action(async (key, value, options, cmd) => {
       const projectSlug = cmd.parent!.opts().project
       return setEnvVar(projectSlug, key, value, options)
@@ -169,6 +205,16 @@ export function registerEnvironmentsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(forceHttpsCmd)
 
+  // Container exec (terminal) subcommand
+  environments
+    .command('container-exec <environment>')
+    .description('View, allow or refuse running commands and terminals in an environment\'s containers')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--enable', 'Allow the container exec and terminal API (needs environments:write and containers:exec)')
+    .option('--disable', 'Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec)')
+    .option('--json', 'Output in JSON format')
+    .action(containerExecCmd)
+
   // Scale subcommand
   environments
     .command('scale')
@@ -176,8 +222,13 @@ export function registerEnvironmentsCommands(program: Command): void {
     .option('-p, --project <project>', 'Project slug or ID')
     .option('-e, --environment <env>', 'Environment name or slug', 'production')
     .option('-r, --replicas <count>', 'Number of replicas to set')
+    .option('--load-balancing <json>', 'Replica routing policy as JSON; null restores project inheritance')
     .option('--json', 'Output in JSON format')
     .action(scaleCmd)
+
+  // Placement, isolation, volumes and ingress login (ADR-055)
+  registerEnvironmentWorkloadCommands(environments)
+  registerEnvironmentRecordingCommands(environments)
 
   // Cron jobs subcommand
   const crons = environments
@@ -220,30 +271,15 @@ export function registerEnvironmentsCommands(program: Command): void {
     })
 }
 
-async function getProjectId(projectSlug: string): Promise<number> {
-  const { data, error } = await getProjectBySlug({
-    client,
-    path: { slug: projectSlug },
-  })
-  if (error || !data) {
-    throw new Error(`Project "${projectSlug}" not found`)
-  }
-  return data.id
-}
-
 async function listEnvironments(options: { project?: string; json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
+  const resolved = await resolveProjectFlag(options.project)
   const project = resolved.slug
 
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
-
   const environments = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
+    const projectId = resolved.id
     const { data, error } = await getEnvironments({
       client,
       path: { project_id: projectId },
@@ -278,10 +314,7 @@ async function createEnvironmentCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   const name = options.name ?? await promptText({
     message: 'Environment name',
@@ -295,7 +328,7 @@ async function createEnvironmentCmd(
   })
 
   const environment = await withSpinner('Creating environment...', async () => {
-    const projectId = await getProjectId(resolved.slug)
+    const projectId = resolved.id
     const { data, error } = await createEnvironment({
       client,
       path: { project_id: projectId },
@@ -323,13 +356,10 @@ async function deleteEnvironmentCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   if (environment === 'production') {
-    warning('Cannot delete production environment')
+    failure('Cannot delete production environment')
     return
   }
 
@@ -339,13 +369,13 @@ async function deleteEnvironmentCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
 
   await withSpinner('Deleting environment...', async () => {
-    const projectId = await getProjectId(resolved.slug)
+    const projectId = resolved.id
     const { error } = await deleteEnvironment({
       client,
       path: { project_id: projectId, env_id: environment as unknown as number },
@@ -365,14 +395,11 @@ async function listEnvVars(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
-  const [vars, environments] = await withSpinner('Fetching environment variables...', async () => {
-    const projectId = await getProjectId(project)
+  const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
+    const projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -388,11 +415,12 @@ async function listEnvVars(
     if (varsResult.error) throw new Error(getErrorMessage(varsResult.error))
     if (envsResult.error) throw new Error(getErrorMessage(envsResult.error))
 
-    return [varsResult.data ?? [], envsResult.data ?? []] as const
+    return [projectId, varsResult.data ?? [], envsResult.data ?? []] as const
   })
 
   // Filter by environment if specified
   let filteredVars = vars
+  let targetEnvId: number | undefined
   if (options.environment) {
     const targetEnv = environments.find(
       e => e.name.toLowerCase() === options.environment!.toLowerCase() ||
@@ -403,13 +431,43 @@ async function listEnvVars(
       info(`Available environments: ${environments.map(e => e.name).join(', ')}`)
       return
     }
+    targetEnvId = targetEnv.id
     filteredVars = vars.filter(v =>
       v.environments.some(e => e.id === targetEnv.id)
     )
   }
 
+  // The list masks every regular value as `***`, so --show-values reveals
+  // them through the audited reveal, as `vars get` and `export` do. Without the flag nothing is revealed (and nothing audited).
+  const revealed = new Map<number, string>()
+  const unreadable: string[] = []
+  if (options.showValues) {
+    const readable = filteredVars.filter(v => !v.is_secret)
+    if (readable.length > 0) {
+      const { resolved, failed } = await withSpinner('Resolving values...', () =>
+        resolveEnvVarValues(projectId, readable, targetEnvId)
+      )
+      for (const [id, value] of resolved) revealed.set(id, value)
+      unreadable.push(...failed)
+    }
+  }
+  const reportUnreadable = (): void => {
+    if (unreadable.length === 0) return
+    failure(
+      `Could not read ${unreadable.length} value(s): ${unreadable.join(', ')}. ` +
+        'Reading plaintext needs the secrets:read or environments:write permission.'
+    )
+  }
+
   if (options.json) {
-    json(filteredVars)
+    // Never pass the `***` placeholder off as a value: a revealed value
+    // replaces it, and one that could not be read becomes null.
+    json(
+      options.showValues
+        ? filteredVars.map(v => ({ ...v, value: v.is_secret ? v.value : (revealed.get(v.id) ?? null) }))
+        : filteredVars
+    )
+    reportUnreadable()
     return
   }
 
@@ -434,9 +492,13 @@ async function listEnvVars(
       // Secrets come back with no value at all — the API never returns their
       // plaintext — so --show-values must say so rather than print an empty cell.
       accessor: (v) =>
-        v.is_secret ? '(secret)' : options.showValues ? (v.value ?? '') : '••••••••',
+        v.is_secret
+          ? '(secret)'
+          : options.showValues
+            ? (revealed.get(v.id) ?? UNREADABLE_VALUE)
+            : '••••••••',
       color: (v) =>
-        v === '(secret)'
+        v === '(secret)' || v === UNREADABLE_VALUE
           ? colors.warning(v)
           : options.showValues
             ? colors.primary(v)
@@ -461,7 +523,11 @@ async function listEnvVars(
     info(`Use ${colors.bold('--show-values')} to reveal actual values`)
   }
   newline()
+  reportUnreadable()
 }
+
+/** Shown by `vars list --show-values` for a value the reveal endpoint refused. */
+const UNREADABLE_VALUE = '(not readable)'
 
 /**
  * Render an env var's value for display. Secrets carry no value at all — the
@@ -481,15 +547,12 @@ async function getEnvVar(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
   let projectId!: number
   const [vars, environments] = await withSpinner(`Fetching ${key}...`, async () => {
-    projectId = await getProjectId(project)
+    projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -518,10 +581,11 @@ async function getEnvVar(
 
   // The list endpoint masks every value to "***" regardless of is_secret --
   // resolve real plaintext for the non-secret rows we're about to print
-  // through the same audited per-key endpoint `vars export` uses, rather
-  // than echoing the masked placeholder for a command whose whole point is
-  // showing this one variable's value.
-  const { resolved: resolvedValues } = await resolveEnvVarValues(
+  // through the audited per-key endpoint, rather than echoing the masked
+  // placeholder for a command whose whole point is showing this one
+  // variable's value. Per key, not the bulk reveal: only this key's value is
+  // revealed and audited.
+  const { resolved: resolvedValues } = await resolveEnvVarValuesOneByOne(
     projectId,
     matchingVars.filter(v => !v.is_secret),
   )
@@ -569,24 +633,100 @@ async function getEnvVar(
   }
 }
 
+export interface SetEnvVarOptions {
+  environments?: string
+  preview?: boolean
+  update?: boolean
+  secret?: boolean
+  valueFile?: string
+  valueStdin?: boolean
+  trimTrailingNewline?: boolean
+  /** `--generate-secret [bytes|laravel]`: `true` without a byte count. */
+  generateSecret?: boolean | string
+}
+
+/** Laravel reads its application key from this variable, in its own format. */
+const LARAVEL_APP_KEY = 'APP_KEY'
+
+/**
+ * The API's `generate` request for `--generate-secret [bytes|laravel]`, or
+ * `undefined` without the flag. The server makes the value, so it is never
+ * typed, piped or printed. `laravel`, and the bare flag on `APP_KEY`, ask
+ * for a Laravel application key: 32 bytes behind `base64:`, the only form
+ * its default cipher takes (a 64-character hex string it would refuse). A
+ * byte count always asks for hex. Throws when the byte count is not 16 to 64.
+ */
+export function generateSecretRequest(
+  option: boolean | string | undefined,
+  key = ''
+): { kind: 'secret' | 'laravel_app_key'; bytes?: number } | undefined {
+  if (option === undefined || option === false) return undefined
+  if (option === 'laravel' || (option === true && key === LARAVEL_APP_KEY)) {
+    return { kind: 'laravel_app_key' }
+  }
+  if (option === true) return { kind: 'secret' }
+  const bytes = Number(option)
+  if (!Number.isInteger(bytes) || bytes < 16 || bytes > 64) {
+    throw new Error(`--generate-secret takes a byte count from 16 to 64, or laravel, not "${option}"`)
+  }
+  return { kind: 'secret', bytes }
+}
+
+/**
+ * The value for `vars set` from its argument, `--value-file` or
+ * `--value-stdin`; `undefined` when none was given (the caller prompts).
+ */
+export async function resolveSetVarValue(
+  key: string,
+  value: string | undefined,
+  options: SetEnvVarOptions,
+  io?: ValueSourceIO
+): Promise<string | undefined> {
+  const resolved = await resolveValueSource(
+    valueSourceInput(value, options as Record<string, unknown>),
+    {
+      subject: `the value for ${key}`,
+      flags: { inline: '<value>', file: '--value-file', stdin: '--value-stdin' },
+      newlineHint: true,
+    },
+    io
+  )
+  return resolved?.value
+}
+
 async function setEnvVar(
   projectFlag: string | undefined,
   key: string,
   value: string | undefined,
-  options: { environments?: string; preview?: boolean; update?: boolean; secret?: boolean }
+  options: SetEnvVarOptions
 ): Promise<void> {
+  // Read the value before anything else, so a bad file or an empty pipe
+  // fails fast, and stdin is consumed before any prompt could want it.
+  const generate = generateSecretRequest(options.generateSecret, key)
+  const sourcedValue = generate ? undefined : await resolveSetVarValue(key, value, options)
+  if (generate && (value !== undefined || options.valueFile || options.valueStdin)) {
+    throw new Error(`--generate-secret makes the value for ${key}: do not also pass one`)
+  }
+  if (generate && options.update) {
+    throw new Error(
+      `--generate-secret creates ${key}; to replace an existing variable's value, delete it first or pass the new value with --update`
+    )
+  }
+  if (!generate && sourcedValue === undefined && !process.stdin.isTTY) {
+    throw new Error(
+      `Missing the value for ${key}: pass --value-file <path>, --value-stdin, or <value> (stdin is not a terminal, so it cannot be prompted for)`
+    )
+  }
+
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(projectFlag)
+  const resolved = await resolveProjectFlag(projectFlag)
   const project = resolved.slug
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
-  }
 
   // Get environments first
   const [existingVars, envs] = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
+    const projectId = resolved.id
 
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
@@ -607,17 +747,23 @@ async function setEnvVar(
 
   if (envs.length === 0) {
     errorOutput('No environments found. Create an environment first.')
+    process.exitCode = 1
     return
   }
 
   // Check if variable already exists
   const existingVar = existingVars.find(v => v.key === key)
+  if (generate && existingVar) {
+    // Nothing was generated: fail, so a script does not go on with the
+    // old value.
+    throw new Error(`${key} already exists; --generate-secret only creates a new variable`)
+  }
 
-  // Get value if not provided
-  const actualValue = value ?? await promptText({
-    message: `Value for ${key}`,
-    required: true,
-  })
+  // Prompt only when no source was given; mask the input for a secret. A
+  // generated secret has no value here: the server makes it.
+  const actualValue = generate ? '' : sourcedValue ?? (options.secret
+    ? await promptPassword({ message: `Value for ${key} (secret)` })
+    : await promptText({ message: `Value for ${key}`, required: true }))
 
   // Determine which environments to use
   let environmentIds: number[]
@@ -647,21 +793,18 @@ async function setEnvVar(
     if (existingVar && options.update) {
       environmentIds = existingVar.environments.map(e => e.id)
     } else {
-      const selected = await promptCheckbox({
-        message: 'Select environments',
-        choices,
-      })
-      environmentIds = selected
+      environmentIds = await pickEnvironments(choices)
     }
   }
 
-  const projectId = await getProjectId(project)
+  const projectId = resolved.id
   const includeInPreview = resolvePreviewInclusion(options.preview, options.update, existingVar?.include_in_preview)
 
+  let saved: EnvironmentVariableResponse | undefined
   if (existingVar && options.update) {
     // Update existing variable
     await withSpinner(`Updating ${key}...`, async () => {
-      const { error } = await updateEnvironmentVariable({
+      const { data, error } = await updateEnvironmentVariable({
         client,
         path: { project_id: projectId, var_id: existingVar.id },
         body: {
@@ -676,12 +819,13 @@ async function setEnvVar(
         },
       })
       if (error) throw new Error(getErrorMessage(error))
+      saved = data
     })
     success(`Updated ${key}${options.secret ? ' (secret)' : ''}`)
   } else {
     // Create new variable
     await withSpinner(`Setting ${key}...`, async () => {
-      const { error } = await createEnvironmentVariable({
+      const { data, error } = await createEnvironmentVariable({
         client,
         path: { project_id: projectId },
         body: {
@@ -689,18 +833,53 @@ async function setEnvVar(
           value: actualValue,
           environment_ids: environmentIds,
           include_in_preview: includeInPreview,
-          ...(options.secret ? { is_secret: true } : {}),
+          ...(options.secret || generate ? { is_secret: true } : {}),
+          ...(generate ? { generate } : {}),
         },
       })
       if (error) throw new Error(getErrorMessage(error))
+      saved = data
     })
-    success(`Set ${key}${options.secret ? ' (secret)' : ''}`)
+    success(`Set ${key}${generate ? ' (generated secret)' : options.secret ? ' (secret)' : ''}`)
+  }
+
+  if (saved?.secret_suggestion) {
+    warning(
+      `${saved.secret_suggestion.message}. Consider rotating it and storing it as a secret: ` +
+        `temps environments vars set ${key} --update --secret --value-file <path>`
+    )
   }
 
   info(`Environments: ${envs.filter(e => environmentIds.includes(e.id)).map(e => e.name).join(', ')}`)
   info(includeInPreview
     ? 'Current and future preview environments are also included.'
     : 'Other and future preview environments are excluded (use --preview to include them).')
+}
+
+/**
+ * The interactive environment picker. When stdin is not a terminal (the value
+ * was piped in, e.g. `op read … | temps environments vars set KEY --value-stdin`)
+ * it prompts on the controlling terminal instead; with no terminal at all it
+ * fails, since an unanswerable prompt would otherwise end the command silently.
+ */
+export async function pickEnvironments(
+  choices: Array<{ name: string; value: number }>,
+  openTerminal: () => tty.ReadStream = () => new tty.ReadStream(fs.openSync('/dev/tty', 'r'))
+): Promise<number[]> {
+  if (process.stdin.isTTY) return promptCheckbox({ message: 'Select environments', choices })
+  let input: tty.ReadStream
+  try {
+    input = openTerminal()
+  } catch {
+    throw new Error(
+      'stdin is not a terminal, so the environments cannot be picked interactively: pass --environments <names>'
+    )
+  }
+  try {
+    return await promptCheckbox({ message: 'Select environments', choices }, { input, output: process.stderr })
+  } finally {
+    input.destroy()
+  }
 }
 
 export function resolvePreviewInclusion(
@@ -719,9 +898,10 @@ async function deleteEnvVar(
   await requireAuth()
   await setupClient()
 
-  const [vars, environments] = await withSpinner('Fetching variables...', async () => {
-    const projectId = await getProjectId(project)
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
 
+  const [vars, environments] = await withSpinner('Fetching variables...', async () => {
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -797,12 +977,10 @@ async function deleteEnvVar(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
-
-  const projectId = await getProjectId(project)
 
   await withSpinner(`Deleting ${key}...`, async () => {
     const { error } = await deleteEnvironmentVariable({
@@ -822,6 +1000,9 @@ async function importEnvVars(
 ): Promise<void> {
   await requireAuth()
   await setupClient()
+
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
 
   // Default to .env in current directory
   const filePath = file ?? '.env'
@@ -846,8 +1027,6 @@ async function importEnvVars(
 
   // Get environments
   const [existingVars, envs] = await withSpinner('Fetching environments...', async () => {
-    const projectId = await getProjectId(project)
-
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -898,97 +1077,32 @@ async function importEnvVars(
     })
     environmentIds = selected
   }
-
-  const projectId = await getProjectId(project)
-  let created = 0
-  let updated = 0
-  let skipped = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = existingVars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: projectId, var_id: existing.id },
-            body: {
-              key,
-              value,
-              environment_ids: environmentIds,
-              include_in_preview: true,
-            },
-          })
-          updated++
-        } catch (e) {
-          warning(`Failed to update ${key}: ${getErrorMessage(e)}`)
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
-          client,
-          path: { project_id: projectId },
-          body: {
-            key,
-            value,
-            environment_ids: environmentIds,
-            include_in_preview: true,
-          },
-        })
-        created++
-      } catch (e) {
-        warning(`Failed to create ${key}: ${getErrorMessage(e)}`)
-      }
-    }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
   }
 
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    existingVars,
+    Boolean(options.overwrite),
+    envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(projectId, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
+    failure,
+  )
+
   newline()
-  success(`Import complete: ${created} created, ${updated} updated, ${skipped} skipped`)
+  const summary = `${created} created, ${updated} updated, ${skipped} skipped`
+  if (failed > 0) failure(`Import incomplete: ${summary}, ${failed} failed`)
+  else success(`Import complete: ${summary}`)
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }
-}
-
-/**
- * Resolve real plaintext values for a set of variables.
- *
- * The list endpoint deliberately masks every value as `***` so a bulk read can
- * never become a credential dump — plaintext is only available one key at a
- * time through the audited reveal endpoint. Anything that writes a .env file
- * has to go through here, or it writes `KEY=***` over the user's real config.
- *
- * Secrets are skipped by the caller (they have no readable value at all).
- * A failed reveal is reported, never silently substituted.
- */
-async function resolveEnvVarValues(
-  projectId: number,
-  vars: EnvironmentVariableResponse[],
-  environmentId?: number
-): Promise<{ resolved: Map<number, string>; failed: string[] }> {
-  // Keyed by row id, not key: the same name can exist as separate rows in
-  // separate environments, and keying by name would print one row's value
-  // under the other's line.
-  const resolved = new Map<number, string>()
-  const failed: string[] = []
-
-  for (const v of vars) {
-    const result = await getEnvironmentVariableValue({
-      client,
-      path: { project_id: projectId, key: v.key },
-      query: { environment_id: environmentId, var_id: v.id },
-    })
-    if (result.error || !result.data) {
-      failed.push(v.key)
-      continue
-    }
-    resolved.set(v.id, result.data.value)
-  }
-
-  return { resolved, failed }
 }
 
 async function exportEnvVars(
@@ -998,9 +1112,9 @@ async function exportEnvVars(
   await requireAuth()
   await setupClient()
 
-  const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
-    const projectId = await getProjectId(project)
+  const projectId = (await resolveProjectFlag(project)).id
 
+  const [vars, environments] = await withSpinner('Fetching environment variables...', async () => {
     const [varsResult, envsResult] = await Promise.all([
       getEnvironmentVariables({
         client,
@@ -1015,7 +1129,7 @@ async function exportEnvVars(
     if (varsResult.error) throw new Error(getErrorMessage(varsResult.error))
     if (envsResult.error) throw new Error(getErrorMessage(envsResult.error))
 
-    return [projectId, varsResult.data ?? [], envsResult.data ?? []] as const
+    return [varsResult.data ?? [], envsResult.data ?? []] as const
   })
 
   let filteredVars = vars
@@ -1068,7 +1182,7 @@ async function exportEnvVars(
   if (failed.length > 0) {
     errorOutput(
       `Could not read ${failed.length} value(s): ${failed.join(', ')}. ` +
-        'Reading plaintext needs the secrets:read permission. Nothing was written — ' +
+        'Reading plaintext needs the secrets:read or environments:write permission. Nothing was written — ' +
         'a partial export would silently blank these variables.'
     )
     // Non-zero exit so `export -o .env && deploy` cannot march on with a stale
@@ -1196,8 +1310,8 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  const projectId = await getProjectId(resolved.slug)
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
 
   // Find environment by slug
   const envs = await withSpinner('Fetching environments...', async () => {
@@ -1249,6 +1363,9 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
     success(`Resources updated for ${resolved.slug}/${environment}`)
     newline()
     displayResources(updatedEnv)
+    for (const message of await placementWarnings(targetEnv.id)) {
+      warning(message)
+    }
   } else {
     // Display current resources
     if (options.json) {
@@ -1267,6 +1384,26 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
     header(`${icons.folder} Resources for ${resolved.slug}/${environment}`)
     newline()
     displayResources(targetEnv)
+  }
+}
+
+/**
+ * What the scheduler warns about placing the environment with its new
+ * resources, e.g. a replica that needs more memory than a best-effort node
+ * has in total. Advisory: when the dry run is not available to this token
+ * (it needs settings access) the update has still succeeded, so nothing is
+ * printed.
+ */
+async function placementWarnings(environmentId: number): Promise<string[]> {
+  try {
+    const { data, error } = await adminExplainEnvironmentPlacement({
+      client,
+      path: { environment_id: environmentId },
+    })
+    if (error || !data) return []
+    return data.warnings
+  } catch {
+    return []
   }
 }
 
@@ -1322,8 +1459,8 @@ async function timeoutsCmd(environment: string, options: TimeoutsOptions): Promi
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  const projectId = await getProjectId(resolved.slug)
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
 
   const envs = await withSpinner('Fetching environments...', async () => {
     const { data, error } = await getEnvironments({
@@ -1480,13 +1617,9 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
     return
   }
 
-  const resolved = await requireProjectSlug(options.project)
+  const resolved = await resolveProjectFlag(options.project)
 
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-
-  const projectId = await getProjectId(resolved.slug)
+  const projectId = resolved.id
 
   const envs = await withSpinner('Fetching environments...', async () => {
     const { data, error } = await getEnvironments({
@@ -1564,6 +1697,96 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
   newline()
 }
 
+// ============ Container Exec Command ============
+
+interface ContainerExecOptions {
+  project?: string
+  enable?: boolean
+  disable?: boolean
+  json?: boolean
+}
+
+export function describeContainerExec(enabled: boolean | null | undefined): string {
+  return enabled === true
+    ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
+    : colors.muted('refused')
+}
+
+async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
+  if (options.enable && options.disable) {
+    errorOutput('Pass only one of --enable or --disable')
+    return
+  }
+
+  await requireAuth()
+  await setupClient()
+
+  // `--project 4` is the project with ID 4, not a slug lookup for "4".
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
+
+  const envs = await withSpinner('Fetching environments...', async () => {
+    const { data, error } = await getEnvironments({
+      client,
+      path: { project_id: projectId },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+
+  const targetEnv = envs.find(
+    e => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()
+  )
+  if (!targetEnv) {
+    errorOutput(`Environment "${environment}" not found`)
+    info(`Available environments: ${envs.map(e => e.slug).join(', ')}`)
+    return
+  }
+
+  if (!options.enable && !options.disable) {
+    const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    if (options.json) {
+      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      return
+    }
+    newline()
+    header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
+    newline()
+    keyValue('Exec and terminal', describeContainerExec(enabled))
+    newline()
+    info('Set it with --enable or --disable')
+    newline()
+    return
+  }
+
+  const nextValue = options.enable === true
+  const updatedEnv = await withSpinner('Updating container exec...', async () => {
+    const { data, error } = await updateEnvironmentSettings({
+      client,
+      path: { project_id: projectId, env_id: targetEnv.id },
+      body: { container_exec_enabled: nextValue },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+  const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+
+  if (options.json) {
+    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    return
+  }
+
+  newline()
+  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  newline()
+  keyValue('Exec and terminal', describeContainerExec(enabled))
+  if (enabled) {
+    newline()
+    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
+  }
+  newline()
+}
+
 // ============ Scale Command ============
 
 /** Validate a --replicas value. Zero is allowed (scale to nothing); negative
@@ -1585,8 +1808,20 @@ export function parseReplicaCount(
 }
 
 async function scaleCmd(
-  options: { project?: string; environment: string; replicas?: string; json?: boolean }
+  options: { project?: string; environment: string; replicas?: string; loadBalancing?: string; json?: boolean }
 ): Promise<void> {
+  let routing: NonNullable<Parameters<typeof updateEnvironmentSettings>[0]>['body'] = {}
+  if (options.loadBalancing !== undefined) {
+    try {
+      const parsed = JSON.parse(options.loadBalancing)
+      if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('Expected a policy object or null')
+      routing = { load_balancing: parsed }
+    } catch {
+      errorOutput('Invalid --load-balancing JSON: expected a policy object or null')
+      process.exitCode = 1
+      return
+    }
+  }
   // Validate before any network call so a bad count fails fast and non-zero.
   const parsedReplicas = options.replicas !== undefined ? parseReplicaCount(options.replicas) : undefined
   if (parsedReplicas && 'error' in parsedReplicas) {
@@ -1598,14 +1833,10 @@ async function scaleCmd(
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
+  const resolved = await resolveProjectFlag(options.project)
 
   const environment = options.environment
-  const projectId = await getProjectId(resolved.slug)
+  const projectId = resolved.id
 
   // Find environment by slug
   const envs = await withSpinner('Fetching environments...', async () => {
@@ -1627,18 +1858,18 @@ async function scaleCmd(
     return
   }
 
-  if (parsedReplicas) {
+  if (parsedReplicas || options.loadBalancing !== undefined) {
     // Set replicas
-    const replicaCount = parsedReplicas.replicas
-    if (parsedReplicas.warning) {
+    const replicaCount = parsedReplicas?.replicas
+    if (parsedReplicas?.warning) {
       warning(parsedReplicas.warning)
     }
 
-    const updatedEnv = await withSpinner(`Scaling to ${replicaCount} replica${replicaCount !== 1 ? 's' : ''}...`, async () => {
+    const updatedEnv = await withSpinner(options.loadBalancing !== undefined ? 'Updating replica routing...' : `Scaling to ${replicaCount} replica${replicaCount !== 1 ? 's' : ''}...`, async () => {
       const { data, error } = await updateEnvironmentSettings({
         client,
         path: { project_id: projectId, env_id: targetEnv.id },
-        body: { replicas: replicaCount },
+        body: { ...routing, ...(replicaCount !== undefined ? { replicas: replicaCount } : {}) },
       })
       if (error) throw new Error(getErrorMessage(error))
       return data
@@ -1648,14 +1879,15 @@ async function scaleCmd(
       json({
         environment: updatedEnv?.slug,
         replicas: updatedEnv?.deployment_config?.replicas ?? 1,
+        load_balancing: updatedEnv?.deployment_config?.loadBalancing ?? null,
       })
       return
     }
 
     newline()
-    success(`Scaled ${resolved.slug}/${environment} to ${replicaCount} replica${replicaCount !== 1 ? 's' : ''}`)
+    success(options.loadBalancing !== undefined ? `Updated routing for ${resolved.slug}/${environment}` : `Scaled ${resolved.slug}/${environment} to ${replicaCount} replica${replicaCount !== 1 ? 's' : ''}`)
     newline()
-    info(`Note: Scaling takes effect on the next deployment or restart`)
+    info(options.loadBalancing !== undefined ? 'Routing changes apply on the next route-table refresh.' : 'Note: Scaling takes effect on the next deployment or restart')
   } else {
     // Display current replicas
     const currentReplicas = targetEnv.deployment_config?.replicas ?? 1
@@ -1664,6 +1896,7 @@ async function scaleCmd(
       json({
         environment: targetEnv.slug,
         replicas: currentReplicas,
+        load_balancing: targetEnv.deployment_config?.loadBalancing ?? null,
       })
       return
     }
@@ -1708,8 +1941,10 @@ async function listCrons(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronsList = await withSpinner('Fetching cron jobs...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getEnvironmentCrons({
@@ -1754,6 +1989,9 @@ async function showCron(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronId = parseInt(options.id, 10)
   if (isNaN(cronId)) {
     errorOutput('Cron job ID must be a number')
@@ -1761,7 +1999,6 @@ async function showCron(
   }
 
   const cron = await withSpinner('Fetching cron job...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getCronById({
@@ -1805,6 +2042,9 @@ async function listCronExecutions(
   await requireAuth()
   await setupClient()
 
+  const resolved = await resolveProjectFlag(project)
+  const projectId = resolved.id
+
   const cronId = parseInt(options.id, 10)
   if (isNaN(cronId)) {
     errorOutput('Cron job ID must be a number')
@@ -1815,7 +2055,6 @@ async function listCronExecutions(
   const perPage = options.perPage ? parseInt(options.perPage, 10) : undefined
 
   const executions = await withSpinner('Fetching cron executions...', async () => {
-    const projectId = await getProjectId(project)
     const envId = await resolveEnvironmentId(projectId, environment)
 
     const { data, error } = await getCronExecutions({
@@ -1845,8 +2084,11 @@ async function listCronExecutions(
     { header: 'ID', key: 'id', color: (v) => colors.muted(String(v)) },
     {
       header: 'Status',
-      accessor: (e) => String(e.status_code),
+      accessor: formatCronRunStatus,
       color: (v) => {
+        if (v === 'running') return colors.warning(v)
+        if (v === 'skipped') return colors.muted(v)
+        if (v === 'failed') return colors.error(v)
         const code = parseInt(v, 10)
         if (code >= 200 && code < 300) return colors.success(v)
         if (code >= 400) return colors.error(v)
@@ -1856,7 +2098,7 @@ async function listCronExecutions(
     { header: 'URL', key: 'url', color: (v) => colors.primary(v) },
     {
       header: 'Response Time',
-      accessor: (e) => `${e.response_time_ms}ms`,
+      accessor: formatCronRunDuration,
     },
     { header: 'Executed At', key: 'executed_at' },
     {
@@ -1868,6 +2110,26 @@ async function listCronExecutions(
 
   printTable(executions, columns, { style: 'minimal' })
   newline()
+}
+
+type CronRun = Pick<CronExecutionInfo, 'state' | 'status_code' | 'response_time_ms'>
+
+/**
+ * What the Status column says about one cron run. A call still waiting for its
+ * answer and a skipped occurrence have no status code (the API sends 0), so
+ * they show their state instead; a run that failed without an answer shows
+ * `failed` rather than a status of 0.
+ */
+export function formatCronRunStatus(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return e.state
+  if (e.status_code > 0) return String(e.status_code)
+  return e.state
+}
+
+/** How long the run took, or `-` while it has no answer yet or was never made. */
+export function formatCronRunDuration(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return '-'
+  return `${e.response_time_ms}ms`
 }
 
 // Helper function to parse .env file content

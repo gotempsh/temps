@@ -82,15 +82,20 @@ export function comparatorSymbol(comparator: string): string {
  * Today only `static` rules exist; the fallback covers future kinds
  * (anomaly/forecast/outlier/auto_watch) without breaking the row.
  */
-export function alertSummary(rule: OtelMetricAlertRuleResponse): string {
-  const agg = aggregationLabel(rule.aggregation)
+export function alertSummary(
+  rule: OtelMetricAlertRuleResponse,
+  /** What the rule watches, when it is not a metric ("Visitors"). */
+  subject?: string | null
+): string {
+  const what =
+    subject ?? `${aggregationLabel(rule.aggregation)} ${rule.metric_name}`
   const cfg = rule.detection_config
   if (cfg.kind === 'static') {
-    return `${agg} ${rule.metric_name} ${comparatorSymbol(cfg.comparator)} ${cfg.threshold} · ${rule.severity}`
+    return `${what} ${comparatorSymbol(cfg.comparator)} ${cfg.threshold} · ${rule.severity}`
   }
   if (cfg.kind === 'anomaly') {
     // e.g. `avg http.server.duration · anomaly ±3σ · warning`
-    return `${agg} ${rule.metric_name} · anomaly ±${cfg.deviations}σ · ${rule.severity}`
+    return `${what} · anomaly ±${cfg.deviations}σ · ${rule.severity}`
   }
-  return `${agg} ${rule.metric_name} · ${cfg.kind} · ${rule.severity}`
+  return `${what} · ${cfg.kind} · ${rule.severity}`
 }

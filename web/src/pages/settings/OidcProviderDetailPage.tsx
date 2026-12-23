@@ -23,6 +23,7 @@ import {
   providerToFormValues,
 } from '@/components/settings/oidc-provider-constants'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { PageHeader } from '@/components/layout/PageContainer'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -43,7 +44,12 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   AlertCircle,
   ArrowLeft,
@@ -57,6 +63,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { ScrollRegion } from '@/components/ui/scroll-region'
+import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 
 /**
  * ADR-045 §4: tooltip shown on the disabled delete control for the provider
@@ -75,7 +82,7 @@ function formatDate(iso: string): string {
 }
 
 export function OidcProviderDetailPage() {
-  usePageTitle('SSO Provider')
+  usePageTitle('SSO provider')
   const params = useParams<{ providerId: string }>()
   const providerId = Number(params.providerId)
   const navigate = useNavigate()
@@ -91,9 +98,14 @@ export function OidcProviderDetailPage() {
   const provider: OidcProviderResponse | undefined =
     providersQuery.data?.find((p) => p.id === providerId) ?? undefined
 
+  const [usersPage, setUsersPage] = useState(1)
   const usersQuery = useQuery({
-    ...listOidcProviderUsersOptions({ path: { provider_id: providerId } }),
+    ...listOidcProviderUsersOptions({
+      path: { provider_id: providerId },
+      query: { page: usersPage, page_size: PROVIDER_USERS_PER_PAGE },
+    }),
     enabled: Number.isFinite(providerId) && providerId > 0,
+    placeholderData: keepPreviousData,
   })
 
   const redirectUri = useMemo(() => getOidcRedirectUri(), [])
@@ -213,7 +225,7 @@ export function OidcProviderDetailPage() {
   return (
     <div className="space-y-6">
       {verificationDialog}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+      <div>
         <div className="flex items-start gap-3">
           <Button
             variant="ghost"
@@ -223,24 +235,25 @@ export function OidcProviderDetailPage() {
           >
             <ArrowLeft className="h-4 w-4" />
           </Button>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-semibold tracking-tight">
-                {provider.name}
-              </h1>
-              <Badge variant="outline">{provider.template}</Badge>
-              {provider.managed_by_cloud && (
-                <Badge className="gap-1">
-                  <Cloud className="h-3 w-3" aria-hidden="true" />
-                  Managed by Temps Cloud
-                </Badge>
-              )}
-              {!provider.enabled && <Badge variant="secondary">Disabled</Badge>}
-            </div>
-            <p className="text-sm text-muted-foreground">
-              {provider.issuer_url}
-            </p>
-          </div>
+          <PageHeader
+            className="min-w-0 flex-1"
+            title={provider.name}
+            verdict={
+              <>
+                <Badge variant="outline">{provider.template}</Badge>
+                {provider.managed_by_cloud && (
+                  <Badge className="gap-1">
+                    <Cloud className="h-3 w-3" aria-hidden="true" />
+                    Managed by Temps Cloud
+                  </Badge>
+                )}
+                {!provider.enabled && (
+                  <Badge variant="secondary">Disabled</Badge>
+                )}
+              </>
+            }
+            description={provider.issuer_url}
+          />
         </div>
       </div>
 
@@ -287,7 +300,10 @@ export function OidcProviderDetailPage() {
             ? problemMessage(usersQuery.error, 'Failed to load users')
             : null
         }
-        users={usersQuery.data ?? []}
+        users={usersQuery.data?.items ?? []}
+        page={usersPage}
+        total={usersQuery.data?.total ?? 0}
+        onPageChange={setUsersPage}
       />
 
       <ConfirmDeleteDialog
@@ -445,14 +461,23 @@ function ProviderEditor({
   )
 }
 
+/** Users listed per page on a provider, newest first. */
+const PROVIDER_USERS_PER_PAGE = 20
+
 function UsersForProviderCard({
   loading,
   error,
   users,
+  page,
+  total,
+  onPageChange,
 }: {
   loading: boolean
   error: string | null
   users: OidcProviderUserResponse[]
+  page: number
+  total: number
+  onPageChange: (page: number) => void
 }) {
   return (
     <Card>
@@ -488,56 +513,68 @@ function UsersForProviderCard({
             </p>
           </div>
         ) : (
-          <ScrollRegion regionLabel="Users who signed in through this provider, scrollable">
-            <table className="w-full min-w-[640px] text-sm">
-              <thead>
-                <tr className="text-left text-xs uppercase text-muted-foreground">
-                  <th className="px-2 py-2 font-medium">User</th>
-                  <th className="px-2 py-2 font-medium">IdP subject</th>
-                  <th className="hidden px-2 py-2 font-medium md:table-cell">
-                    First seen
-                  </th>
-                  <th className="px-2 py-2 text-right font-medium">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {users.map((user) => (
-                  <tr key={user.id}>
-                    <td className="px-2 py-2">
-                      <Link
-                        to={`/settings/users/${user.id}`}
-                        className="hover:underline"
-                      >
-                        <div className="font-medium">{user.name}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {user.email}
-                        </div>
-                      </Link>
-                    </td>
-                    <td className="px-2 py-2 font-mono text-xs text-muted-foreground">
-                      {user.oidc_subject ?? '—'}
-                    </td>
-                    <td className="hidden px-2 py-2 text-xs text-muted-foreground md:table-cell">
-                      {formatDate(user.created_at)}
-                    </td>
-                    <td className="px-2 py-2 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        {user.mfa_enabled && (
-                          <Badge variant="outline" className="gap-1">
-                            <ShieldCheck className="h-3 w-3" />
-                            MFA
-                          </Badge>
-                        )}
-                        {!user.email_verified && (
-                          <Badge variant="secondary">Unverified</Badge>
-                        )}
-                      </div>
-                    </td>
+          <>
+            <ScrollRegion regionLabel="Users who signed in through this provider, scrollable">
+              <table className="w-full min-w-[640px] text-sm">
+                <thead>
+                  <tr className="text-left text-xs uppercase text-muted-foreground">
+                    <th className="px-2 py-2 font-medium">User</th>
+                    <th className="px-2 py-2 font-medium">IdP subject</th>
+                    <th className="hidden px-2 py-2 font-medium md:table-cell">
+                      First seen
+                    </th>
+                    <th className="px-2 py-2 text-right font-medium">Status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </ScrollRegion>
+                </thead>
+                <tbody className="divide-y">
+                  {users.map((user) => (
+                    <tr key={user.id}>
+                      <td className="px-2 py-2">
+                        <Link
+                          to={`/settings/users/${user.id}`}
+                          className="hover:underline"
+                        >
+                          <div className="font-medium">{user.name}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {user.email}
+                          </div>
+                        </Link>
+                      </td>
+                      <td className="px-2 py-2 font-mono text-xs text-muted-foreground">
+                        {user.oidc_subject ?? '—'}
+                      </td>
+                      <td className="hidden px-2 py-2 text-xs text-muted-foreground md:table-cell">
+                        {formatDate(user.created_at)}
+                      </td>
+                      <td className="px-2 py-2 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          {user.mfa_enabled && (
+                            <Badge variant="outline" className="gap-1">
+                              <ShieldCheck className="h-3 w-3" />
+                              MFA
+                            </Badge>
+                          )}
+                          {!user.email_verified && (
+                            <Badge variant="secondary">Unverified</Badge>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </ScrollRegion>
+            {total > PROVIDER_USERS_PER_PAGE && (
+              <ResponsivePagination
+                page={page}
+                pageSize={PROVIDER_USERS_PER_PAGE}
+                total={total}
+                totalPages={Math.ceil(total / PROVIDER_USERS_PER_PAGE)}
+                onPageChange={onPageChange}
+                ariaLabel="Provider user pagination"
+              />
+            )}
+          </>
         )}
       </CardContent>
     </Card>

@@ -9,11 +9,15 @@ import type { ImportSource, ImportSourceInfo, WorkloadDescriptor, ImportCredenti
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptSelect, promptConfirm, promptText } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, error as printError } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, error as printError, cancelled } from '../../ui/output.js'
 import { resolveCredentials, describeCredentials, type CredentialFlags } from './credentials.js'
 import { displayImportPlan } from './plan-display.js'
 import { displayExecuteResult } from './execute-display.js'
+import { announceStart, NO_START_HELP, requireNoStartSupport } from './start-choice.js'
 import { runVercelMigrationWizard } from '../migrate/index.js'
+import { addCredentialSources } from '../../lib/value-source.js'
+import { fieldFlags } from '../../lib/endpoint.js'
+import type { CreatePlanRequest, ImportSelector } from '../../api/types.gen.js'
 
 const VERCEL_SOURCE: ImportSourceInfo = {
   source: 'vercel',
@@ -55,6 +59,7 @@ interface RunOptions extends CommonSourceOptions {
   preset?: string
   directory?: string
   branch?: string
+  start: boolean
   dryRun?: boolean
   yes?: boolean
 }
@@ -63,6 +68,19 @@ interface StatusOptions {
   sessionId: string
   json?: boolean
 }
+
+/** Narrow what discovery returns. */
+const SELECTOR = fieldFlags<ImportSelector>({
+  name_pattern: { kind: 'string', help: 'Only workloads whose name matches this glob or pattern' },
+  status_filter: { kind: 'strings', help: 'Only workloads in this state, e.g. running (repeatable)' },
+  workload_type_filter: { kind: 'strings', help: 'Only workloads of this type, e.g. container or static-site (repeatable)' },
+  label_filter: { kind: 'json', help: 'Only workloads with these labels, as a JSON object, e.g. {"env":"prod"}' },
+  limit: { kind: 'int', help: 'Return at most this many workloads' },
+})
+
+const PLAN_EXTRA = fieldFlags<CreatePlanRequest>({
+  repository_id: { kind: 'int', help: 'Connected repository to detect the build preset from' },
+})
 
 export function registerImportsCommands(program: Command): void {
   const imports = program
@@ -78,7 +96,7 @@ export function registerImportsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(listSourcesAction)
 
-  imports
+  const discoverCommand = imports
     .command('discover')
     .description('Discover workloads from a source')
     .option('-s, --source <source>', 'Import source (coolify, dokploy, caprover, portainer, kubernetes, kamal, docker)')
@@ -89,8 +107,10 @@ export function registerImportsCommands(program: Command): void {
     .option('--deploy-yml <path>', 'Path to config/deploy.yml (kamal source)')
     .option('--json', 'Output in JSON format')
     .action(discoverAction)
+  SELECTOR.addTo(discoverCommand)
+  addCredentialSources(discoverCommand, [{ flag: 'token', what: 'the source API token or admin password' }])
 
-  imports
+  const planCommand = imports
     .command('plan')
     .description('Discover a source, pick a workload, and show the import plan')
     .option('-s, --source <source>', 'Import source')
@@ -101,8 +121,11 @@ export function registerImportsCommands(program: Command): void {
     .option('--kubeconfig <path>', 'Path to a kubeconfig file (kubernetes source)')
     .option('--deploy-yml <path>', 'Path to config/deploy.yml (kamal source)')
     .action(planAction)
+  SELECTOR.addTo(planCommand)
+  PLAN_EXTRA.addTo(planCommand)
+  addCredentialSources(planCommand, [{ flag: 'token', what: 'the source API token or admin password' }])
 
-  imports
+  const runCommand = imports
     .command('run')
     .description('Guided end-to-end migration: discover, plan, review, and execute')
     .option('-s, --source <source>', 'Import source (vercel, coolify, dokploy, caprover, portainer, kubernetes, kamal, docker)')
@@ -116,9 +139,13 @@ export function registerImportsCommands(program: Command): void {
     .option('--preset <preset>', 'Build preset (defaults to "nixpacks" for git sources, "dockerfile" otherwise)')
     .option('--directory <dir>', 'Project subdirectory', '.')
     .option('--branch <branch>', 'Branch to deploy', 'main')
+    .option('--no-start', NO_START_HELP)
     .option('--dry-run', 'Plan only — do not create or deploy anything')
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .action(runAction)
+  SELECTOR.addTo(runCommand)
+  PLAN_EXTRA.addTo(runCommand)
+  addCredentialSources(runCommand, [{ flag: 'token', what: 'the source API token or admin password' }])
 
   imports
     .command('execute')
@@ -128,6 +155,7 @@ export function registerImportsCommands(program: Command): void {
     .option('--preset <preset>', 'Build preset', 'nixpacks')
     .option('--directory <dir>', 'Project subdirectory', '.')
     .option('--branch <branch>', 'Branch to deploy', 'main')
+    .option('--no-start', NO_START_HELP)
     .option('--dry-run', 'Plan only — do not create or deploy anything')
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .action(executeSessionAction)
@@ -196,9 +224,16 @@ async function pickSourceForMigration(preselected: string | undefined): Promise<
   return allSources.find((s) => s.source === source) as ImportSourceInfo
 }
 
-async function discover(source: ImportSource, credentials: ImportCredentials): Promise<WorkloadDescriptor[]> {
+async function discover(
+  source: ImportSource,
+  credentials: ImportCredentials,
+  selector: ImportSelector,
+): Promise<WorkloadDescriptor[]> {
   const { data, error } = await withSpinner(`Discovering workloads from ${source}...`, () =>
-    discoverWorkloads({ client, body: { source, credentials } }),
+    discoverWorkloads({
+      client,
+      body: { source, credentials, ...(Object.keys(selector).length > 0 && { selector }) },
+    }),
   )
   if (error) throw new Error(getErrorMessage(error))
   return data?.workloads ?? []
@@ -270,12 +305,13 @@ async function listSourcesAction(options: SourcesOptions): Promise<void> {
 }
 
 async function discoverAction(options: DiscoverOptions): Promise<void> {
+  const selector = await SELECTOR.read(options)
   await requireAuth()
   await setupClient()
 
   const sourceInfo = await pickSource(options.source)
   const credentials = await resolveCredentials(sourceInfo.source, options)
-  const workloads = await discover(sourceInfo.source, credentials)
+  const workloads = await discover(sourceInfo.source, credentials, selector)
 
   if (options.json) {
     json({ workloads })
@@ -286,12 +322,14 @@ async function discoverAction(options: DiscoverOptions): Promise<void> {
 }
 
 async function planAction(options: PlanOptions): Promise<void> {
+  const selector = await SELECTOR.read(options)
+  const planExtra = await PLAN_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
   const sourceInfo = await pickSource(options.source)
   const credentials = await resolveCredentials(sourceInfo.source, options)
-  const workloads = await discover(sourceInfo.source, credentials)
+  const workloads = await discover(sourceInfo.source, credentials, selector)
   if (workloads.length === 0) {
     warning('No workloads discovered from this source')
     return
@@ -301,7 +339,7 @@ async function planAction(options: PlanOptions): Promise<void> {
   const planResult = await withSpinner(`Creating import plan for ${workload.name ?? workload.id}...`, async () => {
     const { data, error } = await createPlan({
       client,
-      body: { source: sourceInfo.source, workload_id: workload.id, credentials },
+      body: { source: sourceInfo.source, workload_id: workload.id, credentials, ...planExtra },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
@@ -315,10 +353,13 @@ async function planAction(options: PlanOptions): Promise<void> {
   newline()
   info('To execute this plan, run:')
   info(`  temps migrate execute --session-id ${planResult.session_id} --project-name <name>`)
+  info('Add --no-start to import it without starting the application.')
   newline()
 }
 
 async function runAction(options: RunOptions): Promise<void> {
+  const selector = await SELECTOR.read(options)
+  const planExtra = await PLAN_EXTRA.read(options)
   await requireAuth()
   await setupClient()
 
@@ -327,7 +368,13 @@ async function runAction(options: RunOptions): Promise<void> {
   if (sourceInfo.source === 'vercel') {
     // Vercel has no backend importer yet — its migration is a separate,
     // client-side wizard that talks to Vercel's API directly. See
-    // `../migrate/index.ts` for why.
+    // `../migrate/index.ts` for why. Creating its project starts the first
+    // deployment, so it cannot honour --no-start.
+    if (!options.start) {
+      throw new Error(
+        'Nothing was imported: --no-start is not supported for Vercel, whose migration deploys the project as it creates it.',
+      )
+    }
     await runVercelMigrationWizard()
     return
   }
@@ -338,7 +385,7 @@ async function runAction(options: RunOptions): Promise<void> {
     info(`Connecting to ${credDescription}`)
   }
 
-  const workloads = await discover(sourceInfo.source, credentials)
+  const workloads = await discover(sourceInfo.source, credentials, selector)
   if (workloads.length === 0) {
     warning('No workloads discovered from this source')
     return
@@ -349,7 +396,7 @@ async function runAction(options: RunOptions): Promise<void> {
   const planResult = await withSpinner(`Creating import plan for ${workload.name ?? workload.id}...`, async () => {
     const { data, error } = await createPlan({
       client,
-      body: { source: sourceInfo.source, workload_id: workload.id, credentials },
+      body: { source: sourceInfo.source, workload_id: workload.id, credentials, ...planExtra },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
@@ -368,13 +415,17 @@ async function runAction(options: RunOptions): Promise<void> {
     return
   }
 
+  requireNoStartSupport(options.start, planResult.plan)
+  announceStart(options.start, planResult.plan)
   if (!options.yes) {
     const confirmed = await promptConfirm({
-      message: `Execute this import into a new temps project?`,
+      message: options.start
+        ? 'Import into a new temps project and start the application?'
+        : 'Import into a new temps project without starting the application?',
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled — the plan above is not saved after this process exits.')
+      cancelled('Cancelled — the plan above is not saved after this process exits.')
       return
     }
   }
@@ -391,7 +442,9 @@ async function runAction(options: RunOptions): Promise<void> {
   const preset = options.preset ?? defaultPreset
 
   const result = await withSpinner(
-    `Executing import — creating services, deploying, and verifying the app responds (this can take a few minutes)...`,
+    options.start
+      ? 'Executing import — creating services, deploying, and verifying the app responds (this can take a few minutes)...'
+      : 'Executing import — creating the project and services, without starting the application...',
     async () => {
       const { data, error } = await executeImport({
         client,
@@ -402,6 +455,7 @@ async function runAction(options: RunOptions): Promise<void> {
           main_branch: options.branch ?? planResult.plan.deployment.git?.branch ?? 'main',
           preset,
           dry_run: false,
+          start: options.start,
         },
       })
       if (error) throw new Error(getErrorMessage(error))
@@ -419,17 +473,30 @@ async function executeSessionAction(options: {
   preset?: string
   directory?: string
   branch?: string
+  start: boolean
   dryRun?: boolean
   yes?: boolean
 }): Promise<void> {
   await requireAuth()
   await setupClient()
 
+  if (!options.dryRun) {
+    // The notice is part of the stored plan. Not being able to read it must
+    // not stop the import: the general one is shown instead.
+    const { data: session } = await getImportStatus({ client, path: { session_id: options.sessionId } })
+    requireNoStartSupport(options.start, session?.plan)
+    announceStart(options.start, session?.plan)
+  }
+
   if (!options.yes) {
-    warning('This will create real resources (services, a project, a deployment) in temps.')
+    warning(
+      options.start
+        ? 'This will create real resources (services, a project, a deployment) in temps.'
+        : 'This will create real resources (services, a project) in temps.',
+    )
     const confirmed = await promptConfirm({ message: 'Continue?', default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -444,6 +511,7 @@ async function executeSessionAction(options: {
         main_branch: options.branch ?? 'main',
         preset: options.preset ?? 'nixpacks',
         dry_run: options.dryRun ?? false,
+        start: options.start,
       },
     })
     if (error) throw new Error(getErrorMessage(error))
@@ -451,7 +519,7 @@ async function executeSessionAction(options: {
   })
   if (!result) throw new Error('No result returned from execute')
 
-  displayExecuteResult(result)
+  displayExecuteResult(result, { dryRun: options.dryRun })
 }
 
 async function statusAction(options: StatusOptions): Promise<void> {

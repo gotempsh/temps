@@ -22,6 +22,7 @@ import { TunnelLinks } from '@/components/nodes/TunnelLinks'
 import { replicaState } from '@/components/nodes/WorkerTunnels'
 import { Link } from 'react-router'
 import { ingressSetupUrl } from '@/components/nodes/ingress-setup'
+import { ingressLeaseSummary } from '@/lib/ingress-lease'
 import { workerIngressStatus } from '@/lib/worker-ingress'
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -213,6 +214,17 @@ export function WorkerIngressSummary({
           </>
         )}
       </Row>
+      {!workerOff && (
+        <Row label="If the control plane is unreachable">
+          <p>
+            Keeps serving for {ingressLeaseSummary(settings)}
+            <span className="text-muted-foreground">
+              {' '}
+              · a worker removed while unreachable serves until then
+            </span>
+          </p>
+        </Row>
+      )}
     </dl>
   )
 }

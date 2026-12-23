@@ -13,7 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::Problem;
 use temps_core::{DateTime, RequestMetadata};
 use utoipa::{IntoParams, OpenApi, ToSchema};
@@ -61,7 +61,19 @@ pub struct ErrorTrackingApiDoc;
 pub fn configure_routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(super::feedback_handler::routes())
+        .merge(super::attachment_handler::routes())
+        .merge(super::source_control_handler::routes())
+        .merge(super::group_workflow_handler::routes())
+        .merge(super::assignee_handler::routes())
+        .merge(super::activity_handler::routes())
+        .merge(super::saved_search_handler::routes())
+        .merge(super::performance_handler::routes())
+        .merge(super::issue_template_handler::routes())
+        .merge(super::inbound_filter_handler::routes())
+        .merge(super::auto_resolve_handler::routes())
+        .merge(super::event_lookup_handler::routes())
         .merge(super::release_handler::routes())
+        .merge(super::release_health_handler::routes())
         .merge(super::client_outcome_handler::routes())
         .route("/error-groups", get(list_global_error_groups))
         .route(
@@ -110,6 +122,13 @@ pub struct ListErrorGroupsQuery {
     pub sort_by: Option<String>,
     #[serde(default = "default_sort_order")]
     pub sort_order: String,
+    /// Only groups with this assignee: `me` (you, or a team you are in),
+    /// `none`, `user:<id>` or `team:<id>`.
+    pub assignee: Option<String>,
+    /// Case-insensitive text in the title, error type or message.
+    pub search: Option<String>,
+    /// `error` or `performance`; omitted for both.
+    pub issue_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema, IntoParams)]
@@ -128,11 +147,37 @@ pub struct ListErrorEventsQuery {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateErrorGroupRequest {
     pub status: String,
-    /// Assignee (email by convention).
-    /// - `Some("user@example.com")` — sets the assignee.
-    /// - `Some("")` (empty string) — clears the current assignment (sets to null).
-    /// - `null` / field omitted — leaves the existing value unchanged.
+    /// Deprecated: assign by email. Prefer
+    /// `PUT /projects/{project_id}/error-groups/{group_id}/assignee`.
+    /// - `Some("user@example.com")`: assigns the user with that email; an
+    ///   email that is no user's is refused.
+    /// - `Some("")` (empty string): unassigns the group.
+    /// - `null` / field omitted: leaves the assignee unchanged.
+    ///
+    /// The status `assigned` is accepted and stored as `unresolved`.
     pub assigned_to: Option<String>,
+    /// With `status: ignored`: when the group comes back. Omitted, the next
+    /// event reopens it.
+    pub ignore: Option<super::group_workflow_handler::IgnoreConditionsRequest>,
+    /// With `status: resolved` (or `action: resolve`): resolved in the next
+    /// release. Events from the project's newest release at this moment, or
+    /// an older one, or with no release, keep it resolved; an event from a
+    /// newer release reopens it. Fails when the project has no release yet.
+    #[serde(default)]
+    pub in_next_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in the
+    /// project's newest release. An event from it or a newer release reopens
+    /// it; one from an older release, or with no release, does not. Fails
+    /// when the project has no release yet.
+    #[serde(default)]
+    pub in_current_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in this
+    /// release (a version or commit SHA, 1 to 250 characters), seen yet or
+    /// not. An event from it or a newer release reopens it; one from an
+    /// older release, or with no release, does not. At most one of
+    /// `in_next_release`, `in_current_release` and `in_release` is set.
+    #[serde(default)]
+    pub in_release: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema, IntoParams)]
@@ -187,6 +232,10 @@ pub struct ErrorDashboardStatsResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorGroupResponse {
     pub id: i32,
+    /// Short, human ID of the issue (`SLUG-12`): the project slug and a
+    /// per-project number. Paste it in a commit as "Fixes SLUG-12" to resolve
+    /// the issue when the commit is pushed.
+    pub short_id: Option<String>,
     pub title: String,
     pub error_type: String,
     pub message_template: Option<String>,
@@ -194,7 +243,24 @@ pub struct ErrorGroupResponse {
     pub last_seen: String,
     pub total_count: i32,
     pub status: String,
+    /// Deprecated: a free-text assignee from before assignees were users or
+    /// teams, kept read-only when it matched no user. Use `assignee`.
     pub assigned_to: Option<String>,
+    /// The user or team the group is assigned to.
+    pub assignee: Option<crate::services::group_workflow::GroupAssignee>,
+    /// Set when this group was merged into another one. Its events and count
+    /// stay with it so the merge can be undone, it is left out of lists, and
+    /// its future events land in the group named here.
+    pub merged_into_group_id: Option<i32>,
+    /// While the group is ignored with conditions: when it comes back.
+    pub ignore: Option<crate::services::types::GroupIgnoreState>,
+    /// While the group is resolved in the next release: the release it was
+    /// resolved after.
+    pub resolution: Option<crate::services::types::GroupResolutionState>,
+    /// `error`, or `performance` for an issue a trace detector filed: an
+    /// N+1 query, a slow database query, consecutive HTTP calls or an
+    /// oversized payload.
+    pub issue_type: String,
     pub project_id: i32,
     pub environment_id: Option<i32>,
     pub deployment_id: Option<i32>,
@@ -230,6 +296,12 @@ pub struct ErrorEventResponse {
     pub source: Option<String>,
     /// Full error event data (contains raw Sentry event or custom error data)
     pub data: Option<serde_json::Value>,
+    /// The group's short ID (`SLUG-12`), on a single event; `null` in a
+    /// list of one group's events, and for a group an older binary inserted.
+    pub group_short_id: Option<String>,
+    /// Stored attachments of the event, in a list of a group's events;
+    /// `null` on a single event, whose attachments are listed on their own.
+    pub attachment_count: Option<u32>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -276,6 +348,7 @@ impl From<ErrorGroupDomain> for ErrorGroupResponse {
     fn from(group: ErrorGroupDomain) -> Self {
         Self {
             id: group.id,
+            short_id: group.short_id,
             title: group.title,
             error_type: group.error_type,
             message_template: group.message_template,
@@ -284,6 +357,11 @@ impl From<ErrorGroupDomain> for ErrorGroupResponse {
             total_count: group.total_count,
             status: group.status,
             assigned_to: group.assigned_to,
+            assignee: group.assignee,
+            merged_into_group_id: group.merged_into_group_id,
+            ignore: group.ignore,
+            resolution: group.resolution,
+            issue_type: group.issue_type,
             project_id: group.project_id,
             environment_id: group.environment_id,
             deployment_id: group.deployment_id,
@@ -311,6 +389,8 @@ impl From<ErrorEventDomain> for ErrorEventResponse {
             created_at: event.created_at.to_rfc3339(),
             source: event.source,
             data: event.data,
+            group_short_id: None,
+            attachment_count: None,
         }
     }
 }
@@ -327,25 +407,225 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
     fn from(err: ErrorTrackingError) -> Self {
         use temps_core::problemdetails;
         match err {
-            ErrorTrackingError::GroupNotFound
-            | ErrorTrackingError::EventNotFound
-            | ErrorTrackingError::ProjectNotFound => problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Not Found")
-                .with_detail(err.to_string()),
+            ErrorTrackingError::ProjectNotFound { project_id } => {
+                temps_core::api_problems::project_not_found(project_id)
+            }
+            ErrorTrackingError::GroupNotFound | ErrorTrackingError::EventNotFound => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Not Found")
+                    .with_detail(err.to_string())
+            }
+            ErrorTrackingError::GroupsNotFound {
+                project_id,
+                ref group_ids,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-groups-not-found")
+                .title("Error Groups Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("group_ids", group_ids.clone())
+                .build(),
+            ErrorTrackingError::SdkEventNotFound {
+                project_id,
+                ref event_id,
+                searched_days,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-event-not-found")
+                .title("Error Event Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("event_id", event_id.clone())
+                .value("searched_days", searched_days)
+                .build(),
+            ErrorTrackingError::GroupNotInProject {
+                project_id,
+                group_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-group-not-found")
+                .title("Error Group Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("group_id", group_id)
+                .build(),
+            ErrorTrackingError::CommentNotFound {
+                group_id,
+                comment_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-group-comment-not-found")
+                .title("Comment Not Found")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("comment_id", comment_id)
+                .build(),
+            ErrorTrackingError::NotCommentAuthor {
+                group_id,
+                comment_id,
+                ..
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                .type_("https://temps.sh/probs/not-comment-author")
+                .title("Not The Comment's Author")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("comment_id", comment_id)
+                .build(),
+            ErrorTrackingError::SavedSearchNotFound {
+                project_id,
+                saved_search_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-saved-search-not-found")
+                .title("Saved Search Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("saved_search_id", saved_search_id)
+                .build(),
+            ErrorTrackingError::FingerprintsNotInGroup {
+                group_id,
+                ref fingerprints,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/fingerprints-not-in-error-group")
+                .title("Fingerprints Not In Error Group")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("fingerprints", fingerprints.clone())
+                .build(),
+            ErrorTrackingError::GroupAlreadyMerged {
+                group_id,
+                merged_into_group_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-group-already-merged")
+                .title("Error Group Already Merged")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("merged_into_group_id", merged_into_group_id)
+                .build(),
+            ErrorTrackingError::AttachmentNotFound {
+                project_id,
+                attachment_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-attachment-not-found")
+                .title("Attachment Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("attachment_id", attachment_id)
+                .build(),
+            ErrorTrackingError::AttachmentStorageUnavailable { project_id, .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .type_("https://temps.sh/probs/error-attachment-storage-unavailable")
+                    .title("Attachment Storage Unavailable")
+                    .detail(err.to_string())
+                    .value("project_id", project_id)
+                    .value("setup_path", "/storage")
+                    .build()
+            }
+            ErrorTrackingError::IssueLinkNotFound { .. }
+            | ErrorTrackingError::IssueAlreadyLinked { .. }
+            | ErrorTrackingError::IssueLinkLimit { .. }
+            | ErrorTrackingError::IssueCreationInProgress { .. }
+            | ErrorTrackingError::IssueOpenedNotLinked { .. }
+            | ErrorTrackingError::SourceControlUnavailable { .. }
+            | ErrorTrackingError::SourceControl { .. } => issue_link_problem(err),
+            ErrorTrackingError::InboundFilterNotFound {
+                project_id,
+                filter_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-inbound-filter-not-found")
+                .title("Inbound Filter Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("filter_id", filter_id)
+                .build(),
+            ErrorTrackingError::NotSavedSearchOwner {
+                project_id,
+                saved_search_id,
+                ..
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                .type_("https://temps.sh/probs/not-saved-search-owner")
+                .title("Not The Saved Search's Owner")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("saved_search_id", saved_search_id)
+                .build(),
+            ErrorTrackingError::SavedSearchExists {
+                project_id,
+                ref name,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-saved-search-exists")
+                .title("Saved Search Already Exists")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("name", name.clone())
+                .build(),
+            ErrorTrackingError::SavedSearchLimit {
+                project_id,
+                user_id,
+                limit,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/error-saved-search-limit")
+                .title("Saved Search Limit Reached")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("user_id", user_id)
+                .value("limit", limit)
+                .build(),
+            ErrorTrackingError::InboundPatternFilterExists {
+                project_id,
+                ref kind,
+                filter_id,
+                ..
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-inbound-filter-exists")
+                .title("Inbound Filter Already Exists")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("kind", kind.clone())
+                .value("filter_id", filter_id)
+                .build(),
+            ErrorTrackingError::InboundFilterExists {
+                project_id,
+                ref kind,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-inbound-filter-exists")
+                .title("Inbound Filter Already Exists")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("kind", kind.clone())
+                .build(),
+            ErrorTrackingError::InboundFilterLimit { project_id, limit } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .type_("https://temps.sh/probs/error-inbound-filter-limit")
+                    .title("Inbound Filter Limit Reached")
+                    .detail(err.to_string())
+                    .value("project_id", project_id)
+                    .value("limit", limit)
+                    .build()
+            }
+            ErrorTrackingError::GroupIsMergeTarget { group_id } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/error-group-is-merge-target")
+                    .title("Error Group Is A Merge Target")
+                    .detail(err.to_string())
+                    .value("group_id", group_id)
+                    .build()
+            }
+            ErrorTrackingError::GroupNotMerged { group_id } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/error-group-not-merged")
+                    .title("Error Group Is Not Merged")
+                    .detail(err.to_string())
+                    .value("group_id", group_id)
+                    .build()
+            }
             ErrorTrackingError::InvalidFingerprint | ErrorTrackingError::Validation(_) => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Validation Error")
                     .with_detail(err.to_string())
             }
-            ErrorTrackingError::AlertRuleLimitReached {
-                project_id, limit, ..
-            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
-                .type_("https://temps.sh/probs/alert-rule-limit-reached")
-                .title("Alert Rule Limit Reached")
-                .detail(err.to_string())
-                .value("project_id", project_id)
-                .value("limit", limit)
-                .build(),
+            ErrorTrackingError::AlertRuleLimitReached { .. }
+            | ErrorTrackingError::AlertRuleNotFound { .. }
+            | ErrorTrackingError::AlertRuleEnvironmentNotFound { .. }
+            | ErrorTrackingError::AlertRuleIssueRepositoryMissing { .. }
+            | ErrorTrackingError::AlertRuleNameTaken { .. }
+            | ErrorTrackingError::InvalidAlertRule { .. } => alert_rule_problem(err),
             ErrorTrackingError::PayloadTooLarge { .. } => {
                 problemdetails::new(StatusCode::PAYLOAD_TOO_LARGE)
                     .with_title("Payload Too Large")
@@ -360,6 +640,162 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
     }
 }
 
+/// The problem for an error alert rule error. Every other error maps as
+/// [`From<ErrorTrackingError> for Problem`] maps it.
+fn alert_rule_problem(err: ErrorTrackingError) -> temps_core::problemdetails::Problem {
+    match err {
+        ErrorTrackingError::AlertRuleLimitReached {
+            project_id, limit, ..
+        } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_("https://temps.sh/probs/alert-rule-limit-reached")
+            .title("Alert Rule Limit Reached")
+            .detail(err.to_string())
+            .value("project_id", project_id)
+            .value("limit", limit)
+            .build(),
+        ErrorTrackingError::AlertRuleNotFound {
+            project_id,
+            rule_id,
+        } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+            .type_("https://temps.sh/probs/alert-rule-not-found")
+            .title("Alert Rule Not Found")
+            .detail(err.to_string())
+            .value("project_id", project_id)
+            .value("rule_id", rule_id)
+            .build(),
+        ErrorTrackingError::AlertRuleEnvironmentNotFound {
+            project_id,
+            environment_id,
+        } => temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .type_("https://temps.sh/probs/invalid-alert-rule")
+            .title("Invalid Alert Rule")
+            .detail(err.to_string())
+            .value("project_id", project_id)
+            .value("environment_id", environment_id)
+            .value("field", "environment_filter")
+            .build(),
+        ErrorTrackingError::AlertRuleIssueRepositoryMissing {
+            project_id,
+            ref setup_path,
+            ..
+        } => {
+            let mut problem = temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/alert-rule-repository-missing")
+                .title("No Repository To Open Issues In")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("field", "open_issue");
+            if let Some(setup_path) = setup_path {
+                problem = problem.value("setup_path", setup_path.as_str());
+            }
+            problem.build()
+        }
+        ErrorTrackingError::AlertRuleNameTaken {
+            project_id,
+            rule_id,
+            ..
+        } => temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+            .type_("https://temps.sh/probs/alert-rule-name-taken")
+            .title("Alert Rule Name Taken")
+            .detail(err.to_string())
+            .value("project_id", project_id)
+            .value("rule_id", rule_id)
+            .build(),
+        ErrorTrackingError::InvalidAlertRule { field, .. } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/invalid-alert-rule")
+                .title("Invalid Alert Rule")
+                .detail(err.to_string())
+                .value("field", field)
+                .build()
+        }
+        other => temps_core::problemdetails::Problem::from(other),
+    }
+}
+
+/// The Problem for a failure linking or opening a git issue for a group.
+fn issue_link_problem(err: ErrorTrackingError) -> temps_core::problemdetails::Problem {
+    match err {
+        ErrorTrackingError::IssueLinkNotFound { group_id, link_id } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-issue-link-not-found")
+                .title("Issue Link Not Found")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("link_id", link_id)
+                .build()
+        }
+        ErrorTrackingError::IssueAlreadyLinked { group_id, ref url } => {
+            let url = url.clone();
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-already-linked")
+                .title("Issue Already Linked")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("url", url)
+                .build()
+        }
+        ErrorTrackingError::IssueLinkLimit { group_id, limit } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-link-limit")
+                .title("Too Many Linked Issues")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("limit", limit)
+                .build()
+        }
+        ErrorTrackingError::IssueCreationInProgress { group_id } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-creation-in-progress")
+                .title("Issue Creation In Progress")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .build()
+        }
+        ErrorTrackingError::IssueOpenedNotLinked {
+            group_id,
+            number,
+            ref url,
+            ref source,
+        } => {
+            let url = url.clone();
+            temps_core::error_builder::ErrorBuilder::new(issue_not_linked_status(source))
+                .type_("https://temps.sh/probs/error-issue-opened-not-linked")
+                .title("Issue Opened But Not Linked")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("number", number)
+                .value("url", url)
+                .build()
+        }
+        ErrorTrackingError::SourceControlUnavailable { project_id, .. } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                .type_("https://temps.sh/probs/source-control-unavailable")
+                .title("Source Control Unavailable")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value(
+                    "setup_path",
+                    crate::services::source_control::GIT_PROVIDERS_PATH,
+                )
+                .build()
+        }
+        ErrorTrackingError::SourceControl {
+            project_id,
+            ref source,
+        } => {
+            let (status, kind, title) = source_control_status(source);
+            temps_core::error_builder::ErrorBuilder::new(status)
+                .type_(kind)
+                .title(title)
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .build()
+        }
+        other => temps_core::problemdetails::Problem::from(other),
+    }
+}
+
 impl axum::response::IntoResponse for ErrorTrackingError {
     fn into_response(self) -> axum::response::Response {
         let (status, message) = match self {
@@ -369,6 +805,52 @@ impl axum::response::IntoResponse for ErrorTrackingError {
             ),
             ErrorTrackingError::GroupNotFound => {
                 (StatusCode::NOT_FOUND, "Error group not found".to_string())
+            }
+            ErrorTrackingError::NotCommentAuthor { .. }
+            | ErrorTrackingError::NotSavedSearchOwner { .. } => {
+                (StatusCode::FORBIDDEN, self.to_string())
+            }
+            ErrorTrackingError::GroupsNotFound { .. }
+            | ErrorTrackingError::GroupNotInProject { .. }
+            | ErrorTrackingError::CommentNotFound { .. }
+            | ErrorTrackingError::SavedSearchNotFound { .. }
+            | ErrorTrackingError::InboundFilterNotFound { .. }
+            | ErrorTrackingError::AttachmentNotFound { .. }
+            | ErrorTrackingError::SdkEventNotFound { .. }
+            | ErrorTrackingError::FingerprintsNotInGroup { .. } => {
+                (StatusCode::NOT_FOUND, self.to_string())
+            }
+            ErrorTrackingError::AttachmentStorageUnavailable { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
+            ErrorTrackingError::IssueLinkNotFound { .. } => {
+                (StatusCode::NOT_FOUND, self.to_string())
+            }
+            ErrorTrackingError::IssueAlreadyLinked { .. }
+            | ErrorTrackingError::IssueLinkLimit { .. }
+            | ErrorTrackingError::IssueCreationInProgress { .. } => {
+                (StatusCode::CONFLICT, self.to_string())
+            }
+            ErrorTrackingError::IssueOpenedNotLinked { ref source, .. } => {
+                (issue_not_linked_status(source), self.to_string())
+            }
+            ErrorTrackingError::SourceControlUnavailable { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+            }
+            ErrorTrackingError::SourceControl { ref source, .. } => {
+                (source_control_status(source).0, self.to_string())
+            }
+            ErrorTrackingError::GroupAlreadyMerged { .. }
+            | ErrorTrackingError::GroupIsMergeTarget { .. }
+            | ErrorTrackingError::GroupNotMerged { .. }
+            | ErrorTrackingError::InboundFilterExists { .. }
+            | ErrorTrackingError::InboundPatternFilterExists { .. }
+            | ErrorTrackingError::SavedSearchExists { .. } => {
+                (StatusCode::CONFLICT, self.to_string())
+            }
+            ErrorTrackingError::InboundFilterLimit { .. }
+            | ErrorTrackingError::SavedSearchLimit { .. } => {
+                (StatusCode::BAD_REQUEST, self.to_string())
             }
             ErrorTrackingError::EventNotFound => {
                 (StatusCode::NOT_FOUND, "Error event not found".to_string())
@@ -384,11 +866,20 @@ impl axum::response::IntoResponse for ErrorTrackingError {
                 StatusCode::BAD_REQUEST,
                 format!("Validation error: {}", msg),
             ),
-            ErrorTrackingError::ProjectNotFound => {
+            ErrorTrackingError::ProjectNotFound { .. } => {
                 (StatusCode::NOT_FOUND, "Project not found".to_string())
             }
-            ErrorTrackingError::AlertRuleLimitReached { .. } => {
+            ErrorTrackingError::AlertRuleLimitReached { .. }
+            | ErrorTrackingError::AlertRuleNameTaken { .. } => {
                 (StatusCode::CONFLICT, self.to_string())
+            }
+            ErrorTrackingError::AlertRuleNotFound { .. } => {
+                (StatusCode::NOT_FOUND, self.to_string())
+            }
+            ErrorTrackingError::AlertRuleEnvironmentNotFound { .. }
+            | ErrorTrackingError::AlertRuleIssueRepositoryMissing { .. }
+            | ErrorTrackingError::InvalidAlertRule { .. } => {
+                (StatusCode::BAD_REQUEST, self.to_string())
             }
             ErrorTrackingError::PayloadTooLarge {
                 field,
@@ -439,8 +930,19 @@ pub async fn list_error_groups(
     permission_guard!(auth, ErrorTrackingRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let page = query.page;
-    let page_size = std::cmp::min(query.page_size, 100);
+    // The page the service serves, so the response reports that one.
+    let page = temps_core::pagination::clamp_page(Some(query.page));
+    let page_size = query.page_size.clamp(1, 100);
+    let refine = crate::services::types::GroupListRefinement {
+        assignee: query
+            .assignee
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| crate::services::group_workflow::AssigneeFilter::parse(a, auth.user_id()))
+            .transpose()?,
+        search: query.search,
+        issue_type: query.issue_type.filter(|t| !t.trim().is_empty()),
+    };
 
     let (groups, total_count) = state
         .error_tracking_service
@@ -454,6 +956,7 @@ pub async fn list_error_groups(
             Some(query.sort_order),
             query.start_date.map(|d| d.into()),
             query.end_date.map(|d| d.into()),
+            &refine,
         )
         .await?;
 
@@ -531,15 +1034,56 @@ pub async fn update_error_group(
     permission_guard!(auth, ErrorTrackingWrite);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    state
+    // Legacy assignee by email (ADR 111, D1.6): resolved to a user and set
+    // through the assignee route, so it is checked and audited the same way.
+    if let Some(assigned_to) = request.assigned_to.as_deref() {
+        let assignee = if assigned_to.trim().is_empty() {
+            None
+        } else {
+            Some(
+                state
+                    .error_tracking_service
+                    .workflow
+                    .user_by_email(assigned_to)
+                    .await?,
+            )
+        };
+        super::assignee_handler::assign_and_audit(
+            &state, &auth, &metadata, project_id, group_id, assignee,
+        )
+        .await?;
+    }
+    let resolution = crate::services::group_workflow::ReleaseResolution::from_request(
+        request.in_next_release,
+        request.in_current_release,
+        request.in_release.clone(),
+    )?;
+    let resolved_in_release = state
         .error_tracking_service
         .update_error_group_status(
             group_id,
             project_id,
             request.status.clone(),
-            request.assigned_to.clone(),
+            request.ignore.clone().map(Into::into),
+            resolution,
         )
         .await?;
+    super::activity_handler::record_activity(
+        &state,
+        project_id,
+        &[group_id],
+        crate::services::group_workflow::ActivityKind::StatusChanged,
+        auth.user_id_opt(),
+        crate::services::group_workflow::ActivityDetails {
+            status: crate::services::error_crud_service::canonical_group_status(&request.status)
+                .ok()
+                .map(str::to_string),
+            in_next_release: request.in_next_release,
+            release: resolved_in_release.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
 
     let audit = ErrorGroupUpdatedAudit {
         context: AuditContext {
@@ -551,6 +1095,10 @@ pub async fn update_error_group(
         group_id,
         status: request.status,
         assigned_to: request.assigned_to,
+        ignore: request.ignore,
+        in_next_release: request.in_next_release,
+        in_current_release: request.in_current_release,
+        in_release: resolved_in_release,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         tracing::error!(
@@ -590,7 +1138,7 @@ pub async fn list_error_events(
     permission_guard!(auth, ErrorTrackingRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let page = query.page.max(1);
+    let page = temps_core::pagination::clamp_page(Some(query.page));
     let page_size = query.page_size.clamp(1, 100);
 
     let (events, total_count) = state
@@ -614,8 +1162,24 @@ pub async fn list_error_events(
         0
     };
 
+    let attachments = state
+        .error_tracking_service
+        .attachment_counts(
+            project_id,
+            &events.iter().map(|event| event.id).collect::<Vec<_>>(),
+        )
+        .await?;
     Ok(Json(PaginatedErrorEventsResponse {
-        data: events.into_iter().map(ErrorEventResponse::from).collect(),
+        data: events
+            .into_iter()
+            .map(|event| {
+                let attachment_count = Some(attachments.get(&event.id).copied().unwrap_or(0));
+                ErrorEventResponse {
+                    attachment_count,
+                    ..ErrorEventResponse::from(event)
+                }
+            })
+            .collect(),
         pagination: PaginationMeta {
             page,
             page_size,
@@ -653,8 +1217,15 @@ pub async fn get_error_event(
         .error_tracking_service
         .get_error_event(event_id, group_id, project_id)
         .await?;
+    let group_short_id = state
+        .error_tracking_service
+        .group_short_id(project_id, group_id)
+        .await?;
 
-    Ok(Json(ErrorEventResponse::from(event)))
+    Ok(Json(ErrorEventResponse {
+        group_short_id,
+        ..ErrorEventResponse::from(event)
+    }))
 }
 
 /// Get error statistics for a project
@@ -744,6 +1315,7 @@ pub async fn get_error_dashboard_stats(
     path = "/projects/{project_id}/error-time-series",
     responses(
         (status = 200, description = "Error time series data", body = Vec<ErrorTimeSeriesDataResponse>),
+        (status = 400, description = "Range wider than 366 days, too many points, or a bucket that can't be read or is too wide"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -948,193 +1520,64 @@ pub async fn list_global_error_groups(
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::error_alert_service::ErrorAlertService;
-    use crate::services::error_tracking_service::ErrorTrackingService;
-    use async_trait::async_trait;
-    use axum::http::HeaderMap;
-    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
-    use std::sync::Mutex;
-    use temps_auth::{AuthContext, Role};
-    use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
-    use temps_entities::{error_groups, projects, users};
-
-    /// Audit logger that records every operation it receives so tests can
-    /// assert exactly which audit events a handler emitted.
-    #[derive(Default)]
-    struct RecordingAuditLogger {
-        entries: Mutex<Vec<(String, Option<i32>, serde_json::Value)>>,
-    }
-
-    #[async_trait]
-    impl temps_core::AuditLogger for RecordingAuditLogger {
-        async fn create_audit_log(
-            &self,
-            operation: &dyn temps_core::AuditOperation,
-        ) -> Result<(), anyhow::Error> {
-            let payload: serde_json::Value = serde_json::from_str(&operation.serialize()?)?;
-            self.entries
-                .lock()
-                .map_err(|_| anyhow::anyhow!("recording audit logger lock poisoned"))?
-                .push((operation.operation_type(), operation.user_id(), payload));
-            Ok(())
-        }
-    }
-
-    fn test_user(id: i32) -> users::Model {
-        let now = chrono::Utc::now();
-        users::Model {
-            id,
-            name: "Test User".to_string(),
-            email: "test@example.com".to_string(),
-            password_hash: None,
-            email_verified: true,
-            email_verification_token: None,
-            email_verification_expires: None,
-            password_reset_token: None,
-            password_reset_expires: None,
-            must_change_password: false,
-            deleted_at: None,
-            mfa_secret: None,
-            mfa_enabled: false,
-            mfa_recovery_codes: None,
-            oidc_subject: None,
-            oidc_provider_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    fn metadata() -> RequestMetadata {
-        RequestMetadata {
-            ip_address: "203.0.113.9".to_string(),
-            user_agent: "audit-test".to_string(),
-            headers: HeaderMap::new(),
-            visitor_id_cookie: None,
-            session_id_cookie: None,
-            base_url: "https://temps.test".to_string(),
-            scheme: "https".to_string(),
-            host: "temps.test".to_string(),
-            is_secure: true,
-        }
-    }
-
-    async fn seed_group(db: &sea_orm::DatabaseConnection) -> (i32, i32) {
-        let now = chrono::Utc::now();
-        let project = projects::ActiveModel {
-            name: Set("Audit Project".to_string()),
-            repo_name: Set("repo".to_string()),
-            repo_owner: Set("owner".to_string()),
-            directory: Set("/".to_string()),
-            main_branch: Set("main".to_string()),
-            slug: Set(format!("audit-project-{}", uuid::Uuid::new_v4())),
-            preset: Set(temps_entities::preset::Preset::NextJs),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .expect("insert project");
-        let group = error_groups::ActiveModel {
-            title: Set("TypeError: x is undefined".to_string()),
-            error_type: Set("TypeError".to_string()),
-            message_template: Set(None),
-            embedding: Set(None),
-            first_seen: Set(now),
-            last_seen: Set(now),
-            total_count: Set(1),
-            status: Set("unresolved".to_string()),
-            assigned_to: Set(None),
-            project_id: Set(project.id),
-            environment_id: Set(None),
-            deployment_id: Set(None),
-            visitor_id: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .expect("insert error group");
-        (project.id, group.id)
-    }
-
-    #[tokio::test]
-    async fn update_error_group_emits_audit_event_only_on_success() {
-        let test_db = match TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
-                eprintln!("Skipping error-group audit test: {error}");
-                return;
-            }
-            Err(error) => panic!("error-group audit test database setup failed: {error}"),
-        };
-        let db = test_db.connection_arc();
-        let (project_id, group_id) = seed_group(db.as_ref()).await;
-
-        let recorder = Arc::new(RecordingAuditLogger::default());
-        let state = Arc::new(AppState {
-            error_tracking_service: Arc::new(ErrorTrackingService::new(db.clone())),
-            alert_service: Arc::new(ErrorAlertService::new(db.clone())),
-            audit_service: recorder.clone(),
-            project_access_checker: None,
-        });
-        let auth = AuthContext::new_session(test_user(5), Role::Admin);
-
-        let status = update_error_group(
-            State(state.clone()),
-            RequireAuth(auth.clone()),
-            Path((project_id, group_id)),
-            Extension(metadata()),
-            Json(UpdateErrorGroupRequest {
-                status: "resolved".to_string(),
-                assigned_to: Some("owner@example.com".to_string()),
-            }),
-        )
-        .await
-        .expect("update succeeds");
-        assert_eq!(status, StatusCode::OK);
-
-        let group = error_groups::Entity::find_by_id(group_id)
-            .one(db.as_ref())
-            .await
-            .expect("load group")
-            .expect("group exists");
-        assert_eq!(group.status, "resolved");
-
-        {
-            let entries = recorder.entries.lock().expect("lock");
-            assert_eq!(entries.len(), 1, "exactly one audit event per update");
-            let (op, user_id, payload) = &entries[0];
-            assert_eq!(op, "ERROR_GROUP_UPDATED");
-            assert_eq!(*user_id, Some(5));
-            assert_eq!(payload["project_id"], project_id);
-            assert_eq!(payload["group_id"], group_id);
-            assert_eq!(payload["status"], "resolved");
-            assert_eq!(payload["assigned_to"], "owner@example.com");
-            assert_eq!(payload["context"]["ip_address"], "203.0.113.9");
-        }
-
-        // A group from another project is not found: no write, no audit event.
-        let missing = update_error_group(
-            State(state),
-            RequireAuth(auth),
-            Path((project_id + 10_000, group_id)),
-            Extension(metadata()),
-            Json(UpdateErrorGroupRequest {
-                status: "ignored".to_string(),
-                assigned_to: None,
-            }),
-        )
-        .await;
-        assert!(missing.is_err(), "cross-project update must fail");
-        assert_eq!(
-            recorder.entries.lock().expect("lock").len(),
-            1,
-            "a failed update must not emit an audit event"
-        );
+/// The status of an issue opened but not linked: a conflict when the group
+/// filled up or already has the URL, an internal error otherwise.
+fn issue_not_linked_status(source: &ErrorTrackingError) -> StatusCode {
+    match source {
+        ErrorTrackingError::IssueLinkLimit { .. }
+        | ErrorTrackingError::IssueAlreadyLinked { .. } => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
+
+/// The HTTP status, problem type and title of a repository failure.
+fn source_control_status(
+    error: &temps_core::SourceControlError,
+) -> (StatusCode, &'static str, &'static str) {
+    use temps_core::SourceControlError as E;
+    match error {
+        E::NotConnected { .. } => (
+            StatusCode::CONFLICT,
+            "https://temps.sh/probs/source-control-not-connected",
+            "No Repository Connected",
+        ),
+        E::Unsupported { .. } => (
+            StatusCode::CONFLICT,
+            "https://temps.sh/probs/source-control-unsupported",
+            "Repository Provider Not Supported",
+        ),
+        E::NotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            "https://temps.sh/probs/source-control-not-found",
+            "Not Found In The Repository",
+        ),
+        E::Forbidden { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "https://temps.sh/probs/source-control-forbidden",
+            "Repository Refused The Request",
+        ),
+        E::MissingPermission { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "https://temps.sh/probs/source-control-missing-permission",
+            "Repository Connection Lacks A Permission",
+        ),
+        E::Provider { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "https://temps.sh/probs/source-control-failed",
+            "Repository Request Failed",
+        ),
+        E::Lookup { .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "https://temps.sh/probs/source-control-lookup-failed",
+            "Repository Lookup Failed",
+        ),
+        E::Ambiguous { .. } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "https://temps.sh/probs/source-control-unconfirmed",
+            "Repository Did Not Confirm The Request",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests;

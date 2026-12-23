@@ -37,7 +37,7 @@ pub mod access;
 pub mod chunk_store;
 pub mod manifest;
 
-pub use access::{resolve_log_access_scope, LogAccessError};
+pub use access::{resolve_log_access_scope, services_linked_to_projects, LogAccessError};
 pub use manifest::{Manifest, ManifestCursor, ManifestRepo};
 
 use async_trait::async_trait;
@@ -86,7 +86,12 @@ pub const LINE_INDEX_BITS: u32 = 20;
 /// `line_id` base for lines that have not been sealed into a chunk yet. Chosen
 /// above any possible `chunk_id << 20` so head lines sort after sealed lines
 /// with an identical timestamp — they are, by construction, newer.
-pub const HEAD_LINE_ID_BASE: i64 = i64::MAX >> 1;
+///
+/// Must be a single high bit (`1 << 62`), not a run of ones: a head line id is
+/// `HEAD_LINE_ID_BASE | line_index`, so every low bit has to be free for the
+/// index or all head lines collapse onto one id and keyset pagination on
+/// `(timestamp, container_id, line_id)` skips lines that share a timestamp.
+pub const HEAD_LINE_ID_BASE: i64 = 1 << 62;
 
 impl LogLineKey {
     /// `(chunk_id, line_index)` for a sealed-chunk key; `None` for a head line.
@@ -121,6 +126,24 @@ struct CursorPayload {
     /// valid for the exact filter set that produced it.
     s: String,
     k: LogLineKey,
+    /// The resolved search window the cursor was issued for, when the caller
+    /// may omit it on continuation (project search defaults an omitted bound
+    /// from the clock). Optional, so cursors issued without it still decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w: Option<CursorWindow>,
+}
+
+/// The resolved `[start, end]` window a search cursor belongs to.
+///
+/// A cursor is a position, and a position only means something inside the
+/// window it was found in. When a search defaults its window from the clock
+/// ("the last hour"), re-resolving that default on the next page would move
+/// the window, so the cursor carries the window it was issued for and a
+/// continuation that omits the bounds reuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorWindow {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
 }
 
 /// Encode a keyset position as an opaque, versioned, scope-bound cursor.
@@ -128,21 +151,38 @@ struct CursorPayload {
 /// The value is base64url of a private JSON payload: callers must treat it as
 /// an opaque token, never parse it, and never construct one.
 pub fn encode_cursor(key: &LogLineKey, scope_hash: &str) -> Result<String, LogAggregatorError> {
-    use base64::Engine as _;
-    let payload = serde_json::to_vec(&CursorPayload {
+    encode_payload(&CursorPayload {
         v: CURSOR_VERSION,
         s: scope_hash.to_string(),
         k: key.clone(),
-    })?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload))
+        w: None,
+    })
 }
 
-/// Decode an opaque cursor, verifying its version and scope binding.
-///
-/// Every failure mode — malformed, oversized, wrong version, different filter
-/// set — produces the same actionable validation error rather than a partially
-/// trusted key.
-pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggregatorError> {
+/// [`encode_cursor`], also recording the resolved window the page was searched
+/// in; [`cursor_window`] reads it back.
+pub fn encode_cursor_with_window(
+    key: &LogLineKey,
+    scope_hash: &str,
+    window: CursorWindow,
+) -> Result<String, LogAggregatorError> {
+    encode_payload(&CursorPayload {
+        v: CURSOR_VERSION,
+        s: scope_hash.to_string(),
+        k: key.clone(),
+        w: Some(window),
+    })
+}
+
+fn encode_payload(payload: &CursorPayload) -> Result<String, LogAggregatorError> {
+    use base64::Engine as _;
+    let bytes = serde_json::to_vec(payload)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Decode the payload of an opaque cursor, checking only that it is
+/// well-formed and of the current version. Scope binding is the caller's job.
+fn decode_payload(raw: &str) -> Result<CursorPayload, LogAggregatorError> {
     use base64::Engine as _;
     let reject = || LogAggregatorError::InvalidCursor {
         cursor: format!("{}…", raw.chars().take(16).collect::<String>()),
@@ -153,7 +193,28 @@ pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggre
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| reject())?;
-    let payload: CursorPayload = serde_json::from_slice(&bytes).map_err(|_| reject())?;
+    serde_json::from_slice(&bytes).map_err(|_| reject())
+}
+
+/// The window a cursor was issued for, if it recorded one.
+///
+/// Read *before* the scope hash is known, to fill a bound the continuation
+/// omitted. It grants nothing: the window only narrows a search within the
+/// caller's already-resolved access scope, and the scope hash check in
+/// [`decode_cursor`] still rejects the cursor if the resulting filter differs
+/// from the one it was issued for. A malformed cursor is the same error here
+/// as there.
+pub fn cursor_window(raw: &str) -> Result<Option<CursorWindow>, LogAggregatorError> {
+    Ok(decode_payload(raw)?.w)
+}
+
+/// Decode an opaque cursor, verifying its version and scope binding.
+///
+/// Every failure mode — malformed, oversized, wrong version, different filter
+/// set — produces the same actionable validation error rather than a partially
+/// trusted key.
+pub fn decode_cursor(raw: &str, scope_hash: &str) -> Result<LogLineKey, LogAggregatorError> {
+    let payload = decode_payload(raw)?;
     if payload.v != CURSOR_VERSION || payload.s != scope_hash {
         return Err(LogAggregatorError::Validation {
             message: "This cursor belongs to a different log search. Re-run the search."
@@ -559,6 +620,58 @@ pub trait LogLineStore: Send + Sync {
     ) -> Result<Vec<LogLineRecord>, LogAggregatorError> {
         Ok(Vec::new())
     }
+
+    /// Per-bucket counts of matching lines that are not sealed into a chunk
+    /// yet, and so are not in the line index either — aligned and named like
+    /// [`crate::index::analytics::LogAnalytics::histogram`] so the two can be
+    /// merged with [`crate::index::analytics::merge_histogram`]. `group_by`
+    /// is a label only: attribute groups come from the index alone.
+    ///
+    /// Defaulted to "nothing unsealed" for stores that write lines straight
+    /// to their final place.
+    async fn unsealed_histogram(
+        &self,
+        _query: &LogQuery,
+        _bucket_secs: u32,
+        _group_by: Option<FacetField>,
+    ) -> Result<Vec<crate::index::analytics::HistogramBucket>, LogAggregatorError> {
+        Ok(Vec::new())
+    }
+
+    /// The unsealed counts for a total that adds the line index, taken
+    /// *before* the index is read, with what [`Self::heads_unchanged`]
+    /// needs to tell afterwards whether a seal crossed that read.
+    ///
+    /// A seal writes its chunk to the index while its lines are still in
+    /// the head, so reading one then the other can count a chunk twice or
+    /// not at all. Reading the heads first, leaving out lines already
+    /// indexed, and confirming no head changed seal state before the index
+    /// answered makes the sum exact.
+    async fn unsealed_histogram_before_index(
+        &self,
+        query: &LogQuery,
+        bucket_secs: u32,
+    ) -> Result<UnsealedCount, LogAggregatorError> {
+        Ok(UnsealedCount {
+            buckets: self.unsealed_histogram(query, bucket_secs, None).await?,
+            heads: Vec::new(),
+        })
+    }
+
+    /// Whether every head in `heads` is in the seal state it was in when
+    /// [`Self::unsealed_histogram_before_index`] read it.
+    async fn heads_unchanged(&self, _heads: &[(String, u64)]) -> bool {
+        true
+    }
+}
+
+/// Unsealed line counts read ahead of the line index; see
+/// [`LogLineStore::unsealed_histogram_before_index`].
+#[derive(Debug, Clone, Default)]
+pub struct UnsealedCount {
+    pub buckets: Vec<crate::index::analytics::HistogramBucket>,
+    /// `(container id, seal epoch)` of every head counted.
+    pub heads: Vec<(String, u64)>,
 }
 
 #[cfg(test)]
@@ -587,6 +700,34 @@ mod tests {
             error.to_string().contains("Re-run the search"),
             "a cursor from another filter set must say what to do: {error}"
         );
+    }
+
+    #[test]
+    fn cursor_carries_the_window_it_was_issued_for() {
+        let window = CursorWindow {
+            start: "2026-01-01T11:00:00Z".parse().unwrap(),
+            end: "2026-01-01T12:00:00Z".parse().unwrap(),
+        };
+        let encoded = encode_cursor_with_window(&key(), "scope-a", window).unwrap();
+        assert_eq!(cursor_window(&encoded).unwrap(), Some(window));
+        // The window does not loosen the scope binding.
+        assert_eq!(decode_cursor(&encoded, "scope-a").unwrap(), key());
+        assert!(decode_cursor(&encoded, "scope-b").is_err());
+    }
+
+    #[test]
+    fn cursor_without_a_window_still_decodes() {
+        let encoded = encode_cursor(&key(), "scope-a").unwrap();
+        assert_eq!(cursor_window(&encoded).unwrap(), None);
+        assert_eq!(decode_cursor(&encoded, "scope-a").unwrap(), key());
+    }
+
+    #[test]
+    fn cursor_window_rejects_a_malformed_cursor() {
+        assert!(matches!(
+            cursor_window("not-base64!!"),
+            Err(LogAggregatorError::InvalidCursor { .. })
+        ));
     }
 
     #[test]
@@ -740,6 +881,22 @@ mod tests {
         assert!(
             head.line_id > id,
             "head lines sort after sealed lines at equal ts"
+        );
+    }
+
+    #[test]
+    fn head_line_ids_are_unique_and_monotonic_per_index() {
+        let ids: Vec<i64> = (0..5000usize)
+            .map(|i| HEAD_LINE_ID_BASE | i as i64)
+            .collect();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "head ids must increase"
+        );
+        assert!(
+            LogLineKey::sealed_line_id((1 << 40) - 1, (1 << LINE_INDEX_BITS) - 1)
+                < HEAD_LINE_ID_BASE,
+            "sealed ids stay below head ids"
         );
     }
 }

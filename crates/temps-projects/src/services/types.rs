@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use temps_core::problemdetails::Problem;
 use temps_core::UtcDateTime;
 use temps_entities::source_type::SourceType;
+use temps_environments::services::generated_value::{resolve_create_value, GenerateValueRequest};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,9 +91,16 @@ pub struct Project {
     /// instance can live on any domain and a project may have no clone URL at
     /// all.
     pub git_provider_type: Option<String>,
+    /// Whether this service runs a plugin, or was created to run one and has
+    /// not been deployed yet. Such a service is added, updated and removed
+    /// from the plugin settings, and its address is not one people open.
+    pub is_plugin: bool,
     pub is_on_demand: bool,
     pub deployment_config: Option<temps_entities::prelude::DeploymentConfig>,
     pub attack_mode: bool,
+    /// The Shield mode the project's environments inherit (ADR 066 D1), as
+    /// stored.
+    pub shield_mode: String,
     pub ai_alert_summaries_enabled: Option<bool>,
     pub ai_api_traffic_summary_enabled: Option<bool>,
     /// Opt-in for native error-tracking source context.
@@ -199,6 +208,12 @@ pub struct SlugClaimCaller<'a> {
     /// be challenged, the guard fails closed rather than skipping the
     /// challenge.
     pub step_up: Option<SlugClaimStepUp<'a>>,
+    /// The signed-in user creating the project, recorded as its creator so
+    /// they may later share it while it is still open (temps-teams direct
+    /// access). Separate from `step_up`: a path with no way to challenge the
+    /// caller (an application's starter project) still knows who they are.
+    /// `None` for importers and internal callers.
+    pub creator_user_id: Option<i32>,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -217,6 +232,7 @@ impl<'a> SlugClaimCaller<'a> {
         Self {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
+            creator_user_id: auth.user_id_opt(),
         }
     }
 
@@ -226,7 +242,14 @@ impl<'a> SlugClaimCaller<'a> {
         Self {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
+            creator_user_id: None,
         }
+    }
+
+    /// The same caller, recording `user_id` as the project's creator.
+    pub fn created_by(mut self, user_id: Option<i32>) -> Self {
+        self.creator_user_id = user_id;
+        self
     }
 }
 
@@ -278,6 +301,9 @@ pub struct UpdateProjectSettingsParams {
     pub preset: Option<String>,
     pub directory: Option<String>,
     pub attack_mode: Option<bool>,
+    /// ADR 066: the Shield mode; wins over `attack_mode`, which is written
+    /// to match.
+    pub shield_mode: Option<temps_shield::ShieldMode>,
     pub enable_preview_environments: Option<bool>,
     pub preview_envs_on_demand: Option<bool>,
     pub preview_envs_idle_timeout_seconds: Option<i32>,
@@ -336,6 +362,8 @@ pub struct ProjectSettingsUpdate {
 /// existed keep working unchanged:
 ///
 /// * object — `{"key": "API_KEY", "value": "sk-...", "is_secret": true}`
+/// * object asking the server for a value —
+///   `{"key": "SESSION_SECRET", "generate": {"kind": "secret"}}`
 /// * legacy tuple — `["API_KEY", "sk-..."]` (implies `is_secret: false`)
 #[derive(Debug, Clone, Serialize)]
 pub struct CreateProjectEnvVar {
@@ -356,9 +384,12 @@ impl<'de> Deserialize<'de> for CreateProjectEnvVar {
         enum Repr {
             Object {
                 key: String,
-                value: String,
+                #[serde(default)]
+                value: Option<String>,
                 #[serde(default)]
                 is_secret: bool,
+                #[serde(default)]
+                generate: Option<GenerateValueRequest>,
             },
             Tuple(String, String),
         }
@@ -368,11 +399,24 @@ impl<'de> Deserialize<'de> for CreateProjectEnvVar {
                 key,
                 value,
                 is_secret,
-            } => CreateProjectEnvVar {
-                key,
-                value,
-                is_secret,
-            },
+                generate,
+            } => {
+                // A value is required unless the server is asked to make one.
+                if value.is_none() && generate.is_none() {
+                    return Err(serde::de::Error::custom(format!(
+                        "environment variable '{key}' needs a value or 'generate'"
+                    )));
+                }
+                // A generated secret is made here, on the server, so it never
+                // passes through the client; it is always stored as a secret.
+                let (value, is_secret) = resolve_create_value(&key, value, is_secret, generate)
+                    .map_err(serde::de::Error::custom)?;
+                CreateProjectEnvVar {
+                    key,
+                    value,
+                    is_secret,
+                }
+            }
             Repr::Tuple(key, value) => CreateProjectEnvVar {
                 key,
                 value,
@@ -409,6 +453,11 @@ pub struct CreateProjectRequest {
     pub environment_variables: Option<Vec<CreateProjectEnvVar>>,
     pub automatic_deploy: bool,
     pub storage_service_ids: Vec<i32>,
+    /// Variable aliases to set on each storage link, by service id: app name
+    /// → injected name (`{"DATABASE_URL": "POSTGRES_URL"}`). Set before the
+    /// first deployment is queued.
+    #[serde(default)]
+    pub storage_service_env_aliases: BTreeMap<i32, BTreeMap<String, String>>,
     /// Services whose authorization relied on their one-time creator claim.
     /// Internal only: handlers populate this after access checks.
     #[serde(default)]
@@ -439,6 +488,24 @@ pub struct CreateProjectRequest {
     pub hosting: temps_entities::types::Hosting,
 }
 
+/// A managed service to create together with a new project and link to it.
+pub struct NewManagedService {
+    /// What to create. Project creation only creates standalone services on
+    /// this server; a cluster starts in the background and cannot be undone
+    /// with the project, so it is created on its own and linked by id.
+    pub request: temps_providers::CreateExternalServiceRequest,
+    /// Variable aliases for the service's link: app name → injected name.
+    pub env_aliases: BTreeMap<String, String>,
+}
+
+/// The managed services a project creation creates, and on whose behalf.
+#[derive(Default)]
+pub struct NewManagedServices {
+    pub services: Vec<NewManagedService>,
+    /// Recorded as each service's creator; `None` for paths with no user.
+    pub created_by_user_id: Option<i32>,
+}
+
 /// `app.example.com (binding 3), www.example.com (binding 4)` -- names both
 /// the hostname a user recognises and the binding id an administrator acts on.
 pub(crate) fn describe_delivery_bindings(hostnames: &[String], binding_ids: &[i32]) -> String {
@@ -452,6 +519,20 @@ pub(crate) fn describe_delivery_bindings(hostnames: &[String], binding_ids: &[i3
 
 #[derive(Error, Debug)]
 pub enum ProjectError {
+    #[error("Active environment {environment_id} in project {project_id} was not found")]
+    PipelineEnvironmentNotFound {
+        project_id: i32,
+        environment_id: i32,
+    },
+    #[error(
+        "Failed to load pipeline environment {environment_id} in project {project_id}: {source}"
+    )]
+    PipelineEnvironmentLookup {
+        project_id: i32,
+        environment_id: i32,
+        source: sea_orm::DbErr,
+    },
+
     #[error("Database connection error: {0}")]
     DatabaseConnectionError(String),
 
@@ -493,6 +574,58 @@ pub enum ProjectError {
         project_id: i32,
         service_ids: Vec<i32>,
         reason: String,
+    },
+
+    /// A managed service requested with a new project cannot be created as
+    /// asked. Checked before anything is created.
+    #[error("Managed service '{service_name}' for project '{project_name}' is invalid: {reason}")]
+    ManagedServiceInvalid {
+        project_name: String,
+        service_name: String,
+        reason: String,
+    },
+
+    /// Another managed service already has the name a new project asked for.
+    #[error(
+        "Managed service '{service_name}' for project '{project_name}' cannot be created: service {existing_service_id} already has that name"
+    )]
+    ManagedServiceNameTaken {
+        project_name: String,
+        service_name: String,
+        existing_service_id: i32,
+    },
+
+    /// Creating a managed service for a new project failed. The project and
+    /// every service created for it were removed.
+    #[error(
+        "Failed to create managed service '{service_name}' for project {project_id}: {reason}"
+    )]
+    ManagedServiceCreationFailed {
+        project_id: i32,
+        service_name: String,
+        reason: String,
+    },
+
+    /// Project creation failed and undoing what it had created failed too:
+    /// `leftovers` names what is still there, for the operator to remove.
+    #[error(
+        "Creating project {project_id} failed ({cause}), and cleaning up after it also failed: {leftovers}"
+    )]
+    CreationRollbackIncomplete {
+        project_id: i32,
+        cause: Box<ProjectError>,
+        leftovers: String,
+    },
+
+    /// A project update does not change its storage links, so it cannot
+    /// change their variable aliases either. Refused instead of answering
+    /// success and dropping them; a link's aliases are set on the link.
+    #[error(
+        "Updating project {project_id} does not change its storage links, so it cannot set variable aliases for storage services {service_ids:?}. Set them on the link instead: `temps services link --id <service> --project <project> --env-alias APP_NAME=INJECTED_NAME`."
+    )]
+    StorageAliasesOnUpdate {
+        project_id: i32,
+        service_ids: Vec<i32>,
     },
 
     #[error("Invalid input: {0}")]
@@ -543,6 +676,45 @@ pub enum ProjectError {
         /// Hostnames still delivered, in the same order as `binding_ids`.
         hostnames: Vec<String>,
         binding_ids: Vec<i32>,
+    },
+
+    /// Post-migration maintenance has not yet dropped the foreign keys from
+    /// the telemetry tables into the project delete cascade. Deleting now
+    /// would cascade through every chunk of those tables in one transaction,
+    /// which is slow and can run PostgreSQL out of lock slots, so the delete
+    /// is refused before anything is torn down.
+    #[error(
+        "Project {project_id} cannot be deleted yet: post-migration maintenance has not finished \
+         detaching the telemetry tables from projects ({} foreign key(s) left: {}). Deleting now \
+         would cascade through every chunk of those tables in one transaction, which can run \
+         PostgreSQL out of lock slots. Maintenance runs in the background after the server \
+         starts; run `temps migrate` to finish it now, or `temps doctor` to see why it has not \
+         finished, then retry the delete",
+        foreign_keys.len(),
+        foreign_keys.join(", ")
+    )]
+    TelemetryDetachPending {
+        project_id: i32,
+        /// `table.constraint` of each foreign key still in place.
+        foreign_keys: Vec<String>,
+    },
+
+    /// The final delete of a fenced project kept meeting a deadlock or a
+    /// serialization failure with concurrent work on the same project. Every
+    /// attempt of that final transaction rolled back, so the project's rows
+    /// are all still there; its workloads and archives were already torn
+    /// down before it. The project stays marked deleted, which every read
+    /// answers as gone, and a later delete finishes it.
+    #[error(
+        "Project {project_id} could not be deleted: concurrent work on it conflicted with the \
+         final delete {attempts} time(s) in a row ({source}). Its rows were not removed, but its \
+         containers and archives may already be; it stays marked deleted and is answered as not \
+         found, and deleting it again will finish the delete"
+    )]
+    DeleteContended {
+        project_id: i32,
+        attempts: u32,
+        source: sea_orm::DbErr,
     },
 
     #[error("Other error: {0}")]
@@ -722,6 +894,34 @@ mod tests {
 
         assert!(!parsed[0].is_secret);
         assert!(parsed[1].is_secret);
+    }
+
+    #[test]
+    fn create_project_env_var_generates_a_secret_on_request() {
+        let parsed: Vec<CreateProjectEnvVar> = serde_json::from_str(
+            r#"[{"key":"SESSION_SECRET","generate":{"kind":"secret"}},
+                {"key":"SHORT","generate":{"kind":"secret","bytes":16}}]"#,
+        )
+        .expect("generate is accepted without a value");
+        assert_eq!(parsed[0].key, "SESSION_SECRET");
+        assert_eq!(parsed[0].value.len(), 64);
+        assert!(parsed[0].value.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(parsed[0].is_secret, "a generated value is always secret");
+        assert_eq!(parsed[1].value.len(), 32);
+    }
+
+    #[test]
+    fn create_project_env_var_refuses_a_value_with_generate_or_a_bad_size() {
+        let both = serde_json::from_str::<CreateProjectEnvVar>(
+            r#"{"key":"K","value":"typed","generate":{"kind":"secret"}}"#,
+        )
+        .unwrap_err();
+        assert!(both.to_string().contains("not both"), "{both}");
+        let size = serde_json::from_str::<CreateProjectEnvVar>(
+            r#"{"key":"K","generate":{"kind":"secret","bytes":8}}"#,
+        )
+        .unwrap_err();
+        assert!(size.to_string().contains("not 8"), "{size}");
     }
 
     #[test]

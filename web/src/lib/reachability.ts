@@ -3,7 +3,7 @@
 
 // What the console says about whether a project's addresses reach their
 // audience (ADR 064 D3), and the small decisions the Make it reachable
-// dialog makes from a plan and a run (D4).
+// page makes from a plan and a run (D4, ADR 069).
 
 import type {
   AddressReachability,
@@ -16,6 +16,7 @@ import type {
   RunView,
   SetupField,
   TailnetPrincipal,
+  UndoResult,
 } from '@/api/client'
 
 export type ReachabilityHeadline =
@@ -43,9 +44,7 @@ export function bestAddress(
 ): AddressReachability | undefined {
   const reachable = addresses.filter((a) => a.state === 'reachable')
   const named = primary
-    ? reachable.find(
-        (a) => a.address.toLowerCase() === primary.toLowerCase()
-      )
+    ? reachable.find((a) => a.address.toLowerCase() === primary.toLowerCase())
     : undefined
   return (
     named ??
@@ -55,6 +54,35 @@ export function bestAddress(
     reachable.find((a) => a.audience !== 'private') ??
     reachable[0]
   )
+}
+
+/**
+ * Where the project bar's Visit button goes. A reachable address comes first
+ * (a custom domain before the generated one, as `bestAddress` orders them).
+ * Without one, a domain someone configured is still the place to go, since
+ * it is where the app is meant to live. Once the check says nothing reaches
+ * the environment, its generated address (`localho.st` with no ingress) leads
+ * nowhere, so there is no Visit. Until the check answers, the environment's
+ * own URL stands in.
+ */
+export function visitUrl(
+  reachability: EnvironmentReachability | undefined,
+  mainUrl: string | null | undefined
+): string | undefined {
+  if (reachability) {
+    const best = bestAddress(
+      reachability.addresses,
+      reachability.primary_address?.address
+    )
+    if (best) return addressUrl(best.address)
+    const configured =
+      reachability.addresses.find((a) => a.source === 'custom_domain') ??
+      reachability.addresses.find((a) => a.source === 'environment_domain') ??
+      reachability.addresses.find((a) => a.source === 'tunnel_host')
+    if (configured) return addressUrl(configured.address)
+    if (reachability.state === 'not_reachable') return undefined
+  }
+  return mainUrl ?? undefined
 }
 
 /** The header line: "Public at …" or "Not reachable yet — <reason>". */
@@ -89,17 +117,69 @@ export function reachabilityHeadline(
   }
 }
 
+const DNS_PROVIDER_LABELS: Record<string, string> = {
+  cloudflare: 'Cloudflare',
+  bunny: 'bunny.net',
+  namecheap: 'Namecheap',
+  route53: 'Route 53',
+  digitalocean: 'DigitalOcean',
+  gcp: 'Google Cloud DNS',
+  azure: 'Azure DNS',
+}
+
+/** A DNS provider type in words; empty for "any type". */
+export function dnsProviderTypeLabel(
+  providerType: string | null | undefined
+): string {
+  if (!providerType) return ''
+  return DNS_PROVIDER_LABELS[providerType.toLowerCase()] ?? providerType
+}
+
+/** Where to connect a DNS provider of `providerType`, coming back to `back`. */
+export function dnsProviderSetupPath(
+  providerType: string | null | undefined,
+  back: string
+): string {
+  const params = new URLSearchParams()
+  if (providerType) params.set('provider', providerType.toLowerCase())
+  params.set('return', back)
+  return `/dns-providers/add?${params.toString()}`
+}
+
+const CDN_LABELS: Record<string, string> = {
+  cloudflare: 'Cloudflare',
+  bunny: 'bunny.net',
+}
+
 /** How traffic gets in, in words. */
 export function wayInLabel(wayIn: string | null | undefined): string {
   if (!wayIn) return 'No way in yet'
   if (wayIn === 'direct') return 'Direct'
   if (wayIn === 'tunnel:new') return 'A new tunnel'
+  if (wayIn === 'forwarded') return 'Through a proxy'
   const [kind, name] = wayIn.split(':', 2)
   if (kind === 'tunnel') return `Tunnel ${name}`
+  if (kind === 'cdn') return `Through ${CDN_LABELS[name] ?? name}`
   if (kind === 'private') return `Private listener on ${name}`
   if (kind === 'direct')
     return name === 'control-plane' ? 'This server' : `Straight to ${name}`
   return wayIn
+}
+
+/**
+ * Who an address is for and how they get in. An unknown address has no way in
+ * on record, which does not mean it has none, so it is not said to lack one.
+ */
+export function addressAccessLabel(
+  address: Pick<
+    AddressReachability,
+    'audience' | 'network' | 'private_dns' | 'state' | 'way_in'
+  >
+): string {
+  const audience = audienceLabel(address)
+  return address.state === 'unknown' && !address.way_in
+    ? audience
+    : `${audience} · ${wayInLabel(address.way_in)}`
 }
 
 /**
@@ -112,12 +192,31 @@ export function privateDnsWarning(option: PlanOption): string | null {
 }
 
 /**
+ * An internal address: its DNS answers only private addresses (the
+ * backend's `private_dns`), usually on purpose, for clients on that network
+ * or VPN. Temps cannot check it from where it is, which is not the same as
+ * not knowing what it is.
+ */
+export function isInternalAddress(
+  address: Pick<AddressReachability, 'state' | 'private_dns'>
+): boolean {
+  return (
+    address.state === 'unknown' && (address.private_dns?.ranges.length ?? 0) > 0
+  )
+}
+
+/**
  * Who an address is for, as the Domains list says it: a private one names
- * its network, `Tailscale` or the range (ADR 064 D7).
+ * its network, `Tailscale` or the range (ADR 064 D7). A public address whose
+ * DNS answers only private addresses reaches that network, not anyone, so it
+ * names the ranges it resolves to instead.
  */
 export function audienceLabel(
-  address: Pick<AddressReachability, 'audience' | 'network'>
+  address: Pick<AddressReachability, 'audience' | 'network' | 'private_dns'>
 ): string {
+  const ranges = address.private_dns?.ranges ?? []
+  if (address.audience === 'public' && ranges.length > 0)
+    return `Private: ${ranges.join(', ')} only`
   if (address.audience !== 'private') return AUDIENCE_LABELS[address.audience]
   const network = address.network
   if (!network) return 'Private'
@@ -156,6 +255,46 @@ export function canUndoRun(run: RunView): boolean {
 }
 
 /**
+ * What undo did to each resource, by outcome: removed (or put back), kept
+ * on purpose with the reason in `kept` (a certificate record Temps cannot
+ * show is still the run's), and failed, to retry by undoing again. Only the
+ * latest result for a resource counts: a removal that failed and then
+ * succeeded on a later undo shows as removed. An undone run has nothing
+ * left to retry, so a failure an earlier attempt reported (a run saved
+ * before the server dropped those) shows nowhere.
+ */
+export function undoResultsByOutcome(run: RunView): {
+  removed: UndoResult[]
+  kept: UndoResult[]
+  failed: UndoResult[]
+} {
+  const latest = new Map<string, UndoResult>()
+  for (const result of run.undo) {
+    const key = JSON.stringify(result.resource)
+    latest.delete(key)
+    latest.set(key, result)
+  }
+  const current = [...latest.values()]
+  return {
+    removed: current.filter((u) => u.ok && !u.kept),
+    kept: current.filter((u) => u.ok && !!u.kept),
+    failed: run.state === 'undone' ? [] : current.filter((u) => !u.ok),
+  }
+}
+
+/**
+ * The toast for a finished undo. "Everything it created is removed" only
+ * when that is true: an undo that kept something on purpose (a record another
+ * setup still uses, a binding put back on the worker that serves it) says so,
+ * and points at the results listing what and why.
+ */
+export function undoneMessage(run: RunView): string {
+  return undoResultsByOutcome(run).kept.length > 0
+    ? 'Undone. Some items were kept on purpose: see below'
+    : 'Undone: everything it created is removed'
+}
+
+/**
  * The journal entries waiting for the user's decision (ADR 064 D4): while
  * going forward every one in conflict; while undo is paused, the ones undo
  * stopped at (a conflict found before writing has nothing to put back).
@@ -178,6 +317,10 @@ export function conflictSubject(entry: JournalEntry): string {
       return `Tunnel ${intent.name}`
     case 'access_app':
       return `Cloudflare Access app ${intent.name}`
+    case 'edge_rule':
+      return intent.purpose === 'https_redirect'
+        ? `The Cloudflare redirect rule for ${intent.hostname}`
+        : `The Cloudflare port rule for ${intent.hostname}`
     case 'tailscale_serve':
       return `${intent.hostname} on ${intent.node_name}`
     case 'tailscale_service':
@@ -216,6 +359,12 @@ export function conflictChoices(
   if (type === 'access_app')
     return [
       { decision: 'keep', label: 'Keep the app' },
+      { decision: 'overwrite', label: 'Delete it anyway' },
+    ]
+  // ADR 070 D2: a Cloudflare rule someone edited is kept unless they say so.
+  if (type === 'edge_rule')
+    return [
+      { decision: 'keep', label: 'Keep the rule' },
       { decision: 'overwrite', label: 'Delete it anyway' },
     ]
   if (type === 'dns_record') return [{ decision: 'keep', label: 'Leave it' }]
@@ -342,9 +491,15 @@ export function defaultOption(options: PlanOption[]): PlanOption | undefined {
  * as a list of numbers; text list fields as a list of strings. Blank answers
  * are left out.
  */
+/**
+ * What the user typed for an option's setup fields, by field key. A key can
+ * be there with no value: a field shown and never answered.
+ */
+export type SetupAnswers = Readonly<Partial<Record<string, string>>>
+
 export function applyValues(
   fields: SetupField[],
-  answers: Record<string, string>,
+  answers: SetupAnswers,
   address: string | null | undefined
 ): Record<string, string | number | number[] | string[]> {
   const values: Record<string, string | number | number[] | string[]> = {}
@@ -407,7 +562,7 @@ export function toggleId(value: string | undefined, id: number): string {
 /** The required fields still unanswered, by label. */
 export function missingAnswers(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string[] {
   return fields
     .filter((f) => f.required && !answers[f.key]?.trim())
@@ -445,7 +600,12 @@ export function certificateChoices({
         ? 'dns-01'
         : http01Available === true
           ? 'http-01'
-          : null
+          : // Nothing answers publicly on port 80: DNS-01 is the method that
+            // surely works. HTTP-01 stays listed, since port forwarding or a
+            // private CA can still reach this server.
+            http01Available === false
+            ? 'dns-01'
+            : null
   return {
     showHttp01: !wildcard,
     recommended,
@@ -491,7 +651,7 @@ export function planGate(
  */
 export function accessPolicyMissing(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string | null {
   const asks = fields.some(
     (f) => f.key === 'access_emails' || f.key === 'access_email_domains'
@@ -565,4 +725,33 @@ function principalOf(value: string): TailnetPrincipal | null {
     // eslint-disable-next-line no-control-regex
     !/[\u0000-\u001f\u007f]/.test(value)
   return ok ? { kind: 'login', value } : null
+}
+
+/** The setup field asking whether the record is proxied (`FIELD_DNS_PROXY`). */
+export const DNS_PROXY_FIELD = 'dns_proxy'
+
+/**
+ * The steps an option will take, as answered so far: when the proxy
+ * question is answered with something other than the plan's default, the
+ * DNS record step says which (the plan labelled it with the default, and
+ * the server applies the answer).
+ */
+export function stepsWithAnswers(
+  option: PlanOption,
+  answers: Record<string, string | undefined> | undefined
+): PlanOption['steps'] {
+  const field = option.fields.find((f) => f.key === DNS_PROXY_FIELD)
+  const answer = answers?.[DNS_PROXY_FIELD]?.trim()
+  if (!field || !answer || answer === field.placeholder) return option.steps
+  if (field.kind.type !== 'choice') return option.steps
+  const choice = field.kind.choices.find((c) => c.value === answer)
+  if (!choice) return option.steps
+  return option.steps.map((step) =>
+    step.kind === 'set_dns_record'
+      ? {
+          ...step,
+          label: `${step.label.replace(/\s*\([^()]*\)$/, '')} (${choice.label})`,
+        }
+      : step
+  )
 }

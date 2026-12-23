@@ -120,6 +120,19 @@ export interface SentryStackFrame {
   original_filename?: string
   original_lineno?: number
   original_colno?: number
+  /** Why the frame could not be symbolicated or deobfuscated. */
+  symbolication_error?: FrameSymbolicationError
+}
+
+/** Set by the server on a frame it could not map back to the source. */
+export interface FrameSymbolicationError {
+  /** `missing_proguard_mapping`, `malformed_source_map`, ... */
+  reason: string
+  /** The source map or mapping(s) that were expected. */
+  source_map?: string
+  detail?: string
+  /** Project-relative console path that fixes it, e.g. `errors/setup`. */
+  setup_path?: string
 }
 
 export interface SentryException {

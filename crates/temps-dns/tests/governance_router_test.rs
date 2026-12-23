@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// Test-only helpers outside `#[test]` fns (fixtures, mock servers, setup):
+// a panic there is the test failure, which is what we want.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test helpers: panicking is how a test fails"
+)]
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -9,7 +17,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use sea_orm::{DatabaseBackend, MockDatabase};
-use temps_auth::{AuthContext, Permission};
+use temps_authz::{AuthContext, Permission};
 use temps_core::{AuditLogger, AuditOperation, Job, JobQueue, JobReceiver, RequestMetadata};
 use temps_dns::{
     handlers::{configure_routes, DnsAppState},
@@ -34,7 +42,10 @@ struct NoopAudit;
 
 #[async_trait]
 impl AuditLogger for NoopAudit {
-    async fn create_audit_log(&self, _operation: &dyn AuditOperation) -> anyhow::Result<()> {
+    async fn create_audit_log(
+        &self,
+        _operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
         Ok(())
     }
 }
@@ -54,15 +65,18 @@ impl RecordingAudit {
 
 #[async_trait]
 impl AuditLogger for RecordingAudit {
-    async fn create_audit_log(&self, operation: &dyn AuditOperation) -> anyhow::Result<()> {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
         self.operations
             .lock()
             .unwrap()
             .push(operation.operation_type());
-        self.records
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(&operation.serialize()?)?);
+        self.records.lock().unwrap().push(
+            serde_json::from_str(&operation.serialize()?)
+                .expect("audit operation serializes to valid JSON"),
+        );
         Ok(())
     }
 }
@@ -322,11 +336,9 @@ async fn test_add_managed_domain_success_emits_governance_audit() {
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
     use temps_entities::dns_providers;
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping DNS router audit test: {error}");
             return;
         }
@@ -398,11 +410,9 @@ async fn test_update_existing_automated_domain_enabling_sync_requires_automation
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
     use temps_entities::{dns_managed_domains, dns_providers};
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping DNS update permission test: {error}");
             return;
         }
@@ -472,11 +482,9 @@ async fn test_list_zones_for_inactive_provider_rejects_before_credentials_are_de
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
     use temps_entities::dns_providers;
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping inactive-provider zones test: {error}");
             return;
         }
@@ -523,11 +531,9 @@ async fn test_find_provider_for_duplicate_zone_skips_inactive_provider_candidate
     use sea_orm::{ActiveModelTrait, ActiveValue::Set};
     use temps_entities::{dns_managed_domains, dns_providers};
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping duplicate provider candidate test: {error}");
             return;
         }
@@ -589,11 +595,9 @@ async fn test_add_managed_domain_canonical_duplicate_returns_conflict() {
     use temps_dns::services::AddManagedDomainRequest;
     use temps_entities::{dns_managed_domains, dns_providers};
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping canonical duplicate router test: {error}");
             return;
         }
@@ -685,11 +689,9 @@ async fn test_find_provider_for_canonical_duplicate_eligible_zones_returns_ambig
     use temps_dns::errors::DnsError;
     use temps_entities::{dns_managed_domains, dns_providers};
 
-    let test_db = match temps_database::test_utils::TestDatabase::with_migrations().await {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping ambiguous managed-zone test: {error}");
             return;
         }
@@ -1251,12 +1253,10 @@ fn delivery_reads_are_documented_with_paging_and_page_bodies() {
 
 /// A fresh migrated database, or `None` (and the test skips) when no
 /// container runtime is available.
-async fn migrated_database(test_name: &str) -> Option<temps_database::test_utils::TestDatabase> {
-    match temps_database::test_utils::TestDatabase::with_migrations().await {
+async fn migrated_database(test_name: &str) -> Option<temps_test_utils::TestDatabase> {
+    match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => Some(db),
-        Err(error)
-            if temps_database::test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-        {
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
             eprintln!("Docker unavailable; skipping {test_name}: {error}");
             None
         }
@@ -1930,4 +1930,170 @@ async fn failed_managed_record_writes_are_audited() {
     assert_eq!(records[0]["record_written"], false);
     assert!(records[1].get("record_written").is_none());
     assert!(records[2].get("record_written").is_none());
+}
+
+/// The record scope of a provider ("delegated subdomain") is set through
+/// the same guarded create and update as the rest of the provider.
+#[tokio::test]
+async fn record_scope_writes_without_authentication_return_unauthorized() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["apps.example.com"]}"#,
+        ),
+    ] {
+        let status = router()
+            .oneshot(unauthenticated_request(method.clone(), uri, body))
+            .await
+            .expect("router response")
+            .status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn record_scope_writes_without_write_permission_return_forbidden_before_db_touch() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["apps.example.com"]}"#,
+        ),
+    ] {
+        let status = request(
+            method.clone(),
+            uri,
+            vec![Permission::DnsProvidersRead],
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+/// A scope entry that is not a domain is a 400 naming it, before the
+/// credentials are tested against the provider or the row is read (the
+/// mock database has no results).
+#[tokio::test]
+async fn record_scope_that_is_not_a_domain_is_a_bad_request_naming_it() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["*.apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["*.apps.example.com"]}"#,
+        ),
+    ] {
+        let response = router()
+            .oneshot(request_for(
+                method.clone(),
+                uri,
+                vec![Permission::DnsProvidersWrite],
+                body,
+            ))
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+        let detail = problem["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("*.apps.example.com"), "{problem}");
+    }
+}
+
+/// Setting and clearing the scope persists it, returns it, and the audit
+/// log records the value it was set to.
+#[tokio::test]
+async fn record_scope_update_is_returned_and_audited_with_its_value() {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use temps_entities::dns_providers;
+
+    let Some(test_db) = migrated_database("record scope update").await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let provider = dns_providers::ActiveModel {
+        name: Set("manual-dns".to_string()),
+        provider_type: Set("manual".to_string()),
+        credentials: Set(encryption.encrypt_string("{}").unwrap()),
+        is_active: Set(true),
+        description: Set(None),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("insert provider");
+    let audit = Arc::new(RecordingAudit::default());
+    let app = router_with_audit(db.clone(), encryption, audit.clone());
+    let uri = format!("/dns-providers/{}", provider.id);
+
+    let response = app
+        .clone()
+        .oneshot(request_for(
+            Method::PUT,
+            &uri,
+            vec![Permission::DnsProvidersWrite],
+            r#"{"record_scope":["Apps.Example.com."]}"#,
+        ))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let updated: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        updated["record_scope"],
+        serde_json::json!(["apps.example.com"])
+    );
+
+    // Clearing it: whole zones again.
+    let response = app
+        .oneshot(request_for(
+            Method::PUT,
+            &uri,
+            vec![Permission::DnsProvidersWrite],
+            r#"{"record_scope":[]}"#,
+        ))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = dns_providers::Entity::find_by_id(provider.id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("row");
+    assert_eq!(stored.record_scope, None);
+
+    let records = audit.records();
+    let scopes: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| r["details"]["record_scope"].clone())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![
+            serde_json::json!(["apps.example.com"]),
+            serde_json::json!([])
+        ],
+        "{records:?}"
+    );
 }

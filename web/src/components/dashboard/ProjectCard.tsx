@@ -14,11 +14,14 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
 import {
   AlertCircle,
+  ChevronRight,
   Container,
   FileUp,
   GitFork,
   Network,
   PackageOpen,
+  Puzzle,
+  Radar,
   Users,
 } from 'lucide-react'
 import { Link } from 'react-router'
@@ -26,6 +29,7 @@ import { VisitorSparkline } from './VisitorSparkline'
 import { ProjectCardMedia } from './ProjectCardMedia'
 import { projectCardTraffic } from './project-card-traffic'
 import {
+  healthLabel,
   projectHealthIndicator,
   type ProjectHealthIndicator,
   type ProjectHealthTone,
@@ -79,20 +83,65 @@ const HEALTH_TONE_STYLES: Record<
 }
 
 /**
+ * A project's name and its health on one row. The health can be two statuses
+ * ("Up · this computer only") and is never cut, so where the two do not fit
+ * (a phone, a narrow column) it goes under the name instead of squeezing the
+ * name to nothing.
+ */
+const NAME_ROW = 'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5'
+
+const REACH_TONE_TEXT = {
+  ok: 'text-emerald-700 dark:text-emerald-400',
+  warn: 'text-amber-700 dark:text-amber-400',
+  bad: 'text-red-700 dark:text-red-400',
+  idle: 'text-muted-foreground',
+} as const
+
+/**
  * Always rendered. There is no health state — including "we could not measure
  * it" — that is better communicated by drawing nothing.
+ *
+ * Whether the app answers is the dot. Whether visitors can get to it is said
+ * beside it, in words and in its own colour, when it is not simply yes: "Up ·
+ * not reachable" is two statuses, never one merged colour.
  */
-function ProjectHealth({ indicator }: { indicator: ProjectHealthIndicator }) {
+export function ProjectHealth({
+  indicator,
+}: {
+  indicator: ProjectHealthIndicator
+}) {
   const tone = HEALTH_TONE_STYLES[indicator.tone]
+  const reach = indicator.reach
 
   return (
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 text-xs ${tone.text}`}
-      title={`${indicator.label}: ${indicator.detail}`}
+      title={
+        reach
+          ? `${healthLabel(indicator)}: ${indicator.detail} ${reach.detail}`
+          : `${indicator.label}: ${indicator.detail}`
+      }
     >
       <span className={`inline-block size-2 rounded-full ${tone.dot}`} />
-      <span className="sr-only">{indicator.label}</span>
-      <span className="sr-only">. {indicator.detail}</span>
+      {reach ? (
+        <>
+          <span data-status="answers">{indicator.label}</span>
+          <span className="text-muted-foreground" aria-hidden="true">
+            ·
+          </span>
+          <span data-status="reach" className={REACH_TONE_TEXT[reach.tone]}>
+            {reach.label}
+          </span>
+          <span className="sr-only">
+            . {indicator.detail} {reach.detail}
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="sr-only">{indicator.label}</span>
+          <span className="sr-only">. {indicator.detail}</span>
+        </>
+      )}
     </span>
   )
 }
@@ -149,12 +198,27 @@ export function ExternalBadge() {
   )
 }
 
+/** The service runs a plugin: Temps manages it from the plugin settings. */
+export function PluginBadge() {
+  return (
+    <Badge
+      variant="outline"
+      className="h-4 shrink-0 gap-1 px-1.5 text-[10px] font-medium text-muted-foreground"
+      title="Runs a plugin. Temps reaches it inside its container; add, update and remove it under Settings, Plugins."
+    >
+      <Puzzle className="size-2.5" aria-hidden />
+      Plugin
+    </Badge>
+  )
+}
+
 function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
   const isServiceTemplate = project.project_type === 'service'
   const isExternal = project.hosting === 'external'
+  const isPlugin = project.is_plugin
   const showSlug = project.slug !== project.name
 
-  if (!showSlug && !isServiceTemplate && !isExternal) return null
+  if (!showSlug && !isServiceTemplate && !isExternal && !isPlugin) return null
 
   return (
     <div className="flex min-w-0 items-center gap-2">
@@ -162,6 +226,7 @@ function ProjectIdentitySubtitle({ project }: { project: ProjectResponse }) {
         <p className="truncate text-xs text-muted-foreground">{project.slug}</p>
       )}
       {isExternal && <ExternalBadge />}
+      {isPlugin && <PluginBadge />}
       {isServiceTemplate && (
         <Badge
           variant="outline"
@@ -196,10 +261,13 @@ export function ProjectCard({
 }: ProjectCardProps) {
   const repository = projectRepository(project)
   const buildSource = projectBuildSource(project)
+  // A monitored service runs elsewhere: no build, preset or deployment. In
+  // the dense list it stays one row like its siblings, saying so.
+  const monitored =
+    project.source_type === 'external' || project.hosting === 'external'
   // Temps never deploys an app that runs elsewhere, so "Not deployed" would
   // read as something to fix.
-  const notDeployed =
-    project.hosting === 'external' ? 'Runs outside Temps' : 'Not deployed'
+  const notDeployed = monitored ? 'Runs outside Temps' : 'Not deployed'
   const totalVisitors = analytics?.unique_visitors ?? 0
   const apiRequests = health?.total_requests ?? 0
   const healthIndicator = projectHealthIndicator({
@@ -274,7 +342,7 @@ export function ProjectCard({
       </div>
     )
 
-  if (project.source_type === 'external') {
+  if (project.source_type === 'external' && layout !== 'dense') {
     return (
       <Link
         to={`/projects/${project.slug}/project`}
@@ -331,10 +399,11 @@ export function ProjectCard({
               deploymentUrl={latestDeploymentMedia?.url}
               screenshotLocation={latestDeploymentMedia?.screenshot_location}
               templateImageUrl={project.service_template_image_url}
+              plugin={project.is_plugin}
             />
             <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="truncate font-semibold group-hover:underline">
+              <div data-row="name" className={NAME_ROW}>
+                <span className="min-w-0 max-w-full truncate font-semibold group-hover:underline">
                   {project.name}
                 </span>
                 <ProjectHealth indicator={healthIndicator} />
@@ -399,7 +468,7 @@ export function ProjectCard({
     return (
       <Link
         to={`/projects/${project.slug}`}
-        className="group grid gap-3 px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:grid-cols-[minmax(12rem,1fr)_minmax(12rem,1fr)_minmax(13rem,1fr)_minmax(10rem,0.8fr)] md:items-center"
+        className="group grid gap-3 px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:grid-cols-[minmax(12rem,1fr)_minmax(12rem,1fr)_minmax(13rem,1fr)_minmax(10rem,0.8fr)_auto] md:items-center"
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <ProjectCardMedia
@@ -407,11 +476,12 @@ export function ProjectCard({
             deploymentUrl={latestDeploymentMedia?.url}
             screenshotLocation={latestDeploymentMedia?.screenshot_location}
             templateImageUrl={project.service_template_image_url}
+            plugin={project.is_plugin}
             className="size-8"
           />
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="truncate text-sm font-medium group-hover:underline">
+            <div data-row="name" className={NAME_ROW}>
+              <span className="min-w-0 max-w-full truncate text-sm font-medium group-hover:underline">
                 {project.name}
               </span>
               <ProjectHealth indicator={healthIndicator} />
@@ -427,16 +497,23 @@ export function ProjectCard({
             )}
           </div>
         </div>
-        <div className="flex min-w-0 items-center gap-2 text-sm">
-          <BuildSourceIcon kind={buildSource.kind} />
-          <span className="truncate">
-            {repository?.label ?? buildSource.label}
-          </span>
-          <span className="text-muted-foreground">·</span>
-          <span className="truncate text-muted-foreground">
-            {projectPresetLabel(project.preset)}
-          </span>
-        </div>
+        {monitored ? (
+          <div className="flex min-w-0 items-center gap-2 text-sm">
+            <Radar className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">Monitored</span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 items-center gap-2 text-sm">
+            <BuildSourceIcon kind={buildSource.kind} />
+            <span className="truncate">
+              {repository?.label ?? buildSource.label}
+            </span>
+            <span className="text-muted-foreground">·</span>
+            <span className="truncate text-muted-foreground">
+              {projectPresetLabel(project.preset)}
+            </span>
+          </div>
+        )}
         <div className="min-w-0">{activityContent}</div>
         <div className="min-w-0 text-sm">
           {project.last_deployment ? (
@@ -450,6 +527,10 @@ export function ProjectCard({
             <span className="text-muted-foreground">{notDeployed}</span>
           )}
         </div>
+        <ChevronRight
+          aria-hidden="true"
+          className="hidden size-4 text-muted-foreground/60 transition-transform group-hover:translate-x-0.5 group-hover:text-muted-foreground md:block"
+        />
       </Link>
     )
   }
@@ -468,8 +549,8 @@ export function ProjectCard({
           className="size-9"
         />
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="truncate font-medium group-hover:underline">
+          <div data-row="name" className={NAME_ROW}>
+            <span className="min-w-0 max-w-full truncate font-medium group-hover:underline">
               {project.name}
             </span>
             <ProjectHealth indicator={healthIndicator} />

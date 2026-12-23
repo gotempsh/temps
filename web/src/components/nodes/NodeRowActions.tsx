@@ -7,6 +7,7 @@ import type { NodeInfoResponse } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { useNodeRemoval } from '@/components/nodes/useNodeRemoval'
 import {
+  goneHostRetirement,
   nodeRemoval,
   nodeRemovalBlocker,
   type NodeRemoval,
@@ -50,6 +51,7 @@ export function NodeRowActions({
   const { requestRemoval, pending, dialog } = useNodeRemoval({
     nodeId: node.id,
     nodeName: node.name,
+    goneHost: goneHostRetirement(node, now),
   })
   const removal = nodeRemoval(node, now)
   return (

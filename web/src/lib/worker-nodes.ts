@@ -15,6 +15,34 @@ import type { NodeCapabilityResponse as NodeCapability } from '@/api/client/type
  */
 export const WORKER_NODES_URL = '/settings/nodes'
 
+/**
+ * Anchors for the cards in the Worker Nodes page's collapsed "Advanced"
+ * section. Linking to one (`/settings/nodes#cluster-dns`) opens the section
+ * and scrolls to that card, so search and other pages can point at it.
+ */
+export const NODES_ADVANCED_SECTIONS = [
+  'mesh-hub',
+  'mesh-turn-off',
+  'cluster-network',
+  'cluster-dns',
+  'cluster-trust',
+] as const
+
+export type NodesAdvancedSection = (typeof NODES_ADVANCED_SECTIONS)[number]
+
+/** The advanced card a location hash points at, if any. */
+export function nodesAdvancedSection(
+  hash: string
+): NodesAdvancedSection | null {
+  const id = hash.replace(/^#/, '')
+  return (NODES_ADVANCED_SECTIONS as readonly string[]).includes(id)
+    ? (id as NodesAdvancedSection)
+    : null
+}
+
+/** The Cluster DNS settings card (`*.temps.local` resolution). */
+export const CLUSTER_DNS_URL = `${WORKER_NODES_URL}#cluster-dns`
+
 /** Public documentation for joining a worker node (`temps join`). */
 export const WORKER_NODES_DOCS_URL = 'https://temps.sh/docs/multi-node'
 
@@ -242,6 +270,23 @@ export interface NodeRemovalFacts {
   last_heartbeat?: string | null
   serving_containers?: number | null
   live_sandboxes?: number | null
+  /**
+   * Managed services, and cluster members, on the node. Draining does not
+   * move them, so they block its removal (F-node-2). Absent from servers
+   * that predate it.
+   */
+  hosted_services?: HostedServiceFacts[] | null
+}
+
+/** A managed service, or a member of one, on a node. */
+export interface HostedServiceFacts {
+  service_id: number
+  /** The cluster member's container; absent for a standalone service. */
+  member?: string | null
+  /** `primary`, `replica` or `monitor`. */
+  member_role?: string | null
+  /** One line naming it, e.g. `postgres 'orders' (id 4) member 'orders-node-2' (replica)`. */
+  description: string
 }
 
 /**
@@ -255,6 +300,8 @@ export interface NodeRemovalFacts {
  *   moves them (or is already moving them, when `draining`).
  * - `sandboxes`: the node hosts sandboxes, which draining does not move; they
  *   have to be destroyed first.
+ * - `services`: the node hosts managed services or cluster members, which
+ *   draining does not move either; `services` are the ones that block.
  * - `unknown`: the server predates `serving_containers`/`live_sandboxes`, so
  *   callers keep their previous behaviour: the node detail page decides from
  *   the drain status, and the node list offers no action.
@@ -264,6 +311,7 @@ export type NodeRemoval =
   | { kind: 'remove' }
   | { kind: 'drain-first'; containers: number; draining: boolean }
   | { kind: 'sandboxes'; sandboxes: number }
+  | { kind: 'services'; services: HostedServiceFacts[] }
   | { kind: 'unknown' }
 
 /** The control plane's id in the node list (`CONTROL_PLANE_NODE_ID`). */
@@ -277,6 +325,9 @@ export const CONTROL_PLANE_NODE_ID = 0
  * unreachable or offline node can be removed whatever it ran (a drain cannot
  * finish without its agent, ADR 057), with the server asking before it
  * forcibly removes containers still serving. Sandboxes block either way.
+ * Managed services block a reachable node's removal; a gone host's removal
+ * retires its cluster data members with it, so only its standalone services
+ * and monitors block that one (F-node-8).
  */
 export function nodeRemoval(
   node: NodeRemovalFacts,
@@ -291,8 +342,14 @@ export function nodeRemoval(
   // Sandboxes block every removal, forced or not, and a drain never moves
   // them.
   if (sandboxes > 0) return { kind: 'sandboxes', sandboxes }
+  const hosted = node.hosted_services ?? []
   if (nodeIsUnreachable(node, now) || node.status === 'offline') {
-    return { kind: 'remove' }
+    const blocking = hosted.filter(
+      (service) => service.member == null || service.member_role === 'monitor'
+    )
+    return blocking.length > 0
+      ? { kind: 'services', services: blocking }
+      : { kind: 'remove' }
   }
   if (serving > 0) {
     return {
@@ -301,11 +358,50 @@ export function nodeRemoval(
       draining: node.status === 'draining',
     }
   }
+  if (hosted.length > 0) return { kind: 'services', services: hosted }
   return node.status === 'active' ||
     node.status === 'draining' ||
     node.status === 'drained'
     ? { kind: 'remove' }
     : { kind: 'none' }
+}
+
+/**
+ * What a forced removal of a gone host retires with it (F-node-8): the
+ * cluster data members on a node the control plane stopped hearing from, and
+ * how many containers live deployments still have there. `null` for a
+ * reachable node, or one with no data member: its removal retires nothing.
+ */
+export interface GoneHostRetirement {
+  members: HostedServiceFacts[]
+  servingContainers: number
+}
+
+export function goneHostRetirement(
+  node: NodeRemovalFacts,
+  now: number = Date.now()
+): GoneHostRetirement | null {
+  if (node.role === 'control-plane' || node.id === CONTROL_PLANE_NODE_ID) {
+    return null
+  }
+  if (!nodeIsUnreachable(node, now) && node.status !== 'offline') return null
+  const members = (node.hosted_services ?? []).filter(
+    (service) => service.member != null && service.member_role !== 'monitor'
+  )
+  return members.length > 0
+    ? { members, servingContainers: node.serving_containers ?? 0 }
+    : null
+}
+
+/** The refusal `DELETE /internal/nodes/{id}` answers while managed services or cluster members are on the node. */
+export const NODE_HOSTS_MANAGED_SERVICES_TITLE = 'Node Hosts Managed Services'
+
+export function hostsManagedServicesRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { title?: unknown }).title === NODE_HOSTS_MANAGED_SERVICES_TITLE
+  )
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -324,7 +420,59 @@ export function nodeRemovalBlocker(removal: NodeRemoval): string | null {
         : `Drain first — it has ${plural(removal.containers, 'container', 'containers')}`
     case 'sandboxes':
       return `Hosts ${plural(removal.sandboxes, 'sandbox', 'sandboxes')} — destroy ${removal.sandboxes === 1 ? 'it' : 'them'} first (draining does not move sandboxes)`
+    case 'services': {
+      const [first] = removal.services
+      const more = removal.services.length - 1
+      return `Hosts ${first.description}${more > 0 ? ` and ${more} more` : ''} — move or delete ${removal.services.length === 1 ? 'it' : 'them'} first (draining does not move managed services)`
+    }
     default:
       return null
   }
+}
+
+/**
+ * A Mac worker (ADR 090), as its agent reports in the heartbeat's
+ * `capacity.host`: its containers run in a Docker app's VM on a Mac. Such a
+ * worker suits development and personal use, and goes offline whenever the
+ * Mac sleeps, then reconnects on its own.
+ */
+export interface MacWorkerHost {
+  /** The Docker app holding its containers, when reported. */
+  dockerApp: string | null
+}
+
+const DOCKER_APP_NAMES: Record<string, string> = {
+  docker_desktop: 'Docker Desktop',
+  orb_stack: 'OrbStack',
+  colima: 'colima',
+  rancher_desktop: 'Rancher Desktop',
+}
+
+/** The Mac this node runs on, or `null` for any other worker. */
+export function macWorkerHost(capacity: unknown): MacWorkerHost | null {
+  if (!capacity || typeof capacity !== 'object') return null
+  const host = (capacity as Record<string, unknown>).host
+  if (!host || typeof host !== 'object') return null
+  const { os, docker_app: app } = host as Record<string, unknown>
+  if (os !== 'macos') return null
+  return {
+    dockerApp: typeof app === 'string' ? (DOCKER_APP_NAMES[app] ?? null) : null,
+  }
+}
+
+/**
+ * How a node's status reads. An offline Mac worker is most likely asleep,
+ * not broken, so it says so instead of a bare "offline".
+ */
+export function nodeStatusLabel(
+  status: string,
+  mac: MacWorkerHost | null
+): { label: string; hint: string | null } {
+  if (status === 'offline' && mac) {
+    return {
+      label: 'Asleep or offline',
+      hint: 'A Mac worker goes offline while the Mac sleeps or leaves the network, and reconnects on its own when it wakes.',
+    }
+  }
+  return { label: status, hint: null }
 }

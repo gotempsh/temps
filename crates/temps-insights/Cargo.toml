@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-insights"
+version.workspace = true
+edition.workspace = true
+description = "Analytics that join deploys, errors, revenue, flags, replays and AI cost: persons, impact, experiments and \"what changed\", as an agent-first API"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Internal crates
+temps-core = { path = "../temps-core" }
+temps-authz = { path = "../temps-authz" }
+temps-entities = { path = "../temps-entities" }
+temps-config = { path = "../temps-config" }
+temps-analytics-backend = { path = "../temps-analytics-backend" }
+temps-analytics-funnels = { path = "../temps-analytics-funnels" }
+# Impact (ADR-126 D4): request error rate and p95, and the events read trait
+temps-analytics = { path = "../temps-analytics" }
+temps-analytics-events = { path = "../temps-analytics-events" }
+# Experiments (ADR-126 D7): start, stop and serve the control through flags
+temps-flags = { path = "../temps-flags" }
+
+# Web framework
+axum.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Error handling & logging
+thiserror.workspace = true
+tracing.workspace = true
+
+# Date/Time
+chrono.workspace = true
+
+# API Documentation
+utoipa.workspace = true
+
+# Data access
+sea-orm.workspace = true
+clickhouse.workspace = true
+
+# Person deletion: hash of the deleted user id; opaque cursors
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+
+# The analytics series behind alert rules is a trait object
+async-trait.workspace = true
+# Running experiments, read by the exposure hot path without a lock
+arc-swap.workspace = true
+
+# CSV export (ADR-126 D10): a response body streamed page by page
+futures-util.workspace = true
+
+# Background workers
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }
+temps-test-utils = { path = "../temps-test-utils" }
+
+[lints]
+workspace = true

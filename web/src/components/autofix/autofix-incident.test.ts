@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'bun:test'
 import {
+  offersCrashFix,
   confidenceTone,
   decisionsFor,
   confidenceMeaning,
@@ -83,5 +84,18 @@ describe('autofix incident view helpers', () => {
   it('explains phases and passes unknown ones through', () => {
     expect(incidentPhase('verify')).toContain('reproduction')
     expect(incidentPhase('later')).toBe('later')
+  })
+})
+
+describe('offersCrashFix', () => {
+  it('offers a fix for crashes only', () => {
+    expect(offersCrashFix({ issueType: 'error', level: 'error' })).toBe(true)
+    expect(offersCrashFix({ issueType: 'error', level: 'fatal' })).toBe(true)
+    expect(offersCrashFix({ issueType: 'error' })).toBe(true)
+    expect(offersCrashFix({ issueType: 'error', level: 'warning' })).toBe(false)
+    expect(offersCrashFix({ issueType: 'error', level: 'info' })).toBe(false)
+    expect(offersCrashFix({ issueType: 'performance', level: 'error' })).toBe(
+      false
+    )
   })
 })

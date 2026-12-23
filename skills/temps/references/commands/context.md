@@ -30,13 +30,21 @@ List all configured contexts
 
 Switch the active context
 
+**Usage:** `context use <name>`
+
 ### `context remove` (alias: `rm`)
 
 Remove a context (does NOT revoke the key on the server)
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `context remove <name>`
+
 ### `context rename`
 
 Rename a context
+
+**Usage:** `context rename <old-name> <new-name>`
 
 ### `context current`
 

@@ -12,7 +12,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { DeploymentJobResponse } from '../../api/types.gen.js'
 import { startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
-import { newline, colors, info, warning } from '../../ui/output.js'
+import { newline, colors, info, warning, failure } from '../../ui/output.js'
 
 interface LogsOptions {
   project?: string
@@ -67,7 +67,7 @@ export async function logs(options: LogsOptions): Promise<void> {
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deployments logs --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -82,7 +82,7 @@ export async function logs(options: LogsOptions): Promise<void> {
   })
 
   if (projectError || !projectData) {
-    warning(`Project "${projectName}" not found`)
+    failure(`Project "${projectName}" not found`)
     return
   }
 

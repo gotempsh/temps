@@ -4,15 +4,16 @@
 //! Monitoring services and utilities
 //!
 //! This crate provides system monitoring capabilities including:
-//! - Alarm service for firing, resolving, and querying alarms
+//! - Alarm service for firing, resolving, and querying alarms (lives in
+//!   `temps-alarms`, re-exported here)
 //! - Container health monitoring (restart detection, resource usage)
 //! - Disk space monitoring with configurable thresholds
 //! - Outage detection and notification for status monitors
 //! - Alert evaluator (metrics threshold alerts via MetricsStore)
 //! - HTTP handlers for the unified alarms read/ack/resolve API (ADR-025 Phase 1)
 
-pub mod alarm_service;
 pub mod container_health;
+pub mod control_plane_reach;
 pub mod disk_space;
 pub mod evaluator;
 pub mod handlers;
@@ -20,7 +21,6 @@ pub mod outage;
 pub mod plugin;
 pub mod services;
 
-pub use alarm_service::*;
 pub use container_health::*;
 pub use disk_space::*;
 pub use evaluator::{
@@ -29,6 +29,8 @@ pub use evaluator::{
 };
 pub use outage::*;
 pub use plugin::MonitoringPlugin;
+pub use temps_alarms::alarm_service;
+pub use temps_alarms::alarm_service::*;
 // services module is documentation-only, no re-exports needed
 
 pub mod http_checks;

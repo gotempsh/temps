@@ -181,16 +181,20 @@ pub fn shield_reasons_to_json(reasons: &[String]) -> Option<serde_json::Value> {
 /// String>`) but are stringified rather than dropped, so a surprise is visible
 /// instead of silently missing.
 fn headers_from_json(value: Option<serde_json::Value>) -> Option<BTreeMap<String, String>> {
-    let object = value?.as_object()?.clone();
-    Some(
-        object
-            .into_iter()
-            .map(|(name, value)| match value {
-                serde_json::Value::String(text) => (name, text),
-                other => (name, other.to_string()),
-            })
-            .collect(),
-    )
+    let serde_json::Value::Object(object) = value? else {
+        return None;
+    };
+    let mut headers = object
+        .into_iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(text) => (name, text),
+            other => (name, other.to_string()),
+        })
+        .collect();
+    // Older rows can predate ingestion redaction. Apply the current policy
+    // after conversion so non-string values also pass through it.
+    crate::redaction::redact_headers(&mut headers);
+    Some(headers)
 }
 
 impl From<proxy_logs::Model> for ProxyLogResponse {
@@ -327,6 +331,8 @@ pub struct ProxyLogService {
 const MAX_CONCURRENT_TRAFFIC_AGGREGATIONS: usize = 4;
 const MAX_TRAFFIC_AGGREGATIONS_PER_PROJECT_PER_MINUTE: usize = 60;
 const TRAFFIC_AGGREGATION_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an aggregation waits for a free slot before it is refused as busy.
+const TRAFFIC_AGGREGATION_SLOT_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct AggregateLimitState {
@@ -426,11 +432,8 @@ impl ProxyLogService {
                 reason: "project request budget exhausted",
             });
         }
-        let _permit = self.aggregate_slots.try_acquire().map_err(|_| {
-            ProxyLogServiceError::TrafficAggregationRateLimited {
-                reason: "server aggregation capacity exhausted",
-            }
-        })?;
+        let _permit =
+            acquire_aggregate_slot(&self.aggregate_slots, TRAFFIC_AGGREGATION_SLOT_WAIT).await?;
 
         let query = async {
             if let Some(storage) = &self.storage {
@@ -754,7 +757,13 @@ impl ProxyLogService {
                 .iter()
                 .map(|(_, m)| m.agent.to_string())
                 .collect();
-            query = query.filter(proxy_logs::Column::BotName.is_not_in(known));
+            // A browser request has no bot name, and `NULL NOT IN (...)` is
+            // unknown in SQL, so the NULL branch keeps human traffic.
+            query = query.filter(
+                Condition::any()
+                    .add(proxy_logs::Column::BotName.is_null())
+                    .add(proxy_logs::Column::BotName.is_not_in(known)),
+            );
         }
 
         // Size filters
@@ -977,7 +986,9 @@ impl ProxyLogService {
             || async { paginator.num_items().await },
         )
         .await?;
-        let items = paginator.fetch_page(page - 1).await?;
+        let items = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         Ok((items, total))
     }
@@ -1073,7 +1084,7 @@ impl ProxyLogService {
             None,
             filters,
             page.unwrap_or(1),
-            std::cmp::min(page_size.unwrap_or(20), 100),
+            temps_core::pagination::clamp_page_size(page_size),
         )
         .await
     }
@@ -1189,7 +1200,7 @@ impl ProxyLogService {
         if let Some(storage) = &self.storage {
             return storage.get_today_count(filters).await;
         }
-        let today_start = Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap();
+        let today_start = Utc::now().date_naive().and_time(chrono::NaiveTime::MIN);
         let today_start = chrono::DateTime::<Utc>::from_naive_utc_and_offset(today_start, Utc);
 
         let mut query = proxy_logs::Entity::find();
@@ -2610,13 +2621,59 @@ impl ProxyLogService {
     }
 }
 
+/// Keep what kind of failure it was, so a busy backend reads as "retry" (429)
+/// and a too-large query as "ask for less" (400) instead of every failure
+/// becoming the same opaque 500.
 fn analytics_storage_error(
     operation: &'static str,
     error: ProxyLogServiceError,
 ) -> temps_analytics::types::analytics::AnalyticsError {
-    temps_analytics::types::analytics::AnalyticsError::Other(format!(
-        "API traffic {operation} failed in the configured request-log backend: {error}"
-    ))
+    use temps_analytics::types::analytics::AnalyticsError;
+    match error {
+        ProxyLogServiceError::TrafficAggregationRateLimited { reason } => {
+            AnalyticsError::TrafficBusy { operation, reason }
+        }
+        ProxyLogServiceError::TrafficAggregationTimeout { timeout_seconds } => {
+            AnalyticsError::TrafficTimeout {
+                operation,
+                timeout_seconds,
+            }
+        }
+        error @ (ProxyLogServiceError::InvalidFilter(_)
+        | ProxyLogServiceError::TrafficAggregationTooManyGroups { .. }) => {
+            AnalyticsError::TrafficInvalidQuery {
+                operation,
+                detail: error.to_string(),
+            }
+        }
+        error @ (ProxyLogServiceError::DatabaseError(_)
+        | ProxyLogServiceError::ClickHouse { .. }) => AnalyticsError::TrafficStorage {
+            operation,
+            detail: error.to_string(),
+        },
+    }
+}
+
+/// Wait up to `wait` for one of the server's aggregation slots.
+///
+/// A page opening several API traffic views starts that many aggregations at
+/// once; refusing the moment all slots are taken turned an ordinary page load
+/// into failures. Waiting briefly is bounded backpressure: the queue cannot
+/// outlive `wait`, and each running aggregation is itself bounded by
+/// [`TRAFFIC_AGGREGATION_TIMEOUT`].
+async fn acquire_aggregate_slot(
+    slots: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Result<tokio::sync::SemaphorePermit<'_>, ProxyLogServiceError> {
+    let busy = || ProxyLogServiceError::TrafficAggregationRateLimited {
+        reason: "server aggregation capacity exhausted",
+    };
+    match tokio::time::timeout(wait, slots.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        // A closed semaphore never happens (it lives as long as the service),
+        // and reads as busy if it ever did.
+        Ok(Err(_)) | Err(_) => Err(busy()),
+    }
 }
 
 async fn aggregate_traffic_offset(
@@ -3207,6 +3264,78 @@ mod tests {
     }
 
     #[test]
+    fn not_an_ai_agent_keeps_requests_without_a_bot_name() {
+        let filters = ProxyLogsQuery {
+            is_ai_agent: Some(false),
+            ..Default::default()
+        };
+        let (query, _) = ProxyLogService::build_list_query(None, None, filters);
+        let sql = query.build(DatabaseBackend::Postgres).to_string();
+        assert!(
+            sql.contains(r#""proxy_logs"."bot_name" IS NULL OR "proxy_logs"."bot_name" NOT IN ("#),
+            "is_ai_agent=false must keep NULL bot names: {sql}"
+        );
+    }
+
+    /// `is_ai_agent=false` against a real database: a browser request (no bot
+    /// name) and an unknown crawler are returned, a known AI agent is not.
+    #[tokio::test]
+    async fn not_an_ai_agent_returns_browser_and_other_bot_rows() {
+        use temps_test_utils::TestDatabase;
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Test database not available, skipping: {e}");
+                return;
+            }
+        };
+        let db = test_db.connection_arc().clone();
+
+        std::env::set_var("TEMPS_GEO_MOCK", "true");
+        let geoip = Arc::new(temps_geo::GeoIpService::new().expect("mock GeoIpService for tests"));
+        let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+        let service = ProxyLogService::new(db.clone(), ip_service);
+
+        for (request_id, is_bot, bot_name) in [
+            ("browser", false, None::<&str>),
+            ("ai-agent", true, Some("GPTBot")),
+            ("other-bot", true, Some("ExampleCrawler")),
+        ] {
+            let stmt = sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                r#"INSERT INTO proxy_logs
+                    (timestamp, method, path, host, status_code, response_time_ms,
+                     request_source, is_system_request, routing_status,
+                     request_id, is_bot, bot_name, request_size_bytes,
+                     response_size_bytes, created_date)
+                   VALUES (now(), 'GET', '/', 'test.local', 200, 10,
+                           'proxy', false, 'routed', $1, $2, $3, 100, 200,
+                           now()::date)"#,
+                vec![
+                    request_id.into(),
+                    is_bot.into(),
+                    bot_name.map(str::to_string).into(),
+                ],
+            );
+            db.execute(stmt).await.expect("insert proxy log row");
+        }
+
+        let filters = ProxyLogsQuery {
+            is_ai_agent: Some(false),
+            ..Default::default()
+        };
+        let (rows, total) = service
+            .list_with_filters(None, None, filters, 1, 20)
+            .await
+            .expect("list proxy logs that are not AI agents");
+        let mut ids: Vec<String> = rows.into_iter().map(|row| row.request_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["browser".to_string(), "other-bot".to_string()]);
+        assert_eq!(total, 2);
+    }
+
+    #[test]
     fn list_order_breaks_ties_on_id_so_pages_do_not_overlap() {
         // Sorting by a low-cardinality column must still be a total order,
         // otherwise OFFSET pages repeat rows.
@@ -3276,6 +3405,86 @@ mod tests {
         assert!(
             !ProxyLogServiceError::InvalidFilter("40P01".to_string()).is_transient_write_conflict()
         );
+    }
+
+    #[tokio::test]
+    async fn an_aggregation_waits_for_a_slot_freed_within_the_wait() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = slots.clone().acquire_owned().await.expect("slot is free");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(held);
+        });
+        let permit = acquire_aggregate_slot(&slots, Duration::from_secs(2)).await;
+        assert!(permit.is_ok(), "a slot freed during the wait is taken");
+        release.await.expect("release task finishes");
+    }
+
+    #[tokio::test]
+    async fn an_aggregation_is_busy_when_no_slot_frees_within_the_wait() {
+        let slots = tokio::sync::Semaphore::new(1);
+        let _held = slots.acquire().await.expect("slot is free");
+        let error = acquire_aggregate_slot(&slots, Duration::from_millis(20))
+            .await
+            .expect_err("every slot stays taken");
+        assert!(matches!(
+            error,
+            ProxyLogServiceError::TrafficAggregationRateLimited { .. }
+        ));
+    }
+
+    #[test]
+    fn api_traffic_backend_errors_keep_their_kind() {
+        use temps_analytics::types::analytics::AnalyticsError;
+        assert!(matches!(
+            analytics_storage_error(
+                "aggregation",
+                ProxyLogServiceError::TrafficAggregationRateLimited { reason: "budget" }
+            ),
+            AnalyticsError::TrafficBusy {
+                operation: "aggregation",
+                reason: "budget"
+            }
+        ));
+        assert!(matches!(
+            analytics_storage_error(
+                "aggregation",
+                ProxyLogServiceError::TrafficAggregationTimeout {
+                    timeout_seconds: 15
+                }
+            ),
+            AnalyticsError::TrafficTimeout {
+                timeout_seconds: 15,
+                ..
+            }
+        ));
+        assert!(matches!(
+            analytics_storage_error(
+                "aggregation",
+                ProxyLogServiceError::TrafficAggregationTooManyGroups {
+                    dimensions: "path".to_string(),
+                    max_groups: 10
+                }
+            ),
+            AnalyticsError::TrafficInvalidQuery { .. }
+        ));
+        assert!(matches!(
+            analytics_storage_error(
+                "aggregation",
+                ProxyLogServiceError::InvalidFilter("bad status".to_string())
+            ),
+            AnalyticsError::TrafficInvalidQuery { .. }
+        ));
+        assert!(matches!(
+            analytics_storage_error(
+                "aggregation",
+                ProxyLogServiceError::ClickHouse {
+                    operation: "aggregate".to_string(),
+                    reason: "refused".to_string()
+                }
+            ),
+            AnalyticsError::TrafficStorage { .. }
+        ));
     }
 
     #[test]
@@ -3812,7 +4021,7 @@ mod tests {
     /// Postgres is available, per the repo's Docker-test convention.
     #[tokio::test]
     async fn test_stats_served_from_cagg_match_raw_path() {
-        use temps_database::test_utils::TestDatabase;
+        use temps_test_utils::TestDatabase;
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4010,7 +4219,7 @@ mod tests {
     /// Postgres is available, per the repo's Docker-test convention.
     #[tokio::test]
     async fn test_get_ai_status_breakdown_classifies_101_as_1xx() {
-        use temps_database::test_utils::TestDatabase;
+        use temps_test_utils::TestDatabase;
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -4071,6 +4280,44 @@ mod tests {
         assert!(
             breakdown.iter().all(|r| r.status_class != "other"),
             "no row should fall into the 'other' catch-all: {breakdown:?}"
+        );
+    }
+
+    #[test]
+    fn log_responses_apply_current_header_redaction_to_legacy_rows() {
+        use crate::redaction::REDACTED;
+
+        let mut model = sample_proxy_log_model("request-legacy");
+        model.request_headers = Some(serde_json::json!({
+            "Authorization": "private",
+            "X-Api-Key": ["old", "format"],
+            "cookie": REDACTED,
+            "Accept": "text/html",
+        }));
+        model.response_headers = Some(serde_json::json!({
+            "Set-Cookie": "private",
+            "Location": "/callback?code=private&page=2",
+            "Content-Type": "text/plain",
+        }));
+        let response = ProxyLogResponse::from(model);
+        let request = response.request_headers.expect("captured request");
+        assert_eq!(request["Authorization"], REDACTED);
+        assert_eq!(request["X-Api-Key"], REDACTED);
+        assert_eq!(request["cookie"], REDACTED);
+        assert_eq!(request["Accept"], "text/html");
+        let reply = response.response_headers.expect("captured response");
+        assert_eq!(reply["Set-Cookie"], REDACTED);
+        assert_eq!(reply["Location"], "/callback?code=[REDACTED]&page=2");
+        assert_eq!(reply["Content-Type"], "text/plain");
+    }
+
+    #[test]
+    fn stored_header_conversion_preserves_absent_and_empty_maps() {
+        assert_eq!(headers_from_json(None), None);
+        assert_eq!(headers_from_json(Some(serde_json::json!([]))), None);
+        assert_eq!(
+            headers_from_json(Some(serde_json::json!({}))),
+            Some(BTreeMap::new())
         );
     }
 

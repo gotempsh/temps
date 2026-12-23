@@ -15,12 +15,13 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::providers::ses_test_endpoint;
     use std::sync::Arc;
 
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
     use temps_core::EncryptionService;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{email_domains, email_events, email_providers, emails};
+    use temps_test_utils::TestDatabase;
     use uuid::Uuid;
 
     use crate::providers::{EmailProviderType, SesCredentials};
@@ -86,7 +87,7 @@ mod tests {
         };
         let provider_service = ProviderService::new(db.db.clone(), encryption_service());
 
-        let provider = create_ses_provider(&provider_service, None).await;
+        let provider = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
         let topic_arn = "arn:aws:sns:us-east-1:123456789012:temps-events";
         provider_service
             .update_with_sns_topic(
@@ -158,7 +159,7 @@ mod tests {
         let provider_service = Arc::new(ProviderService::new(db.db.clone(), encryption_service()));
         let setup_service = TrackingSetupService::new(provider_service.clone(), db.db.clone());
 
-        let provider = create_ses_provider(&provider_service, None).await;
+        let provider = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
 
         // No domains yet → no events.
         assert!(setup_service
@@ -227,11 +228,13 @@ mod tests {
         testcontainers::ContainerAsync<testcontainers::GenericImage>,
         String,
     )> {
+        use temps_test_containers::TestContainerExt;
         use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
         // Pinned to 3.0: newer LocalStack images require a Pro license key.
         let container = match GenericImage::new("localstack/localstack", "3.0")
             .with_env_var("SERVICES", "sns,ses,sesv2")
+            .with_test_labels()
             .start()
             .await
         {
@@ -251,7 +254,7 @@ mod tests {
         let endpoint = format!("http://127.0.0.1:{port}");
 
         // Wait for readiness — LocalStack answers /_localstack/health once up.
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         for _ in 0..60 {
             if let Ok(resp) = client
                 .get(format!("{endpoint}/_localstack/health"))

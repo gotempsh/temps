@@ -18,6 +18,7 @@ use temps_import_types::plan::{
     DeploymentConfiguration, EnvironmentConfiguration, PlanComplexity, PlanMetadata,
     ProjectConfiguration, ProjectType, Protocol,
 };
+use temps_import_types::sanitize_slug;
 use temps_import_types::{
     BuildConfiguration, CredentialValidation, DataImplication, DataImplicationSeverity,
     DeploymentStrategy, DomainAction, DomainPlan, DomainSnapshot, EnvironmentVariable, GitInfo,
@@ -57,13 +58,6 @@ impl CaproverImporter {
 // ---------------------------------------------------------------------------
 // Mapping helpers
 // ---------------------------------------------------------------------------
-
-fn sanitize_slug(name: &str) -> String {
-    name.to_lowercase()
-        .replace(|c: char| !c.is_alphanumeric() && c != '-', "-")
-        .trim_matches('-')
-        .to_string()
-}
 
 fn is_generated_domain(host: &str, root_domain: Option<&str>) -> bool {
     if let Some(root) = root_domain.filter(|r| !r.is_empty()) {
@@ -813,6 +807,9 @@ impl CaproverImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata: PlanMetadata {
@@ -1039,6 +1036,7 @@ impl WorkloadImporter for CaproverImporter {
             additional_workloads: vec![],
             services,
             domains,
+            excluded_domains: vec![],
             git_info,
             detected_framework: None,
             source_metadata: serde_json::json!({
@@ -1114,12 +1112,11 @@ async fn execute_plan(
     plan: ImportPlan,
     services: &dyn ImportServiceProvider,
 ) -> ImportResult<ImportOutcome> {
-    use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    };
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
     use std::time::Instant;
     use temps_entities::{
-        deployment_containers, deployments, environments, prelude::DeploymentMetadata, projects,
+        deployment_containers, deployments, environments, prelude::DeploymentMetadata,
+        project_deployment_counters, projects,
     };
 
     let start_time = Instant::now();
@@ -1222,8 +1219,9 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
+        storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
         storage_service_claim_user_id: None,
         is_public_repo,
@@ -1240,7 +1238,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1269,13 +1267,29 @@ async fn execute_plan(
         resource_name: environment.name.clone(),
     });
 
-    let deployment_count = deployments::Entity::find()
-        .filter(deployments::Column::ProjectId.eq(project.id))
-        .paginate(db, 100)
-        .num_items()
-        .await
-        .map_err(|e| ImportError::ExecutionFailed(format!("Failed to count deployments: {}", e)))?;
-    let deployment_slug = format!("{}-{}", project.slug, deployment_count + 1);
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
+
+    let deployment_slug =
+        project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
+            .await
+            .map_err(|e| {
+                ImportError::ExecutionFailed(format!(
+                    "Failed to allocate the next deployment number for project {}: {}",
+                    project.id, e
+                ))
+            })?;
 
     let deployment_metadata = DeploymentMetadata {
         builder: Some("caprover-import".to_string()),
@@ -1460,6 +1474,7 @@ mod tests {
             additional_workloads: vec![],
             services: vec![service],
             domains,
+            excluded_domains: vec![],
             git_info: git_info_for(&anchor),
             detected_framework: None,
             source_metadata: serde_json::json!({ ROOT_DOMAIN_KEY: "captain.1.2.3.4.sslip.io" }),

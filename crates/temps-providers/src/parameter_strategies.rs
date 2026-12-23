@@ -3,12 +3,10 @@
 
 use crate::externalsvc::{
     garage::{
-        generate_access_key as generate_garage_access_key,
-        generate_admin_token as generate_garage_admin_token,
-        generate_rpc_secret as generate_garage_rpc_secret,
-        generate_secret_key as generate_garage_secret_key, DEFAULT_GARAGE_IMAGE, GARAGE_ADMIN_PORT,
-        GARAGE_S3_PORT,
+        fill_missing_parameters as fill_missing_garage_parameters, DEFAULT_GARAGE_IMAGE,
+        GARAGE_ADMIN_PORT, GARAGE_S3_PORT,
     },
+    is_empty_parameter_value as is_empty_value,
     managed_s3::{parse_bucket_parameter, ManagedS3BackendKind},
     mariadb::{validate_immutable_mariadb_image, MariaDbSizeProfile, MARIADB_DEFAULT_IMAGE},
     rustfs::DEFAULT_RUSTFS_IMAGE,
@@ -95,7 +93,10 @@ fn is_valid_pg_password(s: &str) -> Result<(), String> {
 /// Postgres services (standalone and cluster). See module-level
 /// rationale.
 fn validate_postgres_credentials(params: &HashMap<String, JsonValue>) -> Result<(), String> {
-    if let Some(JsonValue::String(user)) = params.get("username") {
+    // An empty name means "use the default", which `auto_generate_missing` fills.
+    if let Some(JsonValue::String(user)) =
+        params.get("username").filter(|v| !is_empty_value(Some(v)))
+    {
         if !is_valid_pg_identifier(user) {
             return Err(format!(
                 "invalid 'username' {:?}: must match ^[A-Za-z_][A-Za-z0-9_]{{0,62}}$ (Postgres identifier rules; we deliberately reject quoted/dotted names to keep the cluster startup script and psql -U safe)",
@@ -103,7 +104,8 @@ fn validate_postgres_credentials(params: &HashMap<String, JsonValue>) -> Result<
             ));
         }
     }
-    if let Some(JsonValue::String(db)) = params.get("database") {
+    if let Some(JsonValue::String(db)) = params.get("database").filter(|v| !is_empty_value(Some(v)))
+    {
         if !is_valid_pg_identifier(db) {
             return Err(format!(
                 "invalid 'database' {:?}: must match ^[A-Za-z_][A-Za-z0-9_]{{0,62}}$ — values containing '=' would be parsed by libpq as a connstring, redirecting psql to a different host",
@@ -119,6 +121,7 @@ fn validate_postgres_credentials(params: &HashMap<String, JsonValue>) -> Result<
         // auto-generate flow that both the UI and the schema documentation
         // explicitly promise users.
         if !pw.is_empty() {
+            validate_managed_password_length("password", pw)?;
             is_valid_pg_password(pw).map_err(|reason| format!("invalid 'password': {}", reason))?;
         }
     }
@@ -130,7 +133,9 @@ fn is_valid_mariadb_identifier(s: &str) -> bool {
         return false;
     }
     let mut chars = s.chars();
-    let first = chars.next().expect("non-empty checked above");
+    let Some(first) = chars.next() else {
+        return false;
+    };
     if !first.is_ascii_alphabetic() && first != '_' {
         return false;
     }
@@ -141,9 +146,7 @@ fn validate_mariadb_password(label: &str, s: &str) -> Result<(), String> {
     if s.is_empty() {
         return Ok(());
     }
-    if s.len() < 8 {
-        return Err(format!("{} must be at least 8 characters", label));
-    }
+    validate_managed_password_length(label, s)?;
     if s.len() > 256 {
         return Err(format!("{} too long (max 256 characters)", label));
     }
@@ -338,6 +341,107 @@ fn reject_known_cross_engine_image(
     Ok(())
 }
 
+/// Parameters that hold a host port. Every engine publishes `port`; the
+/// S3-compatible ones publish a second one for their console or admin API.
+const PORT_PARAMETERS: &[&str] = &["port", "console_port", "admin_port"];
+
+/// The shape a managed service name must have, checked before anything is
+/// written or any container and volume is created (#2455).
+///
+/// Every container and volume of a managed service is named after it
+/// (`redis-<name>`, `mariadb_data_<name>`), and Docker accepts only
+/// `[a-zA-Z0-9][a-zA-Z0-9_.-]*` for both. An empty name used to create a
+/// service whose container was `redis-` and whose volume was `redis_data_`,
+/// and a name with a space or a slash reached Docker and came back as a 500
+/// with a raw daemon message.
+///
+/// Only a *write* is checked. A service stored under a name that predates
+/// this rule still loads, lists, starts and deletes; the rule applies when
+/// the operator creates or renames one.
+pub fn validate_service_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(
+            "'name' is required: a managed service's containers and volumes are named after it"
+                .to_string(),
+        );
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+    {
+        return Err(format!(
+            "'name' contains {bad:?}, which Docker does not accept in a container or volume \
+             name; use letters, digits, '-', '_' and '.' only"
+        ));
+    }
+    Ok(())
+}
+
+/// The first host port parameter whose value differs between `before` and
+/// `after` (a service's stored and edited parameters), if any. A changed host
+/// port means a new container (#2454).
+pub fn changed_port_parameter(
+    before: &HashMap<String, JsonValue>,
+    after: &HashMap<String, JsonValue>,
+) -> Option<&'static str> {
+    PORT_PARAMETERS
+        .iter()
+        .copied()
+        .find(|key| before.get(*key) != after.get(*key))
+}
+
+/// Every host port in `params` is a port number a container can be published
+/// on, checked before Docker is asked to bind it (#2455).
+///
+/// A port is stored as a string, the way creation stores it, but a client may
+/// send a JSON number; both are accepted and both must name a port in
+/// 1-65535. An absent or empty value means "assign me one" and is left to
+/// `auto_generate_missing`.
+pub fn validate_port_parameters(params: &HashMap<String, JsonValue>) -> Result<(), String> {
+    for &key in PORT_PARAMETERS {
+        let Some(value) = params.get(key).filter(|v| !is_empty_value(Some(v))) else {
+            continue;
+        };
+        let port = match value {
+            JsonValue::String(port) => port.clone(),
+            JsonValue::Number(port) => port.to_string(),
+            other => {
+                return Err(format!(
+                    "'{key}' must be a TCP port number between 1 and 65535, got {other}"
+                ))
+            }
+        };
+        match port.parse::<u16>() {
+            Ok(parsed) if parsed > 0 => {}
+            _ => {
+                return Err(format!(
+                    "'{key}' must be a TCP port number between 1 and 65535, got {port:?}"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shortest password accepted for a managed service, matching what the
+/// engines' parameter schemas document. Below it the Redis engine used to
+/// discard the operator's password and generate one instead, so a service
+/// was created with a password its creator never chose and did not know.
+pub const MIN_MANAGED_PASSWORD_LEN: usize = 8;
+
+/// `label` is long enough to be stored as given. An empty value is the
+/// documented "generate one for me" sentinel and is left to
+/// `auto_generate_missing`.
+fn validate_managed_password_length(label: &str, password: &str) -> Result<(), String> {
+    if !password.is_empty() && password.chars().count() < MIN_MANAGED_PASSWORD_LEN {
+        return Err(format!(
+            "'{label}' must be at least {MIN_MANAGED_PASSWORD_LEN} characters, or left empty \
+             for one to be generated"
+        ));
+    }
+    Ok(())
+}
+
 /// Strategy for validating and managing parameters for a specific service type
 pub trait ParameterStrategy: Send + Sync {
     /// Validate parameters for service creation - ensures all required parameters are present
@@ -369,20 +473,28 @@ pub trait ParameterStrategy: Send + Sync {
     fn service_name(&self) -> &'static str;
 }
 
+/// Database name a PostgreSQL service gets when creation does not name one;
+/// the same value the engine's published parameter schema documents.
+pub const POSTGRES_DEFAULT_DATABASE: &str = "postgres";
+/// Username a PostgreSQL service gets when creation does not name one.
+pub const POSTGRES_DEFAULT_USERNAME: &str = "postgres";
+
 /// PostgreSQL parameter strategy
 pub struct PostgresParameterStrategy;
 
 impl ParameterStrategy for PostgresParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
-        reject_internal_only_keys(params, &["container_name"])?;
+        validate_port_parameters(params)?;
+        // `server_tls_*` are injected by the control plane from the TLS record
+        // (ADR 093) and never stored with the parameters.
+        reject_internal_only_keys(
+            params,
+            &["container_name", "server_tls_mode", "server_tls_material"],
+        )?;
         reject_non_loopback_host(params)?;
-        if !params.contains_key("database") || is_empty_value(params.get("database")) {
-            return Err("'database' is required for PostgreSQL".to_string());
-        }
-        if !params.contains_key("username") || is_empty_value(params.get("username")) {
-            return Err("'username' is required for PostgreSQL".to_string());
-        }
-        // Password is optional - will be auto-generated if not provided.
+        // `database` and `username` default to the documented
+        // `POSTGRES_DEFAULT_DATABASE` / `POSTGRES_DEFAULT_USERNAME`, and the
+        // password is auto-generated, all in `auto_generate_missing`.
         // When supplied, validate it can't break the cluster startup
         // script or be parsed as a libpq connstring (see module docs).
         validate_postgres_credentials(params)?;
@@ -390,6 +502,19 @@ impl ParameterStrategy for PostgresParameterStrategy {
     }
 
     fn auto_generate_missing(&self, params: &mut HashMap<String, JsonValue>) -> Result<(), String> {
+        if is_empty_value(params.get("database")) {
+            params.insert(
+                "database".to_string(),
+                JsonValue::String(POSTGRES_DEFAULT_DATABASE.to_string()),
+            );
+        }
+        if is_empty_value(params.get("username")) {
+            params.insert(
+                "username".to_string(),
+                JsonValue::String(POSTGRES_DEFAULT_USERNAME.to_string()),
+            );
+        }
+
         // Auto-assign port if not provided
         if is_empty_value(params.get("port")) {
             if let Some(port) = find_available_port(5432) {
@@ -417,6 +542,7 @@ impl ParameterStrategy for PostgresParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -455,21 +581,26 @@ impl ParameterStrategy for PostgresParameterStrategy {
         Some(json!({
             "type": "object",
             "title": "PostgreSQL Parameters",
-            "required": ["database", "username"],
+            "required": [],
             "properties": {
                 "database": {
                     "type": "string",
                     "description": "Database name (read-only after creation)",
-                    "example": "myapp_db"
+                    "example": "myapp_db",
+                    "default": POSTGRES_DEFAULT_DATABASE
                 },
                 "username": {
                     "type": "string",
                     "description": "Database user (read-only after creation)",
-                    "example": "postgres"
+                    "example": "postgres",
+                    "default": POSTGRES_DEFAULT_USERNAME
                 },
                 "password": {
                     "type": "string",
-                    "description": "User password (read-only after creation, auto-generated if not provided)",
+                    "description": format!(
+                        "User password (read-only after creation, at least {MIN_MANAGED_PASSWORD_LEN} characters, auto-generated if not provided)"
+                    ),
+                    "minLength": MIN_MANAGED_PASSWORD_LEN,
                     "example": "secure_password"
                 },
                 "host": {
@@ -507,14 +638,14 @@ pub struct MariaDbParameterStrategy;
 
 impl ParameterStrategy for MariaDbParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         reject_internal_only_keys(params, &["container_name"])?;
         reject_non_loopback_host(params)?;
         // Absent/empty is fine here -- `auto_generate_missing` (which runs
-        // after this) fills it with `MARIADB_DEFAULT_IMAGE`, same as every
-        // other optional field on this strategy. Only a caller-supplied
-        // image is held to the immutable-digest bar: our own default is a
-        // known-safe, logical-backup-only image we control, not something
-        // that needs pinning against drift.
+        // after this) fills it with `MARIADB_DEFAULT_IMAGE`, the pinned
+        // managed WAL-G image, same as every other optional field on this
+        // strategy. A caller-supplied image, including that default sent
+        // back from the schema, is held to the immutable-digest bar.
         if let Some(image) = params
             .get("docker_image")
             .and_then(JsonValue::as_str)
@@ -589,6 +720,7 @@ impl ParameterStrategy for MariaDbParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -674,7 +806,7 @@ impl ParameterStrategy for MariaDbParameterStrategy {
                 },
                 "docker_image": {
                     "type": "string",
-                    "description": "MariaDB image (updateable). Defaults to a plain upstream tag; set an immutable repository@sha256:<64-hex-digest> reference to enable continuous archiving (mariadb_physical backups).",
+                    "description": "MariaDB image (updateable), an immutable repository@sha256:<64-hex-digest> reference. Defaults to the managed MariaDB 11.4 image with WAL-G, which supports logical and physical backups and continuous archiving.",
                     "default": MARIADB_DEFAULT_IMAGE
                 },
                 "size_profile": {
@@ -699,9 +831,16 @@ pub struct RedisParameterStrategy;
 
 impl ParameterStrategy for RedisParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         reject_internal_only_keys(params, &["container_name"])?;
         reject_non_loopback_host(params)?;
-        // Redis doesn't require parameters for creation
+        // A password shorter than the minimum used to be dropped silently and
+        // replaced by a generated one, so the service ran with a password its
+        // creator never chose (#2455).
+        if let Some(JsonValue::String(password)) = params.get("password") {
+            validate_managed_password_length("password", password)?;
+        }
+        // Redis requires no other parameter for creation
         Ok(())
     }
 
@@ -717,7 +856,7 @@ impl ParameterStrategy for RedisParameterStrategy {
         if is_empty_value(params.get("docker_image")) {
             params.insert(
                 "docker_image".to_string(),
-                JsonValue::String("gotempsh/redis-walg:8-bookworm".to_string()),
+                JsonValue::String(crate::externalsvc::redis::DEFAULT_REDIS_IMAGE.to_string()),
             );
         }
 
@@ -725,6 +864,7 @@ impl ParameterStrategy for RedisParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -766,7 +906,10 @@ impl ParameterStrategy for RedisParameterStrategy {
             "properties": {
                 "password": {
                     "type": "string",
-                    "description": "Redis password (read-only after creation)",
+                    "description": format!(
+                        "Redis password (read-only after creation, at least {MIN_MANAGED_PASSWORD_LEN} characters, auto-generated if not provided)"
+                    ),
+                    "minLength": MIN_MANAGED_PASSWORD_LEN,
                     "example": "secure_password"
                 },
                 "port": {
@@ -776,8 +919,11 @@ impl ParameterStrategy for RedisParameterStrategy {
                 },
                 "docker_image": {
                     "type": "string",
-                    "description": "Docker image (updateable, e.g., gotempsh/redis-walg:8-bookworm)",
-                    "default": "gotempsh/redis-walg:8-bookworm"
+                    "description": format!(
+                        "Docker image (updateable, e.g., {})",
+                        crate::externalsvc::redis::DEFAULT_REDIS_IMAGE
+                    ),
+                    "default": crate::externalsvc::redis::DEFAULT_REDIS_IMAGE
                 }
             },
             "readonly": ["password"]
@@ -794,6 +940,7 @@ pub struct S3ParameterStrategy;
 
 impl ParameterStrategy for S3ParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         // service_type "s3" validates here but the container is created via
         // RustfsService, which deserializes params into RustfsInputConfig.
         // Reject all internal-only fields that RustfsInputConfig exposes so
@@ -880,6 +1027,7 @@ impl ParameterStrategy for S3ParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -981,6 +1129,7 @@ pub struct MinioParameterStrategy;
 
 impl ParameterStrategy for MinioParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         reject_internal_only_keys(params, &["container_name"])?;
         reject_non_loopback_host(params)?;
         // RustFS images are accepted: `S3Service` runs them with RustFS's
@@ -1042,6 +1191,7 @@ impl ParameterStrategy for MinioParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -1134,6 +1284,7 @@ pub struct RustfsParameterStrategy;
 
 impl ParameterStrategy for RustfsParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         reject_internal_only_keys(
             params,
             &["container_name", "metrics_ingest_key", "metrics_ingest_url"],
@@ -1214,6 +1365,7 @@ impl ParameterStrategy for RustfsParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -1315,6 +1467,7 @@ pub struct GarageParameterStrategy;
 
 impl ParameterStrategy for GarageParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         // The admin token and RPC secret are generated; a client-chosen value
         // would be a credential Temps did not mint.
         reject_internal_only_keys(params, &["container_name", "admin_token", "rpc_secret"])?;
@@ -1343,44 +1496,12 @@ impl ParameterStrategy for GarageParameterStrategy {
     }
 
     fn auto_generate_missing(&self, params: &mut HashMap<String, JsonValue>) -> Result<(), String> {
-        if is_empty_value(params.get("port")) {
-            if let Some(port) = find_available_port(GARAGE_S3_PORT) {
-                params.insert("port".to_string(), JsonValue::String(port.to_string()));
-            }
-        }
-        // Search after the S3 port so the two never collide.
-        if is_empty_value(params.get("admin_port")) {
-            let s3_port: u16 = params
-                .get("port")
-                .and_then(JsonValue::as_str)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(GARAGE_S3_PORT);
-            let start = std::cmp::max(s3_port.saturating_add(1), GARAGE_ADMIN_PORT);
-            if let Some(port) = find_available_port(start) {
-                params.insert(
-                    "admin_port".to_string(),
-                    JsonValue::String(port.to_string()),
-                );
-            }
-        }
-        let defaults: [(&str, String); 7] = [
-            ("docker_image", DEFAULT_GARAGE_IMAGE.to_string()),
-            ("host", "localhost".to_string()),
-            ("region", "us-east-1".to_string()),
-            ("access_key", generate_garage_access_key()),
-            ("secret_key", generate_garage_secret_key()),
-            ("admin_token", generate_garage_admin_token()),
-            ("rpc_secret", generate_garage_rpc_secret()),
-        ];
-        for (key, value) in defaults {
-            if is_empty_value(params.get(key)) {
-                params.insert(key.to_string(), JsonValue::String(value));
-            }
-        }
+        fill_missing_garage_parameters(params);
         Ok(())
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -1492,6 +1613,7 @@ pub struct MongodbParameterStrategy;
 
 impl ParameterStrategy for MongodbParameterStrategy {
     fn validate_for_creation(&self, params: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(params)?;
         reject_internal_only_keys(params, &["container_name"])?;
         reject_non_loopback_host(params)?;
         if !params.contains_key("database") || is_empty_value(params.get("database")) {
@@ -1500,7 +1622,12 @@ impl ParameterStrategy for MongodbParameterStrategy {
         if !params.contains_key("username") || is_empty_value(params.get("username")) {
             return Err("'username' is required for MongoDB".to_string());
         }
-        // Password is optional - will be auto-generated if not provided
+        // Password is optional - will be auto-generated if not provided, but
+        // a password that is given is stored as given, so it has to clear the
+        // documented minimum rather than be taken and be too weak (#2455).
+        if let Some(JsonValue::String(password)) = params.get("password") {
+            validate_managed_password_length("password", password)?;
+        }
         Ok(())
     }
 
@@ -1532,6 +1659,7 @@ impl ParameterStrategy for MongodbParameterStrategy {
     }
 
     fn validate_for_update(&self, updates: &HashMap<String, JsonValue>) -> Result<(), String> {
+        validate_port_parameters(updates)?;
         for key in updates.keys() {
             if !self.updateable_keys().contains(&key.as_str()) {
                 return Err(format!(
@@ -1602,7 +1730,10 @@ impl ParameterStrategy for MongodbParameterStrategy {
                 },
                 "password": {
                     "type": "string",
-                    "description": "User password (read-only after creation, auto-generated if not provided)",
+                    "description": format!(
+                        "User password (read-only after creation, at least {MIN_MANAGED_PASSWORD_LEN} characters, auto-generated if not provided)"
+                    ),
+                    "minLength": MIN_MANAGED_PASSWORD_LEN,
                     "example": "secure_password"
                 },
                 "port": {
@@ -1663,15 +1794,6 @@ fn validate_s3_server_kind(params: &HashMap<String, JsonValue>) -> Result<(), St
     }
 }
 
-fn is_empty_value(value: Option<&JsonValue>) -> bool {
-    match value {
-        None => true,
-        Some(JsonValue::Null) => true,
-        Some(JsonValue::String(s)) => s.is_empty(),
-        _ => false,
-    }
-}
-
 use crate::externalsvc::port_util::find_available_port;
 
 fn generate_secure_password() -> String {
@@ -1713,6 +1835,214 @@ fn generate_secret_key() -> String {
 mod tests {
     use super::*;
 
+    /// The reported bug (#2455): an empty name created a service whose
+    /// container was `redis-` and whose volume was `redis_data_`, and it
+    /// then blocked the name for good ("Service name '' is already used").
+    #[test]
+    fn an_empty_service_name_is_refused() {
+        let reason = validate_service_name("").expect_err("an empty name is not a name");
+        assert!(reason.contains("'name' is required"), "{reason}");
+    }
+
+    /// A name with a character Docker refuses used to reach the daemon and
+    /// come back as a 500 with a raw deserialization or volume-name message.
+    #[test]
+    fn a_name_docker_refuses_is_refused_naming_the_character() {
+        for name in ["a b/c", "Bad Name!/..", "cache/../etc", "caché"] {
+            let reason = validate_service_name(name)
+                .err()
+                .unwrap_or_else(|| panic!("{name:?} must be refused"));
+            assert!(
+                reason.contains("Docker does not accept"),
+                "{name:?}: {reason}"
+            );
+        }
+    }
+
+    /// Everything a container and volume name may hold is still accepted, so
+    /// the rule does not reject names operators already use.
+    #[test]
+    fn names_docker_accepts_are_allowed() {
+        for name in [
+            "r1",
+            "orders",
+            "orders-staging",
+            "orders_staging",
+            "orders.staging",
+            "temps-kv-3fa91c07",
+            "A1",
+            "orders-staging-eu-west-1-primary-replica-for-reports",
+        ] {
+            assert_eq!(validate_service_name(name), Ok(()), "{name:?}");
+        }
+    }
+
+    /// The reported bug (#2455): a `port` that is not a TCP port was only
+    /// parsed by Docker, which answered 500 with its own raw message
+    /// (`invalid port specification: "99999"`).
+    #[test]
+    fn a_port_outside_the_tcp_range_is_refused() {
+        for bad in [
+            json!("abc"),
+            json!("70000"),
+            json!("99999"),
+            json!("0"),
+            json!("-1"),
+            json!("5432 "),
+            json!(99999),
+            json!(0),
+            json!(true),
+        ] {
+            let params = HashMap::from([("port".to_string(), bad.clone())]);
+            let reason = validate_port_parameters(&params)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} is not a TCP port"));
+            assert!(
+                reason.contains("'port' must be a TCP port number between 1 and 65535"),
+                "{bad}: {reason}"
+            );
+        }
+    }
+
+    /// The second port an S3-compatible engine publishes is checked the same
+    /// way, and the message names the parameter that is wrong.
+    #[test]
+    fn a_consoles_or_admin_port_is_checked_too() {
+        for key in ["console_port", "admin_port"] {
+            let params = HashMap::from([
+                ("port".to_string(), json!("9000")),
+                (key.to_string(), json!("70001")),
+            ]);
+            let reason = validate_port_parameters(&params)
+                .err()
+                .unwrap_or_else(|| panic!("{key} is not a TCP port"));
+            assert!(reason.contains(&format!("'{key}'")), "{reason}");
+        }
+    }
+
+    /// A port that is absent or empty means "assign me one"; a valid port, as
+    /// a string or as a JSON number, is accepted.
+    #[test]
+    fn an_unset_port_is_left_to_auto_assignment() {
+        for params in [
+            HashMap::new(),
+            HashMap::from([("port".to_string(), json!(""))]),
+            HashMap::from([("port".to_string(), JsonValue::Null)]),
+            HashMap::from([("port".to_string(), json!("6390"))]),
+            HashMap::from([("port".to_string(), json!(6390))]),
+            HashMap::from([("port".to_string(), json!("65535"))]),
+        ] {
+            assert_eq!(validate_port_parameters(&params), Ok(()), "{params:?}");
+        }
+    }
+
+    /// The reported bug (#2455): a one-character password was accepted for
+    /// Redis, PostgreSQL and MongoDB although the schemas document a
+    /// minimum. Redis went further and silently replaced it with a generated
+    /// one, so the service ran under a password nobody knew.
+    #[test]
+    fn a_password_below_the_documented_minimum_is_refused_by_every_engine() {
+        let engines: [(&str, Box<dyn ParameterStrategy>); 4] = [
+            ("redis", Box::new(RedisParameterStrategy)),
+            ("postgres", Box::new(PostgresParameterStrategy)),
+            (
+                "mongodb",
+                Box::new(MongodbParameterStrategy) as Box<dyn ParameterStrategy>,
+            ),
+            ("mariadb", Box::new(MariaDbParameterStrategy)),
+        ];
+        for (engine, strategy) in engines {
+            // Four characters in eight bytes: the minimum counts characters.
+            for short in ["x", "\u{e9}\u{e9}\u{e9}\u{e9}"] {
+                let params = HashMap::from([
+                    ("password".to_string(), json!(short)),
+                    ("database".to_string(), json!("appdb")),
+                    ("username".to_string(), json!("app")),
+                ]);
+                let reason = strategy
+                    .validate_for_creation(&params)
+                    .expect_err(&format!("{engine} accepts the password {short:?}"));
+                assert!(
+                    reason.starts_with("'password' must be at least 8 characters"),
+                    "{engine}: the refusal names the field and the minimum: {reason}"
+                );
+            }
+        }
+    }
+
+    /// An empty password is the documented "generate one for me" sentinel and
+    /// stays accepted, and a password that clears the minimum is stored.
+    #[test]
+    fn an_empty_or_long_enough_password_is_still_accepted() {
+        for password in [json!(""), json!("a-long-enough-password")] {
+            let params = HashMap::from([
+                ("password".to_string(), password.clone()),
+                ("database".to_string(), json!("appdb")),
+                ("username".to_string(), json!("app")),
+            ]);
+            assert_eq!(
+                RedisParameterStrategy.validate_for_creation(&params),
+                Ok(()),
+                "{password}"
+            );
+            assert_eq!(
+                PostgresParameterStrategy.validate_for_creation(&params),
+                Ok(()),
+                "{password}"
+            );
+        }
+    }
+
+    /// Every engine refuses a bad port on creation and on update, so no
+    /// engine is left handing one to Docker.
+    #[test]
+    fn a_changed_host_port_is_found_and_an_unchanged_one_is_not() {
+        let stored = HashMap::from([
+            ("port".to_string(), json!("5432")),
+            ("console_port".to_string(), json!("9001")),
+            ("password".to_string(), json!("unchanged-secret")),
+        ]);
+        assert_eq!(changed_port_parameter(&stored, &stored.clone()), None);
+
+        let mut edited = stored.clone();
+        edited.insert("password".to_string(), json!("another-secret"));
+        assert_eq!(changed_port_parameter(&stored, &edited), None);
+
+        edited.insert("console_port".to_string(), json!("9101"));
+        assert_eq!(
+            changed_port_parameter(&stored, &edited),
+            Some("console_port")
+        );
+        edited.insert("port".to_string(), json!("5433"));
+        assert_eq!(changed_port_parameter(&stored, &edited), Some("port"));
+    }
+
+    #[test]
+    fn every_engine_refuses_a_bad_port_on_creation_and_on_update() {
+        for key in [
+            "postgres", "mariadb", "redis", "s3", "minio", "rustfs", "garage", "mongodb",
+        ] {
+            let strategy = get_strategy(key).unwrap_or_else(|| panic!("{key} has a strategy"));
+            let params = HashMap::from([
+                ("port".to_string(), json!("99999")),
+                ("database".to_string(), json!("appdb")),
+                ("username".to_string(), json!("app")),
+            ]);
+            assert!(
+                strategy
+                    .validate_for_creation(&params)
+                    .is_err_and(|reason| reason.contains("TCP port number")),
+                "{key} accepts port 99999 at creation"
+            );
+            assert!(
+                strategy
+                    .validate_for_update(&HashMap::from([("port".to_string(), json!("99999"))]))
+                    .is_err_and(|reason| reason.contains("TCP port number")),
+                "{key} accepts port 99999 at update"
+            );
+        }
+    }
+
     #[test]
     fn test_postgres_readonly_parameters() {
         let strategy = PostgresParameterStrategy;
@@ -1729,6 +2059,66 @@ mod tests {
         assert!(strategy.updateable_keys().contains(&"port"));
         assert!(strategy.updateable_keys().contains(&"max_connections"));
         assert!(strategy.updateable_keys().contains(&"ssl_mode"));
+    }
+
+    /// ADR 093: the TLS mode and certificate are injected by the control
+    /// plane; a client can neither create nor update them as parameters, so
+    /// they can never land in the stored parameter blob.
+    #[test]
+    fn test_postgres_rejects_client_supplied_server_tls_parameters() {
+        let strategy = PostgresParameterStrategy;
+        for key in ["server_tls_mode", "server_tls_material"] {
+            let params = HashMap::from([
+                ("database".to_string(), JsonValue::String("app".into())),
+                ("username".to_string(), JsonValue::String("app".into())),
+                (key.to_string(), JsonValue::String("available".into())),
+            ]);
+            let err = strategy.validate_for_creation(&params).unwrap_err();
+            assert!(err.contains(key), "{err}");
+            let updates = HashMap::from([(key.to_string(), JsonValue::String("off".into()))]);
+            assert!(strategy.validate_for_update(&updates).is_err());
+        }
+    }
+
+    /// The published schema documents `postgres` as the default database and
+    /// username; creation without them must apply those defaults, not refuse.
+    #[test]
+    fn test_postgres_creation_applies_documented_database_and_username_defaults() {
+        let strategy = PostgresParameterStrategy;
+        for mut params in [
+            HashMap::new(),
+            HashMap::from([
+                ("database".to_string(), JsonValue::String(String::new())),
+                ("username".to_string(), JsonValue::Null),
+            ]),
+        ] {
+            strategy
+                .validate_for_creation(&params)
+                .expect("database and username are optional at creation");
+            strategy.auto_generate_missing(&mut params).unwrap();
+            assert_eq!(params["database"], JsonValue::String("postgres".into()));
+            assert_eq!(params["username"], JsonValue::String("postgres".into()));
+        }
+        let schema = strategy.get_schema().unwrap();
+        assert_eq!(schema["required"], serde_json::json!([]));
+        assert_eq!(schema["properties"]["database"]["default"], "postgres");
+        assert_eq!(schema["properties"]["username"]["default"], "postgres");
+    }
+
+    #[test]
+    fn test_postgres_creation_keeps_explicit_database_and_username() {
+        let strategy = PostgresParameterStrategy;
+        let mut params = HashMap::from([
+            ("database".to_string(), JsonValue::String("app".into())),
+            ("username".to_string(), JsonValue::String("app_user".into())),
+        ]);
+        strategy.validate_for_creation(&params).unwrap();
+        strategy.auto_generate_missing(&mut params).unwrap();
+        assert_eq!(params["database"], JsonValue::String("app".into()));
+        assert_eq!(params["username"], JsonValue::String("app_user".into()));
+
+        let bad = HashMap::from([("database".to_string(), JsonValue::String("a=b".into()))]);
+        assert!(strategy.validate_for_creation(&bad).is_err());
     }
 
     #[test]
@@ -1839,7 +2229,7 @@ mod tests {
 
     #[test]
     fn test_mariadb_missing_image_defaults_instead_of_failing() {
-        // A caller who names no image at all gets the safe, mutable
+        // A caller who names no image at all gets the pinned
         // MARIADB_DEFAULT_IMAGE from auto_generate_missing -- creation must
         // not require every caller to already know about WAL-G pinning.
         let strategy = MariaDbParameterStrategy;
@@ -1854,6 +2244,23 @@ mod tests {
             params.get("docker_image"),
             Some(&JsonValue::String(MARIADB_DEFAULT_IMAGE.to_string()))
         );
+    }
+
+    /// A client that fills in the schema's advertised default and sends it
+    /// back, as the console and CLI do, is accepted: the default is pinned.
+    #[test]
+    fn test_mariadb_accepts_the_advertised_default_image() {
+        let strategy = MariaDbParameterStrategy;
+        let schema = strategy.get_schema().expect("a MariaDB schema");
+        let advertised = schema["properties"]["docker_image"]["default"]
+            .as_str()
+            .expect("an advertised default image")
+            .to_string();
+        assert_eq!(advertised, MARIADB_DEFAULT_IMAGE);
+        let params = HashMap::from([("docker_image".to_string(), JsonValue::String(advertised))]);
+        strategy
+            .validate_for_creation(&params)
+            .expect("the advertised default must be accepted");
     }
 
     #[test]
@@ -2805,6 +3212,74 @@ mod tests {
         assert_eq!(
             strategy.service_name(),
             GarageParameterStrategy.service_name()
+        );
+    }
+
+    /// Regression guard for the cross-tenant IDOR: a client-supplied
+    /// `container_name` in a create request would make every subsequent Docker
+    /// operation (start, exec, backup, restore) target that named container
+    /// instead of creating a new one. Because Docker names are global and
+    /// predictable (`mariadb-{slug}`), this lets a tenant redirect operations
+    /// to a different tenant's live database container.
+    ///
+    /// The schema-level `#[schemars(skip)]` only hides the field from the UI
+    /// form — it does NOT stop `serde_json::from_value` from deserialising a
+    /// client-supplied value. `validate_for_creation` must reject it explicitly.
+    #[test]
+    fn test_mariadb_container_name_rejected_by_validate_for_creation() {
+        let strategy = MariaDbParameterStrategy;
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "container_name".to_string(),
+            serde_json::Value::String("mariadb-victim-slug".to_string()),
+        );
+        let result = ParameterStrategy::validate_for_creation(&strategy, &params);
+        assert!(
+            result.is_err(),
+            "validate_for_creation must reject a client-supplied container_name"
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("container_name"),
+            "error message should mention 'container_name', got: {err}"
+        );
+    }
+
+    /// Regression guard for the cross-tenant IDOR: a client-supplied
+    /// `container_name` in a create request would make every subsequent Docker
+    /// operation (start, exec, backup, restore) target that named container
+    /// instead of creating a new one. Because Docker names are global and
+    /// predictable (`postgres-{slug}`), this lets a tenant redirect operations
+    /// to a different tenant's live database container.
+    ///
+    /// The schema-level `#[schemars(skip)]` only hides the field from the UI
+    /// form — it does NOT stop `serde_json::from_value` from deserialising a
+    /// client-supplied value. `validate_for_creation` must reject it explicitly.
+    #[test]
+    fn test_postgres_container_name_rejected_by_validate_for_creation() {
+        let strategy = PostgresParameterStrategy;
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "database".to_string(),
+            serde_json::Value::String("mydb".to_string()),
+        );
+        params.insert(
+            "username".to_string(),
+            serde_json::Value::String("myuser".to_string()),
+        );
+        params.insert(
+            "container_name".to_string(),
+            serde_json::Value::String("postgres-victim-slug".to_string()),
+        );
+        let result = ParameterStrategy::validate_for_creation(&strategy, &params);
+        assert!(
+            result.is_err(),
+            "validate_for_creation must reject a client-supplied container_name"
+        );
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("container_name"),
+            "error message should mention 'container_name', got: {err}"
         );
     }
 }

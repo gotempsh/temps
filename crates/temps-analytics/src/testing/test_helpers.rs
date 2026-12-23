@@ -20,8 +20,8 @@ use temps_entities::{events, ip_geolocations, visitor};
 pub struct AnalyticsTestHelper {
     pub service: AnalyticsService,
     pub db: Arc<DatabaseConnection>,
-    #[allow(dead_code)]
-    test_database: temps_database::test_utils::TestDatabase,
+    #[allow(dead_code)] // held so the test database lives as long as the helper
+    test_database: temps_test_utils::TestDatabase,
 }
 
 #[cfg(test)]
@@ -34,7 +34,7 @@ impl AnalyticsTestHelper {
 
     /// Create a new test helper with specified test name
     pub async fn new_with_name(_test_name: &str) -> anyhow::Result<Self> {
-        let test_database = temps_database::test_utils::TestDatabase::with_migrations().await?;
+        let test_database = temps_test_utils::TestDatabase::with_migrations().await?;
         let db = test_database.db.clone();
         let cookie_crypto =
             Arc::new(temps_core::CookieCrypto::new("test_key_32_bytes_long_for_tests").unwrap());
@@ -65,6 +65,11 @@ impl AnalyticsTestHelper {
             directory: Set("/".to_string()),
             main_branch: Set("main".to_string()),
             preset: Set(temps_entities::preset::Preset::Static),
+            // The fixtures store visitor ids; a new project would otherwise
+            // start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         };
         let _ = test_project.insert(self.db.as_ref()).await; // Ignore if exists
@@ -272,7 +277,7 @@ impl AnalyticsTestHelper {
         let new_visitor = visitor::ActiveModel {
             visitor_id: Set(visitor_id.to_string()),
             project_id: Set(project_id),
-            environment_id: Set(1), // Add environment_id
+            environment_id: Set(Some(1)), // Add environment_id
             first_seen: Set(first_seen_dt),
             last_seen: Set(last_seen_dt),
             custom_data: Set(None),

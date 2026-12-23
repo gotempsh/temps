@@ -17,10 +17,13 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::UtcDateTime;
-use temps_entities::{external_images, static_bundles};
+use temps_entities::{environments, external_images, projects, static_bundles};
 use thiserror::Error;
 use tracing::{debug, info};
 use utoipa::ToSchema;
+
+/// Longest image reference `external_images.image_ref` holds.
+const MAX_IMAGE_REF_LEN: usize = 500;
 
 /// Error types for remote deployment operations
 #[derive(Error, Debug)]
@@ -28,17 +31,23 @@ pub enum RemoteDeploymentError {
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 
-    #[error("External image not found: {0}")]
-    ImageNotFound(String),
+    #[error("External image {image_id} not found in project {project_id}")]
+    ImageNotFound { project_id: i32, image_id: i32 },
 
-    #[error("Static bundle not found: {0}")]
-    BundleNotFound(String),
+    #[error("Static bundle {bundle_id} not found in project {project_id}")]
+    BundleNotFound { project_id: i32, bundle_id: i32 },
 
     #[error("Project not found: {0}")]
     ProjectNotFound(i32),
 
     #[error("Environment not found: {0}")]
     EnvironmentNotFound(i32),
+
+    #[error("Environment {environment_id} does not belong to project {project_id}")]
+    EnvironmentNotInProject {
+        project_id: i32,
+        environment_id: i32,
+    },
 
     #[error("Invalid image reference: {0}")]
     InvalidImageRef(String),
@@ -185,6 +194,47 @@ impl RemoteDeploymentService {
     }
 
     // =========================================================================
+    // Deployment Targets
+    // =========================================================================
+
+    /// The live project a deployment request targets.
+    ///
+    /// Separate from [`Self::deployment_environment`] because callers run their
+    /// authorization and source-type checks on the project before the
+    /// environment is even looked at.
+    pub async fn deployment_project(
+        &self,
+        project_id: i32,
+    ) -> Result<projects::Model, RemoteDeploymentError> {
+        projects::Entity::find_by_id(project_id)
+            .filter(projects::Column::IsDeleted.eq(false))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(RemoteDeploymentError::ProjectNotFound(project_id))
+    }
+
+    /// The live environment a deployment request targets, scoped to the
+    /// project the caller was authorized for.
+    pub async fn deployment_environment(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<environments::Model, RemoteDeploymentError> {
+        let environment = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(RemoteDeploymentError::EnvironmentNotFound(environment_id))?;
+        if environment.project_id != project_id {
+            return Err(RemoteDeploymentError::EnvironmentNotInProject {
+                project_id,
+                environment_id,
+            });
+        }
+        Ok(environment)
+    }
+
+    // =========================================================================
     // External Image Operations
     // =========================================================================
 
@@ -203,6 +253,11 @@ impl RemoteDeploymentService {
                 "Image reference cannot be empty".to_string(),
             ));
         }
+        // The column holds 500 characters; a longer reference was a database
+        // error. No valid reference contains a control character.
+        temps_core::names::check_length("image_ref", &request.image_ref, MAX_IMAGE_REF_LEN)
+            .and_then(|()| temps_core::names::check_printable("image_ref", &request.image_ref))
+            .map_err(|error| RemoteDeploymentError::InvalidImageRef(error.to_string()))?;
 
         debug!(
             "Registering external image for project {}: {}",
@@ -233,15 +288,21 @@ impl RemoteDeploymentService {
         Ok(model.into())
     }
 
-    /// Get an external image by ID
+    /// Get an external image of a project. Another project's image is reported
+    /// as missing, so its ID says nothing about what exists there.
     pub async fn get_external_image(
         &self,
+        project_id: i32,
         image_id: i32,
     ) -> Result<ExternalImageInfo, RemoteDeploymentError> {
         let model = external_images::Entity::find_by_id(image_id)
+            .filter(external_images::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| RemoteDeploymentError::ImageNotFound(image_id.to_string()))?;
+            .ok_or(RemoteDeploymentError::ImageNotFound {
+                project_id,
+                image_id,
+            })?;
 
         Ok(model.into())
     }
@@ -254,7 +315,7 @@ impl RemoteDeploymentService {
         page_size: Option<u64>,
     ) -> Result<(Vec<ExternalImageInfo>, u64), RemoteDeploymentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let query = external_images::Entity::find()
             .filter(external_images::Column::ProjectId.eq(project_id))
@@ -262,7 +323,9 @@ impl RemoteDeploymentService {
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        let models = paginator.fetch_page(page - 1).await?;
+        let models = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         Ok((models.into_iter().map(Into::into).collect(), total))
     }
@@ -281,17 +344,25 @@ impl RemoteDeploymentService {
         Ok(model.map(Into::into))
     }
 
-    /// Delete an external image registration
-    pub async fn delete_external_image(&self, image_id: i32) -> Result<(), RemoteDeploymentError> {
+    /// Delete an external image registration of a project
+    pub async fn delete_external_image(
+        &self,
+        project_id: i32,
+        image_id: i32,
+    ) -> Result<(), RemoteDeploymentError> {
         let result = external_images::Entity::delete_by_id(image_id)
+            .filter(external_images::Column::ProjectId.eq(project_id))
             .exec(self.db.as_ref())
             .await?;
 
         if result.rows_affected == 0 {
-            return Err(RemoteDeploymentError::ImageNotFound(image_id.to_string()));
+            return Err(RemoteDeploymentError::ImageNotFound {
+                project_id,
+                image_id,
+            });
         }
 
-        info!("Deleted external image {}", image_id);
+        info!(project_id, image_id, "Deleted external image");
         Ok(())
     }
 
@@ -363,15 +434,21 @@ impl RemoteDeploymentService {
         Ok(model.into())
     }
 
-    /// Get a static bundle by ID
+    /// Get a static bundle of a project. Another project's bundle is reported
+    /// as missing, as for [`Self::get_external_image`].
     pub async fn get_static_bundle(
         &self,
+        project_id: i32,
         bundle_id: i32,
     ) -> Result<StaticBundleInfo, RemoteDeploymentError> {
         let model = static_bundles::Entity::find_by_id(bundle_id)
+            .filter(static_bundles::Column::ProjectId.eq(project_id))
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| RemoteDeploymentError::BundleNotFound(bundle_id.to_string()))?;
+            .ok_or(RemoteDeploymentError::BundleNotFound {
+                project_id,
+                bundle_id,
+            })?;
 
         Ok(model.into())
     }
@@ -384,7 +461,7 @@ impl RemoteDeploymentService {
         page_size: Option<u64>,
     ) -> Result<(Vec<StaticBundleInfo>, u64), RemoteDeploymentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let query = static_bundles::Entity::find()
             .filter(static_bundles::Column::ProjectId.eq(project_id))
@@ -392,7 +469,9 @@ impl RemoteDeploymentService {
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        let models = paginator.fetch_page(page - 1).await?;
+        let models = paginator
+            .fetch_page(temps_core::config::page_index(page))
+            .await?;
 
         Ok((models.into_iter().map(Into::into).collect(), total))
     }
@@ -411,17 +490,25 @@ impl RemoteDeploymentService {
         Ok(model.map(Into::into))
     }
 
-    /// Delete a static bundle
-    pub async fn delete_static_bundle(&self, bundle_id: i32) -> Result<(), RemoteDeploymentError> {
+    /// Delete a static bundle of a project
+    pub async fn delete_static_bundle(
+        &self,
+        project_id: i32,
+        bundle_id: i32,
+    ) -> Result<(), RemoteDeploymentError> {
         let result = static_bundles::Entity::delete_by_id(bundle_id)
+            .filter(static_bundles::Column::ProjectId.eq(project_id))
             .exec(self.db.as_ref())
             .await?;
 
         if result.rows_affected == 0 {
-            return Err(RemoteDeploymentError::BundleNotFound(bundle_id.to_string()));
+            return Err(RemoteDeploymentError::BundleNotFound {
+                project_id,
+                bundle_id,
+            });
         }
 
-        info!("Deleted static bundle {}", bundle_id);
+        info!(project_id, bundle_id, "Deleted static bundle");
         Ok(())
     }
 }
@@ -429,15 +516,50 @@ impl RemoteDeploymentService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temps_database::test_utils::TestDatabase;
+
+    /// #2435: `page_size=0` reached the sea-orm paginator and panicked. Both
+    /// lists now serve the smallest page instead.
+    #[tokio::test]
+    async fn a_zero_page_size_lists_external_images_and_static_bundles_without_panicking() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let count = || {
+            vec![std::collections::BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::BigInt(Some(0)),
+            )])]
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([count()])
+            .append_query_results([Vec::<temps_entities::external_images::Model>::new()])
+            .append_query_results([count()])
+            .append_query_results([Vec::<temps_entities::static_bundles::Model>::new()])
+            .into_connection();
+        let service = RemoteDeploymentService::new(Arc::new(db));
+
+        let (images, total) = service
+            .list_external_images(1, None, Some(0))
+            .await
+            .expect("page_size=0 is served, not rejected");
+        assert!((images.len(), total) == (0, 0));
+        let (bundles, total) = service
+            .list_static_bundles(1, Some(0), Some(0))
+            .await
+            .expect("page=0 and page_size=0 are served, not rejected");
+        assert!((bundles.len(), total) == (0, 0));
+    }
     use temps_entities::preset::Preset;
+    use temps_test_utils::TestDatabase;
 
     async fn create_test_project(db: &DatabaseConnection) -> i32 {
+        create_test_project_named(db, "test-project").await
+    }
+
+    async fn create_test_project_named(db: &DatabaseConnection, slug: &str) -> i32 {
         use sea_orm::Set;
         use temps_entities::projects;
 
         let project = projects::ActiveModel {
-            slug: Set("test-project".to_string()),
+            slug: Set(slug.to_string()),
             name: Set("Test Project".to_string()),
             repo_name: Set(String::new()),
             repo_owner: Set(String::new()),
@@ -449,6 +571,302 @@ mod tests {
         };
 
         project.insert(db).await.unwrap().id
+    }
+
+    fn service_over(db: DatabaseConnection) -> RemoteDeploymentService {
+        RemoteDeploymentService::new(Arc::new(db))
+    }
+
+    fn mock_db() -> sea_orm::MockDatabase {
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+    }
+
+    fn mock_environment(id: i32, project_id: i32) -> environments::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project_id": project_id,
+            "name": "production",
+            "slug": "production",
+            "subdomain": "app",
+            "host": "",
+            "upstreams": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "is_preview": false,
+            "protected": false,
+            "sleeping": false
+        }))
+        .expect("environment fixture matches the entity")
+    }
+
+    #[tokio::test]
+    async fn deployment_project_reports_the_id_it_could_not_find() {
+        let service = service_over(
+            mock_db()
+                .append_query_results([Vec::<projects::Model>::new()])
+                .into_connection(),
+        );
+
+        let error = service.deployment_project(41).await.unwrap_err();
+
+        assert!(matches!(error, RemoteDeploymentError::ProjectNotFound(41)));
+    }
+
+    #[tokio::test]
+    async fn deployment_project_skips_soft_deleted_rows() {
+        let db = Arc::new(
+            mock_db()
+                .append_query_results([Vec::<projects::Model>::new()])
+                .into_connection(),
+        );
+        let service = RemoteDeploymentService::new(db.clone());
+
+        service.deployment_project(41).await.unwrap_err();
+
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("db still has owners"));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("is_deleted"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn deployment_project_surfaces_a_database_error() {
+        let service = service_over(
+            mock_db()
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+
+        let error = service.deployment_project(41).await.unwrap_err();
+
+        assert!(matches!(error, RemoteDeploymentError::Database(_)));
+    }
+
+    #[tokio::test]
+    async fn deployment_environment_returns_a_row_of_the_project() {
+        let service = service_over(
+            mock_db()
+                .append_query_results([vec![mock_environment(7, 3)]])
+                .into_connection(),
+        );
+
+        let environment = service.deployment_environment(3, 7).await.unwrap();
+
+        assert_eq!(environment.id, 7);
+        assert_eq!(environment.project_id, 3);
+    }
+
+    #[tokio::test]
+    async fn deployment_environment_refuses_another_projects_row() {
+        let service = service_over(
+            mock_db()
+                .append_query_results([vec![mock_environment(7, 99)]])
+                .into_connection(),
+        );
+
+        let error = service.deployment_environment(3, 7).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            RemoteDeploymentError::EnvironmentNotInProject {
+                project_id: 3,
+                environment_id: 7,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn deployment_environment_reports_the_id_it_could_not_find() {
+        let db = Arc::new(
+            mock_db()
+                .append_query_results([Vec::<environments::Model>::new()])
+                .into_connection(),
+        );
+        let service = RemoteDeploymentService::new(db.clone());
+
+        let error = service.deployment_environment(3, 7).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            RemoteDeploymentError::EnvironmentNotFound(7)
+        ));
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("db still has owners"));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("deleted_at"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn deployment_environment_surfaces_a_database_error() {
+        let service = service_over(
+            mock_db()
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+
+        let error = service.deployment_environment(3, 7).await.unwrap_err();
+
+        assert!(matches!(error, RemoteDeploymentError::Database(_)));
+    }
+
+    /// Every lookup and deletion by ID names the project in its statement, so
+    /// a row of another project can neither be returned nor removed.
+    #[tokio::test]
+    async fn artifacts_are_looked_up_and_deleted_within_the_project() {
+        let deleted = |rows_affected| sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected,
+        };
+        let db = Arc::new(
+            mock_db()
+                .append_query_results([Vec::<external_images::Model>::new()])
+                .append_query_results([Vec::<static_bundles::Model>::new()])
+                .append_exec_results([deleted(0), deleted(0)])
+                .into_connection(),
+        );
+        let service = RemoteDeploymentService::new(db.clone());
+
+        let errors = [
+            service.get_external_image(3, 7).await.unwrap_err(),
+            service.get_static_bundle(3, 8).await.unwrap_err(),
+            service.delete_external_image(3, 7).await.unwrap_err(),
+            service.delete_static_bundle(3, 8).await.unwrap_err(),
+        ];
+
+        for error in errors {
+            match error {
+                RemoteDeploymentError::ImageNotFound {
+                    project_id: 3,
+                    image_id: 7,
+                }
+                | RemoteDeploymentError::BundleNotFound {
+                    project_id: 3,
+                    bundle_id: 8,
+                } => {}
+                other => panic!("expected a NotFound naming the project and ID, got {other:?}"),
+            }
+        }
+        drop(service);
+        let statements = Arc::try_unwrap(db)
+            .expect("the service released the connection")
+            .into_transaction_log()
+            .into_iter()
+            .flat_map(|transaction| transaction.statements().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(statements.len(), 4);
+        for statement in statements {
+            let condition = statement.sql.split(" WHERE ").nth(1).unwrap_or_default();
+            assert!(
+                condition.contains("\"project_id\""),
+                "must be limited to the project: {}",
+                statement.sql
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_lookups_and_deletions_surface_a_database_error() {
+        let failure = || sea_orm::DbErr::Custom("connection lost".to_string());
+        let service = service_over(
+            mock_db()
+                .append_query_errors([failure(), failure()])
+                .append_exec_errors([failure(), failure()])
+                .into_connection(),
+        );
+
+        for error in [
+            service.get_external_image(3, 7).await.unwrap_err(),
+            service.get_static_bundle(3, 8).await.unwrap_err(),
+            service.delete_external_image(3, 7).await.unwrap_err(),
+            service.delete_static_bundle(3, 8).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, RemoteDeploymentError::Database(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_projects_artifacts_look_missing_and_survive_a_deletion() {
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("Failed to create test database");
+        let db_arc = test_db.connection_arc();
+        let service = RemoteDeploymentService::new(db_arc.clone());
+        let owner = create_test_project_named(db_arc.as_ref(), "owner").await;
+        let other = create_test_project_named(db_arc.as_ref(), "other").await;
+
+        let image = service
+            .register_external_image(
+                owner,
+                RegisterExternalImageRequest {
+                    image_ref: "registry.example/app:v1".to_string(),
+                    digest: None,
+                    tag: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        let bundle = service
+            .register_static_bundle(
+                owner,
+                "static-bundles/owner/dist.tar.gz".to_string(),
+                1024,
+                UploadStaticBundleRequest {
+                    original_filename: Some("dist.tar.gz".to_string()),
+                    content_type: None,
+                    metadata: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The same answer as for an ID that exists nowhere.
+        for image_id in [image.id, image.id + 1000] {
+            assert!(matches!(
+                service.get_external_image(other, image_id).await,
+                Err(RemoteDeploymentError::ImageNotFound { .. })
+            ));
+            assert!(matches!(
+                service.delete_external_image(other, image_id).await,
+                Err(RemoteDeploymentError::ImageNotFound { .. })
+            ));
+        }
+        for bundle_id in [bundle.id, bundle.id + 1000] {
+            assert!(matches!(
+                service.get_static_bundle(other, bundle_id).await,
+                Err(RemoteDeploymentError::BundleNotFound { .. })
+            ));
+            assert!(matches!(
+                service.delete_static_bundle(other, bundle_id).await,
+                Err(RemoteDeploymentError::BundleNotFound { .. })
+            ));
+        }
+
+        assert_eq!(
+            service
+                .get_external_image(owner, image.id)
+                .await
+                .unwrap()
+                .image_ref,
+            "registry.example/app:v1"
+        );
+        assert_eq!(
+            service
+                .get_static_bundle(owner, bundle.id)
+                .await
+                .unwrap()
+                .blob_path,
+            "static-bundles/owner/dist.tar.gz"
+        );
+        service
+            .delete_external_image(owner, image.id)
+            .await
+            .unwrap();
+        service
+            .delete_static_bundle(owner, bundle.id)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -476,6 +894,36 @@ mod tests {
         assert_eq!(result.project_id, project_id);
         assert_eq!(result.image_ref, "ghcr.io/myorg/myapp:v1.0");
         assert_eq!(result.tag, Some("v1.0".to_string()));
+    }
+
+    /// An oversized image reference was a database 500 (#2466); it is now
+    /// refused before the insert, and so is one with a control character.
+    #[tokio::test]
+    async fn register_external_image_refuses_an_oversized_reference_before_the_insert() {
+        // No query results are queued: an insert would fail differently.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = RemoteDeploymentService::new(db);
+        let too_long = format!("registry.example/{}", "a".repeat(MAX_IMAGE_REF_LEN));
+        for image_ref in [too_long.as_str(), "registry.example/app:v1\n"] {
+            let error = service
+                .register_external_image(
+                    1,
+                    RegisterExternalImageRequest {
+                        image_ref: image_ref.to_string(),
+                        digest: None,
+                        tag: None,
+                        metadata: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, RemoteDeploymentError::InvalidImageRef(message) if message.starts_with("image_ref")),
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test]

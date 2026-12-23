@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_core::retry::RetryConfig;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, info, warn};
 
 use super::proxy_log_service::{CreateProxyLogRequest, ProxyLogServiceError};
@@ -26,13 +27,35 @@ const CHANNEL_CAPACITY: usize = 8192;
 /// Rows that trigger an early flush. Bounds the batch at ~8 MB (4 KB/row).
 const MAX_BATCH_SIZE: usize = 2_000;
 
-/// Maximum tracking events drained per receive (visitors + sessions are
-/// lighter weight).
-const MAX_TRACKING_BATCH_SIZE: usize = 512;
-
 /// Tracking events that trigger an early flush, so a burst of new visitors
 /// cannot grow the tracking batch without bound between timer ticks.
-const MAX_TRACKING_BUFFERED: usize = 8 * MAX_TRACKING_BATCH_SIZE;
+const MAX_TRACKING_BUFFERED: usize = 4_096;
+
+/// Batch writes that may run at once. The writer used to await each insert
+/// before receiving again, so its throughput was one batch per insert round
+/// trip (about 4,000-6,000 rows/s against TimescaleDB) and everything above
+/// that was shed at the channel. Writing up to this many batches in parallel
+/// keeps the channel draining while earlier inserts run.
+///
+/// Memory: each write in flight holds one batch (at most [`MAX_BATCH_SIZE`]
+/// rows, ~2.5 MB), so at most ~10 MB beyond the channel. When all slots are
+/// busy the writer waits for one, the channel fills and entries are shed and
+/// counted exactly as before. Each write uses one pooled database connection.
+const MAX_CONCURRENT_WRITES: usize = 4;
+
+/// How often the writer drains both channels.
+///
+/// The writer does not await `recv()`: a parked receiver makes every
+/// `try_send` on the request path wake it, which is a cross-thread wakeup (an
+/// eventfd write and a futex) per request. Draining on a tick costs ten
+/// wakeups a second whatever the traffic. A burst that fills half a channel
+/// before the tick wakes the writer early through [`Backlog`], so the drain
+/// rate is not capped at `CHANNEL_CAPACITY` per tick.
+const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Free channel slots below which a sender wakes the writer instead of
+/// leaving the entry for the next [`DRAIN_INTERVAL`] tick.
+const WAKE_BELOW_FREE: usize = CHANNEL_CAPACITY / 2;
 
 /// How long to wait before flushing a partial batch.
 ///
@@ -61,9 +84,11 @@ const WRITE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// Ceiling for one backoff step.
 const WRITE_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// TTL for the UUID → i32 id cache. Entries that haven't been accessed for
-/// this duration are evicted; the next flush will re-populate from the DB.
-const CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
+/// TTL for the UUID → i32 id cache: an entry is evicted this long after it
+/// was inserted, and the next flush re-populates it from the DB. A person
+/// deletion re-purges ClickHouse after it, so this must stay the shared
+/// constant.
+const CACHE_TTL: Duration = temps_core::PROXY_ID_CACHE_TTL;
 
 // ── TrackingBatchHandle ──────────────────────────────────────────────────────
 
@@ -73,13 +98,34 @@ const CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
 pub struct TrackingBatchHandle {
     sender: mpsc::Sender<TrackingEvent>,
     dropped: Arc<AtomicU64>,
+    backlog: Arc<Backlog>,
+}
+
+/// Wakes the writer before its next tick when a channel is filling up.
+///
+/// Senders only touch it once a channel has less than [`WAKE_BELOW_FREE`]
+/// free slots, so at normal load a send never wakes the writer.
+#[derive(Default)]
+struct Backlog {
+    notify: Notify,
+}
+
+impl Backlog {
+    /// Called after a successful send with the channel's free slots.
+    fn sent(&self, free: usize) {
+        if free < WAKE_BELOW_FREE {
+            self.notify.notify_one();
+        }
+    }
 }
 
 impl TrackingBatchHandle {
     /// Enqueue a tracking event. Non-blocking — drops the event if the channel
     /// is full (fail-open, load-shedding), matching the proxy-log handle.
     pub fn send(&self, event: TrackingEvent) {
-        if self.sender.try_send(event).is_err() {
+        if self.sender.try_send(event).is_ok() {
+            self.backlog.sent(self.sender.capacity());
+        } else {
             let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if total == 1 || total.is_multiple_of(DROP_LOG_EVERY) {
                 warn!(
@@ -107,7 +153,9 @@ pub struct TrackingEvent {
     /// Session UUID from the stateless cookie codec.
     pub session_uuid: String,
     pub project_id: i32,
-    pub environment_id: i32,
+    /// `None` when the request resolved to a project but not to an
+    /// environment; stored as `visitor.environment_id = NULL`.
+    pub environment_id: Option<i32>,
     /// Timestamp of this page view (used as `last_seen` for the visitor and
     /// `last_accessed_at` for the session).
     pub last_seen: chrono::DateTime<Utc>,
@@ -128,8 +176,46 @@ pub struct TrackingEvent {
     pub session_utm_term: Option<String>,
     pub session_channel: Option<String>,
     // ── First-visit attribution ─────────────────────────────────────────────
-    /// Stored ONLY when the visitor is NEW (ON CONFLICT does not overwrite these).
+    /// Stored when the visitor is new, or fills a row another writer created
+    /// without attribution; a recorded attribution is never overwritten.
     pub attribution: FirstVisitAttribution,
+}
+
+/// A visitor row's identity: its UUID and the project it belongs to
+/// (`0` when the request resolved to no project, as [`TrackingEvent`] has it).
+type VisitorKey = (String, i32);
+
+/// One visitor's share of a tracking batch. A batch can hold several
+/// requests from the same visitor: the latest gives `last_seen` and the
+/// request details (user agent, IP), the earliest gives `first_seen` and the
+/// first-touch attribution, so a new visitor is not credited to whichever
+/// page it reached last before the flush.
+struct BatchVisitor {
+    latest: TrackingEvent,
+    first_seen: chrono::DateTime<Utc>,
+    first_touch: FirstVisitAttribution,
+}
+
+impl BatchVisitor {
+    fn new(event: &TrackingEvent) -> Self {
+        Self {
+            latest: event.clone(),
+            first_seen: event.last_seen,
+            first_touch: event.attribution.clone(),
+        }
+    }
+
+    /// Fold another request of the same visitor in. On equal timestamps the
+    /// request queued first stays the earliest and the latest.
+    fn add(&mut self, event: &TrackingEvent) {
+        if event.last_seen < self.first_seen {
+            self.first_seen = event.last_seen;
+            self.first_touch = event.attribution.clone();
+        }
+        if event.last_seen > self.latest.last_seen {
+            self.latest = event.clone();
+        }
+    }
 }
 
 // ── ProxyLogBatchHandle ──────────────────────────────────────────────────────
@@ -141,6 +227,7 @@ pub struct ProxyLogBatchHandle {
     sender: mpsc::Sender<CreateProxyLogRequest>,
     dropped: Arc<AtomicU64>,
     metrics: Arc<ProxyMetrics>,
+    backlog: Arc<Backlog>,
 }
 
 impl ProxyLogBatchHandle {
@@ -169,7 +256,9 @@ impl ProxyLogBatchHandle {
     pub fn send_or_drop(&self, mut request: CreateProxyLogRequest) {
         redaction::redact_log_entry(&mut request);
 
-        if self.sender.try_send(request).is_err() {
+        if self.sender.try_send(request).is_ok() {
+            self.backlog.sent(self.sender.capacity());
+        } else {
             self.metrics.record_log_entries_shed(1);
             let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if total == 1 || total.is_multiple_of(DROP_LOG_EVERY) {
@@ -198,12 +287,12 @@ impl ProxyLogBatchHandle {
 ///    Proxy-log rows get `visitor_id`/`session_id` FK values populated from the
 ///    cache when available.
 ///
-/// Both channels are consumed by a single `tokio::select!` loop so there is only
-/// one writer task. Persistence is fail-open: errors are logged and the batch is
+/// Both channels are drained by a single loop, on a [`DRAIN_INTERVAL`] tick or
+/// when a sender reports a backlog, so there is only one writer task and the
+/// request path does not wake it per entry. Persistence is fail-open: errors are logged and the batch is
 /// dropped; live traffic is never blocked and this task never panics.
 pub struct ProxyLogBatchWriter {
     /// Database connection for raw visitor/session upserts and geo-IP enrichment.
-    #[allow(dead_code)]
     db: Arc<DatabaseConnection>,
     ip_service: Arc<temps_geo::IpAddressService>,
     /// Pluggable persistence backend for proxy_logs.
@@ -212,13 +301,40 @@ pub struct ProxyLogBatchWriter {
     receiver: mpsc::Receiver<CreateProxyLogRequest>,
     /// Receiver for visitor/session tracking events.
     tracking_receiver: mpsc::Receiver<TrackingEvent>,
-    /// visitor_uuid → visitor i32 id
-    visitor_id_cache: Cache<String, i32>,
+    /// (visitor_uuid, project_id) → visitor i32 id. The visitor cookie is
+    /// not bound to a project, so one UUID can have a row in several.
+    visitor_id_cache: Cache<VisitorKey, i32>,
     /// session_uuid → session i32 id
     session_id_cache: Cache<String, i32>,
     /// Counters for batch-write retries and drops, sampled by
     /// `ProxyMetricsSampler`. Atomics only; updated from this task.
     metrics: Arc<ProxyMetrics>,
+    /// Shared with both handles; signalled when a channel is half full.
+    backlog: Arc<Backlog>,
+}
+
+/// What a drain left behind in a channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// The channel is empty for now.
+    Empty,
+    /// The batch reached its limit; the channel may hold more.
+    Full,
+    /// Every sender is gone and the channel is empty.
+    Closed,
+}
+
+/// Move entries from `receiver` into `batch` until it holds `limit`, the
+/// channel is empty, or the channel is closed.
+fn drain<T>(receiver: &mut mpsc::Receiver<T>, batch: &mut Vec<T>, limit: usize) -> Drained {
+    while batch.len() < limit {
+        match receiver.try_recv() {
+            Ok(entry) => batch.push(entry),
+            Err(TryRecvError::Empty) => return Drained::Empty,
+            Err(TryRecvError::Disconnected) => return Drained::Closed,
+        }
+    }
+    Drained::Full
 }
 
 impl ProxyLogBatchWriter {
@@ -232,15 +348,18 @@ impl ProxyLogBatchWriter {
     ) -> (ProxyLogBatchHandle, TrackingBatchHandle, Self) {
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let (tracking_sender, tracking_receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let backlog = Arc::new(Backlog::default());
 
         let log_handle = ProxyLogBatchHandle {
             sender,
             dropped: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(ProxyMetrics::default()),
+            backlog: Arc::clone(&backlog),
         };
         let tracking_handle = TrackingBatchHandle {
             sender: tracking_sender,
             dropped: Arc::new(AtomicU64::new(0)),
+            backlog: Arc::clone(&backlog),
         };
 
         let visitor_id_cache = Cache::builder()
@@ -261,6 +380,7 @@ impl ProxyLogBatchWriter {
             visitor_id_cache,
             session_id_cache,
             metrics: Arc::new(ProxyMetrics::default()),
+            backlog,
         };
         (log_handle, tracking_handle, writer)
     }
@@ -283,83 +403,106 @@ impl ProxyLogBatchWriter {
             FLUSH_INTERVAL.as_millis()
         );
 
-        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::with_capacity(MAX_BATCH_SIZE);
-        let mut tracking_batch: Vec<TrackingEvent> = Vec::with_capacity(MAX_TRACKING_BATCH_SIZE);
-        let mut interval = tokio::time::interval(FLUSH_INTERVAL);
-        // Skip the first (immediate) tick so we don't flush an empty batch on startup.
-        interval.reset();
+        // Grown to what the traffic needs: full-size batches are 2.5 MB that a
+        // quiet instance never fills.
+        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::new();
+        let mut tracking_batch: Vec<TrackingEvent> = Vec::new();
+        let mut writes = BatchWrites::new(MAX_CONCURRENT_WRITES);
+        let mut tick = tokio::time::interval(DRAIN_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_flush = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
-                // Proxy log channel
-                result = self.receiver.recv() => {
-                    match result {
-                        Some(entry) => {
-                            proxy_log_batch.push(entry);
-                            // Drain additional entries without blocking
-                            while proxy_log_batch.len() < MAX_BATCH_SIZE {
-                                match self.receiver.try_recv() {
-                                    Ok(e) => proxy_log_batch.push(e),
-                                    Err(_) => break,
-                                }
-                            }
-                            if proxy_log_batch.len() >= MAX_BATCH_SIZE {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            }
-                        }
-                        None => {
-                            // Channel closed — flush and exit
-                            self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            info!("Proxy log batch writer shutting down (log channel closed)");
-                            return;
-                        }
+                _ = tick.tick() => {}
+                _ = self.backlog.notify.notified() => {}
+            }
+
+            // Bounded rounds, so a busy channel never keeps the writer from
+            // reading the other one: each round takes at most one log batch,
+            // then the tracking events queued so far.
+            let logs_closed = loop {
+                let logs = drain(&mut self.receiver, &mut proxy_log_batch, MAX_BATCH_SIZE);
+                // A request sends its tracking event before its log entry,
+                // and the channel is FIFO, so every event those entries
+                // refer to is among the next `CHANNEL_CAPACITY` queued.
+                // Reading them now, after the logs, is what lets
+                // `flush_all` resolve visitor and session ids.
+                self.drain_tracking(&mut tracking_batch, CHANNEL_CAPACITY)
+                    .await;
+                match logs {
+                    Drained::Empty => break false,
+                    Drained::Closed => break true,
+                    Drained::Full => {
+                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                            .await;
+                        last_flush = tokio::time::Instant::now();
                     }
                 }
-                // Tracking channel
-                result = self.tracking_receiver.recv() => {
-                    match result {
-                        Some(event) => {
-                            tracking_batch.push(event);
-                            // Drain additional events without blocking
-                            let drain_limit = tracking_batch.len() + MAX_TRACKING_BATCH_SIZE;
-                            while tracking_batch.len() < drain_limit {
-                                match self.tracking_receiver.try_recv() {
-                                    Ok(e) => tracking_batch.push(e),
-                                    Err(_) => break,
-                                }
-                            }
-                            if tracking_batch.len() >= MAX_TRACKING_BUFFERED {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            }
-                        }
-                        None => {
-                            // Tracking channel closed (unusual) — keep running for proxy logs
-                            debug!("Tracking channel closed");
-                        }
-                    }
+            };
+
+            if logs_closed {
+                self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                    .await;
+                writes.finish().await;
+                info!("Proxy log batch writer shutting down (log channel closed)");
+                return;
+            }
+
+            if last_flush.elapsed() >= FLUSH_INTERVAL {
+                if !tracking_batch.is_empty() || !proxy_log_batch.is_empty() {
+                    self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                        .await;
                 }
-                // Periodic flush timer
-                _ = interval.tick() => {
-                    if !tracking_batch.is_empty() || !proxy_log_batch.is_empty() {
-                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                    }
-                }
+                last_flush = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    /// Read up to `limit` queued tracking events, writing them in batches of
+    /// [`MAX_TRACKING_BUFFERED`]. Only tracking rows are written here: log
+    /// entries already read may refer to events still in the channel, so
+    /// they wait for `flush_all`. A closed channel reads as empty.
+    async fn drain_tracking(&mut self, batch: &mut Vec<TrackingEvent>, limit: usize) {
+        let mut read = 0;
+        while read < limit {
+            if batch.len() >= MAX_TRACKING_BUFFERED {
+                self.flush_tracking_batch(batch).await;
+            }
+            let before = batch.len();
+            let room = (MAX_TRACKING_BUFFERED - before).min(limit - read);
+            let state = drain(&mut self.tracking_receiver, batch, before + room);
+            read += batch.len() - before;
+            if state != Drained::Full {
+                return;
             }
         }
     }
 
     /// Flush tracking events first (to populate the cache), then proxy log entries
     /// (so FK ids are available from the cache).
+    ///
+    /// The tracking upserts and the proxy-log enrichment run here, in order;
+    /// only the proxy-log insert is handed to `writes` to run in parallel, so
+    /// a batch's visitor/session ids are always resolved after the tracking
+    /// rows they refer to were written.
     async fn flush_all(
         &self,
         tracking_batch: &mut Vec<TrackingEvent>,
         proxy_log_batch: &mut Vec<CreateProxyLogRequest>,
+        writes: &mut BatchWrites,
     ) {
         if !tracking_batch.is_empty() {
             self.flush_tracking_batch(tracking_batch).await;
         }
         if !proxy_log_batch.is_empty() {
-            self.flush_batch(proxy_log_batch).await;
+            self.prepare_batch(proxy_log_batch).await;
+            let entries = std::mem::take(proxy_log_batch);
+            let storage = Arc::clone(&self.storage);
+            let metrics = Arc::clone(&self.metrics);
+            writes
+                .start(async move { persist_batch(storage.as_ref(), &metrics, &entries).await })
+                .await;
         }
     }
 
@@ -370,17 +513,16 @@ impl ProxyLogBatchWriter {
             return;
         }
 
-        // Deduplicate by visitor_uuid, keeping the event with the latest last_seen.
-        let mut visitor_map: HashMap<String, TrackingEvent> = HashMap::new();
+        // Deduplicate by visitor row (UUID and project): the latest request
+        // gives last_seen and the request details, the earliest gives
+        // first_seen and first touch. The same UUID in another project is
+        // another row and is never folded in.
+        let mut visitor_map: HashMap<VisitorKey, BatchVisitor> = HashMap::new();
         for event in batch.iter() {
             visitor_map
-                .entry(event.visitor_uuid.clone())
-                .and_modify(|existing| {
-                    if event.last_seen > existing.last_seen {
-                        *existing = event.clone();
-                    }
-                })
-                .or_insert_with(|| event.clone());
+                .entry((event.visitor_uuid.clone(), event.project_id))
+                .and_modify(|existing| existing.add(event))
+                .or_insert_with(|| BatchVisitor::new(event));
         }
 
         // Deduplicate by session_uuid, keeping the event with the latest last_seen.
@@ -404,8 +546,11 @@ impl ProxyLogBatchWriter {
 
         // Step 1: Resolve geo-IP for each unique visitor (off hot path).
         // We collect ip_address_id here so the upsert SQL can include it.
-        let mut visitor_ip_ids: HashMap<String, Option<i32>> = HashMap::new();
-        for event in visitor_map.values() {
+        let mut visitor_ip_ids: HashMap<&VisitorKey, Option<i32>> = HashMap::new();
+        for (key, event) in visitor_map
+            .iter()
+            .map(|(key, visitor)| (key, &visitor.latest))
+        {
             let ip_id = if let Some(ref ip) = event.client_ip {
                 match self.ip_service.get_or_create_ip(ip).await {
                     Ok(geo) => Some(geo.id),
@@ -417,29 +562,35 @@ impl ProxyLogBatchWriter {
             } else {
                 None
             };
-            visitor_ip_ids.insert(event.visitor_uuid.clone(), ip_id);
+            visitor_ip_ids.insert(key, ip_id);
         }
 
         // Step 2: Upsert each unique visitor.
-        // ON CONFLICT (visitor_id, project_id) → only update last_seen.
-        // first_* attribution columns are never touched on conflict.
-        for event in visitor_map.values() {
-            let ip_id = visitor_ip_ids.get(&event.visitor_uuid).copied().flatten();
-            match self.upsert_visitor(event, ip_id).await {
+        // ON CONFLICT (visitor_id, project_id) → widen first_seen/last_seen and
+        // fill only the attribution columns another writer left NULL.
+        for (key, visitor) in &visitor_map {
+            let ip_id = visitor_ip_ids.get(key).copied().flatten();
+            match self.upsert_visitor(visitor, ip_id).await {
                 Ok(visitor_db_id) => {
                     self.visitor_id_cache
-                        .insert(event.visitor_uuid.clone(), visitor_db_id)
+                        .insert(key.clone(), visitor_db_id)
                         .await;
                 }
                 Err(e) => {
-                    error!("Failed to upsert visitor {}: {:?}", event.visitor_uuid, e);
+                    error!(
+                        "Failed to upsert visitor {} in project {}: {:?}",
+                        key.0, key.1, e
+                    );
                 }
             }
         }
 
         // Step 3: Upsert each unique session (needs visitor i32 id).
         for event in session_map.values() {
-            let visitor_db_id = self.visitor_id_cache.get(&event.visitor_uuid).await;
+            let visitor_db_id = self
+                .visitor_id_cache
+                .get(&(event.visitor_uuid.clone(), event.project_id))
+                .await;
             match self.upsert_session(event, visitor_db_id).await {
                 Ok(session_db_id) => {
                     self.session_id_cache
@@ -456,11 +607,24 @@ impl ProxyLogBatchWriter {
     }
 
     /// Upsert a visitor row. Returns the DB `id` (i32).
+    ///
+    /// Three writers create or touch a visitor row (this batch flush, the
+    /// event ingest and session-replay init), each with its own clock: this
+    /// one stamps the request's own time and flushes it later, the others
+    /// stamp processing time. On conflict `first_seen` only moves earlier and
+    /// `last_seen` only moves later, so a late flush of an older request
+    /// cannot leave `last_seen` before `first_seen` (#2459). The location
+    /// fills only a NULL, and the first-touch attribution is taken as a whole
+    /// only when the row has none yet (`first_channel` is NULL: session-replay
+    /// init knows neither). Every SET expression reads the row as it was, so
+    /// a recorded attribution is never overwritten or mixed with a later one.
     async fn upsert_visitor(
         &self,
-        event: &TrackingEvent,
+        visitor: &BatchVisitor,
         ip_address_id: Option<i32>,
     ) -> Result<i32, sea_orm::DbErr> {
+        let event = &visitor.latest;
+        let first_touch = &visitor.first_touch;
         let stmt = Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"INSERT INTO visitor (
@@ -474,24 +638,38 @@ impl ProxyLogBatchWriter {
                 $10, $11, $12, $13, $14, $15
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen),
+                ip_address_id = COALESCE(visitor.ip_address_id, EXCLUDED.ip_address_id),
+                first_referrer = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer ELSE visitor.first_referrer END,
+                first_referrer_hostname = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer_hostname ELSE visitor.first_referrer_hostname END,
+                first_channel = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_channel ELSE visitor.first_channel END,
+                first_utm_source = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_source ELSE visitor.first_utm_source END,
+                first_utm_medium = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_medium ELSE visitor.first_utm_medium END,
+                first_utm_campaign = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_campaign ELSE visitor.first_utm_campaign END
             RETURNING id"#,
             [
                 event.visitor_uuid.clone().into(),
                 event.project_id.into(),
                 event.environment_id.into(),
-                event.last_seen.into(),
+                visitor.first_seen.into(),
                 event.last_seen.into(),
                 event.user_agent.clone().into(),
                 ip_address_id.into(),
                 event.is_crawler.into(),
                 event.crawler_name.clone().into(),
-                event.attribution.referrer.clone().into(),
-                event.attribution.referrer_hostname.clone().into(),
-                event.attribution.channel.clone().into(),
-                event.attribution.utm_source.clone().into(),
-                event.attribution.utm_medium.clone().into(),
-                event.attribution.utm_campaign.clone().into(),
+                first_touch.referrer.clone().into(),
+                first_touch.referrer_hostname.clone().into(),
+                first_touch.channel.clone().into(),
+                first_touch.utm_source.clone().into(),
+                first_touch.utm_medium.clone().into(),
+                first_touch.utm_campaign.clone().into(),
             ],
         );
 
@@ -544,50 +722,25 @@ impl ProxyLogBatchWriter {
             .map_err(|e| sea_orm::DbErr::Type(format!("session.id: {e:?}")))
     }
 
+    #[cfg(test)]
     async fn flush_batch(&self, batch: &mut Vec<CreateProxyLogRequest>) {
         if batch.is_empty() {
             return;
         }
 
-        let count = batch.len();
-        debug!("Flushing batch of {} proxy log entries", count);
+        self.prepare_batch(batch).await;
+        persist_batch(self.storage.as_ref(), &self.metrics, batch).await;
+        batch.clear();
+    }
 
-        // Enrich entries (UA parsing, bot detection, geo lookup) off the hot path.
-        // Also resolve UUID → i32 FKs from the moka cache.
+    /// Enrich entries (UA parsing, bot detection, geo lookup) off the hot
+    /// path, and resolve UUID → i32 FKs from the moka cache.
+    async fn prepare_batch(&self, batch: &mut [CreateProxyLogRequest]) {
+        debug!("Flushing batch of {} proxy log entries", batch.len());
         for entry in batch.iter_mut() {
             self.enrich_entry(entry).await;
             self.resolve_tracking_ids(entry).await;
         }
-
-        // Persist via the configured storage backend. A deadlock or
-        // serialization failure is retried (bounded, with backoff) because the
-        // statement was rolled back and re-running it is the documented
-        // remedy; anything else, or an exhausted budget, FAILS OPEN: we log,
-        // count the loss and drop the batch -- we never block live traffic and
-        // never panic (this task is off the Pingora hot path, but the backend
-        // could be down, e.g. ClickHouse unreachable).
-        let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
-            .with_base_delay(WRITE_RETRY_BASE_DELAY)
-            .with_max_delay(WRITE_RETRY_MAX_DELAY);
-        let entries: &[CreateProxyLogRequest] = batch.as_slice();
-        if let Err(e) = write_batch_with_retry(
-            || self.storage.write_batch(entries),
-            &retry,
-            &self.metrics,
-            count,
-        )
-        .await
-        {
-            self.metrics.record_log_batch_dropped(count as u64);
-            error!(
-                entries = count,
-                error = ?e,
-                "Failed to persist {} proxy log entries (dropping batch)",
-                count
-            );
-        }
-
-        batch.clear();
     }
 
     /// Resolve visitor_uuid / session_uuid → i32 ids from the moka cache,
@@ -595,7 +748,8 @@ impl ProxyLogBatchWriter {
     async fn resolve_tracking_ids(&self, entry: &mut CreateProxyLogRequest) {
         if entry.visitor_id.is_none() {
             if let Some(ref uuid) = entry.visitor_uuid {
-                if let Some(id) = self.visitor_id_cache.get(uuid).await {
+                let key = (uuid.clone(), entry.project_id.unwrap_or(0));
+                if let Some(id) = self.visitor_id_cache.get(&key).await {
                     entry.visitor_id = Some(id);
                 }
             }
@@ -656,6 +810,85 @@ impl ProxyLogBatchWriter {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Persist one prepared batch via the configured storage backend. A deadlock
+/// or serialization failure is retried (bounded, with backoff) because the
+/// statement was rolled back and re-running it is the documented remedy;
+/// anything else, or an exhausted budget, FAILS OPEN: we log, count the loss
+/// and drop the batch -- we never block live traffic and never panic (this
+/// runs off the Pingora hot path, but the backend could be down, e.g.
+/// ClickHouse unreachable).
+async fn persist_batch(
+    storage: &dyn ProxyLogStorage,
+    metrics: &ProxyMetrics,
+    entries: &[CreateProxyLogRequest],
+) {
+    let count = entries.len();
+    let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
+        .with_base_delay(WRITE_RETRY_BASE_DELAY)
+        .with_max_delay(WRITE_RETRY_MAX_DELAY);
+    if let Err(e) =
+        write_batch_with_retry(|| storage.write_batch(entries), &retry, metrics, count).await
+    {
+        metrics.record_log_batch_dropped(count as u64);
+        error!(
+            entries = count,
+            error = ?e,
+            "Failed to persist {} proxy log entries (dropping batch)",
+            count
+        );
+    }
+}
+
+/// Batch writes running in parallel, at most `limit` at a time.
+struct BatchWrites {
+    running: tokio::task::JoinSet<()>,
+    limit: usize,
+}
+
+impl BatchWrites {
+    fn new(limit: usize) -> Self {
+        Self {
+            running: tokio::task::JoinSet::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Start `write`, first waiting for a slot when `limit` writes are
+    /// already running. While it waits the writer receives nothing, so the
+    /// bounded channel fills and sheds: the backpressure the writer always
+    /// had, now reached at `limit` inserts in flight instead of one.
+    async fn start<F>(&mut self, write: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        while let Some(finished) = self.running.try_join_next() {
+            Self::report(finished);
+        }
+        while self.running.len() >= self.limit {
+            match self.running.join_next().await {
+                Some(finished) => Self::report(finished),
+                None => break,
+            }
+        }
+        self.running.spawn(write);
+    }
+
+    /// Wait for every running write, so a shutdown persists what it accepted.
+    async fn finish(&mut self) {
+        while let Some(finished) = self.running.join_next().await {
+            Self::report(finished);
+        }
+    }
+
+    fn report(finished: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = finished {
+            // persist_batch never panics by design; a panic or cancellation
+            // here lost one batch, which its error makes visible.
+            error!(%error, "A proxy log batch write task did not complete; its entries were lost");
         }
     }
 }
@@ -773,6 +1006,116 @@ mod tests {
             value(crate::metrics::METRIC_LOG_BATCHES_DROPPED),
             value(crate::metrics::METRIC_LOG_ENTRIES_DROPPED),
         )
+    }
+
+    /// A write that records how many writes run at once and finishes only
+    /// when the test releases it.
+    async fn gated_write(
+        gate: Arc<tokio::sync::Semaphore>,
+        running: Arc<AtomicU64>,
+        peak: Arc<AtomicU64>,
+        done: Arc<AtomicU64>,
+    ) {
+        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        let _permit = gate.acquire().await.expect("gate stays open");
+        running.fetch_sub(1, Ordering::SeqCst);
+        done.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // The writer must keep receiving while inserts run: several batches are
+    // written at once, never more than the limit.
+    #[tokio::test]
+    async fn batch_writes_run_in_parallel_up_to_the_limit() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+
+        for _ in 0..4 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            4,
+            "four batches must be written at once, not one after another"
+        );
+
+        // A fifth write waits for a slot instead of exceeding the limit.
+        {
+            let fifth = writes.start(gated_write(
+                gate.clone(),
+                running.clone(),
+                peak.clone(),
+                done.clone(),
+            ));
+            tokio::pin!(fifth);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut fifth)
+                    .await
+                    .is_err(),
+                "with every slot busy the next write must wait"
+            );
+
+            gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), &mut fifth)
+                .await
+                .expect("a finished write frees a slot");
+        }
+        gate.add_permits(4);
+        writes.finish().await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 4, "never more than the limit");
+        assert_eq!(done.load(Ordering::SeqCst), 5);
+    }
+
+    // Shutdown must not return while accepted batches are still being written.
+    #[tokio::test]
+    async fn finishing_waits_for_every_running_write() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+        for _ in 0..3 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+
+        let finish = writes.finish();
+        tokio::pin!(finish);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut finish)
+                .await
+                .is_err(),
+            "finish must wait for writes still running"
+        );
+        gate.add_permits(3);
+        tokio::time::timeout(Duration::from_secs(5), &mut finish)
+            .await
+            .expect("finish returns once every write completed");
+        assert_eq!(done.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -913,6 +1256,196 @@ mod tests {
         let received = writer.receiver.try_recv();
         assert!(received.is_ok());
         assert_eq!(received.unwrap().path, "/");
+    }
+
+    fn make_tracking_event(visitor: &str, session: &str) -> TrackingEvent {
+        TrackingEvent {
+            visitor_uuid: visitor.to_string(),
+            session_uuid: session.to_string(),
+            project_id: 1,
+            environment_id: Some(1),
+            last_seen: Utc::now(),
+            client_ip: None,
+            user_agent: None,
+            is_crawler: false,
+            crawler_name: None,
+            is_new_session: false,
+            session_referrer: None,
+            session_referrer_hostname: None,
+            session_utm_source: None,
+            session_utm_medium: None,
+            session_utm_campaign: None,
+            session_utm_content: None,
+            session_utm_term: None,
+            session_channel: None,
+            attribution: FirstVisitAttribution::default(),
+        }
+    }
+
+    /// Whether `backlog` holds a wake-up for the writer, consuming it.
+    async fn writer_was_woken(backlog: &Backlog) -> bool {
+        tokio::time::timeout(Duration::ZERO, backlog.notify.notified())
+            .await
+            .is_ok()
+    }
+
+    fn test_writer() -> (
+        ProxyLogBatchHandle,
+        TrackingBatchHandle,
+        ProxyLogBatchWriter,
+    ) {
+        let db = Arc::new(DatabaseConnection::default());
+        let ip_service = create_test_ip_service(db.clone());
+        let storage = create_test_storage(db.clone(), ip_service.clone());
+        ProxyLogBatchWriter::new(db, ip_service, storage)
+    }
+
+    /// A send into a mostly empty channel must not wake the writer: that
+    /// wake-up was a cross-thread eventfd write and futex on every request.
+    /// Past half full, a send wakes it so a burst drains before the tick.
+    #[tokio::test]
+    async fn only_a_backlog_wakes_the_writer() {
+        let (handle, tracking, writer) = test_writer();
+
+        handle.send_or_drop(make_test_log_request("/"));
+        assert!(!writer_was_woken(&writer.backlog).await);
+
+        for _ in 0..WAKE_BELOW_FREE {
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        assert_eq!(handle.dropped_total(), 0);
+        assert!(writer_was_woken(&writer.backlog).await);
+        assert!(!writer_was_woken(&writer.backlog).await);
+
+        // The tracking channel is its own queue with the same rule.
+        tracking.send(make_tracking_event("v-1", "s-1"));
+        assert!(!writer_was_woken(&writer.backlog).await);
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_limit_when_empty_and_when_closed() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        for value in 0..5 {
+            sender.try_send(value).unwrap();
+        }
+        let mut batch = Vec::new();
+        assert_eq!(drain(&mut receiver, &mut batch, 3), Drained::Full);
+        assert_eq!(batch, vec![0, 1, 2]);
+        assert_eq!(drain(&mut receiver, &mut batch, 10), Drained::Empty);
+        assert_eq!(batch, vec![0, 1, 2, 3, 4]);
+        sender.try_send(5).unwrap();
+        drop(sender);
+        assert_eq!(drain(&mut receiver, &mut batch, 10), Drained::Closed);
+        assert_eq!(batch, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A round reads at most its bound of tracking events, writing them in
+    /// batches as it goes, so a tracking channel that keeps refilling cannot
+    /// keep the writer from the log channel; log entries already read stay
+    /// in their batch for `flush_all`.
+    #[tokio::test]
+    async fn a_tracking_round_reads_at_most_its_bound() {
+        let (_handle, tracking, mut writer) = test_writer();
+        for i in 0..CHANNEL_CAPACITY {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+        }
+        assert_eq!(tracking.dropped_total(), 0);
+
+        let mut batch = Vec::new();
+        let bound = MAX_TRACKING_BUFFERED + 100;
+        writer.drain_tracking(&mut batch, bound).await;
+        // One full batch was written; the next 100 are waiting in `batch`.
+        assert_eq!(batch.len(), 100);
+        assert_eq!(writer.tracking_receiver.len(), CHANNEL_CAPACITY - bound);
+
+        writer.drain_tracking(&mut batch, CHANNEL_CAPACITY).await;
+        assert!(writer.tracking_receiver.is_empty());
+    }
+
+    /// Log entries and the tracking events queued before them are read in
+    /// the same round, so the visitor and session rows are written before
+    /// the entries that refer to them.
+    #[tokio::test(start_paused = true)]
+    async fn one_tick_reads_logs_and_the_tracking_queued_before_them() {
+        let (handle, tracking, writer) = test_writer();
+        let task = tokio::spawn(writer.run());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for i in 0..MAX_BATCH_SIZE + 10 {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY);
+        assert_eq!(tracking.sender.capacity(), CHANNEL_CAPACITY);
+
+        drop(handle);
+        tokio::time::timeout(DRAIN_INTERVAL * 2, task)
+            .await
+            .expect("the writer exits once the log channel closes")
+            .expect("the writer does not panic");
+    }
+
+    /// The writer picks entries up on its tick, without a send waking it,
+    /// and still flushes and exits when the log handle goes away.
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_drains_on_its_tick_and_stops_when_the_handle_is_dropped() {
+        let (handle, tracking, writer) = test_writer();
+        let task = tokio::spawn(writer.run());
+        // Let the writer take its first, immediate tick.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for _ in 0..3 {
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY - 3);
+
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY);
+
+        // A closed tracking channel must not stop or spin the writer.
+        drop(tracking);
+        tokio::time::sleep(DRAIN_INTERVAL * 3).await;
+        assert!(!task.is_finished());
+
+        drop(handle);
+        tokio::time::timeout(DRAIN_INTERVAL * 2, task)
+            .await
+            .expect("the writer exits once the log channel closes")
+            .expect("the writer does not panic");
+    }
+
+    #[tokio::test]
+    async fn send_or_drop_blanks_status_page_subscription_tokens_in_paths() {
+        let db = Arc::new(DatabaseConnection::default());
+        let ip_service = create_test_ip_service(db.clone());
+        let storage = create_test_storage(db.clone(), ip_service.clone());
+        let (handle, _tracking_handle, mut writer) =
+            ProxyLogBatchWriter::new(db, ip_service, storage);
+        let token = "d".repeat(temps_core::public_status_page::SUBSCRIPTION_TOKEN_LEN);
+
+        // A custom hostname rewrites `/confirm/{token}` to the console route.
+        let mut request = make_test_log_request(&format!("/api/status/ab12/confirm/{token}"));
+        request.referrer = Some(format!("https://status.example.test/unsubscribe/{token}"));
+        request.request_headers = Some(serde_json::json!({
+            "referer": format!("https://status.example.test/unsubscribe/{token}?x=1"),
+        }));
+        handle.send_or_drop(request);
+
+        let stored = writer
+            .receiver
+            .try_recv()
+            .expect("entry should be queued for persistence");
+        assert_eq!(stored.path, "/api/status/ab12/confirm/[REDACTED]");
+        assert_eq!(
+            stored.referrer.as_deref(),
+            Some("https://status.example.test/unsubscribe/[REDACTED]")
+        );
+        assert_eq!(
+            stored.request_headers.as_ref().expect("headers")["referer"],
+            serde_json::json!("https://status.example.test/unsubscribe/[REDACTED]?x=1")
+        );
     }
 
     /// Regression: proxy logs used to persist `Cookie`/`Authorization` headers
@@ -1069,7 +1602,7 @@ mod tests {
             visitor_uuid: "test-visitor-uuid".to_string(),
             session_uuid: "test-session-uuid".to_string(),
             project_id: 1,
-            environment_id: 1,
+            environment_id: Some(1),
             last_seen: Utc::now(),
             client_ip: None,
             user_agent: None,
@@ -1111,7 +1644,7 @@ mod tests {
             visitor_uuid: "same-visitor".to_string(),
             session_uuid: "sess-a".to_string(),
             project_id: 1,
-            environment_id: 1,
+            environment_id: Some(1),
             last_seen: earlier,
             client_ip: None,
             user_agent: None,
@@ -1135,7 +1668,7 @@ mod tests {
             visitor_uuid: "same-visitor".to_string(),
             session_uuid: "sess-a".to_string(),
             project_id: 1,
-            environment_id: 1,
+            environment_id: Some(1),
             last_seen: now,
             client_ip: None,
             user_agent: None,
@@ -1292,8 +1825,8 @@ mod tests {
     mod attribution_integration {
         use super::*;
         use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
-        use temps_database::test_utils::TestDatabase;
         use temps_entities::{environments, projects, visitor};
+        use temps_test_utils::TestDatabase;
 
         async fn setup_project(db: &Arc<DatabaseConnection>) -> (i32, i32) {
             let project = projects::ActiveModel {
@@ -1349,7 +1882,7 @@ mod tests {
                 visitor_uuid: visitor_uuid.clone(),
                 session_uuid: uuid::Uuid::new_v4().to_string(),
                 project_id,
-                environment_id,
+                environment_id: Some(environment_id),
                 last_seen: Utc::now(),
                 client_ip: None,
                 user_agent: None,
@@ -1374,7 +1907,10 @@ mod tests {
                 },
             };
 
-            writer.upsert_visitor(&event, None).await.unwrap();
+            writer
+                .upsert_visitor(&BatchVisitor::new(&event), None)
+                .await
+                .unwrap();
 
             let row = visitor::Entity::find()
                 .filter(visitor::Column::VisitorId.eq(&visitor_uuid))
@@ -1392,6 +1928,71 @@ mod tests {
                 Some("www.google.com")
             );
             assert_eq!(row.first_channel.as_deref(), Some("Organic Search"));
+        }
+
+        /// A request that resolved to a project but not to an environment
+        /// stores `visitor.environment_id = NULL`, not the old `0` sentinel
+        /// every reader had to remember to treat as absent (#2029).
+        #[tokio::test]
+        async fn test_visitor_without_environment_stores_null() {
+            let test_db = TestDatabase::with_migrations().await.unwrap();
+            let db = test_db.connection_arc().clone();
+            let ip_service = {
+                let geoip = Arc::new(temps_geo::GeoIpService::Mock(
+                    temps_geo::MockGeoIpService::new(),
+                ));
+                Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip))
+            };
+            let storage = Arc::new(crate::storage::TimescaleDbProxyLogStore::new(
+                db.clone(),
+                ip_service.clone(),
+            ));
+            let (_, _, writer) = ProxyLogBatchWriter::new(db.clone(), ip_service, storage);
+
+            let (project_id, _environment_id) = setup_project(&db).await;
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+
+            let event = TrackingEvent {
+                visitor_uuid: visitor_uuid.clone(),
+                session_uuid: uuid::Uuid::new_v4().to_string(),
+                project_id,
+                environment_id: None,
+                last_seen: Utc::now(),
+                client_ip: None,
+                user_agent: None,
+                is_crawler: false,
+                crawler_name: None,
+                is_new_session: true,
+                session_referrer: None,
+                session_referrer_hostname: None,
+                session_utm_source: None,
+                session_utm_medium: None,
+                session_utm_campaign: None,
+                session_utm_content: None,
+                session_utm_term: None,
+                session_channel: None,
+                attribution: FirstVisitAttribution {
+                    referrer: None,
+                    referrer_hostname: None,
+                    channel: None,
+                    utm_source: None,
+                    utm_medium: None,
+                    utm_campaign: None,
+                },
+            };
+
+            writer
+                .upsert_visitor(&BatchVisitor::new(&event), None)
+                .await
+                .unwrap();
+
+            let row = visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(&visitor_uuid))
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .expect("visitor row must exist");
+            assert_eq!(row.environment_id, None);
         }
 
         #[tokio::test]
@@ -1418,7 +2019,7 @@ mod tests {
                 visitor_uuid: visitor_uuid.clone(),
                 session_uuid: uuid::Uuid::new_v4().to_string(),
                 project_id,
-                environment_id,
+                environment_id: Some(environment_id),
                 last_seen: Utc::now() - chrono::Duration::seconds(60),
                 client_ip: None,
                 user_agent: None,
@@ -1442,14 +2043,17 @@ mod tests {
                     utm_campaign: None,
                 },
             };
-            writer.upsert_visitor(&first_event, None).await.unwrap();
+            writer
+                .upsert_visitor(&BatchVisitor::new(&first_event), None)
+                .await
+                .unwrap();
 
             // Second visit: Twitter (should NOT overwrite first_*)
             let second_event = TrackingEvent {
                 visitor_uuid: visitor_uuid.clone(),
                 session_uuid: uuid::Uuid::new_v4().to_string(),
                 project_id,
-                environment_id,
+                environment_id: Some(environment_id),
                 last_seen: Utc::now(),
                 client_ip: None,
                 user_agent: None,
@@ -1473,7 +2077,10 @@ mod tests {
                     utm_campaign: None,
                 },
             };
-            writer.upsert_visitor(&second_event, None).await.unwrap();
+            writer
+                .upsert_visitor(&BatchVisitor::new(&second_event), None)
+                .await
+                .unwrap();
 
             let row = visitor::Entity::find()
                 .filter(visitor::Column::VisitorId.eq(&visitor_uuid))
@@ -1495,10 +2102,358 @@ mod tests {
         }
     }
 
+    /// Issue #2459: the visitor row has three writers with different clocks.
+    /// A batch flushed after another writer created the row carries an older
+    /// request time, and must not move `last_seen` backwards. Real Postgres;
+    /// skips when no container runtime is available.
+    mod visitor_clock_integration {
+        use super::*;
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::{projects, visitor};
+        use temps_test_utils::TestDatabase;
+
+        struct Fixture {
+            _database: TestDatabase,
+            db: Arc<DatabaseConnection>,
+            ip_service: Arc<temps_geo::IpAddressService>,
+            writer: ProxyLogBatchWriter,
+            project_id: i32,
+        }
+
+        async fn fixture() -> Option<Fixture> {
+            let database = match TestDatabase::with_migrations().await {
+                Ok(database) => database,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    eprintln!("Skipping visitor clock test: Docker runtime unavailable");
+                    return None;
+                }
+                Err(error) => panic!("Could not create isolated test database: {error}"),
+            };
+            let db = database.connection_arc().clone();
+            let geoip = Arc::new(temps_geo::GeoIpService::Mock(
+                temps_geo::MockGeoIpService::new(),
+            ));
+            let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+            let storage = Arc::new(crate::storage::TimescaleDbProxyLogStore::new(
+                db.clone(),
+                ip_service.clone(),
+            ));
+            let (_, _, writer) = ProxyLogBatchWriter::new(db.clone(), ip_service.clone(), storage);
+            let project_id = insert_project(&db, "visitor-clock-test").await;
+            Some(Fixture {
+                _database: database,
+                db,
+                ip_service,
+                writer,
+                project_id,
+            })
+        }
+
+        async fn insert_project(db: &DatabaseConnection, slug: &str) -> i32 {
+            projects::ActiveModel {
+                name: Set(format!("Project {slug}")),
+                slug: Set(slug.to_string()),
+                repo_name: Set("repo".to_string()),
+                repo_owner: Set("owner".to_string()),
+                directory: Set(".".to_string()),
+                main_branch: Set("main".to_string()),
+                preset: Set(temps_entities::preset::Preset::Nixpacks),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("insert project")
+            .id
+        }
+
+        fn event(
+            visitor_uuid: &str,
+            project_id: i32,
+            at: chrono::DateTime<Utc>,
+            attribution: FirstVisitAttribution,
+        ) -> TrackingEvent {
+            TrackingEvent {
+                visitor_uuid: visitor_uuid.to_string(),
+                session_uuid: uuid::Uuid::new_v4().to_string(),
+                project_id,
+                environment_id: None,
+                last_seen: at,
+                client_ip: None,
+                user_agent: None,
+                is_crawler: false,
+                crawler_name: None,
+                is_new_session: true,
+                session_referrer: None,
+                session_referrer_hostname: None,
+                session_utm_source: None,
+                session_utm_medium: None,
+                session_utm_campaign: None,
+                session_utm_content: None,
+                session_utm_term: None,
+                session_channel: None,
+                attribution,
+            }
+        }
+
+        fn visit(
+            visitor_uuid: &str,
+            project_id: i32,
+            at: chrono::DateTime<Utc>,
+            attribution: FirstVisitAttribution,
+        ) -> BatchVisitor {
+            BatchVisitor::new(&event(visitor_uuid, project_id, at, attribution))
+        }
+
+        fn direct_attribution() -> FirstVisitAttribution {
+            FirstVisitAttribution {
+                referrer: None,
+                referrer_hostname: None,
+                channel: Some("Direct".to_string()),
+                utm_source: None,
+                utm_medium: None,
+                utm_campaign: None,
+            }
+        }
+
+        fn search_attribution() -> FirstVisitAttribution {
+            FirstVisitAttribution {
+                referrer: Some("https://search.example.com/?q=temps".to_string()),
+                referrer_hostname: Some("search.example.com".to_string()),
+                channel: Some("Organic Search".to_string()),
+                utm_source: Some("newsletter".to_string()),
+                utm_medium: None,
+                utm_campaign: None,
+            }
+        }
+
+        async fn load(db: &DatabaseConnection, visitor_uuid: &str) -> visitor::Model {
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(visitor_uuid))
+                .one(db)
+                .await
+                .expect("query visitor")
+                .expect("visitor row must exist")
+        }
+
+        async fn load_in(
+            db: &DatabaseConnection,
+            visitor_uuid: &str,
+            project_id: i32,
+        ) -> visitor::Model {
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(visitor_uuid))
+                .filter(visitor::Column::ProjectId.eq(project_id))
+                .one(db)
+                .await
+                .expect("query visitor")
+                .expect("visitor row must exist in the project")
+        }
+
+        #[tokio::test]
+        async fn a_late_flush_of_an_older_request_does_not_move_last_seen_back() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            // Postgres stores microseconds; compare at that precision.
+            let created = Utc::now().trunc_subsecs(6);
+            let older_request = created - chrono::Duration::milliseconds(150);
+
+            // Another writer created the row at processing time first...
+            f.writer
+                .upsert_visitor(
+                    &visit(&visitor_uuid, f.project_id, created, search_attribution()),
+                    None,
+                )
+                .await
+                .expect("first upsert");
+            // ...then this batch flushes the page request, stamped earlier.
+            f.writer
+                .upsert_visitor(
+                    &visit(
+                        &visitor_uuid,
+                        f.project_id,
+                        older_request,
+                        search_attribution(),
+                    ),
+                    None,
+                )
+                .await
+                .expect("late upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.last_seen, created, "last_seen must not move backwards");
+            assert_eq!(
+                row.first_seen, older_request,
+                "first_seen takes the earliest"
+            );
+            assert!(row.last_seen >= row.first_seen);
+        }
+
+        /// A new visitor's landing page and its next page can be flushed in
+        /// the same batch. The row must start at the landing page and keep
+        /// its attribution, not the later page's.
+        #[tokio::test]
+        async fn a_batch_with_two_requests_keeps_the_earliest_as_first_touch() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let latest = Utc::now().trunc_subsecs(6);
+            let landing = latest - chrono::Duration::seconds(30);
+
+            let mut batch = vec![
+                event(&visitor_uuid, f.project_id, landing, search_attribution()),
+                event(&visitor_uuid, f.project_id, latest, direct_attribution()),
+            ];
+            f.writer.flush_tracking_batch(&mut batch).await;
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.first_seen, landing, "first_seen is the landing page");
+            assert_eq!(row.last_seen, latest, "last_seen is the latest page");
+            assert_eq!(row.first_channel.as_deref(), Some("Organic Search"));
+            assert_eq!(
+                row.first_referrer_hostname.as_deref(),
+                Some("search.example.com")
+            );
+            assert_eq!(row.first_utm_source.as_deref(), Some("newsletter"));
+        }
+
+        /// The visitor cookie is not bound to a project, so one UUID can reach
+        /// two projects in the same batch. Each project's row keeps its own
+        /// times and attribution, and a request log links to its own
+        /// project's row.
+        #[tokio::test]
+        async fn the_same_visitor_in_two_projects_keeps_two_separate_rows() {
+            let Some(f) = fixture().await else { return };
+            let other_project_id = insert_project(&f.db, "visitor-clock-other").await;
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let latest = Utc::now().trunc_subsecs(6);
+            let earlier = latest - chrono::Duration::seconds(30);
+
+            let mut batch = vec![
+                event(&visitor_uuid, f.project_id, earlier, search_attribution()),
+                event(
+                    &visitor_uuid,
+                    other_project_id,
+                    latest,
+                    direct_attribution(),
+                ),
+            ];
+            f.writer.flush_tracking_batch(&mut batch).await;
+
+            let first = load_in(&f.db, &visitor_uuid, f.project_id).await;
+            assert_eq!(first.first_seen, earlier);
+            assert_eq!(first.last_seen, earlier);
+            assert_eq!(first.first_channel.as_deref(), Some("Organic Search"));
+
+            let other = load_in(&f.db, &visitor_uuid, other_project_id).await;
+            assert_eq!(other.first_seen, latest, "nothing of the other project's");
+            assert_eq!(other.last_seen, latest);
+            assert_eq!(other.first_channel.as_deref(), Some("Direct"));
+            assert_eq!(other.first_referrer, None);
+
+            for (project_id, row_id) in [(f.project_id, first.id), (other_project_id, other.id)] {
+                let mut entry = make_test_log_request("/");
+                entry.project_id = Some(project_id);
+                entry.visitor_uuid = Some(visitor_uuid.clone());
+                f.writer.resolve_tracking_ids(&mut entry).await;
+                assert_eq!(
+                    entry.visitor_id,
+                    Some(row_id),
+                    "a log in project {project_id} links to that project's visitor"
+                );
+            }
+        }
+
+        /// Session-replay init creates the row with no location or
+        /// attribution; the next writer to touch it fills them in.
+        #[tokio::test]
+        async fn a_row_without_attribution_is_filled_but_never_overwritten() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now().trunc_subsecs(6);
+            visitor::ActiveModel {
+                visitor_id: Set(visitor_uuid.clone()),
+                project_id: Set(f.project_id),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(false),
+                has_activity: Set(false),
+                ..Default::default()
+            }
+            .insert(f.db.as_ref())
+            .await
+            .expect("insert replay-created visitor");
+            let ip = f
+                .ip_service
+                .get_or_create_ip("127.0.0.1")
+                .await
+                .expect("mock geolocation");
+
+            f.writer
+                .upsert_visitor(
+                    &visit(&visitor_uuid, f.project_id, now, search_attribution()),
+                    Some(ip.id),
+                )
+                .await
+                .expect("fill upsert");
+            let social = FirstVisitAttribution {
+                referrer: Some("https://social.example.com/post/1".to_string()),
+                referrer_hostname: Some("social.example.com".to_string()),
+                channel: Some("Organic Social".to_string()),
+                utm_source: None,
+                utm_medium: Some("social".to_string()),
+                utm_campaign: None,
+            };
+            f.writer
+                .upsert_visitor(&visit(&visitor_uuid, f.project_id, now, social), None)
+                .await
+                .expect("later upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.ip_address_id, Some(ip.id));
+            assert_eq!(row.first_channel.as_deref(), Some("Organic Search"));
+            assert_eq!(
+                row.first_referrer_hostname.as_deref(),
+                Some("search.example.com")
+            );
+            assert_eq!(row.first_utm_source.as_deref(), Some("newsletter"));
+            assert_eq!(row.first_utm_medium, None, "attribution is never mixed");
+        }
+
+        /// A direct first visit has a channel and no referrer. A later visit
+        /// from elsewhere must not give it that visit's referrer.
+        #[tokio::test]
+        async fn a_direct_visitor_does_not_take_a_later_referrer() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now().trunc_subsecs(6);
+            let direct = direct_attribution();
+            f.writer
+                .upsert_visitor(&visit(&visitor_uuid, f.project_id, now, direct), None)
+                .await
+                .expect("direct upsert");
+            f.writer
+                .upsert_visitor(
+                    &visit(&visitor_uuid, f.project_id, now, search_attribution()),
+                    None,
+                )
+                .await
+                .expect("later upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.first_channel.as_deref(), Some("Direct"));
+            assert_eq!(row.first_referrer, None);
+            assert_eq!(row.first_utm_source, None);
+        }
+    }
+
     /// Issue #1425: a batch INSERT pins its foreign-key parents with
     /// `FOR KEY SHARE` and can deadlock against a transaction that takes a
-    /// stronger lock on the same `environments` rows in another order. These
-    /// tests reproduce that against a real Postgres. They skip (with a message)
+    /// stronger lock on the same parent rows in another order. The issue was
+    /// seen on `environments`; that key has since been dropped, so the tests
+    /// reproduce it on `request_sessions`, a parent the log still references,
+    /// against a real Postgres. They skip (with a message)
     /// when no container runtime / `TEMPS_TEST_DATABASE_URL` is available.
     mod deadlock_integration {
         use super::*;
@@ -1508,8 +2463,8 @@ mod tests {
             PaginatorTrait, TransactionTrait,
         };
         use std::sync::atomic::AtomicBool;
-        use temps_database::test_utils::TestDatabase;
-        use temps_entities::{environments, projects, proxy_logs};
+        use temps_entities::{environments, projects, proxy_logs, request_sessions};
+        use temps_test_utils::TestDatabase;
 
         /// How long Postgres waits before checking a stuck lock wait for a
         /// cycle. Short so the stress test does not spend a second per
@@ -1523,7 +2478,11 @@ mod tests {
             /// Connection used by the batch writer.
             writer_db: Arc<DatabaseConnection>,
             project_id: i32,
-            env_ids: Vec<i32>,
+            environment_id: i32,
+            /// `request_sessions` rows: a parent `proxy_logs` still holds a
+            /// foreign key to, so inserting a row takes `FOR KEY SHARE` on it.
+            /// (The project, environment and deployment keys were dropped.)
+            session_ids: Vec<i32>,
         }
 
         impl Fixture {
@@ -1553,9 +2512,8 @@ mod tests {
                 ))
             }
 
-            /// The handles are returned so the caller keeps both channels open:
-            /// a dropped tracking handle makes the writer's `select!` spin on
-            /// the closed channel.
+            /// The handles are returned so the caller keeps both channels
+            /// open: dropping the log handle shuts the writer down.
             fn writer(
                 &self,
             ) -> (
@@ -1576,11 +2534,12 @@ mod tests {
                 )
             }
 
-            fn entry(&self, request_id: &str, environment_id: i32) -> CreateProxyLogRequest {
+            fn entry(&self, request_id: &str, session_id: i32) -> CreateProxyLogRequest {
                 CreateProxyLogRequest {
                     project_id: Some(self.project_id),
-                    environment_id: Some(environment_id),
+                    environment_id: Some(self.environment_id),
                     deployment_id: None,
+                    session_id: Some(session_id),
                     request_id: request_id.to_string(),
                     user_agent: None,
                     ..make_test_log_request("/")
@@ -1595,13 +2554,11 @@ mod tests {
             }
         }
 
-        async fn fixture(environments_wanted: usize) -> Option<Fixture> {
+        async fn fixture(sessions_wanted: usize) -> Option<Fixture> {
             let database = match TestDatabase::with_migrations().await {
                 Ok(database) => database,
                 Err(error)
-                    if temps_database::test_utils::is_container_runtime_unavailable(
-                        &error.to_string(),
-                    ) =>
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
                 {
                     eprintln!("Skipping proxy log deadlock test: Docker runtime unavailable");
                     return None;
@@ -1622,21 +2579,32 @@ mod tests {
             .insert(db.as_ref())
             .await
             .expect("insert project");
-            let mut env_ids = Vec::new();
-            for index in 0..environments_wanted {
-                let environment = environments::ActiveModel {
-                    project_id: Set(project.id),
-                    name: Set(format!("env-{index}")),
-                    slug: Set(format!("env-{index}")),
-                    subdomain: Set(format!("deadlock-test-{index}")),
-                    host: Set(format!("deadlock-test-{index}.example.test")),
-                    upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            let environment = environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set("env".to_string()),
+                slug: Set("env".to_string()),
+                subdomain: Set("deadlock-test".to_string()),
+                host: Set("deadlock-test.example.test".to_string()),
+                upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert environment");
+            let now = chrono::Utc::now();
+            let mut session_ids = Vec::new();
+            for index in 0..sessions_wanted {
+                let session = request_sessions::ActiveModel {
+                    session_id: Set(format!("deadlock-session-{index}")),
+                    started_at: Set(now),
+                    last_accessed_at: Set(now),
+                    data: Set("{}".to_string()),
                     ..Default::default()
                 }
                 .insert(db.as_ref())
                 .await
-                .expect("insert environment");
-                env_ids.push(environment.id);
+                .expect("insert request session");
+                session_ids.push(session.id);
             }
 
             // The batch writer's own pool: short deadlock_timeout so the
@@ -1655,15 +2623,16 @@ mod tests {
                 database,
                 writer_db,
                 project_id: project.id,
-                env_ids,
+                environment_id: environment.id,
+                session_ids,
             })
         }
 
-        /// A transaction that locks `first`, then `second`, `FOR UPDATE` --
-        /// the way an environment edit locks the rows it touches. Signals
-        /// `ready` once it holds `first`, then waits `hold` before asking for
-        /// `second`.
-        async fn lock_two_environments(
+        /// A transaction that locks session `first`, then `second`,
+        /// `FOR UPDATE` -- the way a session update locks the rows it
+        /// touches. Signals `ready` once it holds `first`, then waits `hold`
+        /// before asking for `second`.
+        async fn lock_two_sessions(
             db: Arc<DatabaseConnection>,
             first: i32,
             second: i32,
@@ -1671,30 +2640,30 @@ mod tests {
             ready: Option<tokio::sync::oneshot::Sender<()>>,
         ) -> Result<(), sea_orm::DbErr> {
             let txn = db.begin().await?;
-            lock_environment(&txn, first).await?;
+            lock_session(&txn, first).await?;
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
             tokio::time::sleep(hold).await;
-            lock_environment(&txn, second).await?;
+            lock_session(&txn, second).await?;
             txn.commit().await
         }
 
-        async fn lock_environment(
+        async fn lock_session(
             txn: &sea_orm::DatabaseTransaction,
-            environment_id: i32,
+            session_id: i32,
         ) -> Result<(), sea_orm::DbErr> {
             txn.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT id FROM environments WHERE id = $1 FOR UPDATE",
-                [environment_id.into()],
+                "SELECT id FROM request_sessions WHERE id = $1 FOR UPDATE",
+                [session_id.into()],
             ))
             .await
             .map(|_| ())
         }
 
         /// Interleaving that deadlocks a batch whose rows arrive in
-        /// descending-environment order against a locker that locks ascending:
+        /// descending-session order against a locker that locks ascending:
         /// the locker holds `lo`, the batch pins `hi` then waits for `lo`, the
         /// locker then asks for `hi`. Returns the batch's result.
         ///
@@ -1707,7 +2676,7 @@ mod tests {
             f: &Fixture,
             order_of: impl FnOnce(&[CreateProxyLogRequest]) -> Vec<usize>,
         ) -> Result<(), ProxyLogServiceError> {
-            let (lo, hi) = (f.env_ids[0], f.env_ids[1]);
+            let (lo, hi) = (f.session_ids[0], f.session_ids[1]);
             let locker_db = f.pool("5s").await;
             let batch_db = f.pool("400ms").await;
             let store = TimescaleDbProxyLogStore::new(
@@ -1716,16 +2685,16 @@ mod tests {
             );
 
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let locker = tokio::spawn(lock_two_environments(
+            let locker = tokio::spawn(lock_two_sessions(
                 locker_db,
                 lo,
                 hi,
                 Duration::from_millis(100),
                 Some(ready_tx),
             ));
-            ready_rx.await.expect("locker holds the low environment");
+            ready_rx.await.expect("locker holds the low session");
 
-            // Arrival order: the high environment first.
+            // Arrival order: the high session first.
             let entries = vec![f.entry("arrives-first", hi), f.entry("arrives-second", lo)];
             let order = order_of(&entries);
             let result = store
@@ -1776,7 +2745,7 @@ mod tests {
             let Some(f) = fixture(2).await else {
                 return;
             };
-            let (lo, hi) = (f.env_ids[0], f.env_ids[1]);
+            let (lo, hi) = (f.session_ids[0], f.session_ids[1]);
             let locker_db = f.pool("5s").await;
             let batch_db = f.pool("400ms").await;
             let store = TimescaleDbProxyLogStore::new(
@@ -1787,14 +2756,14 @@ mod tests {
             // Descending locker: holds `hi`, then wants `lo`; the sorted batch
             // pins `lo` first and then waits for `hi` -- a cycle.
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let locker = tokio::spawn(lock_two_environments(
+            let locker = tokio::spawn(lock_two_sessions(
                 locker_db,
                 hi,
                 lo,
                 Duration::from_millis(100),
                 Some(ready_tx),
             ));
-            ready_rx.await.expect("locker holds the high environment");
+            ready_rx.await.expect("locker holds the high session");
 
             let entries = vec![f.entry("a", lo), f.entry("b", hi)];
             let metrics = ProxyMetrics::default();
@@ -1824,7 +2793,7 @@ mod tests {
         }
 
         /// The drop accounting end to end: a batch Postgres rejects for a
-        /// reason retrying cannot fix (a vanished environment) is dropped once,
+        /// reason retrying cannot fix (a vanished session) is dropped once,
         /// not retried, and counted with its entry count.
         #[tokio::test]
         async fn unrecoverable_batch_is_dropped_once_and_counted() {
@@ -1832,11 +2801,11 @@ mod tests {
                 return;
             };
             let (_handle, _tracking, writer, metrics) = f.writer();
-            let missing_environment = f.env_ids[0] + 10_000;
+            let missing_session = f.session_ids[0] + 10_000;
             let mut batch = vec![
-                f.entry("orphan-1", missing_environment),
-                f.entry("orphan-2", missing_environment),
-                f.entry("orphan-3", missing_environment),
+                f.entry("orphan-1", missing_session),
+                f.entry("orphan-2", missing_session),
+                f.entry("orphan-3", missing_session),
             ];
 
             writer.flush_batch(&mut batch).await;
@@ -1850,6 +2819,35 @@ mod tests {
             );
         }
 
+        /// `proxy_logs` holds no foreign key to `environments` (nor to
+        /// `projects` or `deployments`), so an environment row locked by an
+        /// edit or a project delete no longer blocks the log write at all.
+        #[tokio::test]
+        async fn a_locked_environment_does_not_block_a_batch() {
+            let Some(f) = fixture(1).await else {
+                return;
+            };
+            let locker_db = f.pool("5s").await;
+            let editing = locker_db.begin().await.expect("begin environment edit");
+            editing
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT id FROM environments WHERE id = $1 FOR UPDATE",
+                    [f.environment_id.into()],
+                ))
+                .await
+                .expect("lock the environment");
+
+            let store = f.storage();
+            let entries = vec![f.entry("while-locked", f.session_ids[0])];
+            tokio::time::timeout(Duration::from_secs(5), store.write_batch(&entries))
+                .await
+                .expect("the batch must not wait for the environment lock")
+                .expect("the batch persists");
+            editing.commit().await.expect("commit environment edit");
+            assert_eq!(f.persisted().await, 1);
+        }
+
         struct StressOutcome {
             sent: u64,
             persisted: u64,
@@ -1858,8 +2856,8 @@ mod tests {
             dropped_entries: u64,
         }
 
-        /// Concurrent proxy traffic (batches over many environments) while
-        /// lockers repeatedly lock environment pairs in RANDOM order, i.e. the
+        /// Concurrent proxy traffic (batches over many sessions) while
+        /// lockers repeatedly lock session pairs in RANDOM order, i.e. the
         /// worst case for a sorted batch.
         async fn run_stress(f: &Fixture, batches: usize, per_batch: usize) -> StressOutcome {
             let (handle, _tracking, writer, metrics) = f.writer();
@@ -1870,18 +2868,18 @@ mod tests {
             let mut lockers = Vec::new();
             for seed in 0..4usize {
                 let db = locker_db.clone();
-                let envs = f.env_ids.clone();
+                let sessions = f.session_ids.clone();
                 let stop = stop.clone();
                 lockers.push(tokio::spawn(async move {
                     let mut round = seed;
                     while !stop.load(Ordering::Relaxed) {
                         round += 1;
-                        let first = envs[round.wrapping_mul(7) % envs.len()];
-                        let second = envs[round.wrapping_mul(13) % envs.len()];
+                        let first = sessions[round.wrapping_mul(7) % sessions.len()];
+                        let second = sessions[round.wrapping_mul(13) % sessions.len()];
                         if first != second {
                             // A locker may itself lose a deadlock; that is
                             // not what is being measured.
-                            let _ = lock_two_environments(
+                            let _ = lock_two_sessions(
                                 db.clone(),
                                 first,
                                 second,
@@ -1898,8 +2896,8 @@ mod tests {
             let mut sent = 0u64;
             for batch in 0..batches {
                 for row in 0..per_batch {
-                    let environment = f.env_ids[(batch * 31 + row * 17) % f.env_ids.len()];
-                    handle.send_or_drop(f.entry(&format!("b{batch}-r{row}"), environment));
+                    let session = f.session_ids[(batch * 31 + row * 17) % f.session_ids.len()];
+                    handle.send_or_drop(f.entry(&format!("b{batch}-r{row}"), session));
                     sent += 1;
                 }
                 // Let the writer flush this batch on its own cadence.
@@ -1923,7 +2921,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn every_entry_is_persisted_under_concurrent_environment_locking() {
+        async fn every_entry_is_persisted_under_concurrent_session_locking() {
             let Some(f) = fixture(6).await else {
                 return;
             };

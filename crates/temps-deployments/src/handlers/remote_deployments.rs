@@ -11,10 +11,13 @@ use std::sync::Arc;
 
 use super::audit::{
     DeployFromImageAudit, DeployFromImageUploadAudit, DeployFromStaticAudit,
-    DeployFromUploadedSourceAudit, ExternalImageDeletedAudit, ExternalImageRegisteredAudit,
-    StaticBundleDeletedAudit, StaticBundleUploadedAudit,
+    ExternalImageDeletedAudit, ExternalImageRegisteredAudit, StaticBundleDeletedAudit,
+    StaticBundleUploadedAudit,
 };
+use super::image_upload::stage_image_tarball;
 use super::types::AppState;
+use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
+use crate::services::uploaded_source::rollback_uploaded_source;
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -23,27 +26,27 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
-    RequireAuth,
+    AuthContext, RequireAuth,
 };
-use temps_core::external_plugin::VerifiedPluginApiCaller;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime};
 use temps_entities::deployments::DeploymentMetadata;
 use temps_entities::source_type::SourceType;
 use temps_entities::types::PipelineStatus;
 use temps_entities::{deployments, environments, projects, source_bundles};
+use temps_plugin_protocol::VerifiedPluginApiCaller;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::jobs::image_source::{is_reserved_local_image_ref, RESERVED_LOCAL_IMAGE_PREFIX};
-use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBundleInfo};
+use crate::services::{
+    ExternalImageInfo, RegisterExternalImageRequest, SourceUploadRequestMatch, StaticBundleInfo,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -53,6 +56,7 @@ use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBun
         get_deployment_by_upload_request_id,
         deploy_from_static,
         deploy_from_uploaded_source,
+        get_source_deployment_by_upload_request_id,
         upload_static_bundle,
         register_external_image,
         list_remote_external_images,
@@ -65,6 +69,7 @@ use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBun
     components(schemas(
         DeployFromImageRequest,
         DeployFromImageUploadQuery,
+        DeployFromUploadedSourceQuery,
         DeployFromStaticRequest,
         RemoteDeploymentResponse,
         ExternalImageResponse,
@@ -125,6 +130,9 @@ pub(crate) fn refuse_external_project(project: &projects::Model) -> Result<(), P
     }
 }
 
+/// Largest image tarball an upload may carry.
+const MAX_IMAGE_TARBALL_BYTES: u64 = 1024 * 1024 * 1024;
+
 async fn ensure_local_archive_deployments_supported(state: &AppState) -> Result<(), Problem> {
     let stateless = state
         .config_service
@@ -176,33 +184,138 @@ async fn read_bounded_multipart_text(
     })
 }
 
-async fn rollback_uploaded_source(
+/// A failed project or environment lookup for a deployment request.
+fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
+    match error {
+        RemoteDeploymentError::ProjectNotFound(project_id) => {
+            problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Project Not Found")
+                .with_detail(format!("Project {} not found", project_id))
+        }
+        RemoteDeploymentError::EnvironmentNotFound(environment_id)
+        | RemoteDeploymentError::EnvironmentNotInProject { environment_id, .. } => {
+            problemdetails::new(StatusCode::NOT_FOUND)
+                .with_title("Environment Not Found")
+                .with_detail(format!("Environment {} not found", environment_id))
+        }
+        RemoteDeploymentError::Database(error) => {
+            error!(%error, "Could not load the deployment target");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Database Error")
+                .with_detail(error.to_string())
+        }
+        other => {
+            error!(error = %other, "Could not load the deployment target");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Database Error")
+                .with_detail(other.to_string())
+        }
+    }
+}
+
+/// A refused or failed external-image registration. A reference the service
+/// refuses (too long for its column, or holding a control character) is the
+/// caller's to fix, so it is a 400 naming the field; anything else is a 500.
+fn register_image_problem(error: RemoteDeploymentError) -> Problem {
+    match error {
+        RemoteDeploymentError::InvalidImageRef(_) => problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Image Reference")
+            .with_detail(error.to_string())
+            .with_value("field", "image_ref"),
+        other => {
+            error!(error = %other, "Failed to register external image");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Registration Failed")
+                .with_detail(other.to_string())
+        }
+    }
+}
+
+async fn load_deployment_project(
     state: &AppState,
-    deployment_id: Option<i32>,
-    bundle_id: Option<i32>,
-    archive_path: &std::path::Path,
-) {
-    if let Some(deployment_id) = deployment_id {
-        if let Err(error) = deployments::Entity::delete_by_id(deployment_id)
-            .exec(state.db.as_ref())
-            .await
-        {
-            error!(deployment_id, %error, "Failed to roll back uploaded-source deployment");
+    project_id: i32,
+) -> Result<projects::Model, Problem> {
+    state
+        .remote_deployment_service
+        .deployment_project(project_id)
+        .await
+        .map_err(deployment_target_problem)
+}
+
+/// The image a deploy request runs, and the registered image it records on the
+/// deployment. A registered image must be the project's own, even when the
+/// request also names the image to run.
+async fn resolve_deploy_image(
+    service: &RemoteDeploymentService,
+    project_id: i32,
+    req: &DeployFromImageRequest,
+    saved_image_ref: Option<&str>,
+) -> Result<(String, Option<i32>), Problem> {
+    let registered_image_ref = match req.external_image_id {
+        Some(ext_id) => {
+            let image = service
+                .get_external_image(project_id, ext_id)
+                .await
+                .map_err(|e| {
+                    error!("Failed to get external image {}: {}", ext_id, e);
+                    match e {
+                        RemoteDeploymentError::ImageNotFound { .. } => {
+                            problemdetails::new(StatusCode::NOT_FOUND)
+                                .with_title("External Image Not Found")
+                                .with_detail(format!("External image with ID {} not found", ext_id))
+                        }
+                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .with_title("Database Error")
+                            .with_detail(e.to_string()),
+                    }
+                })?;
+            Some(image.image_ref)
+        }
+        None => None,
+    };
+
+    match (&req.image_ref, registered_image_ref) {
+        // An explicit image_ref is used as given.
+        (Some(image_ref), _) => {
+            if image_ref.is_empty() {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Image Reference")
+                    .with_detail("Image reference cannot be empty"));
+            }
+            Ok((image_ref.clone(), req.external_image_id))
+        }
+        (None, Some(registered)) => Ok((registered, req.external_image_id)),
+        // Neither provided: use the durable service-template image when this
+        // is an ordinary registry deployment. A local-image claim must always
+        // identify the image it is claiming explicitly.
+        (None, None) => {
+            if req.claim_local {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Missing Image Reference")
+                    .with_detail("A local image claim requires image_ref"));
+            }
+            let image_ref = saved_image_ref
+                .filter(|image| !image.is_empty())
+                .ok_or_else(|| {
+                    problemdetails::new(StatusCode::BAD_REQUEST)
+                        .with_title("Missing Image Reference")
+                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
+                })?;
+            Ok((image_ref.to_string(), None))
         }
     }
-    if let Some(bundle_id) = bundle_id {
-        if let Err(error) = source_bundles::Entity::delete_by_id(bundle_id)
-            .exec(state.db.as_ref())
-            .await
-        {
-            error!(bundle_id, %error, "Failed to roll back source-bundle row");
-        }
-    }
-    if let Err(error) = tokio::fs::remove_file(archive_path).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            error!(path = %archive_path.display(), %error, "Failed to roll back source archive");
-        }
-    }
+}
+
+async fn load_deployment_environment(
+    state: &AppState,
+    project_id: i32,
+    environment_id: i32,
+) -> Result<environments::Model, Problem> {
+    state
+        .remote_deployment_service
+        .deployment_environment(project_id, environment_id)
+        .await
+        .map_err(deployment_target_problem)
 }
 
 /// Upload source code and immediately start a preset-based deployment.
@@ -210,11 +323,12 @@ async fn rollback_uploaded_source(
     post,
     tag = "Deployments",
     path = "/projects/{project_id}/environments/{environment_id}/deploy/source",
+    params(DeployFromUploadedSourceQuery),
     request_body(content = SourceArchiveUpload, content_type = "multipart/form-data"),
     responses(
-        (status = 202, description = "Source deployment started", body = RemoteDeploymentResponse),
-        (status = 400, description = "Invalid source archive"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 202, description = "Source deployment started, or the deployment an earlier request with the same upload_request_id started", body = RemoteDeploymentResponse),
+        (status = 400, description = "Invalid source archive or upload_request_id"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
         (status = 404, description = "Project or environment not found")
     ),
     security(("bearer_auth" = []))
@@ -224,6 +338,7 @@ pub async fn deploy_from_uploaded_source(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
+    Query(query): Query<DeployFromUploadedSourceQuery>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
@@ -234,22 +349,11 @@ pub async fn deploy_from_uploaded_source(
     );
     project_scope_guard!(auth, project_id);
     ensure_local_archive_deployments_supported(&state).await?;
-    let upload_permit = ArchiveUploadPermit::acquire()?;
+    if let Some(upload_request_id) = query.upload_request_id.as_deref() {
+        validate_upload_request_id(upload_request_id)?;
+    }
 
-    let project = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::IsDeleted.eq(false))
-        .one(state.db.as_ref())
-        .await
-        .map_err(|error| {
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(error.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Project Not Found")
-                .with_detail(format!("Project {project_id} not found"))
-        })?;
+    let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
     // ADR 045, before the upload is consumed or any row is written: the
     // planner refuses this again (it is the enforcement point), but only after
@@ -267,21 +371,43 @@ pub async fn deploy_from_uploaded_source(
                 project.id, project.source_type, project.id
             )));
     }
-    let environment = environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::DeletedAt.is_null())
-        .one(state.db.as_ref())
+    let environment = state
+        .remote_deployment_service
+        .deployment_environment(project_id, environment_id)
         .await
-        .map_err(|error| {
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(error.to_string())
-        })?
-        .filter(|environment| environment.project_id == project_id)
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Environment Not Found")
-                .with_detail("Environment does not belong to the project")
+        .map_err(|error| match error {
+            RemoteDeploymentError::EnvironmentNotFound(_)
+            | RemoteDeploymentError::EnvironmentNotInProject { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("Environment Not Found")
+                    .with_detail("Environment does not belong to the project")
+            }
+            other => deployment_target_problem(other),
         })?;
+
+    // A retry of an upload whose response was lost gets the deployment the
+    // first attempt started, before the archive is read again. Two requests
+    // with the same ID can both get past this check; the unique index on
+    // (project_id, environment_id, upload_request_id) settles that race at
+    // the insert below.
+    if let Some(upload_request_id) = query.upload_request_id.as_deref() {
+        if let Some(existing) =
+            existing_source_upload(&state, project_id, environment_id, upload_request_id).await?
+        {
+            info!(
+                project_id,
+                environment_id,
+                upload_request_id,
+                deployment_id = existing.id,
+                "Source upload retried with a known upload_request_id; returning its deployment"
+            );
+            let replay = replayed_source_upload(&state, &auth, existing, upload_request_id).await?;
+            return Ok((StatusCode::ACCEPTED, Json(replay)));
+        }
+    }
+    // Taken only now: a replay above reads no archive, so a retry of a
+    // committed upload is answered even while four other uploads stream.
+    let upload_permit = ArchiveUploadPermit::acquire()?;
 
     const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
     let relative_path = format!("source-bundles/{}.zip", uuid::Uuid::new_v4());
@@ -397,7 +523,7 @@ pub async fn deploy_from_uploaded_source(
     .await
     {
         let _ = transaction.rollback().await;
-        rollback_uploaded_source(&state, None, None, &absolute_path).await;
+        rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
         return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
             .with_title("Deployment Creation Failed")
             .with_detail(error.to_string()));
@@ -422,7 +548,7 @@ pub async fn deploy_from_uploaded_source(
     {
         Ok(bundle) => bundle,
         Err(error) => {
-            rollback_uploaded_source(&state, None, None, &absolute_path).await;
+            rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
             return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Source Registration Failed")
                 .with_detail(error.to_string()));
@@ -448,6 +574,7 @@ pub async fn deploy_from_uploaded_source(
         context_vars: Set(Some(
             serde_json::json!({"trigger":"drop","source":"uploaded_source","bundle_id":bundle.id}),
         )),
+        upload_request_id: Set(query.upload_request_id.clone()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -458,7 +585,43 @@ pub async fn deploy_from_uploaded_source(
         Ok(deployment) => deployment,
         Err(error) => {
             let _ = transaction.rollback().await;
-            rollback_uploaded_source(&state, None, None, &absolute_path).await;
+            rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
+            // A concurrent request with the same upload_request_id inserted
+            // first: this upload's bundle and archive are gone, and the
+            // caller gets the deployment that request started.
+            if let Some(upload_request_id) = query
+                .upload_request_id
+                .as_deref()
+                .filter(|_| crate::services::is_unique_violation(&error))
+            {
+                let winner =
+                    existing_source_upload(&state, project_id, environment_id, upload_request_id)
+                        .await?
+                        .ok_or_else(|| {
+                            error!(
+                                project_id,
+                                environment_id,
+                                upload_request_id,
+                                %error,
+                                "Source upload hit the upload_request_id unique index, but no deployment holds the ID"
+                            );
+                            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                                .with_title("Deployment Creation Failed")
+                                .with_detail(format!(
+                                    "Upload request {upload_request_id} conflicted with another deployment of environment {environment_id} that could not be found"
+                                ))
+                        })?;
+                info!(
+                    project_id,
+                    environment_id,
+                    upload_request_id,
+                    deployment_id = winner.id,
+                    "Source upload lost the insert race for its upload_request_id; returning the winner"
+                );
+                let replay =
+                    replayed_source_upload(&state, &auth, winner, upload_request_id).await?;
+                return Ok((StatusCode::ACCEPTED, Json(replay)));
+            }
             return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Deployment Creation Failed")
                 .with_detail(error.to_string()));
@@ -466,86 +629,271 @@ pub async fn deploy_from_uploaded_source(
     };
 
     if let Err(error) = transaction.commit().await {
-        rollback_uploaded_source(&state, None, None, &absolute_path).await;
+        rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
         return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
             .with_title("Source Registration Failed")
             .with_detail(format!("Failed to commit source deployment: {error}")));
     }
 
-    if let Err(error) = state
-        .workflow_planner
-        .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
-        .await
-    {
-        rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
-            .await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Job Creation Failed")
-            .with_detail(error.to_string()));
-    }
-
-    if let Err(error) = state
-        .queue_service
-        .send(Job::DeploymentCreated(DeploymentCreatedJob {
-            deployment_id: deployment.id,
-            project_id,
-            environment_id,
-            environment_name: environment.name.clone(),
-            branch: None,
-            commit_sha: None,
-        }))
-        .await
-    {
-        rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
-            .await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Queue Failed")
-            .with_detail(error.to_string()));
-    }
-    let workflow_executor = state.workflow_executor.clone();
-    let deployment_gate = state.deployment_gate.clone();
-    let db = state.db.clone();
-    let environment_name = environment.name.clone();
+    // The row is committed and keyed by its upload_request_id: a retry is now
+    // answered with it. Planning and then queueing it, or settling it as
+    // failed, must therefore finish even if the client disconnects, which
+    // drops this handler's future. A spawned task is not dropped with it.
     let deployment_id = deployment.id;
-    tokio::spawn(async move {
-        let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-            &db,
-            &workflow_executor,
-            &deployment_gate,
-            project_id,
-            &environment_name,
-            deployment_id,
-        )
-        .await;
-    });
-
-    let audit = DeployFromUploadedSourceAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
+    let start = tokio::spawn(start_committed_source_upload(
+        state.clone(),
+        auth,
+        metadata,
+        CommittedSourceUpload {
+            deployment,
+            bundle_id: bundle.id,
+            archive_path: absolute_path,
+            environment_name: environment.name,
         },
-        project_id,
-        environment_id,
-        deployment_id,
-        source_bundle_id: bundle.id,
-    };
-    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create uploaded-source audit log: {error}");
-    }
-
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(RemoteDeploymentResponse {
-            id: deployment.id,
+    ));
+    let response = start.await.map_err(|error| {
+        error!(
             project_id,
             environment_id,
-            slug: deployment.slug,
-            state: deployment.state,
-            source_type: "uploaded_source".to_string(),
-            created_at: deployment.created_at,
-        }),
-    ))
+            deployment_id,
+            %error,
+            "The task starting a committed source upload did not finish"
+        );
+        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Deployment Start Failed")
+            .with_detail(format!(
+                "Starting source deployment {deployment_id} of environment {environment_id} did not finish: {error}"
+            ))
+    })??;
+    Ok((StatusCode::ACCEPTED, Json(response)))
+}
+
+/// The answer for a deployment started from an uploaded source archive.
+fn uploaded_source_response(deployment: deployments::Model) -> RemoteDeploymentResponse {
+    RemoteDeploymentResponse {
+        id: deployment.id,
+        project_id: deployment.project_id,
+        environment_id: deployment.environment_id,
+        slug: deployment.slug,
+        state: deployment.state,
+        source_type: "uploaded_source".to_string(),
+        created_at: deployment.created_at,
+    }
+}
+
+/// The answer to a source upload whose `upload_request_id` already started
+/// `existing`. It describes that deployment, so the caller must also be
+/// allowed to read deployments of its project, as the lookup GET requires:
+/// otherwise a key that may only create deployments could send another
+/// caller's ID and read that deployment. Such a caller gets a 409 that says
+/// nothing about it.
+async fn replayed_source_upload(
+    state: &AppState,
+    auth: &AuthContext,
+    existing: deployments::Model,
+    upload_request_id: &str,
+) -> Result<RemoteDeploymentResponse, Problem> {
+    match may_read_deployments(state, auth, existing.project_id).await {
+        Ok(()) => Ok(uploaded_source_response(existing)),
+        Err(refusal) if refusal.status_code == StatusCode::FORBIDDEN => {
+            warn!(
+                project_id = existing.project_id,
+                environment_id = existing.environment_id,
+                upload_request_id,
+                "Source upload reused an upload_request_id by a caller that may not read deployments; refusing without the deployment"
+            );
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already started a deployment in environment {} of project {}, and this credential may not read deployments of that project. Generate a new ID for each upload.",
+                    existing.environment_id, existing.project_id
+                )))
+        }
+        Err(problem) => Err(problem),
+    }
+}
+
+/// `Ok` when the caller may read deployments of `project_id`: the checks of
+/// the source upload lookup GET.
+async fn may_read_deployments(
+    state: &AppState,
+    auth: &AuthContext,
+    project_id: i32,
+) -> Result<(), Problem> {
+    project_permission_guard!(
+        auth,
+        DeploymentsRead,
+        project_id,
+        state.project_access_checker
+    );
+    project_scope_guard!(auth, project_id);
+    Ok(())
+}
+
+/// The source deployment `upload_request_id` already started in this
+/// environment, `None` when it has started none, or a 409 when the ID
+/// belongs to a deployment of another kind.
+async fn existing_source_upload(
+    state: &AppState,
+    project_id: i32,
+    environment_id: i32,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    let found = state
+        .deployment_service
+        .find_source_deployment_by_upload_request_id(project_id, environment_id, upload_request_id)
+        .await
+        .map_err(|error| {
+            error!(
+                project_id,
+                environment_id,
+                upload_request_id,
+                %error,
+                "Could not look up a source upload by its upload_request_id"
+            );
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Database Error")
+                .with_detail(format!(
+                    "Could not look up upload request {upload_request_id} in environment {environment_id}: {error}"
+                ))
+        })?;
+    source_upload_match_outcome(found, upload_request_id)
+}
+
+/// Map a lookup onto the handler's answer. Kept apart from the database
+/// call so the mapping is unit-tested.
+fn source_upload_match_outcome(
+    found: SourceUploadRequestMatch,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    match found {
+        SourceUploadRequestMatch::None => Ok(None),
+        SourceUploadRequestMatch::Found(deployment) => Ok(Some(*deployment)),
+        SourceUploadRequestMatch::OtherKind { deployment_id } => {
+            // The answer names no deployment: the caller may only create
+            // deployments, and the ID tells it nothing it may read.
+            warn!(
+                upload_request_id,
+                deployment_id, "Source upload reused an upload_request_id an image upload holds"
+            );
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already belongs to a deployment that is not a source upload. Generate a new ID for each upload."
+                )))
+        }
+    }
+}
+
+/// An image upload's lookup by `upload_request_id`. Both kinds share one
+/// unique index: an ID a source upload holds is a 409 that names no
+/// deployment, since the caller need only be allowed to create them.
+fn image_upload_match_outcome(
+    found: Option<deployments::Model>,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    match found {
+        Some(deployment) if crate::services::is_uploaded_source(&deployment) => {
+            warn!(
+                upload_request_id,
+                deployment_id = deployment.id,
+                "Image upload reused an upload_request_id a source upload holds"
+            );
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already belongs to a source upload's deployment. Generate a new ID for each upload."
+                )))
+        }
+        found => Ok(found),
+    }
+}
+
+/// The longest `upload_request_id` accepted. A UUID is 36 characters.
+const MAX_UPLOAD_REQUEST_ID_LEN: usize = 128;
+
+/// An `upload_request_id` is a client-chosen token (the CLI sends a UUID):
+/// 1 to 128 ASCII letters, digits, `-`, `_` or `.`, so it is safe in a URL
+/// path, a log line and the unique index.
+fn validate_upload_request_id(upload_request_id: &str) -> Result<(), Problem> {
+    let valid = !upload_request_id.is_empty()
+        && upload_request_id.len() <= MAX_UPLOAD_REQUEST_ID_LEN
+        && upload_request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        // A path segment of `.` or `..` is normalized away by URL parsers,
+        // so the lookup by this ID could never reach the deployment.
+        && !matches!(upload_request_id, "." | "..");
+    if valid {
+        return Ok(());
+    }
+    Err(problemdetails::new(StatusCode::BAD_REQUEST)
+        .with_title("Invalid Upload Request ID")
+        .with_detail(format!(
+            "upload_request_id must be 1 to {MAX_UPLOAD_REQUEST_ID_LEN} ASCII letters, digits, '-', '_' or '.', and not '.' or '..' alone (a UUID works); got {} characters",
+            upload_request_id.chars().count()
+        )))
+}
+
+/// Look up the deployment a source upload started, by its `upload_request_id`
+///
+/// A client that lost the response to `POST …/deploy/source` (a timeout, a
+/// dropped connection, a proxy error) can ask with the same
+/// `upload_request_id` it sent whether that upload started a deployment,
+/// without uploading again. Returns 404 until a source upload with this ID
+/// has created one; an ID used by another kind of upload is also a 404 here.
+#[utoipa::path(
+    get,
+    tag = "Deployments",
+    path = "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("environment_id" = i32, Path, description = "Environment ID"),
+        ("upload_request_id" = String, Path, description = "The upload_request_id sent with the original source upload")
+    ),
+    responses(
+        (status = 200, description = "Deployment started by this source upload", body = RemoteDeploymentResponse),
+        (status = 400, description = "Invalid upload_request_id"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "No source deployment for this upload request"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_source_deployment_by_upload_request_id(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path((project_id, environment_id, upload_request_id)): Path<(i32, i32, String)>,
+) -> Result<impl IntoResponse, Problem> {
+    project_permission_guard!(
+        auth,
+        DeploymentsRead,
+        project_id,
+        state.project_access_checker
+    );
+    project_scope_guard!(auth, project_id);
+    validate_upload_request_id(&upload_request_id)?;
+
+    let not_found = || {
+        problemdetails::new(StatusCode::NOT_FOUND)
+            .with_title("Deployment Not Found")
+            .with_detail(format!(
+                "No source deployment found in environment {environment_id} of project {project_id} for upload request {upload_request_id}"
+            ))
+    };
+    let deployment = existing_source_upload(&state, project_id, environment_id, &upload_request_id)
+        .await
+        .map_err(|problem| {
+            if problem.status_code == StatusCode::CONFLICT {
+                not_found()
+            } else {
+                problem
+            }
+        })?
+        .ok_or_else(not_found)?;
+
+    Ok(Json(uploaded_source_response(deployment)))
 }
 
 // Request Types
@@ -721,6 +1069,19 @@ pub struct DeployFromImageUploadQuery {
     pub upload_request_id: Option<String>,
 }
 
+/// Query parameters for deploying an uploaded source archive
+#[derive(Debug, Clone, Deserialize, ToSchema, IntoParams)]
+pub struct DeployFromUploadedSourceQuery {
+    /// Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+    /// letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+    /// unique per project and environment. A retry with the same ID gets the
+    /// deployment the first attempt started instead of deploying again, and
+    /// `GET …/deploy/source/{upload_request_id}` finds it after a lost
+    /// response. Without it every call starts a new deployment.
+    #[schema(example = "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21")]
+    pub upload_request_id: Option<String>,
+}
+
 /// Validate a deploy-time `health_check_path` override.
 ///
 /// This value becomes both the deployer's HTTP probe path and the environment's
@@ -855,40 +1216,11 @@ async fn validate_uploaded_image_platform(
 }
 
 fn validate_health_check_path(path: &str) -> Result<(), Problem> {
-    let invalid = |detail: &str| {
+    temps_core::request_path::validate_request_path(path).map_err(|error| {
         problemdetails::new(StatusCode::BAD_REQUEST)
             .with_title("Invalid Health Check Path")
-            .with_detail(detail.to_string())
-    };
-
-    if path.len() > 2048 {
-        return Err(invalid(&format!(
-            "health_check_path length {} exceeds 2048 byte limit",
-            path.len()
-        )));
-    }
-    if !path.starts_with('/') {
-        return Err(invalid("health_check_path must start with '/'"));
-    }
-    if path.contains('@') {
-        return Err(invalid(
-            "health_check_path must not contain '@' (userinfo injection)",
-        ));
-    }
-    if path.contains("://") {
-        return Err(invalid(
-            "health_check_path must not contain '://' (scheme injection)",
-        ));
-    }
-    if path
-        .chars()
-        .any(|c| c == '\r' || c == '\n' || c == '\0' || c == '\t')
-    {
-        return Err(invalid(
-            "health_check_path must not contain control characters",
-        ));
-    }
-    Ok(())
+            .with_detail(format!("health_check_path {error}"))
+    })
 }
 
 fn validate_container_command(command: &[String]) -> Result<(), Problem> {
@@ -1064,21 +1396,7 @@ pub async fn deploy_from_image(
 
     // Load the project before resolving the request so saved template runtime
     // settings are authoritative for every API/CLI caller, not only the web UI.
-    let project = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::IsDeleted.eq(false))
-        .one(state.db.as_ref())
-        .await
-        .map_err(|error| {
-            error!(%error, project_id, "Could not load project for image deployment");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(error.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Project Not Found")
-                .with_detail(format!("Project {} not found", project_id))
-        })?;
+    let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
     // ADR 045, before anything is resolved or written: this project's
     // containers receive `/var/run/docker.sock`, so the image and command in
@@ -1089,22 +1407,7 @@ pub async fn deploy_from_image(
     // Reject cross-project or deleted environments before creating the
     // deployment. Runtime defaults come only from the project's persisted
     // configuration; catalog state and deployment history are never inferred.
-    let environment = environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::ProjectId.eq(project_id))
-        .filter(environments::Column::DeletedAt.is_null())
-        .one(state.db.as_ref())
-        .await
-        .map_err(|error| {
-            error!(%error, project_id, environment_id, "Could not load deployment environment");
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(error.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Environment Not Found")
-                .with_detail(format!("Environment {} not found", environment_id))
-        })?;
+    let environment = load_deployment_environment(&state, project_id, environment_id).await?;
 
     let saved_runtime = persisted_project_image_runtime(project.preset_config.as_ref());
 
@@ -1128,67 +1431,15 @@ pub async fn deploy_from_image(
         validate_container_command(command)?;
     }
 
-    // Resolve image_ref: either use provided value or fetch from external_image_id
-    let (image_ref, external_image_id) = match (&req.image_ref, req.external_image_id) {
-        // Both provided: use image_ref directly
-        (Some(ref img_ref), ext_id) => {
-            if img_ref.is_empty() {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid Image Reference")
-                    .with_detail("Image reference cannot be empty"));
-            }
-            (img_ref.clone(), ext_id)
-        }
-        // Only external_image_id provided: fetch image_ref from database
-        (None, Some(ext_id)) => {
-            let external_image = state
-                .remote_deployment_service
-                .get_external_image(ext_id)
-                .await
-                .map_err(|e| {
-                    error!("Failed to get external image {}: {}", ext_id, e);
-                    match e {
-                        crate::services::remote_deployment_service::RemoteDeploymentError::ImageNotFound(_) => {
-                            problemdetails::new(StatusCode::NOT_FOUND)
-                                .with_title("External Image Not Found")
-                                .with_detail(format!("External image with ID {} not found", ext_id))
-                        }
-                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                            .with_title("Database Error")
-                            .with_detail(e.to_string()),
-                    }
-                })?;
-
-            // Verify the external image belongs to the same project
-            if external_image.project_id != project_id {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid External Image")
-                    .with_detail("External image does not belong to this project"));
-            }
-
-            (external_image.image_ref, Some(ext_id))
-        }
-        // Neither provided: use the durable service-template image when this
-        // is an ordinary registry deployment. A local-image claim must always
-        // identify the image it is claiming explicitly.
-        (None, None) => {
-            if req.claim_local {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Missing Image Reference")
-                    .with_detail("A local image claim requires image_ref"));
-            }
-            let image_ref = saved_runtime
-                .as_ref()
-                .map(|runtime| runtime.image_ref.clone())
-                .filter(|image| !image.is_empty())
-                .ok_or_else(|| {
-                    problemdetails::new(StatusCode::BAD_REQUEST)
-                        .with_title("Missing Image Reference")
-                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
-                })?;
-            (image_ref, None)
-        }
-    };
+    let (image_ref, external_image_id) = resolve_deploy_image(
+        &state.remote_deployment_service,
+        project_id,
+        &req,
+        saved_runtime
+            .as_ref()
+            .map(|runtime| runtime.image_ref.as_str()),
+    )
+    .await?;
 
     temps_presets::validate_image_runtime_config(&temps_entities::preset::ImageRuntimeConfig {
         image_ref: image_ref.clone(),
@@ -1234,13 +1485,10 @@ pub async fn deploy_from_image(
 
     // 3. Generate deployment slug using project slug (canonical hostname source —
     //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let deployment_number = deployments::Entity::find()
-        .filter(deployments::Column::ProjectId.eq(project_id))
-        .count(state.db.as_ref())
-        .await
-        .unwrap_or(0)
-        + 1;
-    let deployment_slug = format!("{}-{}", project.slug, deployment_number);
+    let deployment_slug = state
+        .deployment_service
+        .allocate_deployment_slug(project_id, &project.slug)
+        .await?;
 
     // 4. Create deployment metadata (track deployment source type for flexible projects)
     let deployment_metadata = DeploymentMetadata {
@@ -1351,9 +1599,7 @@ pub async fn deploy_from_image(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -1434,21 +1680,7 @@ pub async fn deploy_from_static(
     );
 
     // 1. Verify project exists and has StaticFiles source type
-    let project = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::IsDeleted.eq(false))
-        .one(state.db.as_ref())
-        .await
-        .map_err(|e| {
-            error!("Database error: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(e.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Project Not Found")
-                .with_detail(format!("Project {} not found", project_id))
-        })?;
+    let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
     // ADR 045: see `deploy_from_image`. A static bundle still starts a
     // container for this project, so it is refused on the same terms.
@@ -1468,32 +1700,17 @@ pub async fn deploy_from_static(
     }
 
     // 2. Verify environment exists, belongs to project, and is not deleted
-    let environment = environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::ProjectId.eq(project_id))
-        .filter(environments::Column::DeletedAt.is_null())
-        .one(state.db.as_ref())
-        .await
-        .map_err(|e| {
-            error!("Database error: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(e.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Environment Not Found")
-                .with_detail(format!("Environment {} not found", environment_id))
-        })?;
+    let environment = load_deployment_environment(&state, project_id, environment_id).await?;
 
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(req.static_bundle_id)
+        .get_static_bundle(project_id, req.static_bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                crate::services::remote_deployment_service::RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Static Bundle Not Found")
                         .with_detail(e.to_string())
@@ -1504,21 +1721,12 @@ pub async fn deploy_from_static(
             }
         })?;
 
-    if bundle.project_id != project_id {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Bundle")
-            .with_detail("Static bundle does not belong to this project"));
-    }
-
     // 4. Generate deployment slug using project slug (canonical hostname source —
     //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let deployment_number = deployments::Entity::find()
-        .filter(deployments::Column::ProjectId.eq(project_id))
-        .count(state.db.as_ref())
-        .await
-        .unwrap_or(0)
-        + 1;
-    let deployment_slug = format!("{}-{}", project.slug, deployment_number);
+    let deployment_slug = state
+        .deployment_service
+        .allocate_deployment_slug(project_id, &project.slug)
+        .await?;
 
     // 5. Create deployment metadata (track deployment source type for flexible projects)
     let deployment_metadata = DeploymentMetadata {
@@ -1627,9 +1835,7 @@ pub async fn deploy_from_static(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -1682,7 +1888,7 @@ pub async fn deploy_from_static(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
         (status = 500, description = "Internal server error")
     ),
@@ -1694,7 +1900,7 @@ pub async fn deploy_from_image_upload(
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
     Query(query): Query<DeployFromImageUploadQuery>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1716,21 +1922,7 @@ pub async fn deploy_from_image_upload(
     );
 
     // 1. Verify project exists and has DockerImage source type
-    let project = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::IsDeleted.eq(false))
-        .one(state.db.as_ref())
-        .await
-        .map_err(|e| {
-            error!("Database error: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(e.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Project Not Found")
-                .with_detail(format!("Project {} not found", project_id))
-        })?;
+    let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
     // ADR 045: see `deploy_from_image`. An uploaded image tarball is the same
     // attacker-chosen image and command, arriving by a different route.
@@ -1750,27 +1942,18 @@ pub async fn deploy_from_image_upload(
     }
 
     // 2. Verify environment exists, belongs to project, and is not deleted
-    let environment = environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::DeletedAt.is_null())
-        .one(state.db.as_ref())
+    let environment = state
+        .remote_deployment_service
+        .deployment_environment(project_id, environment_id)
         .await
-        .map_err(|e| {
-            error!("Database error: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(e.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Environment Not Found")
-                .with_detail(format!("Environment {} not found", environment_id))
+        .map_err(|error| match error {
+            RemoteDeploymentError::EnvironmentNotInProject { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Environment")
+                    .with_detail("Environment does not belong to this project")
+            }
+            other => deployment_target_problem(other),
         })?;
-
-    if environment.project_id != project_id {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Environment")
-            .with_detail("Environment does not belong to this project"));
-    }
 
     // 2b. If this exact upload attempt already produced a deployment (the
     // caller's earlier response was lost — e.g. a client-side timeout after
@@ -1795,7 +1978,7 @@ pub async fn deploy_from_image_upload(
                     .with_detail(e.to_string())
             })?;
 
-        if let Some(existing) = existing {
+        if let Some(existing) = image_upload_match_outcome(existing, upload_request_id)? {
             info!(
                 "Upload request {} already produced deployment {} — returning it instead of re-importing",
                 upload_request_id, existing.id
@@ -1815,74 +1998,18 @@ pub async fn deploy_from_image_upload(
         }
     }
 
-    // 3. Read the uploaded image tarball from multipart
-    let mut file_data: Option<bytes::Bytes> = None;
-    let mut original_filename: Option<String> = None;
-
-    // Maximum file size: 1GB for Docker images
-    const MAX_FILE_SIZE: usize = 1024 * 1024 * 1024;
-
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        error!("Multipart error: {}", e);
-        problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Multipart Error")
-            .with_detail(e.to_string())
-    })? {
-        let name = field.name().unwrap_or_default().to_string();
-
-        if name == "file" || name == "image" {
-            original_filename = field.file_name().map(String::from);
-
-            let data = field.bytes().await.map_err(|e| {
-                error!("Failed to read file data: {}", e);
-                problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("File Read Error")
-                    .with_detail(e.to_string())
-            })?;
-
-            if data.len() > MAX_FILE_SIZE {
-                return Err(problemdetails::new(StatusCode::PAYLOAD_TOO_LARGE)
-                    .with_title("Image Tarball Too Large")
-                    .with_detail(format!(
-                        "Image tarball size {} exceeds maximum of {} bytes",
-                        data.len(),
-                        MAX_FILE_SIZE
-                    )));
-            }
-
-            file_data = Some(data);
-        }
-    }
-
-    let file_data = file_data.ok_or_else(|| {
-        problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Missing File")
-            .with_detail("No image tarball file was uploaded. Use field name 'file' or 'image'")
-    })?;
+    // 3. Stream the uploaded image tarball to disk
+    let staged_image = stage_image_tarball(
+        multipart,
+        &state.data_dir.join("image-uploads"),
+        MAX_IMAGE_TARBALL_BYTES,
+    )
+    .await?;
 
     info!(
         "Received image tarball: {} bytes, filename: {:?}",
-        file_data.len(),
-        original_filename
+        staged_image.size_bytes, staged_image.filename
     );
-
-    // 4. Write tarball to temporary file
-    let temp_dir = std::env::temp_dir();
-    let temp_filename = format!(
-        "temps-image-{}-{}.tar",
-        project_id,
-        Utc::now().timestamp_millis()
-    );
-    let temp_path = temp_dir.join(&temp_filename);
-
-    tokio::fs::write(&temp_path, &file_data)
-        .await
-        .map_err(|e| {
-            error!("Failed to write temporary file: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("File Write Error")
-                .with_detail(e.to_string())
-        })?;
 
     // 5. The actual daemon tag is always generated by Temps. A caller-chosen
     // tag could collide with another project's local claim in the shared
@@ -1894,13 +2021,11 @@ pub async fn deploy_from_image_upload(
     info!("Importing image from tarball with tag: {}", image_tag);
     let import_result = state
         .image_builder
-        .import_image(temp_path.clone(), &image_tag)
+        .import_image(staged_image.file.path().to_path_buf(), &image_tag)
         .await;
 
-    // Clean up temp file
-    if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-        debug!("Failed to remove temporary file: {}", e);
-    }
+    // The daemon has its copy: delete the tarball before the rest of the deploy.
+    drop(staged_image);
 
     import_result.map_err(|e| {
         error!("Failed to import image: {}", e);
@@ -1944,14 +2069,10 @@ pub async fn deploy_from_image_upload(
 
     // 8. Generate deployment slug using project slug (canonical hostname source —
     //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
-    let deployment_number = deployments::Entity::find()
-        .filter(deployments::Column::ProjectId.eq(project_id))
-        .count(state.db.as_ref())
-        .await
-        .unwrap_or(0)
-        + 1;
-
-    let env_slug = format!("{}-{}", project.slug, deployment_number);
+    let env_slug = state
+        .deployment_service
+        .allocate_deployment_slug(project_id, &project.slug)
+        .await?;
 
     // 9. Get deployment config from environment
     let deployment_config_snapshot = environment.deployment_config.as_ref().map(|config| {
@@ -2024,7 +2145,8 @@ pub async fn deploy_from_image_upload(
                     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                         .with_title("Database Error")
                         .with_detail(e.to_string())
-                })?
+                })
+                .and_then(|found| image_upload_match_outcome(found, upload_request_id))?
                 .ok_or_else(|| {
                     error!(
                         "Upload request {} hit a unique-constraint violation on insert, but no matching deployment exists",
@@ -2146,9 +2268,7 @@ pub async fn deploy_from_image_upload(
                 error!("Failed to update deployment status: {}", e);
             }
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -2215,6 +2335,7 @@ pub async fn get_deployment_by_upload_request_id(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsRead);
     project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
 
     let deployment = state
         .deployment_service
@@ -2226,6 +2347,8 @@ pub async fn get_deployment_by_upload_request_id(
                 .with_title("Database Error")
                 .with_detail(e.to_string())
         })?
+        // A source upload's ID: not an image upload, so not found here.
+        .filter(|deployment| !crate::services::is_uploaded_source(deployment))
         .ok_or_else(|| {
             problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Deployment Not Found")
@@ -2287,21 +2410,7 @@ pub async fn upload_static_bundle(
     debug!("Uploading static bundle for project {}", project_id);
 
     // 1. Verify project exists and has StaticFiles source type
-    let project = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::IsDeleted.eq(false))
-        .one(state.db.as_ref())
-        .await
-        .map_err(|e| {
-            error!("Database error: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database Error")
-                .with_detail(e.to_string())
-        })?
-        .ok_or_else(|| {
-            problemdetails::new(StatusCode::NOT_FOUND)
-                .with_title("Project Not Found")
-                .with_detail(format!("Project {} not found", project_id))
-        })?;
+    let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
 
     // Verify project source type allows static file deployments
@@ -2642,12 +2751,7 @@ pub async fn register_external_image(
         .remote_deployment_service
         .register_external_image(project_id, request)
         .await
-        .map_err(|e| {
-            error!("Failed to register external image: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Registration Failed")
-                .with_detail(e.to_string())
-        })?;
+        .map_err(register_image_problem)?;
 
     info!(
         "External image registered for project {}: id={}",
@@ -2714,7 +2818,7 @@ pub async fn list_remote_external_images(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     Ok(Json(PaginatedExternalImagesResponse {
         data: images
@@ -2752,12 +2856,12 @@ pub async fn get_remote_external_image(
 
     let image = state
         .remote_deployment_service
-        .get_external_image(image_id)
+        .get_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to get external image: {}", e);
             match e {
-                crate::services::remote_deployment_service::RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2797,12 +2901,12 @@ pub async fn delete_external_image(
 
     state
         .remote_deployment_service
-        .delete_external_image(image_id)
+        .delete_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to delete external image: {}", e);
             match e {
-                crate::services::remote_deployment_service::RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2869,7 +2973,7 @@ pub async fn list_static_bundles(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     Ok(Json(PaginatedStaticBundlesResponse {
         data: bundles
@@ -2907,12 +3011,12 @@ pub async fn get_static_bundle(
 
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(bundle_id)
+        .get_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                crate::services::remote_deployment_service::RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())
@@ -2952,12 +3056,12 @@ pub async fn delete_static_bundle(
 
     state
         .remote_deployment_service
-        .delete_static_bundle(bundle_id)
+        .delete_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to delete static bundle: {}", e);
             match e {
-                crate::services::remote_deployment_service::RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())
@@ -3004,6 +3108,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/projects/{project_id}/environments/{environment_id}/deploy/source",
             post(deploy_from_uploaded_source).layer(DefaultBodyLimit::max(501 * 1024 * 1024)),
         )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}",
+            get(get_source_deployment_by_upload_request_id),
+        )
         // Upload endpoints with increased body limit
         .route(
             "/projects/{project_id}/environments/{environment_id}/deploy/image-upload",
@@ -3037,9 +3145,122 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         )
 }
 
+/// The response for a deployment whose jobs could not be created: 409 when
+/// a linked service's node is lost (the operator has to bring the node back
+/// or replace the service; retrying changes nothing), 500 for anything else.
+fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
+    use crate::services::workflow_planner::WorkflowPlanningError;
+    match error.downcast_ref::<WorkflowPlanningError>() {
+        Some(WorkflowPlanningError::LinkedServiceNodeLost { .. }) => {
+            problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Linked Service Unavailable")
+                .with_detail(error.to_string())
+        }
+        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Job Creation Failed")
+            .with_detail(error.to_string()),
+    }
+}
+
+mod committed_source_upload;
+use committed_source_upload::{start_committed_source_upload, CommittedSourceUpload};
+
 #[cfg(test)]
 mod tests {
+    mod upload_request_access;
+
+    /// CodeRabbit on #2287: a deploy refused because a linked service's node
+    /// is lost answers 409 with the planner's message, not 500.
+    #[test]
+    fn a_lost_linked_service_refuses_the_deploy_with_409() {
+        use crate::services::workflow_planner::WorkflowPlanningError;
+        let lost: anyhow::Error = WorkflowPlanningError::LinkedServiceNodeLost {
+            failed: 1,
+            details: "  • Service ID 11: node 'worker-4' is lost".to_string(),
+        }
+        .into();
+        let problem = job_creation_problem(lost.as_ref());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = format!("{problem:?}");
+        assert!(body.contains("worker-4"), "{body}");
+
+        let other = anyhow::anyhow!("database unavailable");
+        assert_eq!(
+            job_creation_problem(other.as_ref()).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     use super::*;
+    use crate::services::uploaded_source::{abandoned_source_upload, AbandonedSourceUpload};
+
+    fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::to_value(&problem.body).expect("problem serializes");
+        (problem.status_code, body)
+    }
+
+    #[test]
+    fn a_missing_project_is_a_404_naming_the_id() {
+        let (status, body) = problem_parts(deployment_target_problem(
+            RemoteDeploymentError::ProjectNotFound(41),
+        ));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["title"], "Project Not Found");
+        assert_eq!(body["detail"], "Project 41 not found");
+    }
+
+    /// Another project's environment is reported exactly like a missing one,
+    /// so a caller cannot probe which environment IDs exist elsewhere.
+    #[test]
+    fn another_projects_environment_is_indistinguishable_from_a_missing_one() {
+        for error in [
+            RemoteDeploymentError::EnvironmentNotFound(7),
+            RemoteDeploymentError::EnvironmentNotInProject {
+                project_id: 3,
+                environment_id: 7,
+            },
+        ] {
+            let (status, body) = problem_parts(deployment_target_problem(error));
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body["title"], "Environment Not Found");
+            assert_eq!(body["detail"], "Environment 7 not found");
+        }
+    }
+
+    /// The Problem detail stays the bare database message, as it was before the
+    /// lookup moved into the service.
+    #[test]
+    fn a_database_failure_is_a_500_with_the_database_message() {
+        let (status, body) = problem_parts(deployment_target_problem(
+            RemoteDeploymentError::Database(sea_orm::DbErr::Custom("connection lost".to_string())),
+        ));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["title"], "Database Error");
+        assert_eq!(body["detail"], "Custom Error: connection lost");
+    }
+
+    /// An image reference the service refuses is the caller's to fix: a 400
+    /// naming the field, not a 500.
+    #[test]
+    fn a_refused_image_reference_is_a_400_naming_the_field() {
+        let (status, body) = problem_parts(register_image_problem(
+            RemoteDeploymentError::InvalidImageRef(
+                "image_ref is 501 characters long; the maximum is 500".to_string(),
+            ),
+        ));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["title"], "Invalid Image Reference");
+        assert_eq!(body["field"], "image_ref");
+        assert_eq!(
+            body["detail"],
+            "Invalid image reference: image_ref is 501 characters long; the maximum is 500"
+        );
+
+        let (status, _) = problem_parts(register_image_problem(RemoteDeploymentError::Database(
+            sea_orm::DbErr::Custom("connection lost".to_string()),
+        )));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     /// An `uploaded_source` project is what `drop` creates; it must keep
     /// working without anyone opting into anything.
@@ -3222,6 +3443,232 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_request_id_is_a_short_url_safe_token() {
+        for valid in [
+            "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21",
+            "attempt_1.retry",
+            "...",
+            &"a".repeat(MAX_UPLOAD_REQUEST_ID_LEN),
+        ] {
+            assert!(validate_upload_request_id(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            String::new(),
+            "a".repeat(MAX_UPLOAD_REQUEST_ID_LEN + 1),
+            "has space".to_string(),
+            "a/b".to_string(),
+            "line\nbreak".to_string(),
+            "caf\u{e9}".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+        ] {
+            let (status, body) =
+                problem_parts(validate_upload_request_id(&invalid).expect_err("rejected"));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid:?}");
+            assert_eq!(body["title"], "Invalid Upload Request ID");
+        }
+    }
+
+    fn deployment_row(id: i32) -> deployments::Model {
+        deployments::Model {
+            id,
+            project_id: 3,
+            environment_id: 5,
+            slug: "app-abc".to_string(),
+            state: "pending".to_string(),
+            metadata: None,
+            deploying_at: None,
+            ready_at: None,
+            started_at: None,
+            finished_at: None,
+            context_vars: None,
+            branch_ref: None,
+            tag_ref: None,
+            commit_sha: None,
+            commit_message: None,
+            commit_author: None,
+            commit_json: None,
+            cancelled_reason: None,
+            static_dir_location: None,
+            screenshot_location: None,
+            image_name: None,
+            deployment_config: None,
+            promoted_from_deployment_id: None,
+            upload_request_id: Some("attempt-1".to_string()),
+            docker_socket_mounted: false,
+            runs_as_root: false,
+            image_user: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// A retried source upload gets back the deployment its ID started,
+    /// answered as a source deployment; an ID an image upload holds is a
+    /// 409 that does not name that deployment; an unknown ID lets the
+    /// upload proceed.
+    #[test]
+    fn a_known_upload_request_id_returns_its_deployment_or_refuses_another_kind() {
+        let found = source_upload_match_outcome(
+            SourceUploadRequestMatch::Found(Box::new(deployment_row(42))),
+            "attempt-1",
+        )
+        .expect("found")
+        .expect("a deployment");
+        let response = uploaded_source_response(found);
+        assert_eq!(response.id, 42);
+        assert_eq!(response.project_id, 3);
+        assert_eq!(response.environment_id, 5);
+        assert_eq!(response.source_type, "uploaded_source");
+
+        assert!(
+            source_upload_match_outcome(SourceUploadRequestMatch::None, "attempt-1")
+                .expect("none")
+                .is_none()
+        );
+
+        let (status, body) = problem_parts(
+            source_upload_match_outcome(
+                SourceUploadRequestMatch::OtherKind { deployment_id: 77 },
+                "attempt-1",
+            )
+            .expect_err("another kind of upload holds the ID"),
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("attempt-1"), "{detail}");
+        assert!(
+            !detail.contains("77"),
+            "names the other deployment: {detail}"
+        );
+    }
+
+    fn source_upload_row(id: i32, upload_request_id: Option<&str>) -> deployments::Model {
+        deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                deployment_source_type: Some(SourceType::UploadedSource),
+                ..Default::default()
+            }),
+            upload_request_id: upload_request_id.map(str::to_string),
+            ..deployment_row(id)
+        }
+    }
+
+    /// An image upload never answers with a source upload's deployment: the
+    /// POST refuses the ID (409, naming no deployment), and its own and
+    /// another image upload's rows pass through unchanged.
+    #[test]
+    fn an_image_upload_refuses_an_id_a_source_upload_holds() {
+        let (status, body) = problem_parts(
+            image_upload_match_outcome(Some(source_upload_row(42, Some("attempt-1"))), "attempt-1")
+                .expect_err("a source upload holds the ID"),
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("attempt-1"), "{detail}");
+        assert!(
+            !detail.contains("42"),
+            "names the other deployment: {detail}"
+        );
+
+        let image = deployment_row(7);
+        assert_eq!(
+            image_upload_match_outcome(Some(image), "attempt-1")
+                .expect("an image upload's own row")
+                .map(|deployment| deployment.id),
+            Some(7)
+        );
+        assert!(image_upload_match_outcome(None, "attempt-1")
+            .expect("unknown")
+            .is_none());
+
+        // Both image POST checks and the image GET apply it.
+        let source = include_str!("remote_deployments.rs");
+        let handler = |name: &str| {
+            let start = source
+                .find(&format!("pub async fn {name}("))
+                .unwrap_or_else(|| panic!("{name} exists"));
+            let body = &source[start..];
+            body[..body[1..].find("\npub async fn ").unwrap_or(body.len())].to_string()
+        };
+        assert_eq!(
+            handler("deploy_from_image_upload")
+                .matches("image_upload_match_outcome(")
+                .count(),
+            2,
+            "the precheck and the insert-race recovery"
+        );
+        assert!(handler("get_deployment_by_upload_request_id")
+            .contains(".filter(|deployment| !crate::services::is_uploaded_source(deployment))"));
+    }
+
+    /// A committed source upload that cannot be planned or queued stays,
+    /// failed, when a client gave it an ID it may already have been handed;
+    /// without an ID nobody can have seen it, and it is removed.
+    #[test]
+    fn an_unplanned_source_upload_with_a_request_id_is_kept_as_failed() {
+        assert_eq!(
+            abandoned_source_upload(&source_upload_row(1, Some("attempt-1"))),
+            AbandonedSourceUpload::KeptAsFailed
+        );
+        assert_eq!(
+            abandoned_source_upload(&source_upload_row(1, None)),
+            AbandonedSourceUpload::Removed
+        );
+
+        let source = include_str!("remote_deployments.rs");
+        let start = source
+            .find("pub async fn deploy_from_uploaded_source")
+            .expect("handler exists");
+        let body = &source[start..];
+        let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
+        assert!(
+            body.contains("tokio::spawn(start_committed_source_upload("),
+            "a committed upload is started in a task that outlives the request"
+        );
+        let start = include_str!("remote_deployments/committed_source_upload.rs");
+        assert_eq!(start.matches("abandon_uploaded_source(").count(), 2);
+        for code in [body, start] {
+            assert!(
+                !code.contains("rollback_uploaded_source(&state.db, Some(deployment.id)"),
+                "a committed deployment is settled through abandon_uploaded_source"
+            );
+        }
+    }
+
+    /// The source upload stores its ID, checks a retry before reading the
+    /// archive, and settles a concurrent retry through the unique index.
+    #[test]
+    fn the_source_upload_records_and_checks_its_upload_request_id() {
+        let source = include_str!("remote_deployments.rs");
+        let start = source
+            .find("pub async fn deploy_from_uploaded_source")
+            .expect("handler exists");
+        let body = &source[start..];
+        let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
+        let retry_check = body
+            .find("existing_source_upload(&state")
+            .expect("checks a retry");
+        let archive_read = body
+            .find("multipart.next_field")
+            .expect("reads the archive");
+        assert!(
+            retry_check < archive_read,
+            "a retry is answered before the upload is read"
+        );
+        let permit = body
+            .find("ArchiveUploadPermit::acquire()")
+            .expect("throttles archive reads");
+        assert!(
+            retry_check < permit && permit < archive_read,
+            "a retry needs no upload permit; an archive read does"
+        );
+        assert!(body.contains("upload_request_id: Set(query.upload_request_id.clone())"));
+        assert!(body.contains("is_unique_violation(&error)"));
+        assert!(body.contains("validate_upload_request_id(upload_request_id)?"));
+    }
+
+    #[test]
     fn local_mode_accepts_local_archive_deployment_methods() {
         assert!(ensure_local_archive_deployments_supported_for_mode(false).is_ok());
     }
@@ -3259,6 +3706,107 @@ mod tests {
                 "handler {handler_name} must reject stateless mode before database, file, or multipart work"
             );
         }
+    }
+
+    fn image_request(
+        image_ref: Option<&str>,
+        external_image_id: Option<i32>,
+    ) -> DeployFromImageRequest {
+        serde_json::from_value(serde_json::json!({
+            "image_ref": image_ref,
+            "external_image_id": external_image_id,
+        }))
+        .expect("valid request")
+    }
+
+    fn images_found(found: Vec<temps_entities::external_images::Model>) -> RemoteDeploymentService {
+        RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([found])
+                .into_connection(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_registered_image_of_another_project_is_a_404_even_with_an_image_ref() {
+        for image_ref in [None, Some("registry.example.com/app:v1")] {
+            let problem = resolve_deploy_image(
+                &images_found(vec![]),
+                3,
+                &image_request(image_ref, Some(7)),
+                None,
+            )
+            .await
+            .expect_err("the image is not the project's");
+            let (status, body) = problem_parts(problem);
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.to_string().contains("ID 7"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_deployed_image_prefers_the_request_then_the_registered_then_the_saved_one() {
+        let now = Utc::now();
+        let registered = temps_entities::external_images::Model {
+            id: 7,
+            project_id: 3,
+            image_ref: "registry.example.com/app:registered".to_string(),
+            digest: None,
+            size_bytes: None,
+            tag: None,
+            metadata: None,
+            pushed_at: now,
+            created_at: now,
+        };
+        let explicit = "registry.example.com/app:explicit";
+        for (request, found, expected) in [
+            (
+                image_request(Some(explicit), Some(7)),
+                vec![registered.clone()],
+                (explicit, Some(7)),
+            ),
+            (
+                image_request(None, Some(7)),
+                vec![registered.clone()],
+                (registered.image_ref.as_str(), Some(7)),
+            ),
+            (
+                image_request(Some(explicit), None),
+                vec![],
+                (explicit, None),
+            ),
+            (image_request(None, None), vec![], ("saved:latest", None)),
+        ] {
+            let (image_ref, id) =
+                resolve_deploy_image(&images_found(found), 3, &request, Some("saved:latest"))
+                    .await
+                    .expect("resolves");
+            assert_eq!((image_ref.as_str(), id), expected);
+        }
+
+        for (request, saved) in [
+            (image_request(Some(""), None), Some("saved:latest")),
+            (image_request(None, None), None),
+            (image_request(None, None), Some("")),
+        ] {
+            let problem = resolve_deploy_image(&images_found(vec![]), 3, &request, saved)
+                .await
+                .expect_err("no image to deploy");
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_lookup_is_a_500() {
+        let service = RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        ));
+        let problem = resolve_deploy_image(&service, 3, &image_request(None, Some(7)), None)
+            .await
+            .expect_err("the lookup failed");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
@@ -3320,6 +3868,7 @@ mod tests {
             git_url: None,
             git_provider_connection_id: None,
             attack_mode: false,
+            shield_mode: "log".to_string(),
             ai_alert_summaries_enabled: None,
             ai_debug_chat_enabled: None,
             ai_write_actions_enabled: false,
@@ -3352,9 +3901,14 @@ mod tests {
             cloud_telemetry_attribute_allowlist: Vec::new(),
             cloud_telemetry_write_mode: Default::default(),
             cloud_analytics_write_mode: Default::default(),
+            analytics_identity_mode: Default::default(),
             instantiation_token: None,
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            identical_build_mode: Default::default(),
+            identical_build_scope: Default::default(),
         }
     }
 

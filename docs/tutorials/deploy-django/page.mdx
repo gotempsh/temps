@@ -36,7 +36,7 @@ Deploy Django applications with managed PostgreSQL and Gunicorn. Static files an
 
 ## Quickstart {{ anchor: true, id: 'quickstart' }}
 
-From your project root, deploy with your preferred package manager:
+Before deploying, update your [Django settings](#required-settings) and set the [environment variables](#environment-variables) for your project. Then deploy from your project root with your preferred package manager.
 
 <CliCommands commands={[
   { args: "up --preset python" },
@@ -83,11 +83,15 @@ Do not add `python manage.py migrate` to your Dockerfile's `CMD` or start comman
 
 ## Required Settings {{ anchor: true, id: 'required-settings' }}
 
-Ensure your `settings.py` is production-ready:
+Replace the generated `SECRET_KEY`, `DEBUG` and `ALLOWED_HOSTS` assignments in `settings.py` with the ones below. Keep the rest of your project's settings.
 
 ```python
 # settings.py
 import os
+
+# Require a key and enable debug mode only for an explicit true value.
+SECRET_KEY = os.environ["SECRET_KEY"]
+DEBUG = os.environ.get("DEBUG", "False").strip().lower() == "true"
 
 # Temps does not inject your domain into the container, so set this yourself
 # as a project environment variable, e.g.
@@ -136,11 +140,15 @@ A `web:` line in a `Procfile` replaces the start command Temps would otherwise g
 
 ## Environment Variables {{ anchor: true, id: 'environment-variables' }}
 
+For a new project, generate a secret once and use your actual domain for `ALLOWED_HOSTS`. If you already have a production key, preserve it when migrating. Keep `DEBUG` off in production.
+
 <CliCommands commands={[
-  { args: "environments vars set SECRET_KEY \"your-secret-key\" -e production" },
+  { args: "environments vars set SECRET_KEY --generate-secret --no-preview -e production" },
   { args: "environments vars set DEBUG \"False\" -e production" },
   { args: "environments vars set ALLOWED_HOSTS \"yourdomain.com\" -e production" },
 ]} />
+
+Commands that load Django settings, including `collectstatic`, need `SECRET_KEY`. Use a [control plane build](/docs/multi-node#control-plane-builds) when collecting static files during the build. Worker builds receive marked secrets only at runtime.
 
 When a managed PostgreSQL database is linked, Temps injects `POSTGRES_URL`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`. It doesn't inject `DATABASE_URL`.
 

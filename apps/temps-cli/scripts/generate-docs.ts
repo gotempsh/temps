@@ -16,6 +16,7 @@
  */
 
 import { Command } from 'commander'
+import { registerDurableWorkflowCommands } from '../src/commands/workflows/index.js'
 import { registerProjectsCommands } from '../src/commands/projects/index.js'
 import { registerDeployCommands } from '../src/commands/deploy/index.js'
 import { registerDomainsCommands } from '../src/commands/domains/index.js'
@@ -25,6 +26,7 @@ import { registerBackupsCommands } from '../src/commands/backups/index.js'
 import { registerRuntimeLogsCommand } from '../src/commands/runtime-logs.js'
 import { registerNotificationsCommands } from '../src/commands/notifications/index.js'
 import { registerDnsCommands } from '../src/commands/dns/index.js'
+import { registerRegistryLoginsCommands } from '../src/commands/registry-logins/index.js'
 import { registerServicesCommands } from '../src/commands/services/index.js'
 import { registerSettingsCommands } from '../src/commands/settings/index.js'
 import { registerPlatformCommands } from '../src/commands/platform/index.js'
@@ -37,6 +39,8 @@ import { registerFlagsCommands } from '../src/commands/flags/index.js'
 import { registerDataCommands } from '../src/commands/data/index.js'
 import { registerAnalyticsCommands } from '../src/commands/analytics/index.js'
 import { registerPluginCommands } from '../src/commands/plugin/index.js'
+import { registerRunCommand } from '../src/commands/run/index.js'
+import { registerSandboxCommands } from '../src/commands/sandbox/index.js'
 
 interface CommandInfo {
   name: string
@@ -44,6 +48,7 @@ interface CommandInfo {
   aliases: string[]
   options: OptionInfo[]
   subcommands: CommandInfo[]
+  arguments: string
   usage?: string
 }
 
@@ -100,6 +105,10 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
     aliases,
     options,
     subcommands,
+    arguments: cmd.registeredArguments.map((arg) => {
+      const name = `${arg.name()}${arg.variadic ? '...' : ''}`
+      return arg.required ? `<${name}>` : `[${name}]`
+    }).join(' '),
     usage: cmd.usage(),
   }
 }
@@ -110,7 +119,7 @@ function escapeForMdx(text: string): string {
   return text.replace(/('[^']*\{[^']*')/g, '`$1`')
 }
 
-function generateMarkdown(
+export function generateMarkdown(
   commands: CommandInfo[],
   level = 2,
   format: 'markdown' | 'mdx' = 'markdown'
@@ -122,7 +131,7 @@ function generateMarkdown(
     const aliasText =
       cmd.aliases.length > 0 ? ` (alias: \`${cmd.aliases.join('`, `')}\`)` : ''
 
-    md += `${heading} \`${cmd.name}\`${aliasText}\n\n`
+    md += `${heading} \`${cmd.name}${cmd.arguments ? ` ${cmd.arguments}` : ''}\`${aliasText}\n\n`
 
     if (cmd.description) {
       md += `${cmd.description}\n\n`
@@ -141,7 +150,7 @@ function generateMarkdown(
         if (format === 'mdx') {
           escapedDesc = escapeForMdx(escapedDesc)
         }
-        md += `| \`${opt.flags}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
+        md += `| \`${opt.flags.replace(/\|/g, '\\|')}\` | ${escapedDesc} | ${defaultVal} | ${required} |\n`
       }
       md += '\n'
     }
@@ -354,7 +363,8 @@ async function main() {
     .version('0.0.0')
 
   // Register all commands
-  registerProjectsCommands(program)
+  registerDurableWorkflowCommands(program)
+registerProjectsCommands(program)
   registerDeployCommands(program)
   registerDomainsCommands(program)
   registerEnvironmentsCommands(program)
@@ -363,6 +373,7 @@ async function main() {
   registerRuntimeLogsCommand(program)
   registerNotificationsCommands(program)
   registerDnsCommands(program)
+  registerRegistryLoginsCommands(program)
   registerServicesCommands(program)
   registerSettingsCommands(program)
   registerPlatformCommands(program)
@@ -375,6 +386,8 @@ async function main() {
   registerDataCommands(program)
   registerAnalyticsCommands(program)
   registerPluginCommands(program)
+  registerSandboxCommands(program)
+  registerRunCommand(program)
 
   // Guard: this file keeps its own hand-maintained registration list rather
   // than auto-discovering, so a new command group is silently absent from the

@@ -349,7 +349,7 @@ mod tests {
             rcgen::CertificateParams::new(vec!["svc.example.test".to_owned()]).unwrap();
         params.not_after = rcgen::date_time_ymd(2030, 1, 1);
         let pem = params
-            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
             .unwrap()
             .pem();
         let check = automatic_check(&[], &pem).unwrap();

@@ -122,7 +122,7 @@ pub struct CloudflareDnsProvider {
 }
 
 impl CloudflareDnsProvider {
-    pub fn new(api_token: String) -> Self {
+    pub fn new(api_token: String) -> Result<Self> {
         let credentials = Credentials::UserAuthToken {
             token: api_token.clone(),
         };
@@ -131,9 +131,9 @@ impl CloudflareDnsProvider {
             ClientConfig::default(),
             Environment::Production,
         )
-        .expect("Failed to create Cloudflare client");
+        .map_err(|e| anyhow::anyhow!("Failed to create Cloudflare API client: {}", e))?;
 
-        Self { client }
+        Ok(Self { client })
     }
 }
 #[async_trait]
@@ -550,9 +550,9 @@ impl CloudflareDnsProvider {
 pub fn create_dns_provider_from_settings(
     dns_provider: &str,
     cloudflare_api_key: &str,
-) -> Box<dyn DnsProviderService> {
-    match dns_provider {
-        "cloudflare" => Box::new(CloudflareDnsProvider::new(cloudflare_api_key.to_string())),
+) -> Result<Box<dyn DnsProviderService>> {
+    Ok(match dns_provider {
+        "cloudflare" => Box::new(CloudflareDnsProvider::new(cloudflare_api_key.to_string())?),
         "manual" => Box::new(ManualDnsProvider {}),
         // Add other providers here as needed
         _ => {
@@ -562,7 +562,7 @@ pub fn create_dns_provider_from_settings(
             );
             Box::new(ManualDnsProvider {})
         }
-    }
+    })
 }
 
 /// DNS propagation verification using multiple public DNS servers
@@ -606,6 +606,20 @@ pub struct DnsServerResult {
     pub values_found: Vec<String>,
     /// Error message if the query failed
     pub error: Option<String>,
+}
+
+impl DnsServerResult {
+    /// One log line for this answer. The values are ACME proofs of control,
+    /// so only how many there were is logged.
+    fn log_summary(&self) -> String {
+        format!(
+            "DNS server {} ({}): found={}, values_found={}",
+            self.server_name,
+            self.server_ip,
+            self.found,
+            self.values_found.len()
+        )
+    }
 }
 
 impl Default for DnsPropagationChecker {
@@ -674,10 +688,7 @@ impl DnsPropagationChecker {
                 servers_with_all_records += 1;
             }
 
-            debug!(
-                "DNS server {} ({}): found={}, values={:?}",
-                server.name, server.ip, result.found, result.values_found
-            );
+            debug!("{}", result.log_summary());
 
             server_results.push(result);
         }
@@ -846,5 +857,29 @@ impl DnsPropagationChecker {
             );
             tokio::time::sleep(poll_interval).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_propagation_log_line_never_carries_the_txt_values() {
+        let result = DnsServerResult {
+            server_name: "Google".to_string(),
+            server_ip: "8.8.8.8".to_string(),
+            found: true,
+            values_found: vec![
+                "proof-value-one-abcdefgh".to_string(),
+                "proof-value-two-ijklmnop".to_string(),
+            ],
+            error: None,
+        };
+        let line = result.log_summary();
+        assert!(!line.contains("proof-value"), "{line}");
+        assert!(line.contains("Google (8.8.8.8)"), "{line}");
+        assert!(line.contains("found=true"), "{line}");
+        assert!(line.contains("values_found=2"), "{line}");
     }
 }

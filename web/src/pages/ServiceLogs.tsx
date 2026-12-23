@@ -11,8 +11,14 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { PageHeader } from '@/components/layout/PageContainer'
 import { ServiceHealthBadge } from '@/components/storage/ServiceHealthCard'
-import { LogIngestBudgetWarning } from '@/components/observability/LogIngestBudgetNotice'
+import { ServiceLogIngestionCard } from '@/components/storage/ServiceLogIngestionCard'
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible'
+import {
+  LogIngestBudgetWarning,
+  SERVICE_LOG_SETTINGS_PARAM,
+} from '@/components/observability/LogIngestBudgetNotice'
 import { ServiceLogo } from '@/components/ui/service-logo'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
@@ -22,7 +28,9 @@ import {
   type LogSearchLine,
   useLogHistoryInfinite,
 } from '@/hooks/useLogHistory'
+import { StalledSearchState } from '@/components/runtime-logs/stalled-search-state'
 import { serviceLogAvailability } from '@/lib/service-log-availability'
+import { formatSearchedBackTo, logPagingState } from '@/lib/log-search-paging'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { PageState } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
@@ -34,10 +42,11 @@ import {
   RefreshCw,
   ScrollText,
   Server,
+  Settings2,
 } from 'lucide-react'
 import type { DateRange } from 'react-day-picker'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router'
+import { Link, useParams, useSearchParams } from 'react-router'
 import { useUrlSearchText } from '@temps-sdk/ds'
 
 /** Tailwind classes per normalized level — mirrors the deployment log viewer. */
@@ -132,6 +141,21 @@ export function ServiceLogs() {
   })
 
   const [text, setText] = useUrlSearchText('q')
+  // Log settings are a rarely changed knob, so they stay folded away on this
+  // page until asked for. Kept in the URL so a notice can deep-link to them.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const settingsOpen =
+    searchParams.get('settings') === SERVICE_LOG_SETTINGS_PARAM
+  const setSettingsOpen = (open: boolean) =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev)
+        if (open) next.set('settings', SERVICE_LOG_SETTINGS_PARAM)
+        else next.delete('settings')
+        return next
+      },
+      { replace: true }
+    )
   const [activeLevels, setActiveLevels] = useState<LogLevel[]>([])
   // Bumped by Refresh to collapse back to a single newest page and re-tail.
   const [refreshKey, setRefreshKey] = useState(0)
@@ -181,6 +205,7 @@ export function ServiceLogs() {
     hasNextPage,
     fetchNextPage,
     error,
+    isFetchNextPageError,
   } = useLogHistoryInfinite(
     {
       // projectId is ignored server-side when externalServiceId is set.
@@ -205,6 +230,15 @@ export function ServiceLogs() {
     const pages = data?.pages ?? []
     return [...pages].reverse().flatMap((p) => p.lines)
   }, [data])
+
+  // The latest (oldest) page decides what the paging UI says: an empty page
+  // that stopped on the server's search budget still has a cursor, and is
+  // neither "no logs" nor "the beginning of the range".
+  const paging = logPagingState(data?.pages[data.pages.length - 1])
+  // A failed "load older" keeps what is already loaded and offers a retry in
+  // place; only a failed first page replaces the panel with the error.
+  const olderError =
+    isFetchNextPageError && error ? (error as Error).message : undefined
 
   const svc = service?.service
 
@@ -252,19 +286,30 @@ export function ServiceLogs() {
     }
   }, [pageCount])
 
+  const loadOlder = useCallback(() => {
+    if (!hasNextPage || isFetchingNextPage) return
+    const el = scrollRef.current
+    // Snapshot height+top so the prepend effect can restore the anchor.
+    if (el) {
+      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
+    }
+    void fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    // A stalled walk (empty page on the search budget) waits for "Keep
+    // searching" rather than scanning the rest of the range unattended.
+    // A failed continuation waits for Retry instead of re-firing on scroll.
     if (
       el.scrollTop <= LOAD_OLDER_THRESHOLD &&
-      hasNextPage &&
-      !isFetchingNextPage
+      !paging.stalled &&
+      !olderError
     ) {
-      // Snapshot height+top so the prepend effect can restore the anchor.
-      pendingRestore.current = { height: el.scrollHeight, top: el.scrollTop }
-      fetchNextPage()
+      loadOlder()
     }
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  }, [loadOlder, paging.stalled, olderError])
 
   function toggleLevel(level: LogLevel) {
     setActiveLevels((prev) =>
@@ -305,23 +350,22 @@ export function ServiceLogs() {
     <div className="flex-1 overflow-auto">
       <div className="p-4 space-y-6 md:p-6">
         {/* Header — mirrors ServiceDetail so the Logs view reads as one app. */}
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <Button asChild variant="ghost" size="icon">
-              <Link to={`/storage/${id}`} aria-label="Back to service">
-                <ArrowLeft className="h-4 w-4" />
-              </Link>
-            </Button>
-            {svc ? (
-              <ServiceLogo service={svc.service_type} className="h-8 w-8" />
-            ) : (
-              <ScrollText className="h-8 w-8 text-muted-foreground" />
-            )}
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-xl font-semibold sm:text-2xl">
-                  {svc?.name ?? id}
-                </h1>
+        <div className="flex items-start gap-3">
+          <Button asChild variant="ghost" size="icon">
+            <Link to={`/storage/${id}`} aria-label="Back to service">
+              <ArrowLeft className="h-4 w-4" />
+            </Link>
+          </Button>
+          {svc ? (
+            <ServiceLogo service={svc.service_type} className="h-8 w-8" />
+          ) : (
+            <ScrollText className="h-8 w-8 text-muted-foreground" />
+          )}
+          <PageHeader
+            className="min-w-0 flex-1"
+            title={svc?.name ?? id}
+            verdict={
+              <>
                 {svc ? (
                   <>
                     <Badge
@@ -352,49 +396,69 @@ export function ServiceLogs() {
                   <ScrollText className="h-3 w-3" />
                   Logs
                 </Badge>
-              </div>
-              {svc ? (
-                <p className="text-sm text-muted-foreground">
+              </>
+            }
+            description={
+              svc ? (
+                <>
                   Created <TimeAgo date={svc.created_at} />
-                </p>
-              ) : null}
-            </div>
-          </div>
-
-          {/* Same action row as the detail page; Monitoring/Browse Data link
-              back out, and Refresh replaces the kebab for this view. */}
-          <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-            {svc?.status === 'running' ? (
-              <Link to={`/storage/${id}/monitoring`}>
-                <Button variant="outline" size="sm" className="gap-2">
-                  <Server className="h-4 w-4" />
-                  <span className="max-sm:sr-only">Monitoring</span>
+                </>
+              ) : undefined
+            }
+            actions={
+              /* Same action row as the detail page; Monitoring/Browse data
+                 link back out, and Refresh replaces the kebab for this view. */
+              <>
+                {svc?.status === 'running' ? (
+                  <Link to={`/storage/${id}/monitoring`}>
+                    <Button variant="outline" size="sm" className="gap-2">
+                      <Server className="h-4 w-4" />
+                      <span className="max-sm:sr-only">Monitoring</span>
+                    </Button>
+                  </Link>
+                ) : null}
+                <Link to={`/storage/${id}/browse`}>
+                  <Button variant="outline" size="sm" className="gap-2">
+                    <Database className="h-4 w-4" />
+                    <span className="max-sm:sr-only">Browse data</span>
+                  </Button>
+                </Link>
+                <Button
+                  variant={settingsOpen ? 'secondary' : 'outline'}
+                  size="sm"
+                  className="gap-2"
+                  aria-expanded={settingsOpen}
+                  aria-controls="service-log-settings"
+                  onClick={() => setSettingsOpen(!settingsOpen)}
+                >
+                  <Settings2 className="h-4 w-4" />
+                  <span className="max-sm:sr-only">Log settings</span>
                 </Button>
-              </Link>
-            ) : null}
-            <Link to={`/storage/${id}/browse`}>
-              <Button variant="outline" size="sm" className="gap-2">
-                <Database className="h-4 w-4" />
-                <span className="max-sm:sr-only">Browse Data</span>
-              </Button>
-            </Link>
-            <Button
-              variant="outline"
-              size="sm"
-              className="gap-2"
-              onClick={() => {
-                setRangeAnchor(Date.now())
-                setRefreshKey((k) => k + 1)
-              }}
-              disabled={refreshing}
-            >
-              <RefreshCw
-                className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`}
-              />
-              <span className="max-sm:sr-only">Refresh</span>
-            </Button>
-          </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="gap-2"
+                  onClick={() => {
+                    setRangeAnchor(Date.now())
+                    setRefreshKey((k) => k + 1)
+                  }}
+                  disabled={refreshing}
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`}
+                  />
+                  <span className="max-sm:sr-only">Refresh</span>
+                </Button>
+              </>
+            }
+          />
         </div>
+
+        <Collapsible open={settingsOpen} onOpenChange={setSettingsOpen}>
+          <CollapsibleContent id="service-log-settings">
+            <ServiceLogIngestionCard serviceId={serviceId} />
+          </CollapsibleContent>
+        </Collapsible>
 
         <LogIngestBudgetWarning scope={{ externalServiceId: serviceId }} />
 
@@ -446,6 +510,16 @@ export function ServiceLogs() {
           <span className="text-xs text-muted-foreground sm:ml-auto">
             {rangeLabel} · {lines.length} line{lines.length === 1 ? '' : 's'}
             {hasNextPage ? '+' : ''}
+            {paging.partial && (
+              <span title="The server stops each search after a time limit. The count is a lower bound; loading older logs continues from here.">
+                {' '}
+                · searched back to{' '}
+                {paging.searchedBackTo
+                  ? formatSearchedBackTo(paging.searchedBackTo)
+                  : 'part of the range'}{' '}
+                so far
+              </span>
+            )}
           </span>
         </div>
 
@@ -479,7 +553,7 @@ export function ServiceLogs() {
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
             Select a start date above to load logs for a custom time range.
           </div>
-        ) : error ? (
+        ) : error && !isFetchNextPageError ? (
           <div className="rounded-md border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive">
             Failed to load logs: {(error as Error).message}
           </div>
@@ -488,6 +562,15 @@ export function ServiceLogs() {
             {Array.from({ length: 12 }).map((_, i) => (
               <Skeleton key={i} className="h-5 w-full" />
             ))}
+          </div>
+        ) : lines.length === 0 && hasNextPage ? (
+          <div className="rounded-md border border-dashed">
+            <StalledSearchState
+              searchedBackTo={paging.searchedBackTo}
+              loading={isFetchingNextPage}
+              error={olderError}
+              onKeepSearching={loadOlder}
+            />
           </div>
         ) : lines.length === 0 ? (
           <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
@@ -503,14 +586,48 @@ export function ServiceLogs() {
               className="max-h-[calc(100vh-19rem)] overflow-auto [overflow-anchor:none]"
             >
               {/* Top affordance for the "load older" walk. */}
-              {isFetchingNextPage ? (
+              {olderError && !isFetchingNextPage ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-destructive">
+                  {olderError}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : isFetchingNextPage ? (
                 <div className="flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Loading older logs…
                 </div>
+              ) : hasNextPage && paging.stalled ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-2 py-1 text-xs text-muted-foreground">
+                  No older matches yet
+                  {paging.searchedBackTo
+                    ? ` (searched back to ${formatSearchedBackTo(paging.searchedBackTo)})`
+                    : ''}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={loadOlder}
+                  >
+                    Keep searching
+                  </Button>
+                </div>
               ) : hasNextPage ? (
-                <div className="py-1.5 text-center text-xs text-muted-foreground">
-                  Scroll up to load older logs
+                <div className="flex justify-center py-1">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs text-muted-foreground"
+                    onClick={loadOlder}
+                  >
+                    Load older
+                  </Button>
                 </div>
               ) : (
                 <div className="py-1.5 text-center text-xs text-muted-foreground">

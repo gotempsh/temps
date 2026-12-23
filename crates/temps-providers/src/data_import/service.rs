@@ -322,6 +322,15 @@ impl DataImportService {
             "Starting data import"
         );
 
+        let assignment_lock = if config.service_type == ServiceType::Postgres {
+            Some(
+                self.manager
+                    .postgres_database_assignment_lock(service_id)
+                    .await,
+            )
+        } else {
+            None
+        };
         let job = ImportJob {
             run_id: run.id,
             service_id,
@@ -336,6 +345,7 @@ impl DataImportService {
             target_port,
             atomic: spec.atomic,
             instance: resolved.instance,
+            assignment_lock,
             db: self.db.clone(),
             docker,
         };
@@ -367,7 +377,7 @@ impl DataImportService {
         page_size: Option<u64>,
     ) -> Result<(Vec<DataImportRun>, u64), DataImportError> {
         self.load_service(service_id).await?;
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let paginator = service_data_imports::Entity::find()
             .find_also_related(users::Entity)
@@ -377,7 +387,7 @@ impl DataImportService {
             .paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
         let items = paginator
-            .fetch_page(page - 1)
+            .fetch_page(temps_core::config::page_index(page))
             .await?
             .into_iter()
             .map(DataImportRun::from)
@@ -973,6 +983,7 @@ struct ImportJob {
     target_port: String,
     atomic: bool,
     instance: Box<dyn ExternalService>,
+    assignment_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     db: Arc<DatabaseConnection>,
     docker: Arc<bollard::Docker>,
 }
@@ -1006,6 +1017,12 @@ impl ImportJob {
         };
         let mut secrets = self.source.secrets();
 
+        // A deployment may adopt this PostgreSQL database. Serialize target
+        // inspection and replacement with the same guard as that adoption.
+        let assignment = match &self.assignment_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         // `start` inspected the target before the run held the database
         // lock: since then a deployment may have created tables, or another
         // import may have created and filled a database that was missing.
@@ -1044,6 +1061,8 @@ impl ImportJob {
         if preparation == TargetPreparation::Create {
             *creation = TargetCreation::Created;
         }
+
+        drop(assignment);
 
         let plan = match engine
             .transfer_plan(
@@ -1537,7 +1556,7 @@ mod tests {
     async fn a_failed_redis_import_releases_only_the_database_it_created() {
         use crate::data_import::test_support::TestDocker;
         use futures::FutureExt;
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let Some(mut docker) = TestDocker::connect().await else {
             println!("Docker not available, skipping");
@@ -1680,6 +1699,7 @@ mod tests {
                 target_port: "6379".to_string(),
                 atomic: false,
                 instance: Box::new(RedisService::new("cache".to_string(), docker_arc.clone())),
+                assignment_lock: None,
                 db: db.clone(),
                 docker: docker_arc.clone(),
             }
@@ -1755,7 +1775,7 @@ mod tests {
     /// or join is caught here rather than in production.
     #[tokio::test]
     async fn a_name_a_linked_environment_resolves_to_is_found() {
-        use temps_database::test_utils::{is_container_runtime_unavailable, TestDatabase};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
@@ -1937,8 +1957,16 @@ mod tests {
             created_by_user_id: None,
             continuous_archive_s3_source_id: None,
             continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         assert!(matches!(
             ensure_running(&service),
@@ -1973,8 +2001,16 @@ mod tests {
             created_by_user_id: None,
             continuous_archive_s3_source_id: None,
             continuous_archive_pinned_at: None,
+            workload_mode: Default::default(),
             log_ingest_lines_per_sec: None,
             log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 
@@ -1982,7 +2018,7 @@ mod tests {
         let now = Utc::now();
         restore_runs::Model {
             id,
-            source_backup_id: 1,
+            source_backup_id: Some(1),
             source_service_id: service_id,
             target_service_id: None,
             target_service_name: None,
@@ -2002,6 +2038,8 @@ mod tests {
             updated_at: now,
             cancel_requested_at: None,
             cancel_requested_by: None,
+            restored_login_encrypted: None,
+            restored_inventory: None,
         }
     }
 

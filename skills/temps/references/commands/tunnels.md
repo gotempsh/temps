@@ -56,6 +56,8 @@ Create a tunnel for a managed zone and run it on workers. The zone must already 
 | `--domain <domain>` | Zone (or subdomain of one) whose apps it publishes | - | Yes |
 | `--node <ids...>` | Worker node ids to run it on | - | Yes |
 | `--provider <kind>` | Tunnel provider kind | `cloudflare_tunnel` | No |
+| `--host-suffix <suffix>` | Name environment hosts <label>-<suffix>.<domain>, one level under the zone | - | No |
+| `--secrets-file <path>` | JSON object of the provider's credential fields by key (- reads stdin) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `tunnels hostnames`
@@ -72,6 +74,8 @@ List hostnames tunnels publish or could publish, with their state and why
 
 Explain how a hostname reaches visitors: which tunnel carries it, or why none does
 
+**Usage:** `tunnels explain <hostname> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -81,6 +85,8 @@ Explain how a hostname reaches visitors: which tunnel carries it, or why none do
 ### `tunnels route`
 
 Choose how a hostname reaches visitors: through a tunnel (--tunnel <id>), whichever tunnel covers it (--automatic), or no tunnel (--off)
+
+**Usage:** `tunnels route <hostname> [options]`
 
 **Options:**
 
@@ -95,6 +101,8 @@ Choose how a hostname reaches visitors: through a tunnel (--tunnel <id>), whiche
 
 Set what a tunnel publishes: every app under its domain (--all) or only chosen hostnames (--chosen)
 
+**Usage:** `tunnels publish <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -106,6 +114,8 @@ Set what a tunnel publishes: every app under its domain (--all) or only chosen h
 
 Set the workers a tunnel runs on (an empty list stops it everywhere)
 
+**Usage:** `tunnels nodes <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -116,6 +126,8 @@ Set the workers a tunnel runs on (an empty list stops it everywhere)
 
 Show a tunnel's live connections to the provider: data centre, age, worker
 
+**Usage:** `tunnels links <id> [options]`
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -125,3 +137,5 @@ Show a tunnel's live connections to the provider: data centre, age, worker
 ### `tunnels sync`
 
 Re-check a tunnel with its provider and recreate it if it was deleted there
+
+**Usage:** `tunnels sync <id>`

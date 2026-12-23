@@ -26,6 +26,17 @@ export const DB_VOLUME = 'temps-local-db-data'
 export const DB_USER = 'temps'
 
 /**
+ * ClickHouse, where Temps keeps request logs, analytics and traces. Pinned to
+ * the tag the installer and the Compose files use: a newer server can change
+ * its default wire compression, which Temps then cannot decode.
+ */
+export const CLICKHOUSE_IMAGE = 'clickhouse/clickhouse-server:26.8.36.3-alpine'
+export const CLICKHOUSE_CONTAINER = 'temps-local-clickhouse'
+export const CLICKHOUSE_VOLUME = 'temps-local-clickhouse-data'
+export const CLICKHOUSE_USER = 'temps'
+export const CLICKHOUSE_DATABASE = 'temps'
+
+/**
  * Docker network the local server puts every app, Compose stack and managed
  * service on (`TEMPS_NETWORK_NAME`). A name of its own is what lets
  * `temps stop --delete-data` find exactly this install's containers: labels
@@ -52,6 +63,13 @@ export interface LocalState {
   version: string
   dbPort: number
   dbPassword: string
+  /**
+   * The local ClickHouse, set on a fresh install. An install made before
+   * `temps start` ran ClickHouse has neither and keeps TimescaleDB: switching
+   * it would hide the request logs and traces it already holds there.
+   */
+  clickhousePort?: number
+  clickhousePassword?: string
   proxyPort: number
   consolePort: number
   adminEmail: string
@@ -213,6 +231,90 @@ export function releaseAssetUrl(version: string, target: string, suffix = '.tar.
   return `https://github.com/${RELEASE_REPO}/releases/download/${encodeURIComponent(version)}/${target}${suffix}`
 }
 
+/** The workflow that signs every release archive, as `gh` names it. */
+export const RELEASE_WORKFLOW = `${RELEASE_REPO}/.github/workflows/release.yml`
+
+/** The OIDC issuer of GitHub Actions workload identities. */
+export const GITHUB_ACTIONS_ISSUER = 'https://token.actions.githubusercontent.com'
+
+/**
+ * The certificate identity a genuine signature on `version` carries: the
+ * release workflow of this repository at that exact tag, for stable, beta and
+ * nightly releases alike. Matched exactly, never as a pattern.
+ */
+export function releaseIdentity(version: string): string {
+  return `https://github.com/${RELEASE_WORKFLOW}@refs/tags/${version}`
+}
+
+/**
+ * Shell commands that download `target`'s archive and bundle for `version`
+ * and verify the signature with the identity pinned, for a user who had no
+ * verifier when `temps start` ran.
+ */
+export function manualVerifyCommands(version: string, target: string): string[] {
+  const archive = `${target}.tar.gz`
+  return [
+    `gh release download ${version} --repo ${RELEASE_REPO} --pattern ${archive} --pattern ${archive}.sigstore.json`,
+    `cosign verify-blob --bundle ${archive}.sigstore.json --certificate-identity ${releaseIdentity(version)} ` +
+      `--certificate-oidc-issuer ${GITHUB_ACTIONS_ISSUER} ${archive}`,
+    target.startsWith('temps-darwin') ? `shasum -a 256 ${archive}` : `sha256sum ${archive}`,
+  ]
+}
+
+/** `cosign verify-blob` against a release's Sigstore bundle, identity pinned. */
+export function cosignVerifyArgs(archive: string, bundle: string, version: string): string[] {
+  return [
+    'verify-blob',
+    '--bundle', bundle,
+    '--certificate-identity', releaseIdentity(version),
+    '--certificate-oidc-issuer', GITHUB_ACTIONS_ISSUER,
+    archive,
+  ]
+}
+
+/**
+ * `gh attestation verify` pinned to the release workflow at `version`. The
+ * certificate identity is matched exactly: `--signer-workflow` is a prefix
+ * match in some gh releases, which a workflow such as `release.yml-x.yml`
+ * would also satisfy.
+ *
+ * The source ref is checked by `attestationBuiltFromTag` on the JSON output
+ * rather than with `--source-ref`: gh only gained that flag in 2.68.0, and an
+ * older gh rejects it with its usage text, which made a genuine release look
+ * tampered with. gh also compared `--source-ref` case-insensitively until
+ * 2.102.0; the check below is exact.
+ */
+export function ghAttestationArgs(archive: string, version: string): string[] {
+  return [
+    'attestation', 'verify', archive,
+    '--repo', RELEASE_REPO,
+    '--cert-identity', releaseIdentity(version),
+    '--cert-oidc-issuer', GITHUB_ACTIONS_ISSUER,
+    '--format', 'json',
+  ]
+}
+
+/**
+ * Whether `gh attestation verify --format json` output contains a verified
+ * attestation built from `refs/tags/<version>`, compared exactly. Anything
+ * that is not the expected JSON counts as no.
+ */
+export function attestationBuiltFromTag(ghJson: string, version: string): boolean {
+  const expected = `refs/tags/${version}`
+  let results: unknown
+  try {
+    results = JSON.parse(ghJson)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(results)) return false
+  return results.some((result) => {
+    const ref = (result as { verificationResult?: { signature?: { certificate?: { sourceRepositoryRef?: unknown } } } })
+      ?.verificationResult?.signature?.certificate?.sourceRepositoryRef
+    return ref === expected
+  })
+}
+
 export interface ReleaseSummary {
   tag_name: string
   draft?: boolean
@@ -270,12 +372,10 @@ export function parseJsonOutput<T>(stdout: string, command: string): T {
   }
   try {
     return JSON.parse(stdout.slice(start, end + 1)) as T
-  } catch (error) {
-    throw new StartError(
-      'setup',
-      'bad_json_output',
-      `\`temps ${command}\` printed JSON that could not be parsed: ${(error as Error).message}`,
-    )
+  } catch {
+    // Without the parser's message: Node quotes the text around the error, and
+    // this output carries a password or an API key.
+    throw new StartError('setup', 'bad_json_output', `\`temps ${command}\` printed JSON that could not be parsed.`)
   }
 }
 
@@ -309,6 +409,23 @@ export function parsePort(value: string): number {
   return port
 }
 
+/**
+ * An `--email` value for the administrator a fresh install creates. Lenient,
+ * like the console's sign-in form: something@something with no spaces, so a
+ * local address such as `admin@localhost` stays valid.
+ */
+export function parseAdminEmail(value: string): string {
+  const email = value.trim()
+  if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+    throw new StartError(
+      'preflight',
+      'bad_email',
+      `--email must be an email address such as you@example.com (got "${value}").`,
+    )
+  }
+  return email
+}
+
 /** Whether parsed JSON has the shape of a state file this version wrote. */
 export function isLocalState(value: unknown): value is LocalState {
   if (typeof value !== 'object' || value === null) return false
@@ -324,6 +441,8 @@ export function isLocalState(value: unknown): value is LocalState {
     port(state.proxyPort) &&
     port(state.consolePort) &&
     typeof state.setupComplete === 'boolean' &&
+    (state.clickhousePort === undefined || port(state.clickhousePort)) &&
+    (state.clickhousePassword === undefined || text(state.clickhousePassword)) &&
     (state.pid === undefined || (Number.isInteger(state.pid) && (state.pid as number) > 0))
   )
 }
@@ -371,6 +490,45 @@ export function dbPortCandidates(): number[] {
   const out: number[] = []
   for (let port = 55432; port < 55452; port++) out.push(port)
   return out
+}
+
+export function clickhousePortCandidates(): number[] {
+  const out: number[] = []
+  for (let port = 58123; port < 58143; port++) out.push(port)
+  return out
+}
+
+/** The state's ClickHouse settings, when it has them. */
+export function clickhouseOf(state: LocalState): { port: number; password: string } | null {
+  return state.clickhousePort && state.clickhousePassword
+    ? { port: state.clickhousePort, password: state.clickhousePassword }
+    : null
+}
+
+/**
+ * Whether this install has a ClickHouse: its state records one. Only then does
+ * `start` bring `temps-local-clickhouse` up (also under a running server, if
+ * it was stopped) and `stop` stop it. An install without one (`--no-clickhouse`,
+ * or made before `start` ran ClickHouse) never touches a container of that name.
+ */
+export function hasClickHouse(state: LocalState | null): boolean {
+  return state !== null && clickhouseOf(state) !== null
+}
+
+/**
+ * The environment `temps serve`, `setup` and `api-key` get for ClickHouse:
+ * the four variables that switch request logs, analytics and traces to it.
+ * Empty for a state without ClickHouse, which keeps them in TimescaleDB.
+ */
+export function clickhouseEnv(state: LocalState): Record<string, string> {
+  const clickhouse = clickhouseOf(state)
+  if (!clickhouse) return {}
+  return {
+    TEMPS_CLICKHOUSE_URL: `http://127.0.0.1:${clickhouse.port}`,
+    TEMPS_CLICKHOUSE_DATABASE: CLICKHOUSE_DATABASE,
+    TEMPS_CLICKHOUSE_USER: CLICKHOUSE_USER,
+    TEMPS_CLICKHOUSE_PASSWORD: clickhouse.password,
+  }
 }
 
 const PROJECT_MARKERS = [

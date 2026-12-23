@@ -65,7 +65,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { ServiceLogo } from '@/components/ui/service-logo'
+import { PageContainer, PageHeader } from '@/components/layout/PageContainer'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { SmartCell } from '@/components/storage/SmartCell'
@@ -136,8 +136,17 @@ import {
 } from '@/components/ui/resizable'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { isVerifiedNotFound } from '@/lib/read-failure'
+import { toast } from 'sonner'
+import {
+  downloadServiceObject,
+  saveBlobInBrowser,
+} from './service-object-download'
 import { ScrollRegion } from '@/components/ui/scroll-region'
 import {
+  browserSelection,
+  type BrowserSelection,
+  type FilterDraft,
+  switchFilterDraft,
   containerPathLevel,
   findTreeNode,
   isExpectedNavigationRejection,
@@ -170,6 +179,23 @@ function containerSizeBytes(
 ): number | undefined {
   const size = metadata?.size_bytes
   return typeof size === 'number' && Number.isFinite(size) ? size : undefined
+}
+
+/** The page's title, matching the database page it belongs to. */
+function DataBrowserHeader({
+  name,
+  actions,
+}: {
+  name: string
+  actions?: ReactNode
+}) {
+  return (
+    <PageHeader
+      title={<span className="break-all">{name}</span>}
+      description="Explore containers and browse data"
+      actions={actions}
+    />
+  )
 }
 
 export function ServiceDataBrowser() {
@@ -265,6 +291,9 @@ export function ServiceDataBrowser() {
   const [activeTabId, setActiveTabId] = useState<string>(
     () => tabs[0]?.id ?? makeTabId()
   )
+  // BrowserTab records are serialized into share links. Unapplied edits
+  // belong only to this component, never the URL or browser storage.
+  const inactiveDrafts = useRef(new Map<string, FilterDraft>())
   const [copyLinkFeedback, setCopyLinkFeedback] = useState(false)
 
   // Per-tab scroll position.
@@ -408,22 +437,32 @@ export function ServiceDataBrowser() {
       )
     }
     return (
-      <ResizablePanelGroup
-        orientation="horizontal"
-        className="flex-1 min-h-0 px-6 pb-6 overflow-hidden"
-        defaultLayout={defaultLayout}
-        onLayoutChanged={onLayoutChanged}
-      >
-        {/* Numbers are pixels in v4; the string maxSize is a percentage, so
+      // Past the right edge by the content's pr-3, so the content lines up with
+      // the page's actions and only its scrollbar sits in the gutter. A wrapper
+      // because the panel group sets its own width.
+      <div className="-mr-3 flex min-h-0 flex-1 overflow-hidden">
+        <ResizablePanelGroup
+          orientation="horizontal"
+          className="min-h-0"
+          defaultLayout={defaultLayout}
+          onLayoutChanged={onLayoutChanged}
+        >
+          {/* Numbers are pixels in v4; the string maxSize is a percentage, so
             the tree can never crowd out the table it exists to navigate. */}
-        <ResizablePanel id="tree" defaultSize={320} minSize={220} maxSize="50">
-          {sidebar}
-        </ResizablePanel>
-        <ResizableHandle withHandle className="mx-3" />
-        <ResizablePanel id="content" minSize={320}>
-          {content}
-        </ResizablePanel>
-      </ResizablePanelGroup>
+          <ResizablePanel
+            id="tree"
+            defaultSize={320}
+            minSize={220}
+            maxSize="50"
+          >
+            {sidebar}
+          </ResizablePanel>
+          <ResizableHandle withHandle className="mx-3" />
+          <ResizablePanel id="content" minSize={320}>
+            {content}
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </div>
     )
   }
 
@@ -452,12 +491,9 @@ export function ServiceDataBrowser() {
   const navigateTo = (
     path: string,
     entity?: string,
-    opts?: {
-      filter?: unknown
-      sortField?: string
-      sortOrder?: 'asc' | 'desc'
-      page?: number
+    opts?: BrowserSelection & {
       commitToActiveTab?: boolean
+      draft?: FilterDraft
     }
   ) => {
     const next = new URLSearchParams(searchParams)
@@ -467,18 +503,18 @@ export function ServiceDataBrowser() {
     else next.delete('entity')
     setSearchParams(next, { replace: true })
 
-    const nextFilter = opts?.filter
-    const nextFilterInput =
-      typeof opts?.filter === 'string' ? (opts.filter as string) : ''
-    const nextSortField = opts?.sortField ?? ''
-    const nextSortOrder = opts?.sortOrder ?? 'asc'
-    const nextPage = opts?.page ?? 1
-
-    setDataFilter(nextFilter)
-    setDataFilterInput(nextFilterInput)
-    setDataSortField(nextSortField)
-    setDataSortOrder(nextSortOrder)
-    setPage(nextPage)
+    const { tab, filterInput, filterFormData } = browserSelection(
+      path,
+      entity,
+      opts,
+      opts?.draft
+    )
+    setDataFilter(tab.filter)
+    setDataFilterInput(filterInput)
+    setFilterFormData(filterFormData)
+    setDataSortField(tab.sortField ?? '')
+    setDataSortOrder(tab.sortOrder ?? 'asc')
+    setPage(tab.page)
     // Restoring a tab is the one path that sets a page other than 1, so the
     // `page === 1` reset effect does not cover it. Without this, reopening a
     // tab saved at page 5 kept whatever offset the previous tab left behind and
@@ -486,37 +522,37 @@ export function ServiceDataBrowser() {
     // silently-wrong-data failure the paging fix exists to remove. Uniform
     // pages are the right assumption *here*, because a restore has no earlier
     // response to have been truncated.
-    setDataOffset((nextPage - 1) * pageSize)
+    setDataOffset((tab.page - 1) * pageSize)
 
-    if (opts?.commitToActiveTab !== false) {
-      commitActiveTab({
-        path,
-        entity: entity || undefined,
-        filter: nextFilter,
-        sortField: nextSortField || undefined,
-        sortOrder: nextSortField ? nextSortOrder : undefined,
-        page: nextPage,
-      })
-    }
+    if (opts?.commitToActiveTab !== false) commitActiveTab(tab)
   }
 
   // Tab handlers. We pass `commitToActiveTab: false` so navigateTo does not
   // clobber the target tab with the (still reconciling) outgoing state.
+  const activateTab = (tab: BrowserTab, closingCurrent = false) => {
+    const draft = switchFilterDraft(
+      inactiveDrafts.current,
+      activeTabId,
+      tab.id,
+      closingCurrent
+        ? undefined
+        : { filterInput: dataFilterInput, filterFormData }
+    )
+    setActiveTabId(tab.id)
+    navigateTo(tab.path, tab.entity, {
+      ...tab,
+      commitToActiveTab: false,
+      draft,
+    })
+  }
   const handleActivateTab = (tabId: string) => {
     const tab = tabs.find((t) => t.id === tabId)
-    if (!tab) return
-    setActiveTabId(tabId)
-    navigateTo(tab.path, tab.entity, {
-      filter: tab.filter,
-      sortField: tab.sortField,
-      sortOrder: tab.sortOrder,
-      page: tab.page,
-      commitToActiveTab: false,
-    })
+    if (tab) activateTab(tab)
   }
   const handleCloseTab = (tabId: string) => {
     const idx = tabs.findIndex((t) => t.id === tabId)
     if (idx === -1) return
+    inactiveDrafts.current.delete(tabId)
     // Drop this tab's remembered scroll offset — a closed tab's position is
     // meaningless, and without this the keys accumulate for the session.
     try {
@@ -528,35 +564,20 @@ export function ServiceDataBrowser() {
     if (next.length === 0) {
       const fresh: BrowserTab = { id: makeTabId(), path: '' }
       setTabs([fresh])
-      setActiveTabId(fresh.id)
-      navigateTo('', undefined, { commitToActiveTab: false })
+      activateTab(fresh, true)
       return
     }
     setTabs(next)
     if (tabId === activeTabId) {
-      const fallback = next[Math.max(0, idx - 1)]
-      setActiveTabId(fallback.id)
-      navigateTo(fallback.path, fallback.entity, {
-        filter: fallback.filter,
-        sortField: fallback.sortField,
-        sortOrder: fallback.sortOrder,
-        page: fallback.page,
-        commitToActiveTab: false,
-      })
+      activateTab(next[Math.max(0, idx - 1)], true)
     }
-  }
-  const handleNewTab = () => {
-    const fresh: BrowserTab = { id: makeTabId(), path: '' }
-    setTabs((prev) => [...prev, fresh])
-    setActiveTabId(fresh.id)
-    navigateTo('', undefined, { commitToActiveTab: false })
   }
   const handleOpenInNewTab = (path: string, entity?: string) => {
     const fresh: BrowserTab = { id: makeTabId(), path, entity }
     setTabs((prev) => [...prev, fresh])
-    setActiveTabId(fresh.id)
-    navigateTo(path, entity, { commitToActiveTab: false })
+    activateTab(fresh)
   }
+  const handleNewTab = () => handleOpenInNewTab('')
 
   // Saved-view handlers
   const handlePinCurrentView = () => {
@@ -1071,7 +1092,7 @@ export function ServiceDataBrowser() {
         label: service?.service?.name || 'Service',
         href: `/storage/${id}`,
       },
-      { label: 'Browse Data', href: `/storage/${id}/browse` },
+      { label: 'Browse data', href: `/storage/${id}/browse` },
     ]
 
     // Break down path into clickable segments
@@ -1100,7 +1121,7 @@ export function ServiceDataBrowser() {
   }, [setBreadcrumbs, id, service, selectedPath, selectedEntity])
 
   usePageTitle(
-    `${service?.service?.name || 'Service'} - ${selectedEntity || selectedPath || 'Browse Data'}`
+    `${service?.service?.name || 'Service'} - ${selectedEntity || selectedPath || 'Browse data'}`
   )
 
   // Toggle tree node expansion
@@ -1343,10 +1364,9 @@ export function ServiceDataBrowser() {
         !hasLoadedChildren
 
       if (isLeafContainer) {
-        // Update URL params - use replace to avoid page reload
-        setSearchParams({ path: node.path }, { replace: true })
-        setPage(1)
-        commitActiveTab({ path: node.path, entity: undefined, page: 1 })
+        if (node.path !== selectedPath || selectedEntity) {
+          navigateTo(node.path)
+        }
 
         // Don't expand in tree, just select it
         // The main content area will show the entities table via ContainerEntitiesView
@@ -1389,9 +1409,7 @@ export function ServiceDataBrowser() {
           }
         } else {
           // Different container - select it and expand if not already expanded
-          setSearchParams({ path: node.path }, { replace: true })
-          setPage(1)
-          commitActiveTab({ path: node.path, entity: undefined, page: 1 })
+          navigateTo(node.path)
 
           // If not currently expanded, expand it
           if (!isCurrentlyExpanded) {
@@ -1419,17 +1437,10 @@ export function ServiceDataBrowser() {
         }
       }
     } else if (node.type === 'entity') {
-      // Update URL params for entity selection - use replace to avoid page reload
       const parentPath = node.path.split('/').slice(0, -1).join('/')
-      setSearchParams(
-        {
-          path: parentPath,
-          entity: node.name,
-        },
-        { replace: true }
-      )
-      setPage(1)
-      commitActiveTab({ path: parentPath, entity: node.name, page: 1 })
+      if (parentPath !== selectedPath || node.name !== selectedEntity) {
+        navigateTo(parentPath, node.name)
+      }
 
       // Close sidebar on mobile when selecting an entity
       if (window.innerWidth < 768) {
@@ -1576,26 +1587,23 @@ export function ServiceDataBrowser() {
   // doesn't flash a lone spinner on an empty canvas.
   if (serviceLoading || rootLoading || explorerSupportLoading) {
     return (
-      <div className="flex-1 overflow-hidden flex flex-col">
-        {/* Header */}
-        <div className="p-4 md:p-6 pb-0">
-          <div className="flex items-center gap-3 mb-4">
-            <Skeleton className="h-9 w-9 rounded-md" />
-            <Skeleton className="h-8 w-8 rounded-full" />
-            <div className="flex flex-col gap-2 flex-1 min-w-0">
-              <Skeleton className="h-6 w-64 max-w-full" />
-              <Skeleton className="h-4 w-48 max-w-full hidden sm:block" />
-            </div>
-            <div className="hidden md:flex items-center gap-2">
-              <Skeleton className="h-8 w-20" />
-              <Skeleton className="h-8 w-16" />
-              <Skeleton className="h-8 w-16" />
-            </div>
+      <PageContainer
+        className="flex h-full min-h-0 flex-col overflow-hidden"
+        innerClassName="flex min-h-0 flex-1 flex-col"
+      >
+        <div className="flex items-center gap-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-2">
+            <Skeleton className="h-6 w-64 max-w-full" />
+            <Skeleton className="hidden h-4 w-48 max-w-full sm:block" />
+          </div>
+          <div className="hidden items-center gap-2 md:flex">
+            <Skeleton className="h-8 w-20" />
+            <Skeleton className="h-8 w-16" />
           </div>
         </div>
 
         {/* Main content area with sidebar */}
-        <div className="flex-1 flex gap-0 md:gap-6 px-0 md:px-6 pb-0 md:pb-6 min-h-0 overflow-hidden">
+        <div className="flex min-h-0 flex-1 gap-0 overflow-hidden md:gap-6">
           {/* Sidebar skeleton */}
           <div className="hidden md:block w-80 flex-shrink-0">
             <Card className="h-full flex flex-col">
@@ -1634,7 +1642,7 @@ export function ServiceDataBrowser() {
           </div>
 
           {/* Main content skeleton */}
-          <div className="flex-1 flex flex-col min-w-0 px-4 md:px-0">
+          <div className="flex min-w-0 flex-1 flex-col">
             <div className="flex-1 overflow-y-auto space-y-6 pt-2">
               {/* Entity info card */}
               <Card>
@@ -1708,15 +1716,15 @@ export function ServiceDataBrowser() {
             </div>
           </div>
         </div>
-      </div>
+      </PageContainer>
     )
   }
 
   // Error state - Service load error
   if (serviceError || !service) {
     return (
-      <div className="flex-1 overflow-auto">
-        <div className="p-6">
+      <PageContainer>
+        <div>
           <Alert variant="destructive">
             <AlertCircle className="h-4 w-4" />
             <AlertDescription>
@@ -1729,48 +1737,27 @@ export function ServiceDataBrowser() {
             <Link to="/storage">All storage services</Link>
           </Button>
         </div>
-      </div>
+      </PageContainer>
     )
   }
 
   // Error state - Root containers error
   if (rootContainersError) {
     const error = rootContainersError as any
-    const errorTitle = error?.title || 'Connection Error'
+    const errorTitle = error?.title || 'Connection error'
     const errorDetail =
       error?.detail ||
       'Failed to connect to the service. Please check the service status and try again.'
 
     return (
-      <div className="flex-1 overflow-hidden flex flex-col">
-        {/* Header */}
-        <div className="p-6 pb-0">
-          <div className="flex items-center gap-3 mb-4">
-            <Button
-              aria-label="Back"
-              variant="ghost"
-              size="icon"
-              onClick={() => navigate(`/storage/${id}`)}
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-            <ServiceLogo
-              service={service.service.service_type}
-              className="h-8 w-8"
-            />
-            <div className="flex flex-col">
-              <h1 className="text-2xl font-semibold">
-                {service.service.name} - Data Browser
-              </h1>
-              <p className="text-sm text-muted-foreground">
-                Explore containers and browse data
-              </p>
-            </div>
-          </div>
-        </div>
+      <PageContainer
+        className="flex h-full min-h-0 flex-col"
+        innerClassName="flex min-h-0 flex-1 flex-col"
+      >
+        <DataBrowserHeader name={service.service.name} />
 
         {/* Error state */}
-        <div className="flex-1 flex items-center justify-center p-6">
+        <div className="flex flex-1 items-center justify-center">
           <Card className="max-w-2xl w-full">
             <CardHeader className="text-center">
               <div className="mx-auto mb-4 h-16 w-16 rounded-full bg-destructive/10 flex items-center justify-center">
@@ -1799,55 +1786,34 @@ export function ServiceDataBrowser() {
                   className="gap-2"
                 >
                   <ArrowLeft className="h-4 w-4" />
-                  Back to Service
+                  Back to service
                 </Button>
               </div>
             </CardContent>
           </Card>
         </div>
-      </div>
+      </PageContainer>
     )
   }
 
   // Check if explorer is supported
   if (explorerSupport && !explorerSupport.supported) {
     return (
-      <div className="flex-1 overflow-hidden flex flex-col">
-        {/* Header */}
-        <div className="p-6 pb-0">
-          <div className="flex items-center gap-3 mb-4">
-            <Button
-              aria-label="Back"
-              variant="ghost"
-              size="icon"
-              onClick={() => navigate(`/storage/${id}`)}
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-            <ServiceLogo
-              service={service.service.service_type}
-              className="h-8 w-8"
-            />
-            <div className="flex flex-col">
-              <h1 className="text-2xl font-semibold">
-                {service.service.name} - Data Browser
-              </h1>
-              <p className="text-sm text-muted-foreground">
-                Explore containers and browse data
-              </p>
-            </div>
-          </div>
-        </div>
+      <PageContainer
+        className="flex h-full min-h-0 flex-col"
+        innerClassName="flex min-h-0 flex-1 flex-col"
+      >
+        <DataBrowserHeader name={service.service.name} />
 
         {/* Empty state */}
-        <div className="flex-1 flex items-center justify-center p-6">
+        <div className="flex flex-1 items-center justify-center">
           <Card className="max-w-2xl w-full">
             <CardHeader className="text-center">
               <div className="mx-auto mb-4 h-16 w-16 rounded-full bg-muted flex items-center justify-center">
                 <Database className="h-8 w-8 text-muted-foreground" />
               </div>
               <CardTitle className="text-xl">
-                Data Explorer Not Available
+                Data explorer not available
               </CardTitle>
               <CardDescription className="text-base mt-2">
                 The data explorer is not supported for{' '}
@@ -1872,52 +1838,35 @@ export function ServiceDataBrowser() {
                 className="gap-2"
               >
                 <ArrowLeft className="h-4 w-4" />
-                Back to Service
+                Back to service
               </Button>
             </CardContent>
           </Card>
         </div>
-      </div>
+      </PageContainer>
     )
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      {/* Header */}
-      <div className="p-4 md:p-6 pb-0">
-        <div className="flex items-center gap-3 mb-4">
-          <Button
-            aria-label="Back"
-            variant="ghost"
-            size="icon"
-            onClick={() => navigate(`/storage/${id}`)}
-          >
-            <ArrowLeft className="h-4 w-4" />
-          </Button>
-          {/* Mobile sidebar toggle */}
-          <Button
-            variant="ghost"
-            size="icon"
-            className="md:hidden"
-            aria-label="Toggle containers sidebar"
-            aria-expanded={isSidebarOpen}
-            onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-          >
-            <Menu className="h-4 w-4" />
-          </Button>
-          <ServiceLogo
-            service={service.service.service_type}
-            className="h-8 w-8"
-          />
-          <div className="flex flex-col flex-1 min-w-0">
-            <h1 className="text-xl md:text-2xl font-semibold truncate">
-              {service.service.name} - Data Browser
-            </h1>
-            <p className="text-xs md:text-sm text-muted-foreground hidden sm:block">
-              Explore containers and browse data
-            </p>
-          </div>
-          <div className="flex items-center gap-1 flex-shrink-0">
+    <PageContainer
+      className="flex h-full min-h-0 flex-col overflow-hidden"
+      innerClassName="flex min-h-0 flex-1 flex-col"
+    >
+      <DataBrowserHeader
+        name={service.service.name}
+        actions={
+          <>
+            {/* Mobile sidebar toggle */}
+            <Button
+              variant="ghost"
+              size="icon"
+              className="md:hidden"
+              aria-label="Toggle containers sidebar"
+              aria-expanded={isSidebarOpen}
+              onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+            >
+              <Menu className="h-4 w-4" />
+            </Button>
             <Button
               variant="outline"
               size="sm"
@@ -1959,9 +1908,9 @@ export function ServiceDataBrowser() {
                 {copyLinkFeedback ? 'Copied' : 'Link'}
               </span>
             </Button>
-          </div>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {/* Main content area with sidebar */}
       {renderShell(
@@ -1975,7 +1924,7 @@ export function ServiceDataBrowser() {
             ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}
             transition-transform duration-300 ease-in-out
             fixed top-0 left-0 z-40
-            w-full h-full flex-shrink-0 px-4
+            h-full w-[85%] max-w-sm flex-shrink-0 bg-background px-4
           `
               : 'h-full w-full min-w-0'
           }
@@ -1983,10 +1932,10 @@ export function ServiceDataBrowser() {
           {/* Flush rail rather than a card: the tree is primary navigation,
               not a standalone object, and a card here only added a border,
               ~90px of chrome and a second scroll container. */}
-          <div className="h-full flex flex-col border-r bg-background">
+          <div className="flex h-full flex-col bg-background">
             {/* Search first — with dozens of tables per schema, filtering is
                 the fast path and expanding the tree is the slow one. */}
-            <div className="p-3">
+            <div className="pb-3 max-md:pt-3 md:pr-3">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-2 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <input
@@ -2035,7 +1984,10 @@ export function ServiceDataBrowser() {
                   </Button>
                 </div>
               )}
-              <div tabIndex={0} className="h-full overflow-auto px-4 pb-4 pt-2">
+              <div
+                tabIndex={0}
+                className="h-full overflow-auto pb-4 pt-2 md:pr-3"
+              >
                 {getProcessedNodes().length > 0 ? (
                   <TreeView
                     nodes={getProcessedNodes()}
@@ -2082,24 +2034,23 @@ export function ServiceDataBrowser() {
             can shrink below its content, which is what lets the inner
             `overflow-y-auto` own the scroll — and lets the tree rail scroll
             independently of it. */
-        <div
-          key="content"
-          className="flex min-h-0 flex-1 flex-col min-w-0 px-4 md:px-0"
-        >
-          <DataBrowserTabs
-            tabs={tabs}
-            activeTabId={activeTabId}
-            onActivate={handleActivateTab}
-            onClose={handleCloseTab}
-            onNewTab={handleNewTab}
-          />
+        <div key="content" className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="md:mr-3">
+            <DataBrowserTabs
+              tabs={tabs}
+              activeTabId={activeTabId}
+              onActivate={handleActivateTab}
+              onClose={handleCloseTab}
+              onNewTab={handleNewTab}
+            />
+          </div>
           <div
             ref={contentScrollRef}
             onScroll={handleContentScroll}
             // pr-3: now that this pane owns the scroll, its scrollbar sits on
             // the pane edge — without padding the table's right border and the
             // row values butt straight up against it.
-            className="min-h-0 flex-1 overflow-y-auto pt-2 pr-3"
+            className="min-h-0 flex-1 overflow-y-auto pt-2 md:pr-3"
           >
             {selectedEntity ? (
               // Show entity data
@@ -2196,7 +2147,7 @@ export function ServiceDataBrowser() {
               // Show welcome message
               <Card>
                 <CardHeader>
-                  <CardTitle>Welcome to Data Browser</CardTitle>
+                  <CardTitle>Welcome to the data browser</CardTitle>
                   <CardDescription>
                     Select a container from the sidebar to get started
                   </CardDescription>
@@ -2234,7 +2185,7 @@ export function ServiceDataBrowser() {
           setPage(1)
         }}
       />
-    </div>
+    </PageContainer>
   )
 }
 
@@ -3172,54 +3123,26 @@ function ContainerEntitiesView({
                                     variant="ghost"
                                     size="sm"
                                     className="h-8 px-2"
-                                    onClick={async () => {
-                                      try {
-                                        const response = await downloadObject({
-                                          path: {
-                                            service_id: parseInt(serviceId),
-                                            path: containerPath,
-                                            entity: entity.name,
-                                          },
-                                        })
-
-                                        // Ensure we have a Blob
-                                        let blob: Blob
-                                        const data = response.data as any
-                                        if (data instanceof Blob) {
-                                          blob = data
-                                        } else if (typeof data === 'string') {
-                                          // Convert string to Blob
-                                          blob = new Blob([data], {
-                                            type: 'application/octet-stream',
-                                          })
-                                        } else if (data) {
-                                          // Convert other data types to JSON string then Blob
-                                          const jsonStr = JSON.stringify(data)
-                                          blob = new Blob([jsonStr], {
-                                            type: 'application/json',
-                                          })
-                                        } else {
-                                          throw new Error(
-                                            'No data received from server'
-                                          )
-                                        }
-
-                                        const url =
-                                          window.URL.createObjectURL(blob)
-                                        const a = document.createElement('a')
-                                        a.href = url
-                                        a.download = entity.name
-                                        document.body.appendChild(a)
-                                        a.click()
-                                        window.URL.revokeObjectURL(url)
-                                        document.body.removeChild(a)
-                                      } catch (error) {
-                                        console.error(
-                                          'Failed to download object:',
-                                          error
-                                        )
-                                      }
-                                    }}
+                                    onClick={() =>
+                                      downloadServiceObject({
+                                        fetchObject: async () =>
+                                          (
+                                            await downloadObject({
+                                              path: {
+                                                service_id: parseInt(serviceId),
+                                                path: containerPath,
+                                                entity: entity.name,
+                                              },
+                                              parseAs: 'blob',
+                                              throwOnError: true,
+                                            })
+                                          ).data,
+                                        save: saveBlobInBrowser,
+                                        reportFailure: (title, description) =>
+                                          toast.error(title, { description }),
+                                        fileName: entity.name,
+                                      })
+                                    }
                                     title="Download"
                                   >
                                     <Download className="h-4 w-4" />
@@ -3231,7 +3154,7 @@ function ContainerEntitiesView({
                                     onClick={() => {
                                       setSelectedEntityForInfo(entity.name)
                                     }}
-                                    title="View Info"
+                                    title="View info"
                                   >
                                     <Eye className="h-4 w-4" />
                                   </Button>
@@ -3444,7 +3367,7 @@ function ContainerEntitiesView({
                           entityInfo.row_count !== undefined && (
                             <div>
                               <div className="text-sm font-medium text-muted-foreground">
-                                Row Count
+                                Row count
                               </div>
                               <div className="text-lg font-semibold">
                                 {entityInfo.row_count.toLocaleString()}
@@ -3686,32 +3609,24 @@ function EntityDataView({
 
     try {
       setIsDownloading(true)
-
-      // Construct the download URL using the correct endpoint
-      const downloadUrl = `/api/external-services/${serviceId}/query/containers/${containerPath}/entities/${entityName}/download`
-
-      // Fetch the file as a stream
-      const response = await fetch(downloadUrl)
-
-      if (!response.ok) {
-        throw new Error(`Download failed: ${response.statusText}`)
-      }
-
-      // Get the blob from the response
-      const blob = await response.blob()
-
-      // Create a download link
-      const url = window.URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = entityName
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      window.URL.revokeObjectURL(url)
-    } catch (error) {
-      console.error('Download failed:', error)
-      // You might want to show a toast notification here
+      await downloadServiceObject({
+        fetchObject: async () =>
+          (
+            await downloadObject({
+              path: {
+                service_id: parseInt(serviceId),
+                path: containerPath,
+                entity: entityName,
+              },
+              parseAs: 'blob',
+              throwOnError: true,
+            })
+          ).data,
+        save: saveBlobInBrowser,
+        reportFailure: (title, description) =>
+          toast.error(title, { description }),
+        fileName: entityName,
+      })
     } finally {
       setIsDownloading(false)
     }
@@ -3934,7 +3849,7 @@ function EntityDataView({
                       </div>
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium text-muted-foreground">
-                          Content Type
+                          Content type
                         </p>
                         <p className="text-base font-mono break-all">
                           {(entityInfo as any).metadata.content_type}
@@ -3951,7 +3866,7 @@ function EntityDataView({
                       </div>
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium text-muted-foreground">
-                          Last Modified
+                          Last modified
                         </p>
                         <p className="text-base font-mono break-all">
                           {formatDate(
@@ -3987,7 +3902,7 @@ function EntityDataView({
                       </div>
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium text-muted-foreground">
-                          Storage Class
+                          Storage class
                         </p>
                         <p className="text-base font-mono break-all">
                           {(entityInfo as any).metadata.storage_class}
@@ -4182,7 +4097,7 @@ function EntityDataView({
                     size="default"
                     className="px-6"
                   >
-                    Apply Filter
+                    Apply filter
                   </Button>
                   {appliedFilter !== undefined && (
                     <Button

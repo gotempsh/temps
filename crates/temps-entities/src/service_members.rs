@@ -45,6 +45,11 @@ pub struct Model {
     /// Most recent error seen by the background provisioning task. Set
     /// only when `status = 'failed'` so the UI can surface why.
     pub provisioning_error: Option<String>,
+    /// When Temps force-dropped this data member from the pg_auto_failover
+    /// monitor while it was lost with its node and no writable primary was
+    /// left. NULL for a member never dropped. A dropped member cannot rejoin
+    /// as it is, so its node's recovery leaves it marked lost.
+    pub monitor_dropped_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

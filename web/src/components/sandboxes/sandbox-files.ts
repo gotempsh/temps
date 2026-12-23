@@ -282,6 +282,10 @@ export function filesUnavailableReason(sandbox: {
   lifecycle?: string
 }): string | null {
   if (sandbox.status === 'destroyed') return 'This sandbox has been destroyed.'
+  // The sandbox API reports a removal in progress as `stopping`.
+  if (sandbox.status === 'stopping' || sandbox.status === 'removal_pending') {
+    return 'This sandbox is being removed.'
+  }
   if (sandbox.status === 'stopped' && sandbox.lifecycle !== 'workspace') {
     return 'This sandbox is stopped. Resume it to read or write files.'
   }

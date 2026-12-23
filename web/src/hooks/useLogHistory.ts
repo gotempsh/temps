@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { client } from '@/api/client/client.gen'
+import { searchLogs } from '@/api/client/sdk.gen'
+import type { SearchLogsRequest } from '@/api/client/types.gen'
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -71,11 +72,18 @@ export interface SearchLogsResponse {
   /** Oldest first, so a terminal-style viewer appends newer lines at the bottom. */
   lines: LogSearchLine[]
   /**
-   * Keyset cursor for the next (older) page. `null` genuinely means there is
-   * nothing older — the indexed store has no scan budget to exhaust, so there
-   * is no "partial results" state to report.
+   * Keyset cursor for the next (older) page; `null` means the window has been
+   * read to its start. A page may carry a cursor and no lines: the server's
+   * search budget ran out before it found a match (see `partial`).
    */
   next_cursor: string | null
+  /**
+   * The search budget ran out before this page could be proven complete, so
+   * counts so far are a lower bound. `next_cursor` resumes the scan.
+   */
+  partial: boolean
+  /** How far back a partial page got before the budget ran out. */
+  scanned_back_to?: string | null
   /** Full set of sources for the scope (first page only). */
   available_sources?: LogSource[]
 }
@@ -111,10 +119,16 @@ export interface LogSearchParams {
 
 // ── API call ───────────────────────────────────────────────────────────
 
-async function searchLogs(
+/**
+ * Fetch one page of `POST /logs/search`. Shared by the first-page query and
+ * every "load older" continuation so both send the same filters (a cursor is
+ * only valid for the exact filter set it was issued for) and both surface the
+ * server's Problem detail on failure.
+ */
+export async function fetchLogSearchPage(
   params: LogSearchParams
 ): Promise<SearchLogsResponse> {
-  const body: Record<string, unknown> = {
+  const body: SearchLogsRequest = {
     project_id: params.projectId,
   }
 
@@ -134,11 +148,7 @@ async function searchLogs(
   if (params.containerIds?.length) body.container_ids = params.containerIds
   if (params.nodeIds?.length) body.node_ids = params.nodeIds
 
-  const response = await client.post({
-    url: '/logs/search',
-    body,
-    security: [{ scheme: 'bearer', type: 'http' }],
-  })
+  const response = await searchLogs({ body })
 
   // When the server returns a non-2xx status and throwOnError is false the
   // hey-api client resolves with { data: undefined }.  Throw explicitly so
@@ -178,7 +188,7 @@ export function useLogHistory(params: LogSearchParams, enabled = true) {
       params.containerIds,
       params.nodeIds,
     ],
-    queryFn: () => searchLogs(params),
+    queryFn: () => fetchLogSearchPage(params),
     enabled:
       enabled && (!!params.projectId || params.externalServiceId != null),
     staleTime: 1000 * 30, // 30 seconds
@@ -221,7 +231,7 @@ export function useLogHistoryInfinite(
       params.refreshKey,
     ],
     queryFn: ({ pageParam }) =>
-      searchLogs({ ...params, cursor: pageParam ?? undefined }),
+      fetchLogSearchPage({ ...params, cursor: pageParam ?? undefined }),
     initialPageParam: undefined as string | undefined,
     // lastPage is the most recently fetched (oldest) page; its next_cursor
     // points at the next-older page. Undefined stops the "load older" walk.

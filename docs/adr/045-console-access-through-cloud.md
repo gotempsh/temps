@@ -85,7 +85,7 @@ underneath it is not reusable as-is:
 1. **It buffers.** `.oneshot()` then `.collect().await.to_bytes()`
    (`host_api.rs:441–451`), capped at `MAX_RESPONSE_BYTES = 8 MiB`
    (`host_api.rs:65`) / `MAX_CALL_BODY_BYTES = 32 MiB`
-   (`crates/temps-core/src/external_plugin/channel.rs:401`). A log tail
+   (`crates/temps-plugin-protocol/src/channel.rs:401`). A log tail
    never completes; buffering it just hangs forever.
 2. **No WebSocket-upgrade concept.** A `oneshot` call returns one
    `Response`; there is nothing for the raw duplex byte stream a `101`
@@ -343,7 +343,7 @@ the console-proxy `Hello` completes, Cloud sends `ConsoleOidcConfig
 rest immediately like every other provider's secret,
 `scopes = "openid email profile temps_cloud_instance_role"`,
 `template = "temps_cloud"` (a UI hint), `jit_provisioning = true`,
-`trust_idp_email = true`. **`ConsoleOidcConfig` is re-sent on every
+`trust_idp_email = false`. **`ConsoleOidcConfig` is re-sent on every
 reconnect, and the upsert is idempotent** (same shape as
 `create_provider`/`update_provider` already support for an operator editing
 a provider by hand) — an instance that was offline for a client-secret
@@ -355,19 +355,18 @@ from *its* side, and the instance runs exactly the disconnect/revoke
 sequence below — the same code path §5's local toggle uses, just triggered
 remotely.
 
-`trust_idp_email = true` is deliberate: the `email_verified` gate exists to
-stop an attacker self-registering at an arbitrary IdP with a victim's email
-(`oidc_service.rs:761–797`). Reaching this exchange at all already required
-operator-level access to the Cloud account this instance is enrolled
-under — the same carve-out `trust_idp_email`'s own doc comment describes
-for admin-controlled corporate IdPs (`oidc_providers.rs:27–34`).
+Cloud-managed providers require an affirmative `email_verified` claim for every
+login, including an already linked subject. Instance enrollment and a resource
+role do not establish email ownership. Reconnect converges older managed rows
+to `trust_idp_email = false`; resolution enforces this rule before reconnect
+as well. Ordinary operator-configured IdPs retain their explicit trust setting.
 
 **Claim mapping.** `sub` = the Cloud account's stable id — the same id for
 that person on every instance they administer, so `resolve_user`'s existing
 `(provider_id, subject)` fast path (`oidc_service.rs:744–753`) gives each
 Cloud account its own local user row and its own audit trail on this
 instance, never a shared "cloud-admin" account. `email` = the Cloud
-account's email, taken under `trust_idp_email` as described above. A custom
+account's email, accepted only with affirmative verification evidence. A custom
 claim, `temps_cloud_instance_role`, carries this account's role on *this
 specific instance* (Cloud-computed, since one account can be owner of one
 linked instance and unrelated to another) — distinct from the generic
@@ -816,6 +815,51 @@ instance, and quota behaviour (head-sampling, never silent drops) applies.
 
 ---
 
+## Amendment 3: the bootstrap file also names the plane's address
+
+**Date:** 2026-12-02 · **Amends:** Amendment 1 §1 (what the file changes)
+
+### What was wrong
+
+Temps Cloud serves a hosted plane's console at `https://<plane id>.<console
+domain>`, but the plane does not know that. `external_url` starts unset, so
+links in emails, OAuth redirects, webhook URLs and the API address given to
+deployed apps are all `http://localho.st`. Nobody who signs up for a hosted
+plane can be expected to find that setting.
+
+### Decision
+
+1. The file gains an optional `"external_url": "https://<console host>"`. A
+   file without it, or with a `null`, names no address.
+2. **The operator's value stands.** `external_url` is written only while it is
+   unset, or still what Cloud supplied last (`cloud.supplied_external_url`,
+   which no settings request can set). Another value is kept for good. Clearing
+   it hands it back to the next file: on the next upgrade, or on the next start of
+   a plane whose host delivers the file on every start.
+3. Only a bare `https` origin with a host name is stored, and only when nothing
+   on the instance claims that hostname: the route table is asked what it serves
+   there, generated environment hostnames included, and project and environment
+   domains, custom routes and status pages are checked under the lock their
+   claims take. A route table that cannot answer leaves the address unset.
+4. It is applied **after** the console-access part and never fails it. A refused
+   or failed address is logged with the remedy (set one in Settings), and the
+   write is audited as `CLOUD_EXTERNAL_URL_SUPPLIED` (actor: unattended
+   bootstrap). Settings says when the saved value is Cloud's.
+5. **`public_ingress_url` is left unset.** It falls back to `external_url`, so
+   callbacks already go to the console host. Set to the console host, it would
+   become a callback-only hostname the day the operator changed `external_url`,
+   and lock them out of the console at the address Temps Cloud opens.
+6. **Self-hosted is unchanged.** No file, no change.
+
+### Alternative not chosen
+
+Asking for the address over the management channel also lets Cloud change it
+between upgrades. It needs a protocol message, a revision in heartbeat
+acknowledgements and an answer in Cloud's hub, and the address arrives after the
+console is already serving. The file needs none of that.
+
+---
+
 ## References
 
 - `crates/temps-cloud-protocol/src/lib.rs`, `messages.rs` — `Capability`, `Hello`, `Envelope`, `Heartbeat`, `StatusRequest`, `EnrollResponse`
@@ -826,5 +870,26 @@ instance, and quota behaviour (head-sampling, never silent drops) applies.
 - `crates/temps-auth/src/rate_limit.rs:112–128` — `auth_rate_limit_middleware`, verified to already key on `resolve_client_ip`, not the raw peer socket
 - `crates/temps-auth/src/oidc_service.rs`, `oidc_handler.rs`, `audit.rs` — `OidcService`, `resolve_user`, `evaluate_role`, `trust_idp_email`, existing audit types
 - `crates/temps-entities/src/s3_sources.rs`, `m20260830_000001_add_managed_by_cloud_to_s3_sources.rs` — the `managed_by_cloud` precedent
-- `crates/temps-core/src/app_settings.rs:249–312` — `CloudSettings`; `web/src/pages/settings/CloudSettingsPage.tsx` — switches this ADR's joins
+- `crates/temps-config/src/app_settings/mod.rs:249–312` — `CloudSettings`; `web/src/pages/settings/CloudSettingsPage.tsx` — switches this ADR's joins
 - ADR-039 (capability negotiation), ADR-040 (compromised-Cloud trust boundary this ADR extends), ADR-044 (provisioning/disconnect ordering this ADR's OIDC lifecycle follows)
+
+### Browser-bound callback correlation
+
+Every OIDC login start, including the Cloud-managed start route, sets a
+short-lived HttpOnly, SameSite=Lax cookie that seals the attempt's `state`
+with `CookieCrypto`. Its name is derived from a hash of the `state`
+(`__Host-oidc_login_<hash>` over HTTPS, with Secure, Path=/ and no Domain;
+`oidc_login_<hash>` over plain HTTP), so concurrent logins in several tabs
+coexist and the name reveals nothing. The callback requires that cookie to
+decrypt to exactly the `state` it carries before the state is consumed or the
+code is exchanged: copying an authorization callback into another browser
+cannot sign that browser in or consume the genuine attempt. The stored state
+remains atomically single-use and expires at its deadline.
+
+Login redirects and callback responses are `Cache-Control: no-store` and
+`Referrer-Policy: no-referrer`. Provider error descriptions and
+token-verification details are excluded from callback diagnostics, and the
+login `state` never appears in an error message or problem detail: operators
+see fixed reason codes, plus the provider's `error` code only when it is one of
+the registered OAuth/OIDC codes. Password login and
+local recovery remain independent of this flow, including during a Cloud outage.

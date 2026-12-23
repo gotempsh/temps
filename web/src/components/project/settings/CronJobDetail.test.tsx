@@ -9,8 +9,14 @@ import {
   getCronByIdOptions,
   getCronExecutionsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { CronExecutionInfo, CronInfo, ProjectResponse } from '@/api/client'
+import type {
+  CronExecutionInfo,
+  CronInfo,
+  CronRunState,
+  ProjectResponse,
+} from '@/api/client'
 import { CronJobDetail } from './CronJobDetail'
+import { executionStatus } from './cronExecutionStatus'
 
 const path = { project_id: 1, env_id: 2, cron_id: 3 }
 const cronOptions = getCronByIdOptions({ path })
@@ -24,6 +30,10 @@ const cron: CronInfo = {
   environment_id: 2,
   path: '/tasks/cleanup',
   schedule: '0 * * * *',
+  mode: 'http',
+  concurrency_policy: 'forbid',
+  retry_limit: 0,
+  has_workflow_input: false,
   next_run: null,
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
@@ -35,6 +45,7 @@ const execution: CronExecutionInfo = {
   headers: '{}',
   response_time_ms: 250,
   status_code: 200,
+  state: 'succeeded',
   url: 'https://example.test/tasks/cleanup',
 }
 
@@ -96,6 +107,67 @@ function renderPanel({
   return markup
 }
 
+describe('CronJobDetail workflow crons', () => {
+  test('shows the workflow a cron starts and links each execution to its run', () => {
+    const markup = renderPanel({
+      configuration: {
+        ...cron,
+        path: 'workflow:send-digest',
+        mode: 'workflow',
+        workflow: 'send-digest',
+        has_workflow_input: true,
+      },
+      executions: [
+        {
+          ...execution,
+          status_code: 0,
+          state: 'running',
+          workflow_run_id: '00000000-0000-4000-8000-0000000000aa',
+        },
+      ],
+    })
+    expect(markup).toContain('Starts workflow')
+    expect(markup).toContain('send-digest')
+    expect(markup).toContain('with the input set in .temps.yaml')
+    expect(markup).toContain('00000000-0000-4000-8000-0000000000aa')
+    expect(markup).toContain('Running')
+    expect(markup).not.toContain('Status: 0')
+  })
+
+  test('reads a run state before the status code', () => {
+    const at = (state: CronRunState, status_code: number) =>
+      executionStatus({ ...execution, state, status_code })
+    expect(at('running', 0)).toEqual({ tone: 'running', label: 'Running' })
+    expect(at('skipped', 0)).toEqual({ tone: 'idle', label: 'Skipped' })
+    expect(at('succeeded', 200)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(at('failed', 500).tone).toBe('error')
+    expect(at('failed', 0).tone).toBe('error')
+  })
+
+  test('reads an http call from an older server, which reports no state, by its status code', () => {
+    const older = (state: null | undefined, status_code: number) =>
+      executionStatus({
+        ...execution,
+        state: state as unknown as CronRunState,
+        status_code,
+      })
+    expect(older(null, 204)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(undefined, 200)).toEqual({ tone: 'ok', label: 'Success' })
+    expect(older(null, 503)).toEqual({ tone: 'error', label: 'Failed' })
+  })
+
+  test('shows an HTTP call still waiting for its answer as running, without a status or duration', () => {
+    const markup = renderPanel({
+      executions: [
+        { ...execution, status_code: 0, response_time_ms: 0, state: 'running' },
+      ],
+    })
+    expect(markup).toContain('Running')
+    expect(markup).not.toContain('Status: 0')
+    expect(markup).not.toContain('0ms')
+  })
+})
+
 describe('CronJobDetail request states', () => {
   test('renders execution status, timing and failure details in the shared table', () => {
     const markup = renderPanel({
@@ -105,6 +177,7 @@ describe('CronJobDetail request states', () => {
           ...execution,
           id: 5,
           status_code: 503,
+          state: 'failed',
           error_message: 'Service unavailable',
         },
       ],

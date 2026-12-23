@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { basename, join, resolve } from 'node:path'
 import {
   createProject,
   deleteProject,
   deployFromUploadedSource,
   getEnvironments,
+  getSourceDeploymentByUploadRequestId,
   getProject,
   getProjectBySlug,
   inspectDropArchive,
@@ -22,6 +23,8 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
+import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
+import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
   name?: string
@@ -57,40 +60,113 @@ export function slugName(value: string): string {
   return slug || `drop-${Math.random().toString(36).slice(2, 10)}`
 }
 
-export async function zipDirectory(directory: string): Promise<{ data: Buffer; cleanup: () => Promise<void> }> {
-  async function rejectSymlinks(current: string): Promise<void> {
-    for (const entry of await readdir(current, { withFileTypes: true })) {
-      const path = join(current, entry.name)
-      const metadata = await lstat(path)
-      if (metadata.isSymbolicLink()) {
-        throw new Error(`Drop does not follow symbolic links: ${path}`)
+/**
+ * Names never uploaded, whatever an ignore file says: version control,
+ * dependency trees, environment files, keys and OS litter. An ignore file's
+ * `!` rule cannot re-include them.
+ */
+const ALWAYS_LEFT_OUT_DIRECTORIES = new Set(['.git', 'node_modules'])
+function isAlwaysLeftOutFile(name: string): boolean {
+  const lower = name.toLowerCase()
+  return (
+    lower === '.env' ||
+    lower.startsWith('.env.') ||
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower === 'credentials.json' ||
+    lower === '.ds_store'
+  )
+}
+
+/** Ignore files read in every directory, in this order (later rules win). */
+export const DROP_IGNORE_FILES = ['.gitignore', '.tempsignore']
+
+/**
+ * Every file under `root` that `drop` uploads, relative to it, plus what it
+ * leaves out. Honours `.gitignore` and `.tempsignore` (same syntax, read in
+ * every directory) on top of the names that are never uploaded. `skipped`
+ * lists each left-out entry once, without descending into it. A symbolic
+ * link that would be uploaded is an error, as before; an ignored one is
+ * simply left out.
+ */
+export async function collectDropFiles(
+  root: string
+): Promise<{ files: string[]; skipped: string[] }> {
+  const files: string[] = []
+  const skipped: string[] = []
+  const walk = async (relative: string, inherited: IgnoreRule[]): Promise<void> => {
+    const directory = relative ? join(root, relative) : root
+    let rules = inherited
+    for (const ignoreFile of DROP_IGNORE_FILES) {
+      const ignorePath = join(directory, ignoreFile)
+      const metadata = await lstat(ignorePath).catch(() => null)
+      if (metadata?.isFile()) {
+        rules = rules.concat(parseIgnoreFile(await readFile(ignorePath, 'utf8'), relative))
       }
-      if (metadata.isDirectory() && !['.git', 'node_modules'].includes(entry.name)) {
-        await rejectSymlinks(path)
+    }
+    const entries = await readdir(directory, { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const path = relative ? `${relative}/${entry.name}` : entry.name
+      const metadata = await lstat(join(root, path))
+      const isDirectory = metadata.isDirectory()
+      if (
+        (isDirectory && ALWAYS_LEFT_OUT_DIRECTORIES.has(entry.name)) ||
+        (!isDirectory && isAlwaysLeftOutFile(entry.name)) ||
+        isIgnored(rules, path, isDirectory)
+      ) {
+        skipped.push(isDirectory ? `${path}/` : path)
+      } else if (metadata.isSymbolicLink()) {
+        throw new Error(`Drop does not follow symbolic links: ${join(root, path)}`)
+      } else if (isDirectory) {
+        await walk(path, rules)
+      } else if (!metadata.isFile()) {
+        // FIFOs, sockets and devices: reading one can block forever.
+        skipped.push(path)
+      } else if (/[\r\n]/.test(path)) {
+        // Kept out of archives: such a name is almost always a mistake and
+        // some extractors and tools split on line breaks.
+        throw new Error(`Drop cannot package a file whose name contains a line break: ${JSON.stringify(path)}`)
+      } else {
+        files.push(path)
       }
     }
   }
+  await walk('', [])
+  return { files, skipped }
+}
 
-  await rejectSymlinks(directory)
-  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
-  const archivePath = join(temporaryDirectory, 'source.zip')
-  await new Promise<void>((resolvePromise, reject) => {
-    const child = spawn('zip', [
-      '-q', '-r', '-y', archivePath, '.',
-      '-x', '.git/*', '*/.git/*', 'node_modules/*', '*/node_modules/*',
-      '.env', '.env.*', '*/.env', '*/.env.*', '*.pem', '*.key',
-      'credentials.json', '*/credentials.json', '.DS_Store', '*/.DS_Store',
-    ], { cwd: directory, stdio: 'ignore' })
-    child.once('error', reject)
-    child.once('exit', (code) => {
-      if (code === 0) resolvePromise()
-      else reject(new Error(`zip exited with status ${code ?? 'unknown'}`))
-    })
-  })
-  return {
-    data: await readFile(archivePath),
-    cleanup: () => rm(temporaryDirectory, { recursive: true, force: true }),
+export async function zipDirectory(
+  directory: string
+): Promise<{ data: Buffer; skipped: string[]; cleanup: () => Promise<void> }> {
+  const { files, skipped } = await collectDropFiles(directory)
+  if (files.length === 0) {
+    throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
   }
+  // Stream each file through deflate into an archive file: only the
+  // compressed archive is read back, never the raw tree.
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
+  const cleanup = () => rm(temporaryDirectory, { recursive: true, force: true })
+  try {
+    const entries: ZipFileEntry[] = []
+    for (const file of files) {
+      const metadata = await stat(join(directory, file))
+      entries.push({ name: file, path: join(directory, file), mode: metadata.mode, modified: metadata.mtime })
+    }
+    const archivePath = join(temporaryDirectory, 'source.zip')
+    await writeZipFile(archivePath, entries)
+    return { data: await readFile(archivePath), skipped, cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+/** One line per left-out entry, capped so a huge ignored tree does not flood the terminal. */
+export function describeSkipped(skipped: string[], limit = 20): string {
+  const shown = skipped.slice(0, limit).map((path) => `  ${path}`)
+  if (skipped.length > limit) shown.push(`  ... and ${skipped.length - limit} more`)
+  return `Left out of the upload (.gitignore, .tempsignore, or never uploaded):\n${shown.join('\n')}`
 }
 
 /**
@@ -276,10 +352,12 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   startSpinner('Preparing source archive...')
   let cleanup = async () => {}
   let data: Buffer
+  let skipped: string[] = []
   if (isDirectory) {
     const prepared = await zipDirectory(sourcePath)
     data = prepared.data
     cleanup = prepared.cleanup
+    skipped = prepared.skipped
   } else {
     data = await readFile(sourcePath)
   }
@@ -292,6 +370,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   let projectId: number | undefined
   try {
     succeedSpinner(`Prepared ${(data.length / 1024 / 1024).toFixed(2)} MiB ZIP`)
+    if (skipped.length > 0) info(describeSkipped(skipped))
     startSpinner('Detecting project preset...')
     const inspected = await inspectDropArchive({
       client,
@@ -367,7 +446,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     startSpinner(candidate.isStatic ? 'Uploading static site...' : 'Uploading source and starting deployment...')
     const deployForm = new FormData()
     deployForm.append('file', archive, 'source.zip')
-    let deployment: { id: number; slug: string }
+    let deployment: StartedDeployment
     if (candidate.isStatic) {
       const upload = await fetch(`${apiUrl}/projects/${target.id}/upload/static`, {
         method: 'POST', headers, body: deployForm,
@@ -385,24 +464,33 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       if (!response.ok) throw new Error(await response.text())
       deployment = (await response.json()) as { id: number; slug: string }
     } else {
-      const sourceDeployment = await deployFromUploadedSource({
-        client,
-        path: { project_id: target.id, environment_id: environment.id },
-        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      deployment = await deployUploadedSource({
+        projectId: target.id,
+        environmentId: environment.id,
+        archive,
+        uploadRequestId: randomUUID(),
       })
-      if (sourceDeployment.error || !sourceDeployment.data) {
-        throw new Error(JSON.stringify(sourceDeployment.error || 'Deployment returned no data'))
-      }
-      deployment = sourceDeployment.data
+    }
+    const dashboard = `${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`
+    if (deploymentEndedUnsuccessfully(deployment)) {
+      // A lost answer recovered by lookup can find the upload's deployment
+      // already ended: it failed before it started. Report it, `--no-wait`
+      // included, instead of calling it running.
+      failSpinner(`Deployment ${deployment.slug} ${deployment.state} before it started`)
+      if (deployment.failureDetail) warning(`Reason: ${deployment.failureDetail}`)
+      info(`Dashboard: ${dashboard}`)
+      process.exitCode = 1
+      return
     }
     succeedSpinner(`Deployment started: ${deployment.slug}`)
-    info(`Dashboard: ${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`)
+    info(`Dashboard: ${dashboard}`)
     if (options.wait !== false) {
       const result = await watchDeployment({
         projectId: target.id,
         deploymentId: deployment.id,
         timeoutSecs: Number(options.timeout || '600'),
         projectName: target.slug,
+        staticFiles: candidate.isStatic,
       })
       if (!result.success) process.exitCode = 1
     } else {
@@ -410,13 +498,227 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     }
   } catch (error) {
     failSpinner('Drop failed')
-    if (projectId) {
-      const deleted = await deleteProject({ client, path: { id: projectId } })
-      if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
-      else info(`Removed incomplete project ${projectId}`)
-    }
+    if (projectId) await removeIncompleteProject(projectId, error)
     throw error
   } finally {
     await cleanup()
   }
+}
+
+/**
+ * After a failed drop, remove the project this command created for it,
+ * unless the upload's outcome is unknown: the upload may have started a
+ * deployment there, which removing the project would remove too.
+ */
+export async function removeIncompleteProject(
+  projectId: number,
+  error: unknown,
+  remove: (id: number) => Promise<{ error?: unknown }> = (id) =>
+    deleteProject({ client, path: { id } }),
+): Promise<void> {
+  if (error instanceof UploadOutcomeUnknownError) {
+    warning(
+      `Kept project ${projectId}: the upload's outcome is unknown, and it may have started a deployment there. Check the project before dropping again.`
+    )
+    return
+  }
+  const deleted = await remove(projectId)
+  if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
+  else info(`Removed incomplete project ${projectId}`)
+}
+
+/** A deployment a drop started, as the server reports it. */
+export type StartedDeployment = {
+  id: number
+  slug: string
+  state?: string
+  /**
+   * Why the upload's deployment ended before it started, when the server
+   * said so in its answer to the upload (a Problem's detail) and a lookup
+   * then confirmed the deployment ended.
+   */
+  failureDetail?: string
+}
+
+type SourceUploadResult = {
+  data?: StartedDeployment
+  error?: unknown
+  response?: { status: number }
+}
+
+/**
+ * What a Problem Details answer says went wrong: its `detail`, else its
+ * `title`. `undefined` for anything that is not a Problem with either.
+ */
+export function problemDetail(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const { detail, title } = error as { detail?: unknown; title?: unknown }
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (typeof title === 'string' && title.trim()) return title
+  return undefined
+}
+
+/** Whether `deployment` has already ended without succeeding. */
+export function deploymentEndedUnsuccessfully(deployment: StartedDeployment): boolean {
+  return deployment.state === 'failed' || deployment.state === 'cancelled'
+}
+
+/**
+ * The upload's answer was lost and no lookup found the deployment it may have
+ * started: it may have started one, or not. A lookup's 404 only says no
+ * deployment holds the upload's ID yet; the upload can still be validating
+ * the archive or waiting for the environment, and commit after the last
+ * lookup. Nothing it may have created is removed.
+ */
+export class UploadOutcomeUnknownError extends Error {
+  constructor(
+    readonly uploadRequestId: string,
+    cause: unknown,
+    /** Whether a lookup answered that no deployment holds the ID yet. */
+    readonly notFoundYet = false
+  ) {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    super(
+      notFoundYet
+        ? `The source upload's answer was lost (${reason}) and the server had no deployment for upload ${uploadRequestId} yet; the upload may still start one`
+        : `The source upload's answer was lost (${reason}) and the server could not be asked whether upload ${uploadRequestId} started a deployment`
+    )
+    this.name = 'UploadOutcomeUnknownError'
+  }
+}
+
+export interface DeployUploadedSourceOptions {
+  projectId: number
+  environmentId: number
+  archive: Blob
+  /** Sent with the upload and stored on the deployment it starts. */
+  uploadRequestId: string
+  attempts?: number
+  delayMs?: number
+  /** Deadline of one recovery lookup, response body included. */
+  lookupTimeoutMs?: number
+  upload?: (options: {
+    projectId: number
+    environmentId: number
+    archive: Blob
+    uploadRequestId: string
+  }) => Promise<SourceUploadResult>
+  lookup?: (
+    path: {
+      project_id: number
+      environment_id: number
+      upload_request_id: string
+    },
+    signal: AbortSignal
+  ) => Promise<{ data?: StartedDeployment; response?: { status: number } }>
+}
+
+/**
+ * Run `operation` with an abort signal that fires after `timeoutMs`, and
+ * settle with `undefined` at that deadline even if the operation ignores the
+ * signal, so a silent or endlessly streaming answer cannot hold the caller.
+ */
+async function withDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T | undefined> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<undefined>((resolveDeadline) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolveDeadline(undefined)
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([operation(controller.signal).catch(() => undefined), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Upload a source archive and start its deployment.
+ *
+ * The upload carries a client-generated `upload_request_id`. The server
+ * stores the bundle and commits the deployment before it answers, so a lost
+ * answer (a dropped connection, a timeout, a proxy's 5xx) does not mean
+ * nothing started. Before reporting a failure, ask the server for the
+ * deployment this exact upload started, by ID; only a definite refusal of
+ * the upload itself (a 4xx) is a known failure. When no lookup finds the
+ * deployment the outcome stays unknown, a lookup's 404 included: it means
+ * "not committed yet", not "will never be".
+ */
+export async function deployUploadedSource(
+  options: DeployUploadedSourceOptions
+): Promise<StartedDeployment> {
+  const upload =
+    options.upload ??
+    (async ({ projectId, environmentId, archive, uploadRequestId }) =>
+      deployFromUploadedSource({
+        client,
+        path: { project_id: projectId, environment_id: environmentId },
+        query: { upload_request_id: uploadRequestId },
+        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      }))
+  const lookup =
+    options.lookup ??
+    (async (path, signal) => {
+      const { data, response } = await getSourceDeploymentByUploadRequestId({
+        client,
+        path,
+        signal,
+      })
+      return { data, response: response ? { status: response.status } : undefined }
+    })
+
+  let result: SourceUploadResult | undefined
+  let failure: unknown
+  try {
+    result = await upload(options)
+  } catch (error) {
+    failure = error
+  }
+  if (result?.data) return result.data
+  const status = result?.response?.status
+  if (status !== undefined && status >= 400 && status < 500) {
+    // The server answered and refused: nothing was started.
+    throw new Error(JSON.stringify(result?.error ?? `Deployment failed with HTTP ${status}`))
+  }
+  failure ??= new Error(JSON.stringify(result?.error ?? 'Deployment returned no data'))
+
+  const attempts = options.attempts ?? 4
+  const delayMs = options.delayMs ?? 3_000
+  const lookupTimeoutMs = options.lookupTimeoutMs ?? 15_000
+  // Whether any lookup answered that no deployment holds the ID yet (404).
+  // It only changes the message: the upload may still commit afterwards.
+  let notFoundYet = false
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
+    // A lookup that does not answer in time counts as a failed one.
+    const found = await withDeadline(
+      (signal) =>
+        lookup(
+          {
+            project_id: options.projectId,
+            environment_id: options.environmentId,
+            upload_request_id: options.uploadRequestId,
+          },
+          signal
+        ),
+      lookupTimeoutMs
+    )
+    if (found?.data) {
+      // The server answered the upload with a Problem and the deployment it
+      // committed has since ended: that Problem is why. Keep it, so the
+      // failure is explained rather than only announced.
+      const detail = problemDetail(result?.error)
+      if (detail && deploymentEndedUnsuccessfully(found.data)) {
+        return { ...found.data, failureDetail: detail }
+      }
+      return found.data
+    }
+    if (found?.response?.status === 404) notFoundYet = true
+  }
+  throw new UploadOutcomeUnknownError(options.uploadRequestId, failure, notFoundYet)
 }

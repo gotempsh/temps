@@ -34,8 +34,40 @@ describe('KV Client', () => {
 
     it('should throw when token is missing', () => {
       delete process.env.TEMPS_TOKEN;
+      delete process.env.TEMPS_API_TOKEN;
       expect(() => new KV()).toThrow(KVError);
       expect(() => new KV()).toThrow('Missing required configuration: token');
+    });
+
+    // A deployment is handed TEMPS_API_TOKEN, not TEMPS_TOKEN.
+    it('should read TEMPS_API_TOKEN, the variable a deployment receives', async () => {
+      delete process.env.TEMPS_TOKEN;
+      process.env.TEMPS_API_TOKEN = 'deployment-token';
+      mockFetch.mockResolvedValueOnce(createMockResponse({ value: 'test' }));
+      const client = new KV();
+      await client.get('key');
+      const [, init] = mockFetch.mock.calls[0];
+      expect(init.headers.Authorization).toBe('Bearer deployment-token');
+    });
+
+    it('should prefer TEMPS_API_TOKEN over the older TEMPS_TOKEN', async () => {
+      process.env.TEMPS_TOKEN = 'old-name-token';
+      process.env.TEMPS_API_TOKEN = 'deployment-token';
+      mockFetch.mockResolvedValueOnce(createMockResponse({ value: 'test' }));
+      const client = new KV();
+      await client.get('key');
+      const [, init] = mockFetch.mock.calls[0];
+      expect(init.headers.Authorization).toBe('Bearer deployment-token');
+    });
+
+    it('should still read the older TEMPS_TOKEN when TEMPS_API_TOKEN is unset', async () => {
+      delete process.env.TEMPS_API_TOKEN;
+      process.env.TEMPS_TOKEN = 'old-name-token';
+      mockFetch.mockResolvedValueOnce(createMockResponse({ value: 'test' }));
+      const client = new KV();
+      await client.get('key');
+      const [, init] = mockFetch.mock.calls[0];
+      expect(init.headers.Authorization).toBe('Bearer old-name-token');
     });
 
     it('should remove trailing slash from apiUrl', () => {
@@ -621,6 +653,7 @@ describe('KVError', () => {
 
   it('should create missing config error for token', () => {
     const error = KVError.missingConfig('token');
+    expect(error.message).toContain('TEMPS_API_TOKEN');
     expect(error.message).toContain('TEMPS_TOKEN');
     expect(error.code).toBe('MISSING_CONFIG');
   });

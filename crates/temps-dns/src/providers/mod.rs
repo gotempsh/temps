@@ -4,7 +4,7 @@
 //! DNS provider implementations
 //!
 //! This module contains the DNS provider trait definitions and implementations
-//! for various DNS providers including Cloudflare, Namecheap, Route53, etc.
+//! for various DNS providers including Cloudflare, Namecheap, Route53, PowerDNS, etc.
 
 pub mod azure;
 pub mod bunny;
@@ -15,7 +15,9 @@ pub mod digitalocean;
 pub mod gcp;
 pub mod namecheap;
 pub mod pebble;
+pub mod powerdns;
 pub mod route53;
+pub mod scope;
 pub mod traits;
 
 // Re-export commonly used types
@@ -29,14 +31,16 @@ pub use cloudflare::CloudflareProvider;
 pub use credentials::{
     AzureCredentials, BunnyCredentials, CloudflareCredentials, DeSecCredentials,
     DigitalOceanCredentials, GcpCredentials, NamecheapCredentials, PebbleCredentials,
-    ProviderCredentials, Route53Credentials,
+    PowerDnsCredentials, ProviderCredentials, Route53Credentials,
 };
 pub use desec::DeSecProvider;
 pub use digitalocean::DigitalOceanProvider;
 pub use gcp::GcpProvider;
 pub use namecheap::NamecheapProvider;
 pub use pebble::PebbleDnsProvider;
+pub use powerdns::PowerDnsProvider;
 pub use route53::Route53Provider;
+pub use scope::{record_fqdn, RecordScope, ScopedDnsProvider, MAX_RECORD_SCOPE_ENTRIES};
 pub use traits::{
     DnsProvider, DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent,
     DnsRecordRequest, DnsRecordType, DnsZone, ManualDnsProvider,

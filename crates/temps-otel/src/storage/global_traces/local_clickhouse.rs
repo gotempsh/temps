@@ -96,6 +96,7 @@ use crate::{
     types::*,
 };
 use std::time::Duration;
+use temps_core::escape::escape_like;
 
 /// Hard per-query memory ceiling for every statement on this path. Sized for a
 /// 4 GiB host that also runs the rest of the stack; the page and the total run
@@ -236,8 +237,9 @@ fn span_filters(q: &GlobalTraceQuery, facets: &Facets) -> StorageResult<Frag> {
         }
     }
     if let Some(v) = &f.name_pattern {
+        // Literal `%` and `_`, as in the span list and the trace count.
         out.text(" AND name ILIKE ")
-            .bind(Bind::Text(format!("%{v}%")));
+            .bind(Bind::Text(format!("%{}%", escape_like(v))));
     }
     if let Some(v) = f.deployment_id {
         out.text(" AND deployment_id = ").bind(Bind::Int(v as i64));
@@ -914,6 +916,17 @@ mod tests {
         let mut q = query(1);
         q.filter.environment_id = Some(3);
         assert!(plan(&q, false).is_err());
+    }
+
+    #[test]
+    fn a_name_filter_matches_wildcard_characters_literally() {
+        let mut q = query(1);
+        q.filter.name_pattern = Some("get_user%".into());
+        let page = plan(&q, false).unwrap().page;
+        assert!(page
+            .binds
+            .iter()
+            .any(|b| matches!(b, Bind::Text(v) if v == r"%get\_user\%%")));
     }
 
     #[test]

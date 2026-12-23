@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use temps_core::DateTime;
 use utoipa::ToSchema;
 
-#[derive(Debug, Deserialize, ToSchema, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum AggregationLevel {
@@ -28,7 +28,7 @@ impl AggregationLevel {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema, Clone)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyColumn {
     /// Traffic source channel (direct, organic, paid, social, etc.)
@@ -292,6 +292,9 @@ pub struct PropertyBreakdownQuery {
     /// breakdown percentages share a denominator with the headline counts,
     /// which always exclude crawlers.
     pub include_crawlers: Option<bool>,
+    /// Only custom events: none without a name, and no page views, page
+    /// leaves or heartbeats. The population of the console's Events page.
+    pub custom_events_only: Option<bool>,
 }
 
 /// Optional filters for property breakdown drill-downs.
@@ -310,6 +313,9 @@ pub struct PropertyBreakdownFilters {
     pub channel: Option<String>,
     /// Filter by referrer hostname (for referrer -> pages drill-downs)
     pub referrer: Option<String>,
+    /// Only custom events: none without a name, and no page views, page
+    /// leaves or heartbeats. The population of the console's Events page.
+    pub custom_events_only: bool,
 }
 
 /// Query parameters for property timeline (group by column over time)

@@ -41,11 +41,25 @@ pub enum RevenueError {
         existing_integration_id: i32,
     },
 
+    #[error(
+        "Project {project_id} already has an integration for provider '{provider}' (id {existing_integration_id}) waiting for its signing secret; set that integration's signing secret instead of creating a new one"
+    )]
+    IntegrationAwaitingSecret {
+        project_id: i32,
+        provider: String,
+        existing_integration_id: i32,
+    },
+
     #[error("Validation error: {message}")]
     Validation { message: String },
 
     #[error("Integration {integration_id} is disabled")]
     IntegrationDisabled { integration_id: i32 },
+
+    /// The integration was created before its signing secret was known, so
+    /// nothing sent to its webhook URL can be verified yet.
+    #[error("Revenue integration {integration_id} is waiting for its signing secret")]
+    SigningSecretMissing { integration_id: i32 },
 
     #[error("Provider error while processing webhook for integration {integration_id}: {source}")]
     Provider {

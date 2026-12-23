@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useState } from 'react'
+import type { StepKey } from '@/components/welcome/onboarding'
+import { useOnboarding } from '@/components/welcome/useOnboarding'
 import { useActivationSignals } from './useActivationSignals'
 import { useManualHarnessCompletion } from './useManualHarnessCompletion'
-import { FIRST_DEPLOY_PATH } from '@/lib/first-deploy'
+import { TEMPS_ADDRESS_SETTINGS_PATH } from '@/lib/control-plane-reach'
 
 const DISMISSED_KEY = 'temps_getting_started_dismissed'
 
@@ -15,6 +17,15 @@ export interface GettingStartedItem {
   done: boolean
   href: string
   cta: string
+  /** Why the welcome flow's matching step was left for later, if it was. */
+  laterReason?: string
+}
+
+/** The welcome flow's step each checklist item continues. */
+const WELCOME_STEP: Partial<Record<string, StepKey>> = {
+  deploy: 'app',
+  ai: 'agents',
+  domain: 'reach',
 }
 
 export function useGettingStarted() {
@@ -24,18 +35,24 @@ export function useGettingStarted() {
 
   const signals = useActivationSignals()
   const manualHarness = useManualHarnessCompletion()
+  const onboarding = useOnboarding()
+  const laterReason = (key: string) => {
+    const step = WELCOME_STEP[key]
+    return step
+      ? onboarding.data?.later?.find((l) => l.step === step)?.reason
+      : undefined
+  }
 
   const allItems: GettingStartedItem[] = [
-    // First because nothing else on this list matters until something runs:
-    // it proves Docker, image pulls and routing work on this host, and the
-    // guide it opens offers a one-click sample when there is no code yet.
+    // Reuse project creation: template configuration and deployment progress
+    // remain in their existing feature pages.
     {
       key: 'deploy',
       label: 'Deploy your first app',
       description:
-        'Launch a sample app in one click, or deploy your own from Git or a Docker image, and get a live URL.',
+        'Choose a starter template, configure your project, and follow its first deployment to a live URL.',
       done: signals.firstDeploySucceeded,
-      href: FIRST_DEPLOY_PATH,
+      href: '/projects/new?source=templates',
       cta: 'Deploy an app',
     },
     {
@@ -70,6 +87,17 @@ export function useGettingStarted() {
       done: signals.appsReachable,
       href: '/settings#preview-domain',
       cta: 'Set up',
+    },
+    // What every deployed app is told to call: without a usable address its
+    // calls to Temps, its telemetry and its error reports go nowhere.
+    {
+      key: 'temps-address',
+      label: 'Let your apps reach Temps',
+      description:
+        'Set the address deployed apps use to call Temps, send telemetry and report errors: this machine’s domain or LAN address, not localhost.',
+      done: signals.appsReachTemps,
+      href: TEMPS_ADDRESS_SETTINGS_PATH,
+      cta: 'Set address',
     },
     {
       key: 'notifications',
@@ -119,11 +147,23 @@ export function useGettingStarted() {
 
   // A step this role cannot read is left out rather than shown as "to do":
   // nothing was checked, so neither answer would be true.
-  const items = allItems.filter(
-    (item) =>
-      !(item.key === 'dns' && signals.unreadable.dnsProviders) &&
-      !(item.key === 'team' && signals.unreadable.team)
-  )
+  const items = allItems
+    .filter(
+      (item) =>
+        // Only an administrator can set the address, so nobody else is
+        // given a step that ends on a page they cannot open.
+        !(
+          item.key === 'temps-address' &&
+          (signals.unreadable.controlPlaneReach ||
+            signals.unreadable.externalUrl)
+        ) &&
+        !(item.key === 'dns' && signals.unreadable.dnsProviders) &&
+        !(item.key === 'team' && signals.unreadable.team)
+    )
+    .map((item) => {
+      const reason = item.done ? undefined : laterReason(item.key)
+      return reason ? { ...item, laterReason: reason } : item
+    })
 
   const completedCount = items.filter((i) => i.done).length
   const totalCount = items.length
@@ -149,5 +189,7 @@ export function useGettingStarted() {
     visible,
     isLoaded: signals.isLoaded,
     markHarnessCompleted: manualHarness.markCompleted,
+    /** The welcome flow has not been finished or skipped. */
+    welcomeOpen: onboarding.isSuccess && !onboarding.data.completed_at,
   }
 }

@@ -25,6 +25,7 @@ import {
   warning,
   info,
   box,
+  cancelled,
 } from '../../ui/output.js'
 import {
   promptSelect,
@@ -239,7 +240,7 @@ async function runMigrationWizard(options: { from?: string }): Promise<void> {
   })
 
   if (!confirmed) {
-    info('Migration cancelled')
+    cancelled('Migration cancelled')
     return
   }
 

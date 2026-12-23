@@ -6,6 +6,10 @@ name: Skill Security
 on:
   pull_request:
     branches: [main]
+  # "Skill security gate" is a required check, so it has to report in the
+  # merge queue. It scans what the queued change touches, like a pull request.
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
     paths:
@@ -14,6 +18,7 @@ on:
       - "apps/temps-cli/src/commands/docs.ts"
       - "apps/temps-cli/src/commands/docs.test.ts"
       - ".github/workflows/skill-security.yml"
+      - ".github/scripts/test_platform_setup_skill.py"
       - ".github/skill-scanner-requirements.in"
       - ".github/skill-scanner-requirements.txt"
   schedule:
@@ -31,11 +36,12 @@ permissions:
 jobs:
   select-skills:
     name: Select agent skills
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       scan-mode: ${{ steps.select.outputs.scan-mode }}
       skill-paths: ${{ steps.select.outputs.skill-paths }}
+      validation-required: ${{ steps.select.outputs.validation-required }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,12 +52,13 @@ jobs:
       - name: Build skill matrix
         id: select
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           EVENT_NAME: ${{ github.event_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          python3 -I - <<'PY'
+          from __future__ import annotations
           import json
           import os
           from pathlib import Path
@@ -63,6 +70,7 @@ jobs:
               ".github/skill-scanner-requirements.in",
               ".github/skill-scanner-requirements.txt",
               ".github/workflows/skill-security.yml",
+              ".github/scripts/test_platform_setup_skill.py",
           }
           temps_dependency_files = {
               "apps/temps-cli/package.json",
@@ -114,7 +122,7 @@ jobs:
 
           scan_mode = "full"
           skill_paths = []
-          if os.environ["EVENT_NAME"] == "pull_request":
+          if os.environ["EVENT_NAME"] in ("pull_request", "merge_group"):
               changed = subprocess.check_output(
                   [
                       "git",
@@ -143,9 +151,8 @@ jobs:
                       selected.add(validated)
 
               # The /temps command references are generated from the CLI
-              # catalog, and both skills pin the same package integrity in
-              # their preflight guard. Changes to that catalog, its generator,
-              # or the guard must scan and validate both the source skill and
+              # catalog. Changes to the catalog, generator or release channel
+              # must scan and validate both the source skill and
               # routed skill even when only one skill directory appears in the
               # diff.
               if temps_dependency_files.intersection(changed):
@@ -167,6 +174,8 @@ jobs:
               os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8"
           ) as output:
               print(f"scan-mode={scan_mode}", file=output)
+              validate = bool({"skills/temps", "skills/temps-platform-setup"}.intersection(skill_paths))
+              print(f"validation-required={json.dumps(validate)}", file=output)
               print(
                   "skill-paths="
                   + json.dumps(skill_paths, separators=(",", ":")),
@@ -178,13 +187,68 @@ jobs:
     name: Scan ${{ matrix.skill-path }}
     needs: select-skills
     if: needs.select-skills.outputs.skill-paths != '[]'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
         skill-path: ${{ fromJSON(needs.select-skills.outputs.skill-paths) }}
+    permissions:
+      contents: read
+    steps:
+      # Keep the scanner and its inputs separate from the proposed tree.
+      # A lockfile update takes effect for scans after it lands on main.
+      - name: Check out the trusted scanner lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.repository.default_branch }}
+          path: scanner-inputs
+          sparse-checkout: .github/skill-scanner-requirements.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install hash-locked Cisco Skill Scanner
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+          PIP_NO_INPUT: "1"
+        run: >-
+          python -I -m pip install
+          --require-hashes
+          --only-binary=:all:
+          --requirement scanner-inputs/.github/skill-scanner-requirements.txt
+
+      - name: Check out skill content
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Scan skill
+        env:
+          SKILL_PATH: ${{ matrix.skill-path }}
+        run: >-
+          skill-scanner scan "candidate/$SKILL_PATH"
+          --policy balanced
+          --use-behavioral
+          --format table
+          --fail-on-severity high
+
+  # Validation executes scripts from the candidate. Give them a fresh
+  # runner only after every selected skill has passed its independent scan.
+  skill-validation:
+    name: Validate skill scripts and references
+    needs:
+      - select-skills
+      - skill-security
+    if: needs.select-skills.outputs.validation-required == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -198,18 +262,21 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install hash-locked Cisco Skill Scanner
+      # Exercise proposed dependency updates without letting them supply
+      # the scanner used to judge this pull request or merge group.
+      - name: Check proposed scanner lock on full audits
+        if: needs.select-skills.outputs.scan-mode == 'full'
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
           PIP_NO_INPUT: "1"
         run: >-
-          python -m pip install
+          python -I -m pip install --dry-run --ignore-installed
           --require-hashes
           --only-binary=:all:
           --requirement .github/skill-scanner-requirements.txt
 
       - name: Validate Temps router and generated references
-        if: matrix.skill-path == 'skills/temps'
+        if: contains(fromJSON(needs.select-skills.outputs.skill-paths), 'skills/temps')
         run: |
           set -euo pipefail
           python3 skills/temps/scripts/validate_skill.py
@@ -225,29 +292,26 @@ jobs:
             --destination "$generated_dir"
           diff -ru skills/temps/references/commands "$generated_dir"
 
-      - name: Scan skill
-        env:
-          SKILL_PATH: ${{ matrix.skill-path }}
-        run: >-
-          skill-scanner scan "$SKILL_PATH"
-          --policy balanced
-          --use-behavioral
-          --format table
-          --fail-on-severity high
+      - name: Test platform setup installer verification
+        if: contains(fromJSON(needs.select-skills.outputs.skill-paths), 'skills/temps-platform-setup')
+        run: python3 .github/scripts/test_platform_setup_skill.py -v
 
   skill-security-gate:
     name: Skill security gate
     needs:
       - select-skills
       - skill-security
+      - skill-validation
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 2
     permissions: {}
     env:
       DISCOVERY_RESULT: ${{ needs.select-skills.result }}
       SCAN_MODE: ${{ needs.select-skills.outputs.scan-mode }}
       SCAN_RESULT: ${{ needs.skill-security.result }}
+      VALIDATION_REQUIRED: ${{ needs.select-skills.outputs.validation-required }}
+      VALIDATION_RESULT: ${{ needs.skill-validation.result }}
       SKILL_PATHS: ${{ needs.select-skills.outputs.skill-paths }}
     steps:
       - name: Enforce scan result
@@ -259,6 +323,10 @@ jobs:
           fi
           if [[ "$SKILL_PATHS" != "[]" && "$SCAN_RESULT" != "success" ]]; then
             echo "At least one selected skill failed security scanning." >&2
+            exit 1
+          fi
+          if [[ "$VALIDATION_REQUIRED" != "false" && "$VALIDATION_RESULT" != "success" ]]; then
+            echo "Required skill validation did not pass." >&2
             exit 1
           fi
           echo "Skill security gate passed in $SCAN_MODE mode."

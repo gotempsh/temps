@@ -13,7 +13,7 @@ use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
 use crate::{
-    handlers::{self, create_domain_app_state_with_dns, DomainAppState},
+    handlers::{self, DomainAppState},
     tls::{repository::DefaultCertificateRepository, TlsServiceBuilder},
 };
 use temps_dns::services::DnsProviderService;
@@ -53,17 +53,27 @@ impl TempsPlugin for DomainsPlugin {
             );
             context.register_service(repository.clone());
 
-            // Create certificate provider
-            // Email will be provided at runtime from the authenticated user
-            // Environment is controlled by LETSENCRYPT_MODE env var (default: "production")
-            let cert_provider = Arc::new(crate::tls::providers::LetsEncryptProvider::new(
-                repository.clone(),
-            ));
-
             // Required so background renewals can read `letsencrypt.email` (see
             // `TlsService::get_acme_email`) -- without this, auto-renewal always fails
             // with "User email is required" regardless of what's configured.
             let config_service = context.require_service::<temps_config::ConfigService>();
+            let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+
+            // One-release shim: a `LETSENCRYPT_MODE` left in the environment is
+            // persisted into `letsencrypt.environment` once.
+            crate::tls::providers::migrate_letsencrypt_mode_env(
+                &config_service,
+                audit_service.as_ref(),
+            )
+            .await;
+
+            // Create certificate provider
+            // Email will be provided at runtime from the authenticated user.
+            // The environment follows the `letsencrypt.environment` setting.
+            let cert_provider = Arc::new(
+                crate::tls::providers::LetsEncryptProvider::new(repository.clone())
+                    .with_settings(config_service.clone()),
+            );
 
             // Get DnsProviderService (requires dns plugin to be registered first). Also
             // wired into the TLS service so DNS-01 background renewals can auto-publish
@@ -71,7 +81,6 @@ impl TempsPlugin for DomainsPlugin {
             let dns_provider_service = context.require_service::<DnsProviderService>();
             let dns_automation_gate =
                 context.require_service::<temps_core::DnsAutomationGateSlot>();
-            let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
 
             // Create domain service first so the TLS service can drive the order-based
             // ACME flow during background HTTP-01 renewals (keeps auto-renewals
@@ -92,7 +101,14 @@ impl TempsPlugin for DomainsPlugin {
                     repository.clone(),
                     encryption_service.clone(),
                 )
-                .with_telemetry(telemetry.clone()),
+                .with_telemetry(telemetry.clone())
+                // Console requests that create a DNS-01 order complete it
+                // through the zone's DNS provider, like the renewal scheduler.
+                .with_dns01_automation(
+                    dns_provider_service.clone(),
+                    dns_automation_gate.clone(),
+                    audit_service.clone(),
+                ),
             );
             // Register DomainService so the serve wiring layer can construct the
             // DiscoveredHostTlsProvisioner adapter (ADR-041 §8) without
@@ -108,6 +124,7 @@ impl TempsPlugin for DomainsPlugin {
                     plugin_name: "domains".to_string(),
                     error: format!("Failed to create TLS service: {}", e),
                 })?
+                .with_db(db.clone())
                 .with_domain_service(domain_service.clone())
                 .with_config_service(config_service.clone())
                 .with_dns_provider_service(dns_provider_service.clone())
@@ -128,16 +145,30 @@ impl TempsPlugin for DomainsPlugin {
             let sensitive_action_authorizer =
                 context.require_service::<dyn temps_core::SensitiveActionAuthorizer>();
 
+            // The A/AAAA record an HTTP-01 challenge needs, written through
+            // the ownership-guarded managed-record path at the server's own
+            // detected public address.
+            let address_records = Arc::new(crate::address_record::DomainAddressRecordService::new(
+                Arc::new(crate::address_record::ManagedAddressRecords::new(
+                    dns_provider_service.clone(),
+                    context.require_service::<temps_dns::services::ManagedDnsRecordService>(),
+                )),
+                context
+                    .require_service::<dyn temps_core::server_public_address::ServerPublicAddress>(
+                    ),
+            ));
+
             // Create DomainAppState for handlers
-            let domain_app_state = create_domain_app_state_with_dns(
+            let domain_app_state = Arc::new(DomainAppState {
                 tls_service,
                 repository,
                 domain_service,
-                dns_provider_service,
+                dns_provider_service: Some(dns_provider_service),
                 audit_service,
                 telemetry,
                 sensitive_action_authorizer,
-            );
+                address_records,
+            });
             context.register_service(domain_app_state);
 
             tracing::debug!("Domains plugin services registered successfully");

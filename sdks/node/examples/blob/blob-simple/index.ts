@@ -10,7 +10,7 @@
  * Prerequisites:
  * 1. Copy .env.example to .env
  * 2. Set TEMPS_API_URL to your Temps API URL
- * 3. Set TEMPS_TOKEN to your deployment token
+ * 3. Set TEMPS_API_TOKEN to your deployment token
  *    - Create a deployment token: temps tokens create -p <project> --name my-token -y
  *
  * Run with: bun run index.ts
@@ -23,7 +23,7 @@ async function main() {
 
   // ============================================================
   // Method 1: Using the default `blob` instance
-  // Uses TEMPS_API_URL and TEMPS_TOKEN from environment variables
+  // Uses TEMPS_API_URL and TEMPS_API_TOKEN from environment variables
   // ============================================================
   console.log("--- Using default blob instance ---\n");
 
@@ -115,7 +115,7 @@ async function main() {
 
   const client = createClient({
     apiUrl: process.env.TEMPS_API_URL,
-    token: process.env.TEMPS_TOKEN,
+    token: process.env.TEMPS_API_TOKEN,
     projectId: process.env.TEMPS_PROJECT_ID
       ? parseInt(process.env.TEMPS_PROJECT_ID, 10)
       : undefined,

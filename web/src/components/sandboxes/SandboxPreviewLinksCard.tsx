@@ -55,7 +55,8 @@ const MAX_LINKS_SHOWN = 8
 interface CreatedLink {
   url: string
   port: number
-  expiresAt: number
+  /** ISO 8601. */
+  expiresAt: string
 }
 
 interface SandboxPreviewLinksCardProps {
@@ -63,10 +64,12 @@ interface SandboxPreviewLinksCardProps {
   hasPassword: boolean
   running: boolean
   destroyed: boolean
+  /** The caller may change this sandbox; minting a link needs it. */
+  canWrite: boolean
+  /** Reached through a project grant: preview access is the creator's. */
+  shared: boolean
   /** Preview URLs are configured on this install. */
   configured: boolean
-  /** The sandbox runs on a worker node (no preview URLs there yet). */
-  onWorkerNode: boolean
   /** Port worth offering as a starting point. */
   suggestedPort?: number
 }
@@ -83,17 +86,19 @@ export function SandboxPreviewLinksCard({
   hasPassword,
   running,
   destroyed,
+  canWrite,
+  shared,
   configured,
-  onWorkerNode,
   suggestedPort,
 }: SandboxPreviewLinksCardProps) {
   const [links, setLinks] = useState<CreatedLink[]>([])
   const blocked = previewLinkBlockedReason({
     configured,
-    onWorkerNode,
     hasPassword,
     destroyed,
     running,
+    canWrite,
+    shared,
   })
 
   const form = useForm<PreviewLinkFormValues>({
@@ -147,7 +152,7 @@ export function SandboxPreviewLinksCard({
             <AlertTitle>Preview links unavailable</AlertTitle>
             <AlertDescription>
               {blocked}
-              {!configured && !onWorkerNode && !destroyed && (
+              {!configured && !destroyed && (
                 <>
                   {' '}
                   <Link
@@ -158,17 +163,21 @@ export function SandboxPreviewLinksCard({
                   </Link>
                 </>
               )}
-              {configured && !onWorkerNode && !hasPassword && !destroyed && (
-                <>
-                  {' '}
-                  <a
-                    href={`#${PREVIEW_ACCESS_ANCHOR}`}
-                    className="font-medium underline underline-offset-2"
-                  >
-                    Go to preview access
-                  </a>
-                </>
-              )}
+              {configured &&
+                canWrite &&
+                !shared &&
+                !hasPassword &&
+                !destroyed && (
+                  <>
+                    {' '}
+                    <a
+                      href={`#${PREVIEW_ACCESS_ANCHOR}`}
+                      className="font-medium underline underline-offset-2"
+                    >
+                      Go to preview access
+                    </a>
+                  </>
+                )}
             </AlertDescription>
           </Alert>
         )}

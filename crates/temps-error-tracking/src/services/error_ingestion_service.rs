@@ -9,10 +9,13 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use temps_embeddings::tokenizer::{HashTokenizer, Tokenizer};
 use temps_entities::{error_events, error_groups};
 
 use super::types::{CreateErrorEventData, ErrorTrackingError};
+use crate::tokenizer::{create_embedding_from_tokens, HashTokenizer};
+
+mod batch;
+pub(super) use batch::{BatchFailure, PreparedEvent};
 
 /// Pull a 32-hex-char OTel trace_id out of an error event's JSONB `data`
 /// blob. Probes both the Sentry layout (`contexts.trace.trace_id`) and our
@@ -58,6 +61,24 @@ fn primary_exception(data: &CreateErrorEventData) -> Option<&super::types::Excep
     }
 }
 
+/// Whether a Sentry event is a captured message: no exception, so the mapper
+/// stands a `Message` in for one.
+fn captured_message(data: &CreateErrorEventData) -> bool {
+    if data.source.as_deref() != Some("sentry") {
+        return false;
+    }
+    let sent_exception = data.raw_sentry_event.as_ref().is_some_and(|raw| {
+        raw.get("exception")
+            .and_then(|v| {
+                v.as_array()
+                    .or_else(|| v.get("values").and_then(|v| v.as_array()))
+            })
+            .is_some_and(|values| !values.is_empty())
+    });
+    !sent_exception
+        && primary_exception(data).is_some_and(|exception| exception.exception_type == "Message")
+}
+
 fn sdk_fingerprint(data: &CreateErrorEventData) -> Option<Vec<&str>> {
     if data.source.as_deref() != Some("sentry") {
         return None;
@@ -77,7 +98,38 @@ fn default_placeholder(value: &str) -> bool {
     matches!(value, "{{ default }}" | "{{default}}")
 }
 
+/// SHA-256 of `value`, hex encoded.
+pub(crate) fn keyed_hex(value: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(value.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Whether the event carries an identity a retry or a replay is
+/// deduplicated by: a dedup key or a valid Sentry event id.
+pub(crate) fn has_sdk_event_id(data: &CreateErrorEventData) -> bool {
+    sdk_event_id(data).is_some()
+}
+
+/// How far back a spooled event's receive time is honoured. The dedup window
+/// and the chunk lookups cover a week; an older time (a clock that jumped, a
+/// spool restored from an old disk) is stored as the oldest allowed instead.
+const MAX_RECEIVE_AGE_DAYS: i64 = 7;
+
+/// The time an event is stored and counted at: when the server accepted it,
+/// never in the future and never older than [`MAX_RECEIVE_AGE_DAYS`].
+fn receive_time(data: &CreateErrorEventData, now: DateTime<Utc>) -> DateTime<Utc> {
+    match data.received_at {
+        Some(at) => at.clamp(now - chrono::Duration::days(MAX_RECEIVE_AGE_DAYS), now),
+        None => now,
+    }
+}
+
 fn sdk_event_id(data: &CreateErrorEventData) -> Option<String> {
+    if let Some(key) = data.dedup_key.as_deref() {
+        return Some(keyed_hex(&format!("dedup:{key}"))[..32].to_string());
+    }
     if data.source.as_deref() != Some("sentry") {
         return None;
     }
@@ -154,11 +206,19 @@ struct ErrorChunkRange {
     range_end: DateTime<Utc>,
 }
 
-pub(super) struct IngestedError {
+pub(in crate::services) struct IngestedError {
     pub group_id: i32,
     pub created: bool,
     pub previous_status: String,
+    /// The group's status after this event was counted. Equal to
+    /// `previous_status` unless the event reopened the group; an ignored group
+    /// whose conditions are not met yet stays `ignored` (ADR 111, D1.3).
+    pub current_status: String,
     pub inserted: bool,
+    /// The stored event's row ID, when this call inserted it.
+    pub event_id: Option<i64>,
+    /// The ownership rule that matched the event creating the group.
+    pub owner: Option<super::source_control::ownership::OwnershipMatch>,
 }
 
 fn is_transaction_abort(error: &ErrorTrackingError) -> bool {
@@ -175,38 +235,43 @@ fn is_transaction_abort(error: &ErrorTrackingError) -> bool {
 /// Service for ingesting and processing error events
 pub struct ErrorIngestionService {
     db: Arc<DatabaseConnection>,
-    tokenizer: Arc<dyn Tokenizer>,
+    tokenizer: HashTokenizer,
     // One lock-free range per service/database, never a per-project/key cache.
     chunk_range: ArcSwapOption<ErrorChunkRange>,
+    /// Releases already registered for "resolve in the next release"
+    /// (ADR 111, D1.5); bounded, so a release costs one statement per process.
+    releases: super::group_workflow::ReleaseRegistry,
+    /// Ownership rules matched when an event creates a group (ADR 111, D5).
+    ownership: Option<Arc<super::source_control::ownership::OwnershipService>>,
 }
 
 impl ErrorIngestionService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        // Use HashTokenizer with vocab_size=10000 for production
-        let tokenizer = Arc::new(HashTokenizer::new(10000)) as Arc<dyn Tokenizer>;
         Self {
+            releases: super::group_workflow::ReleaseRegistry::new(db.clone()),
             db,
-            tokenizer,
+            tokenizer: HashTokenizer::new(10000),
             chunk_range: ArcSwapOption::empty(),
+            ownership: None,
         }
     }
 
-    /// Create with custom tokenizer
-    pub fn with_tokenizer(db: Arc<DatabaseConnection>, tokenizer: Arc<dyn Tokenizer>) -> Self {
-        Self {
-            db,
-            tokenizer,
-            chunk_range: ArcSwapOption::empty(),
-        }
+    /// Match ownership rules when an event creates a group.
+    pub fn with_ownership(
+        mut self,
+        ownership: Arc<super::source_control::ownership::OwnershipService>,
+    ) -> Self {
+        self.ownership = Some(ownership);
+        self
     }
 
     /// Create an embedding from error message
     fn create_embedding(&self, message: &str) -> Option<error_groups::PgVector> {
         // Tokenize the message
-        let tokens = self.tokenizer.encode(message).ok()?;
+        let tokens = self.tokenizer.encode(message);
 
         // Create embedding from tokens (384 dimensions to match database)
-        let embedding = error_groups::Model::create_embedding_from_tokens(&tokens, 384);
+        let embedding = create_embedding_from_tokens(&tokens, 384);
 
         Some(embedding)
     }
@@ -223,19 +288,50 @@ impl ErrorIngestionService {
         &self,
         error_data: CreateErrorEventData,
     ) -> Result<IngestedError, ErrorTrackingError> {
-        let fingerprint = self.generate_fingerprint(&error_data);
-        self.process_with_fingerprint(error_data, fingerprint).await
+        let (fingerprint, previous) = self.generate_fingerprint_versions(&error_data);
+        self.process_with_fingerprint(error_data, fingerprint, previous)
+            .await
+    }
+
+    /// Register a release seen outside an error event (in sessions), once
+    /// per process like the releases of events (ADR 111, D3).
+    pub async fn observe_release(
+        &self,
+        project_id: i32,
+        release: &str,
+        deployment_id: Option<i32>,
+    ) -> Result<(), ErrorTrackingError> {
+        self.releases
+            .observe(project_id, Some(release), deployment_id)
+            .await
     }
 
     /// The orchestrator may capture submitted-frame identity before symbolication.
+    ///
+    /// `previous_fingerprint` is the key the previous message normalizer
+    /// gives, when it differs: a group keyed by it is joined, and gets the
+    /// current key too.
     pub(super) async fn process_with_fingerprint(
         &self,
         error_data: CreateErrorEventData,
         fingerprint: String,
+        previous_fingerprint: Option<String>,
     ) -> Result<IngestedError, ErrorTrackingError> {
+        // Registered before the event's transaction so it is committed even if
+        // that transaction is retried, and so the counter statement can order
+        // the event's release against the one a group was resolved after.
+        self.releases
+            .observe(
+                error_data.project_id,
+                error_data.release_version.as_deref(),
+                error_data.deployment_id,
+            )
+            .await?;
         let mut attempt = 0;
         loop {
-            let result = self.process_once(&error_data, &fingerprint).await;
+            let result = self
+                .process_once(&error_data, &fingerprint, previous_fingerprint.as_deref())
+                .await;
             match &result {
                 Err(error) if attempt < 4 && is_transaction_abort(error) => {
                     // Timescale's first-chunk FK creation can deadlock concurrent
@@ -257,8 +353,9 @@ impl ErrorIngestionService {
         &self,
         error_data: &CreateErrorEventData,
         fingerprint: &str,
+        previous_fingerprint: Option<&str>,
     ) -> Result<IngestedError, ErrorTrackingError> {
-        let event_time = Utc::now();
+        let event_time = receive_time(error_data, Utc::now());
         let tx = self.db.begin().await?;
         let source_id = sdk_event_id(error_data);
         if let Some(id) = &source_id {
@@ -304,7 +401,10 @@ impl ErrorIngestionService {
                     group_id,
                     created: false,
                     previous_status: String::new(),
+                    current_status: String::new(),
                     inserted: false,
+                    event_id: None,
+                    owner: None,
                 });
             }
         }
@@ -320,10 +420,29 @@ impl ErrorIngestionService {
             [fingerprint.into(), i64::from(error_data.project_id).into()],
         ))
         .await?;
-        let existing = self
+        let mut existing = self
             .find_group_by_fingerprint_on(&tx, fingerprint, error_data.project_id)
             .await?;
+        if existing.is_none() {
+            if let Some(previous) = previous_fingerprint {
+                // Created before the normalizer changed; the insert below
+                // records the current key for it.
+                existing = self
+                    .find_group_by_fingerprint_on(&tx, previous, error_data.project_id)
+                    .await?;
+                if let Some(group_id) = existing {
+                    if self.message_with_stack(error_data)
+                        && !self
+                            .legacy_group_holds_message(&tx, group_id, error_data)
+                            .await?
+                    {
+                        existing = None;
+                    }
+                }
+            }
+        }
         let mut created = false;
+        let mut owner = None;
         let group_id = if let Some(id) = existing {
             id
         } else {
@@ -346,20 +465,15 @@ impl ErrorIngestionService {
                 Some(id) => id,
                 None => {
                     created = true;
+                    if let Some(ownership) = &self.ownership {
+                        owner = ownership.match_new_group(&tx, error_data).await;
+                    }
                     self.create_error_group_on(&tx, error_data, fingerprint, event_time)
                         .await?
                 }
             }
         };
-        let previous_status: String = tx
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT status FROM error_groups WHERE id=$1 FOR UPDATE",
-                [group_id.into()],
-            ))
-            .await?
-            .ok_or(ErrorTrackingError::GroupNotFound)?
-            .try_get("", "status")?;
+        let (group_id, previous_status) = Self::lock_group_following_merge(&tx, group_id).await?;
         tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             "INSERT INTO error_group_fingerprints(project_id,fingerprint_hash,error_group_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
             [error_data.project_id.into(),fingerprint.into(),group_id.into()])).await?;
@@ -371,9 +485,14 @@ impl ErrorIngestionService {
                 "INSERT INTO error_event_source_keys(project_id,sdk_event_id,environment_id,deployment_id,error_group_id,error_event_id,received_at) VALUES($1,$2,$3,$4,$5,$6,NOW()) ON CONFLICT(project_id,sdk_event_id) DO UPDATE SET environment_id=EXCLUDED.environment_id,deployment_id=EXCLUDED.deployment_id,error_group_id=EXCLUDED.error_group_id,error_event_id=EXCLUDED.error_event_id,received_at=EXCLUDED.received_at",
                 [error_data.project_id.into(),id.into(),error_data.environment_id.into(),error_data.deployment_id.into(),group_id.into(),event_id.into()])).await?;
         }
-        tx.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "UPDATE error_groups SET total_count = total_count + 1, last_seen = GREATEST(last_seen, $2), updated_at = NOW(), status = CASE WHEN status IN ('resolved','ignored') THEN 'unresolved' ELSE status END WHERE id = $1",
-            [group_id.into(),event_time.into()])).await?;
+        let current_status = super::group_workflow::count_event::count_event_in_group(
+            &tx,
+            group_id,
+            &previous_status,
+            event_time,
+            error_data,
+        )
+        .await?;
         let observed_chunk = if refresh_chunk {
             Self::lookup_chunk(&tx, event_time).await?
         } else {
@@ -387,8 +506,49 @@ impl ErrorIngestionService {
             group_id,
             created,
             previous_status,
+            current_status,
             inserted: true,
+            event_id: Some(event_id),
+            owner,
         })
+    }
+
+    /// Lock the group an event is about to be counted in, and return its id
+    /// and status.
+    ///
+    /// The fingerprint lookup happens before the row lock, so a merge (ADR
+    /// 074, D1.2) can commit in between: the alias read a moment ago then
+    /// names a group that has just been merged away. Merges are one level
+    /// deep (a merge target cannot itself be merged away), so following
+    /// `merged_into_group_id` once reaches the surviving group, which keeps
+    /// the merged group's count frozen and the survivor's count exact. The
+    /// common path is the same single locking read as before.
+    pub(crate) async fn lock_group_following_merge<C: ConnectionTrait>(
+        tx: &C,
+        group_id: i32,
+    ) -> Result<(i32, String), ErrorTrackingError> {
+        let row = tx
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status, merged_into_group_id FROM error_groups WHERE id=$1 FOR UPDATE",
+                [group_id.into()],
+            ))
+            .await?
+            .ok_or(ErrorTrackingError::GroupNotFound)?;
+        let merged_into: Option<i32> = row.try_get("", "merged_into_group_id")?;
+        let Some(target) = merged_into else {
+            return Ok((group_id, row.try_get("", "status")?));
+        };
+        let status: String = tx
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM error_groups WHERE id=$1 FOR UPDATE",
+                [target.into()],
+            ))
+            .await?
+            .ok_or(ErrorTrackingError::GroupNotFound)?
+            .try_get("", "status")?;
+        Ok((target, status))
     }
 
     // error_events also hash-partitions on id. A time range is warm only
@@ -432,8 +592,88 @@ impl ErrorIngestionService {
             "DELETE FROM error_event_source_keys WHERE (project_id,sdk_event_id) IN (SELECT project_id,sdk_event_id FROM error_event_source_keys WHERE received_at < NOW() - INTERVAL '7 days' ORDER BY received_at LIMIT 2000)")).await?.rows_affected())
     }
 
-    /// Generate a fingerprint for error matching
+    /// Generate a fingerprint for error matching, with the current message
+    /// normalizer.
     pub fn generate_fingerprint(&self, error_data: &CreateErrorEventData) -> String {
+        self.fingerprint_with(error_data, NormalizerVersion::CURRENT)
+    }
+
+    /// The current fingerprint, and the one the previous message normalizer
+    /// gives when it differs. Groups created before the normalizer changed
+    /// are keyed by the previous one; an event matches either, so an issue
+    /// does not fork on upgrade.
+    pub fn generate_fingerprint_versions(
+        &self,
+        error_data: &CreateErrorEventData,
+    ) -> (String, Option<String>) {
+        let current = self.fingerprint_with(error_data, NormalizerVersion::CURRENT);
+        // A captured message with a stack used to be keyed by its stack
+        // alone; its existing issue keeps it when that issue holds the same
+        // message (`legacy_group_holds_message`).
+        let previous = if self.message_with_stack(error_data) {
+            self.fingerprint_keyed(error_data, NormalizerVersion::CURRENT, false)
+        } else {
+            self.fingerprint_with(error_data, NormalizerVersion::V1)
+        };
+        let previous = (previous != current).then_some(previous);
+        (current, previous)
+    }
+
+    /// Whether this is a captured message (no exception) that carries a
+    /// stack, such as the calling thread's stack the Python SDK attaches.
+    /// Its previous key is the stack-only key every message from the same
+    /// function shared, so a match through it must be checked.
+    pub(super) fn message_with_stack(&self, error_data: &CreateErrorEventData) -> bool {
+        captured_message(error_data)
+            && primary_exception(error_data)
+                .is_some_and(|exception| self.sentry_signature(&exception.stack_trace) != "unknown")
+    }
+
+    /// Whether `group_id`, found through a message event's old stack-only
+    /// key, is the issue of this same message. Different messages from one
+    /// function were merged under that key; only the issue whose message
+    /// normalizes like this one keeps receiving it.
+    pub(super) async fn legacy_group_holds_message<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        group_id: i32,
+        error_data: &CreateErrorEventData,
+    ) -> Result<bool, ErrorTrackingError> {
+        let row = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT message_template FROM error_groups WHERE id = $1 AND project_id = $2",
+                [group_id.into(), error_data.project_id.into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let held: Option<String> = row.try_get("", "message_template")?;
+        let (exception_type, message) = group_type_and_message(error_data);
+        let message = message.unwrap_or(exception_type);
+        Ok(held.is_some_and(|held| {
+            normalize_message(&held, NormalizerVersion::CURRENT)
+                == normalize_message(&message, NormalizerVersion::CURRENT)
+        }))
+    }
+
+    fn fingerprint_with(
+        &self,
+        error_data: &CreateErrorEventData,
+        normalizer: NormalizerVersion,
+    ) -> String {
+        self.fingerprint_keyed(error_data, normalizer, true)
+    }
+
+    /// The fingerprint. A captured message is keyed by its normalized text
+    /// and its stack, unless `message_keyed` is false (the key it had before).
+    fn fingerprint_keyed(
+        &self,
+        error_data: &CreateErrorEventData,
+        normalizer: NormalizerVersion,
+        message_keyed: bool,
+    ) -> String {
         // Use first exception for fingerprint, or fall back to legacy fields
         let (exception_type, exception_value, stack_trace) =
             if let Some(first_exception) = primary_exception(error_data) {
@@ -451,47 +691,7 @@ impl ErrorIngestionService {
             };
 
         let signature = if error_data.source.as_deref() == Some("sentry") {
-            let frames = stack_trace.as_ref().and_then(|v| {
-                v.as_array()
-                    .or_else(|| v.get("frames").and_then(|v| v.as_array()))
-            });
-            match frames {
-                Some(frames) => {
-                    let app_only = frames
-                        .iter()
-                        .any(|v| v.get("in_app").and_then(|v| v.as_bool()) == Some(true));
-                    let signature = frames
-                        .iter()
-                        .rev()
-                        .filter(|v| {
-                            !app_only || v.get("in_app").and_then(|v| v.as_bool()) == Some(true)
-                        })
-                        .filter_map(|frame| {
-                            let filename = frame
-                                .get("filename")
-                                .or_else(|| frame.get("abs_path"))
-                                .and_then(|v| v.as_str());
-                            let function = frame.get("function").and_then(|v| v.as_str());
-                            if filename.is_none() && function.is_none() {
-                                return None;
-                            }
-                            Some(format!(
-                                "{}:{}",
-                                self.normalize_filename(filename.unwrap_or("unknown")),
-                                function.unwrap_or("anonymous")
-                            ))
-                        })
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    if signature.is_empty() {
-                        "unknown".into()
-                    } else {
-                        signature
-                    }
-                }
-                None => "unknown".into(),
-            }
+            self.sentry_signature(stack_trace)
         } else {
             self.extract_stack_signature(stack_trace, 3)
         };
@@ -501,13 +701,18 @@ impl ErrorIngestionService {
             .and_then(|v| v.pointer("/logentry/message"))
             .and_then(|v| v.as_str())
             .unwrap_or(&exception_value);
-        let components = if error_data.source.as_deref() == Some("sentry") && signature != "unknown"
+        // An exception with a stack is keyed by its stack; a captured
+        // message by its text too, or every message one function sends
+        // would be one issue.
+        let components = if error_data.source.as_deref() == Some("sentry")
+            && signature != "unknown"
+            && !(message_keyed && captured_message(error_data))
         {
             vec![exception_type, signature]
         } else {
             vec![
                 exception_type,
-                self.normalize_error_message(template),
+                normalize_message(template, normalizer),
                 signature,
             ]
         };
@@ -536,61 +741,54 @@ impl ErrorIngestionService {
         }
     }
 
-    /// Normalize error messages for consistent grouping
-    /// Replaces dynamic values (IDs, UUIDs, numbers, paths, URLs) with placeholders
-    fn normalize_error_message(&self, message: &str) -> String {
-        use regex::Regex;
-        use std::sync::LazyLock;
-
-        static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap()
+    /// The top three frames of a Sentry stack, in-app frames only when it
+    /// has any, as `file:function`, or "unknown" with no usable frame.
+    fn sentry_signature(&self, stack_trace: &Option<serde_json::Value>) -> String {
+        let frames = stack_trace.as_ref().and_then(|v| {
+            v.as_array()
+                .or_else(|| v.get("frames").and_then(|v| v.as_array()))
         });
-        static HEX_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\b(0x)?[0-9a-f]{8,}\b").unwrap());
-        static URL_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"https?://[\w./\-?=&%]+").unwrap());
-        static EMAIL_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b").unwrap());
-        static UNIX_PATH_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"/[\w/.]+\.[\w]+").unwrap());
-        static WIN_PATH_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"[a-z]:\\[\w\\]+\.[\w]+").unwrap());
-        static IP_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b").unwrap());
-        static TABLE_REF_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\b(\w+)_\d+\b").unwrap());
-        static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{4,}\b").unwrap());
-        static QUOTED_RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"["']([^"']{10,})["']"#).unwrap());
+        let Some(frames) = frames else {
+            return "unknown".into();
+        };
+        let app_only = frames
+            .iter()
+            .any(|v| v.get("in_app").and_then(|v| v.as_bool()) == Some(true));
+        let signature = frames
+            .iter()
+            .rev()
+            .filter(|v| !app_only || v.get("in_app").and_then(|v| v.as_bool()) == Some(true))
+            .filter_map(|frame| {
+                let filename = frame
+                    .get("filename")
+                    .or_else(|| frame.get("abs_path"))
+                    .and_then(|v| v.as_str());
+                let function = frame.get("function").and_then(|v| v.as_str());
+                if filename.is_none() && function.is_none() {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}",
+                    self.normalize_filename(filename.unwrap_or("unknown")),
+                    function.unwrap_or("anonymous")
+                ))
+            })
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("|");
+        if signature.is_empty() {
+            "unknown".into()
+        } else {
+            signature
+        }
+    }
 
-        let mut normalized = message.to_lowercase();
-
-        // Replace UUIDs (e.g., 550e8400-e29b-41d4-a716-446655440000) - FIRST
-        normalized = UUID_RE.replace_all(&normalized, "<uuid>").to_string();
-        // Replace hex IDs (e.g., 0x1a2b3c4d, deadbeef) - SECOND
-        normalized = HEX_RE.replace_all(&normalized, "<hex_id>").to_string();
-        // Replace URLs (http/https) - BEFORE paths
-        normalized = URL_RE.replace_all(&normalized, "<url>").to_string();
-        // Replace email addresses - BEFORE paths
-        normalized = EMAIL_RE.replace_all(&normalized, "<email>").to_string();
-        // Replace file paths (Unix and Windows style) - AFTER URLs/emails
-        normalized = UNIX_PATH_RE.replace_all(&normalized, "<path>").to_string();
-        normalized = WIN_PATH_RE.replace_all(&normalized, "<path>").to_string();
-        // Replace IP addresses (v4) - BEFORE table refs and numbers
-        normalized = IP_RE.replace_all(&normalized, "<ip>").to_string();
-        // Replace database table references (table_123, users_456)
-        normalized = TABLE_REF_RE
-            .replace_all(&normalized, "${1}_<id>")
-            .to_string();
-        // Replace numeric IDs and timestamps (standalone numbers of 4+ digits)
-        normalized = NUMBER_RE.replace_all(&normalized, "<num>").to_string();
-        // Replace quoted strings (often dynamic user input) - FINAL
-        normalized = QUOTED_RE
-            .replace_all(&normalized, r#""<string>""#)
-            .to_string();
-
-        // Truncate to 200 characters
-        normalized.chars().take(200).collect::<String>()
+    /// Normalize error messages for consistent grouping, with the current
+    /// normalizer. Replaces dynamic values (IDs, UUIDs, numbers, paths, URLs,
+    /// durations, dates, MAC addresses) with placeholders.
+    #[cfg(test)]
+    fn normalize_error_message(&self, message: &str) -> String {
+        normalize_message(message, NormalizerVersion::CURRENT)
     }
 
     /// Extract stack trace signature for fingerprinting
@@ -788,6 +986,10 @@ impl ErrorIngestionService {
             error_type: Set(exception_type.clone()),
             message_template: Set(Some(exception_value.clone())),
             embedding: Set(embedding),
+            issue_type: Set(error_data
+                .issue_type
+                .clone()
+                .unwrap_or_else(|| "error".to_string())),
             first_seen: Set(event_time),
             last_seen: Set(event_time),
             total_count: Set(0),
@@ -815,6 +1017,21 @@ impl ErrorIngestionService {
         fingerprint: &str,
         event_time: DateTime<Utc>,
     ) -> Result<i64, ErrorTrackingError> {
+        let event = error_event_model(error_data, group_id, fingerprint, event_time)
+            .insert(db)
+            .await?;
+        Ok(event.id)
+    }
+}
+
+/// The row an error event is stored as, without its id.
+fn error_event_model(
+    error_data: &CreateErrorEventData,
+    group_id: i32,
+    fingerprint: &str,
+    event_time: DateTime<Utc>,
+) -> error_events::ActiveModel {
+    {
         // Populate native typed context for every source, while retaining the
         // original Sentry document for wire fields without a native equivalent.
         let data_json = {
@@ -935,7 +1152,7 @@ impl ErrorIngestionService {
         // before persisting.
         let trace_id_indexed = extract_trace_id_from_data(&data_json);
 
-        let new_event = error_events::ActiveModel {
+        error_events::ActiveModel {
             error_group_id: Set(group_id),
             fingerprint_hash: Set(fingerprint.to_string()),
             timestamp: Set(event_time),
@@ -951,11 +1168,115 @@ impl ErrorIngestionService {
             trace_id_indexed: Set(trace_id_indexed),
             created_at: Set(Utc::now()),
             ..Default::default()
-        };
-
-        let event = new_event.insert(db).await?;
-        Ok(event.id)
+        }
     }
+}
+
+/// Versions of the message normalizer. A new version only adds rules, and
+/// the previous one stays available so groups keyed by it still match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NormalizerVersion {
+    /// IDs, UUIDs, hex, URLs, emails, paths, IPv4, table refs, numbers,
+    /// long quoted strings.
+    V1,
+    /// V1 plus MAC addresses, dates and times, and durations.
+    V2,
+}
+
+impl NormalizerVersion {
+    pub(crate) const CURRENT: Self = Self::V2;
+}
+
+/// Replace the dynamic values of `message` with placeholders, as `version`
+/// does.
+pub(crate) fn normalize_message(message: &str, version: NormalizerVersion) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    /// Compile one of the fixed patterns below. Every caller passes a
+    /// string literal, and every pattern is exercised by this module's
+    /// normalization tests, so compilation cannot fail at runtime.
+    #[allow(
+        clippy::expect_used,
+        reason = "only called with the compile-time literal patterns below, all covered by the normalize_error_message tests"
+    )]
+    fn literal_regex(pattern: &str) -> Regex {
+        Regex::new(pattern).expect("error normalization regex literal must compile")
+    }
+
+    static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    });
+    static HEX_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(0x)?[0-9a-f]{8,}\b"));
+    static URL_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"https?://[\w./\-?=&%]+"));
+    static EMAIL_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b"));
+    static UNIX_PATH_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"/[\w/.]+\.[\w]+"));
+    static WIN_PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"[a-z]:\\[\w\\]+\.[\w]+"));
+    static IP_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"));
+    static TABLE_REF_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(\w+)_\d+\b"));
+    static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b\d{4,}\b"));
+    static QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r#"["']([^"']{10,})["']"#));
+    // V2. MAC-48 with colons or dashes (`00:1a:2b:3c:4d:5e`).
+    static MAC_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b"));
+    // V2. ISO dates with an optional time and zone
+    // (`2024-03-01`, `2024-03-01t10:22:31.120z`), and d/m/y or m/d/y.
+    static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(
+            r"\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b",
+        )
+    });
+    // V2. Clock times (`10:22:31`, `10:22:31.120`).
+    static TIME_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"));
+    // V2. A number with a time unit (`3021ms`, `1.5 s`, `30 seconds`).
+    static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(
+            r"\b\d+(?:\.\d+)?\s?(?:ns|µs|us|ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b",
+        )
+    });
+
+    let mut normalized = message.to_lowercase();
+
+    // Replace UUIDs (e.g., 550e8400-e29b-41d4-a716-446655440000) - FIRST
+    normalized = UUID_RE.replace_all(&normalized, "<uuid>").to_string();
+    if version == NormalizerVersion::V2 {
+        // Before hex IDs and numbers, which would otherwise take parts
+        // of them.
+        normalized = MAC_RE.replace_all(&normalized, "<mac>").to_string();
+        normalized = DATE_RE.replace_all(&normalized, "<date>").to_string();
+        normalized = TIME_RE.replace_all(&normalized, "<time>").to_string();
+        normalized = DURATION_RE
+            .replace_all(&normalized, "<duration>")
+            .to_string();
+    }
+    // Replace hex IDs (e.g., 0x1a2b3c4d, deadbeef) - SECOND
+    normalized = HEX_RE.replace_all(&normalized, "<hex_id>").to_string();
+    // Replace URLs (http/https) - BEFORE paths
+    normalized = URL_RE.replace_all(&normalized, "<url>").to_string();
+    // Replace email addresses - BEFORE paths
+    normalized = EMAIL_RE.replace_all(&normalized, "<email>").to_string();
+    // Replace file paths (Unix and Windows style) - AFTER URLs/emails
+    normalized = UNIX_PATH_RE.replace_all(&normalized, "<path>").to_string();
+    normalized = WIN_PATH_RE.replace_all(&normalized, "<path>").to_string();
+    // Replace IP addresses (v4) - BEFORE table refs and numbers
+    normalized = IP_RE.replace_all(&normalized, "<ip>").to_string();
+    // Replace database table references (table_123, users_456)
+    normalized = TABLE_REF_RE
+        .replace_all(&normalized, "${1}_<id>")
+        .to_string();
+    // Replace numeric IDs and timestamps (standalone numbers of 4+ digits)
+    normalized = NUMBER_RE.replace_all(&normalized, "<num>").to_string();
+    // Replace quoted strings (often dynamic user input) - FINAL
+    normalized = QUOTED_RE
+        .replace_all(&normalized, r#""<string>""#)
+        .to_string();
+
+    // Truncate to 200 characters
+    normalized.chars().take(200).collect::<String>()
 }
 
 #[cfg(test)]
@@ -963,14 +1284,8 @@ mod tests {
     use super::*;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
     use std::sync::Arc;
-    use temps_database::test_utils::TestDatabase;
     use temps_entities::{error_events, error_groups, projects};
-
-    async fn setup_test_db() -> TestDatabase {
-        TestDatabase::with_migrations()
-            .await
-            .expect("Failed to create test database")
-    }
+    use temps_test_utils::TestDatabase;
 
     async fn create_test_project(db: &Arc<DatabaseConnection>) -> i32 {
         use temps_entities::preset::Preset;
@@ -1017,7 +1332,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
     async fn concurrent_distinct_groups_survive_first_timescale_chunk_creation() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let first = create_test_project(&db).await;
         let second = create_test_project(&db).await;
@@ -1049,7 +1364,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
     async fn concurrent_first_and_repeated_events_have_one_group_and_exact_count() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let project = create_test_project(&db).await;
         let other_project = create_test_project(&db).await;
@@ -1163,7 +1478,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_process_error_event_creates_new_group() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
 
@@ -1190,7 +1505,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_process_error_event_groups_similar_errors() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
 
@@ -1226,7 +1541,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_generate_fingerprint_is_consistent() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1248,7 +1563,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_generate_fingerprint_differs_for_different_errors() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1277,7 +1592,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1293,7 +1608,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_process_error_event_creates_event() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
 
@@ -1319,7 +1634,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn legacy_fingerprint_fallback_ignores_events_of_deleted_group() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1368,7 +1683,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_extract_stack_signature() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1387,7 +1702,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_uuids() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1401,7 +1716,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_hex_ids() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1415,7 +1730,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_numbers() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1429,7 +1744,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_paths() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1445,7 +1760,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_urls() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1459,7 +1774,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_emails() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1473,7 +1788,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_ips() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1487,7 +1802,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_replaces_table_refs() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1501,7 +1816,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_normalize_error_message_groups_similar_errors() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db);
 
@@ -1546,7 +1861,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_process_error_event_groups_by_embedding_when_fingerprint_differs() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1593,7 +1908,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_similarity_lookup_skips_resolved_groups() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1630,7 +1945,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_similarity_lookup_is_scoped_to_project() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_a = create_test_project(&db).await;
@@ -1656,7 +1971,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_similarity_lookup_requires_same_error_type() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1688,7 +2003,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_similarity_grouping_for_exception_array_payloads() {
-        let test_db = setup_test_db().await;
+        let test_db = temps_test_utils::setup_test_db().await;
         let db = test_db.connection_arc();
         let service = ErrorIngestionService::new(db.clone());
         let project_id = create_test_project(&db).await;
@@ -1735,9 +2050,7 @@ mod tests {
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("SDK atomic ingestion test not run: container runtime unavailable");
                 return;
@@ -2050,6 +2363,94 @@ mod sdk_grouping_tests {
     use super::*;
     use serde_json::json;
 
+    /// A message captured the way sentry-python 3.x sends it: the text in
+    /// `logentry` and the calling thread's stack attached.
+    pub(crate) fn captured_message(project_id: i32, text: &str) -> CreateErrorEventData {
+        // Each message its own SDK event ID, as an SDK sends them.
+        let event_id = hex::encode(&Sha256::digest(text.as_bytes())[..16]);
+        let raw = json!({
+            "event_id": event_id,
+            "level": "warning",
+            "logentry": {"message": text, "formatted": text, "params": []},
+            "threads": {"values": [{"id": 1, "current": true, "stacktrace": {"frames": [
+                {"filename": "worker.py", "function": "<module>", "in_app": true},
+                {"filename": "worker.py", "function": "sync_inventory", "in_app": true}
+            ]}}]}
+        });
+        let event = <relay_event_schema::protocol::Event as relay_protocol::FromValue>::from_value(
+            raw.clone().into(),
+        );
+        crate::sentry::mapper::convert_sentry_event_to_error_data(
+            &event, raw, project_id, None, None,
+        )
+        .expect("mapped")
+    }
+
+    #[test]
+    fn messages_sent_from_one_function_with_its_stack_are_keyed_by_their_text() {
+        let service =
+            ErrorIngestionService::new(Arc::new(sea_orm::DatabaseConnection::Disconnected));
+        let timeout = captured_message(1, "Inventory sync timed out after 3021 ms");
+        assert!(
+            timeout.exceptions[0].stack_trace.is_some(),
+            "the thread stack is attached"
+        );
+        let heartbeat = captured_message(1, "Scanner 3c:22:fb:10:aa:01 missed its heartbeat");
+        assert_ne!(
+            service.generate_fingerprint(&timeout),
+            service.generate_fingerprint(&heartbeat),
+            "two messages from one function are two issues"
+        );
+        assert_eq!(
+            service.generate_fingerprint(&timeout),
+            service
+                .generate_fingerprint(&captured_message(1, "Inventory sync timed out after 87 ms")),
+            "the same message with another number is one issue"
+        );
+        // The key they shared before is the previous key, so an existing
+        // issue can keep its own message.
+        let (_, previous) = service.generate_fingerprint_versions(&timeout);
+        let (_, heartbeat_previous) = service.generate_fingerprint_versions(&heartbeat);
+        assert!(previous.is_some());
+        assert_eq!(previous, heartbeat_previous);
+        assert!(service.message_with_stack(&timeout));
+
+        // An exception with a stack is still keyed by its stack alone.
+        let exception = |value: &str| {
+            let mut data = timeout.clone();
+            data.exceptions[0].exception_type = "TimeoutError".into();
+            data.exceptions[0].exception_value = Some(value.into());
+            data.raw_sentry_event = Some(json!({"exception": {"values": [
+                {"type": "TimeoutError", "value": value}
+            ]}}));
+            data
+        };
+        assert!(!service.message_with_stack(&exception("a")));
+        assert_eq!(
+            service.generate_fingerprint(&exception("Inventory sync timed out")),
+            service.generate_fingerprint(&exception("Scanner missed its heartbeat"))
+        );
+    }
+
+    #[test]
+    fn a_spooled_event_keeps_its_receive_time_within_the_dedup_window() {
+        let now = Utc::now();
+        let at = |offset: chrono::Duration| CreateErrorEventData {
+            received_at: Some(now + offset),
+            ..Default::default()
+        };
+        assert_eq!(receive_time(&CreateErrorEventData::default(), now), now);
+        let hour_ago = chrono::Duration::hours(-1);
+        assert_eq!(receive_time(&at(hour_ago), now), now + hour_ago);
+        // A clock that ran ahead never stores an event in the future.
+        assert_eq!(receive_time(&at(chrono::Duration::minutes(5)), now), now);
+        // Nothing older than the dedup window.
+        assert_eq!(
+            receive_time(&at(chrono::Duration::days(-30)), now),
+            now - chrono::Duration::days(MAX_RECEIVE_AGE_DAYS)
+        );
+    }
+
     fn data() -> CreateErrorEventData {
         CreateErrorEventData {
             source: Some("sentry".into()),
@@ -2133,5 +2534,189 @@ mod sdk_grouping_tests {
         let missing_symbols = svc.generate_fingerprint(&item);
         item.exception_value = Some("A different failure without symbols".into());
         assert_ne!(svc.generate_fingerprint(&item), missing_symbols);
+    }
+
+    #[test]
+    fn the_current_normalizer_folds_durations_dates_times_and_mac_addresses() {
+        let v2 = |m: &str| normalize_message(m, NormalizerVersion::V2);
+        for (a, b, placeholder) in [
+            (
+                "timed out after 3021ms",
+                "timed out after 87ms",
+                "<duration>",
+            ),
+            ("retry in 1.5 s", "retry in 30 s", "<duration>"),
+            (
+                "lock held for 30 seconds",
+                "lock held for 2 minutes",
+                "<duration>",
+            ),
+            ("expired on 2024-03-01", "expired on 2025-11-30", "<date>"),
+            (
+                "job started 2024-03-01T10:22:31.120Z failed",
+                "job started 2026-12-06T23:01:09+02:00 failed",
+                "<date>",
+            ),
+            (
+                "invoice 12/31/2024 rejected",
+                "invoice 1/2/25 rejected",
+                "<date>",
+            ),
+            (
+                "tick at 10:22:31 skipped",
+                "tick at 7:00:05.250 skipped",
+                "<time>",
+            ),
+            (
+                "device 00:1A:2B:3C:4D:5E unreachable",
+                "device a4-5e-60-f1-02-9c unreachable",
+                "<mac>",
+            ),
+        ] {
+            assert_eq!(v2(a), v2(b), "{a} / {b}");
+            assert!(v2(a).contains(placeholder), "{a} -> {}", v2(a));
+        }
+        // Words that merely end like a unit are left alone.
+        assert_eq!(v2("1st attempt of 3 users"), "1st attempt of 3 users");
+    }
+
+    #[test]
+    fn the_previous_normalizer_is_unchanged() {
+        let v1 = |m: &str| normalize_message(m, NormalizerVersion::V1);
+        assert_ne!(v1("timed out after 3021ms"), v1("timed out after 87ms"));
+        assert_eq!(
+            v1("Resource 550e8400-e29b-41d4-a716-446655440000 not found"),
+            "resource <uuid> not found"
+        );
+        // Messages without the new patterns give the same key either way.
+        assert_eq!(
+            v1("user 123456 not found"),
+            normalize_message("user 123456 not found", NormalizerVersion::V2)
+        );
+    }
+
+    /// A group created before the normalizer changed is keyed by the
+    /// previous fingerprint. An event the current normalizer keys
+    /// differently joins it instead of forking a new issue, and the group
+    /// gets the current key for the events after it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_event_matching_a_group_by_its_previous_key_joins_it() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = ErrorIngestionService::new(db.clone());
+        let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+        let event = |message: &str| CreateErrorEventData {
+            source: Some("custom".to_string()),
+            exception_type: Some("TimeoutError".to_string()),
+            exception_value: Some(message.to_string()),
+            project_id,
+            ..Default::default()
+        };
+
+        // As the previous binary stored it: only the V1 key.
+        let old = event("timed out after 3021ms");
+        let old_key = service.fingerprint_with(&old, NormalizerVersion::V1);
+        let group_id = service
+            .process_with_fingerprint(old.clone(), old_key.clone(), None)
+            .await
+            .expect("ingest with the previous key")
+            .group_id;
+        let (current, previous) = service.generate_fingerprint_versions(&old);
+        assert_eq!(previous.as_deref(), Some(old_key.as_str()));
+        assert_ne!(current, old_key);
+
+        let joined = service
+            .process_error_event(event("timed out after 3021ms"))
+            .await
+            .expect("same message after the upgrade");
+        assert_eq!(joined, group_id, "the issue does not fork");
+        let other_duration = service
+            .process_error_event(event("timed out after 87ms"))
+            .await
+            .expect("another duration");
+        assert_eq!(other_duration, group_id, "durations no longer split it");
+
+        let keys: Vec<String> = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT fingerprint_hash FROM error_group_fingerprints \
+                 WHERE project_id = $1 AND error_group_id = $2 ORDER BY fingerprint_hash",
+                [project_id.into(), group_id.into()],
+            ))
+            .await
+            .expect("keys")
+            .into_iter()
+            .map(|row| row.try_get("", "fingerprint_hash").expect("hash"))
+            .collect();
+        assert!(
+            keys.contains(&old_key) && keys.contains(&current),
+            "{keys:?}"
+        );
+
+        let unrelated = service
+            .process_error_event(event("connection refused"))
+            .await
+            .expect("another error");
+        assert_ne!(unrelated, group_id);
+    }
+
+    /// Messages one function sent with its stack were all one issue, keyed
+    /// by the stack. After the upgrade that issue keeps its own message,
+    /// and any other message opens its own issue.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_old_message_issue_keeps_its_message_and_other_messages_leave_it() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = ErrorIngestionService::new(db.clone());
+        let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+
+        // As the previous binary stored it: only the stack-only key.
+        let first = captured_message(project_id, "Inventory sync timed out after 3021 ms");
+        let stack_key = service.fingerprint_keyed(&first, NormalizerVersion::CURRENT, false);
+        let old_issue = service
+            .process_with_fingerprint(first.clone(), stack_key, None)
+            .await
+            .expect("ingest with the stack-only key")
+            .group_id;
+
+        let same = service
+            .process_error_event(captured_message(
+                project_id,
+                "Inventory sync timed out after 87 ms",
+            ))
+            .await
+            .expect("the same message");
+        assert_eq!(same, old_issue, "the issue does not fork");
+
+        let other = service
+            .process_error_event(captured_message(
+                project_id,
+                "Scanner 3c:22:fb:10:aa:01 missed its heartbeat",
+            ))
+            .await
+            .expect("another message");
+        assert_ne!(other, old_issue, "another message is its own issue");
+
+        // In a batch too.
+        let prepared = |data: CreateErrorEventData| {
+            let (fingerprint, previous_fingerprint) = service.generate_fingerprint_versions(&data);
+            super::batch::PreparedEvent {
+                data,
+                fingerprint,
+                previous_fingerprint,
+            }
+        };
+        let payment = captured_message(project_id, "Payment provider answered slowly");
+        let timeout = captured_message(project_id, "Inventory sync timed out after 12 ms");
+        let results = service
+            .process_batch(vec![prepared(payment), prepared(timeout)])
+            .await
+            .expect("a batch");
+        let group = |index: usize| results[index].as_ref().expect("stored").group_id;
+        assert_ne!(group(0), old_issue);
+        assert_ne!(group(0), other);
+        assert_eq!(group(1), old_issue);
     }
 }

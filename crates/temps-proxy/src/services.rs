@@ -45,6 +45,74 @@ pub fn is_internal_dns_sync_path(path: &str) -> bool {
     )
 }
 
+/// Whether `path` (without its query) is a call a worker or edge node makes to
+/// the control plane.
+///
+/// An exact list: `/api/internal/nodes` also holds the console's own node
+/// routes (drain, resources, labels), which are not workers' business. Ids are
+/// plain digits and every other segment a fixed word, so an encoded, dotted or
+/// doubled segment never matches.
+///
+/// Matching decides nothing about authentication: each route checks its own
+/// node token, join token or mesh key, and the admin gate still applies.
+/// Everything the mesh node API serves must be here (tested in `temps-cli`).
+pub fn is_worker_api_path(path: &str) -> bool {
+    if path == "/api/internal/edge/routes" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/internal/nodes/") else {
+        return false;
+    };
+    // Before a node has an id: each checks the join token itself, except
+    // `plane-identity`, which names the cluster `temps join` is about to trust.
+    if matches!(rest, "register" | "mesh-enroll" | "plane-identity") {
+        return true;
+    }
+    let Some((node_id, route)) = rest.split_once('/') else {
+        return false;
+    };
+    is_path_id::<i32>(node_id)
+        && (matches!(
+            route,
+            "heartbeat"
+                | "network/peers"
+                | "network/wireguard"
+                | "network/wireguard/handshakes"
+                | "network-policy"
+                | "routes/snapshot"
+                | "routes/ack"
+                | "dns/changes"
+                | "dns/ack"
+                | "state"
+                | "state/ack"
+                | "acme-challenge"
+                | "ingress/connectors"
+                | "ingress/status"
+                | "public-ingress/key"
+                | "public-ingress/report"
+                | "gate/redeem"
+                | "gate/logout"
+                | "gate/access-keys"
+                | "shield/snapshot"
+                | "shield/events"
+                | "egress-records"
+                | "postgres/primary-endpoints"
+        ) || route
+            .strip_prefix("instances/")
+            .and_then(|rest| rest.strip_suffix("/env"))
+            .is_some_and(is_path_id::<i64>)
+            || route
+                .strip_prefix("ingress/prewarm/")
+                .is_some_and(is_path_id::<i32>))
+}
+
+/// A database id as it appears in a path: ASCII digits that fit `T`.
+fn is_path_id<T: std::str::FromStr>(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.bytes().all(|byte| byte.is_ascii_digit())
+        && segment.parse::<T>().is_ok()
+}
+
 /// How long a request will wait for the route table's first load to complete
 /// before falling back to the console. The proxy now binds its listeners before
 /// the initial (DB-heavy) route load finishes, so a request that arrives in that
@@ -116,6 +184,18 @@ impl UpstreamResolver for UpstreamResolverImpl {
         path: &str,
         method: &str,
         sni_hostname: Option<&str>,
+    ) -> PingoraResult<PeerSelection> {
+        self.resolve_peer_avoiding(host, path, method, sni_hostname, &[])
+            .await
+    }
+
+    async fn resolve_peer_avoiding(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        sni_hostname: Option<&str>,
+        avoid: &[String],
     ) -> PingoraResult<PeerSelection> {
         debug!(
             "Resolving peer for host: {}, path: {}, sni: {:?}",
@@ -195,70 +275,46 @@ impl UpstreamResolver for UpstreamResolverImpl {
         // Try the in-memory route table across all three lookup strategies
         // (TLS/SNI, HTTP host, legacy). Returns the matched peer, if any.
         let sni_or_host = sni_hostname.unwrap_or(host);
-        let lookup = |label: &str| -> Option<PeerSelection> {
+        let lookup = |label: &str| -> Option<Result<PeerSelection, Box<Error>>> {
             // 1. TLS/SNI-based routing
             if let Some(route_info) = self.route_table.get_route_by_sni(sni_or_host) {
-                let selection = route_info.select_backend();
+                let selection = route_info.select_backend_avoiding(avoid);
                 debug!(
                     "{}: found TLS route via SNI/Host {} -> {}",
                     label, sni_or_host, selection.address
                 );
-                return Some(PeerSelection {
-                    peer: Box::new(HttpPeer::new(
-                        selection.address.clone(),
-                        false,
-                        "".to_string(),
-                    )),
-                    container_id: selection.container_id,
-                    container_name: selection.container_name,
-                });
+                return Some(peer_for_selection(selection));
             }
 
             // 2. HTTP Host-based routing (HTTP routes)
             if let Some(route_info) = self.route_table.get_route_by_host(host) {
                 let project_id = route_info.project.as_ref().map(|p| p.id);
                 let env_id = route_info.environment.as_ref().map(|e| e.id);
-                let selection = route_info.select_backend();
+                let selection = route_info.select_backend_avoiding(avoid);
                 debug!(
                     "{}: found HTTP route for {} -> {} (project_id: {:?}, env_id: {:?})",
                     label, host, selection.address, project_id, env_id
                 );
-                return Some(PeerSelection {
-                    peer: Box::new(HttpPeer::new(
-                        selection.address.clone(),
-                        false,
-                        "".to_string(),
-                    )),
-                    container_id: selection.container_id,
-                    container_name: selection.container_name,
-                });
+                return Some(peer_for_selection(selection));
             }
 
             // 3. Legacy: the old get_route method for backwards compatibility
             if let Some(route_info) = self.route_table.get_route(host) {
                 let project_id = route_info.project.as_ref().map(|p| p.id);
                 let env_id = route_info.environment.as_ref().map(|e| e.id);
-                let selection = route_info.select_backend();
+                let selection = route_info.select_backend_avoiding(avoid);
                 debug!(
                     "{}: found legacy route for {} -> {} (project_id: {:?}, env_id: {:?})",
                     label, host, selection.address, project_id, env_id
                 );
-                return Some(PeerSelection {
-                    peer: Box::new(HttpPeer::new(
-                        selection.address.clone(),
-                        false,
-                        "".to_string(),
-                    )),
-                    container_id: selection.container_id,
-                    container_name: selection.container_name,
-                });
+                return Some(peer_for_selection(selection));
             }
 
             None
         };
 
         if let Some(selection) = lookup("route lookup") {
-            return Ok(selection);
+            return selection;
         }
 
         // No route matched. If the table has never loaded — i.e. the proxy just
@@ -273,7 +329,7 @@ impl UpstreamResolver for UpstreamResolverImpl {
             );
             self.route_table.wait_until_loaded(FIRST_LOAD_WAIT).await;
             if let Some(selection) = lookup("route lookup (after first load)") {
-                return Ok(selection);
+                return selection;
             }
         }
 
@@ -316,8 +372,11 @@ impl UpstreamResolver for UpstreamResolverImpl {
             if let Some(address) = self.server_config.internal_dns_sync_address.as_ref() {
                 debug!(%address, "Routing authenticated DNS sync request to proxy service");
                 return Ok(PeerSelection {
+                    in_flight: None,
+
                     peer: Box::new(HttpPeer::new(address.clone(), false, "".to_string())),
                     container_id: None,
+                    direct: None,
                     container_name: None,
                 });
             }
@@ -335,8 +394,10 @@ impl UpstreamResolver for UpstreamResolverImpl {
             "".to_string(),
         ));
         Ok(PeerSelection {
+            in_flight: None,
             peer,
             container_id: None,
+            direct: None,
             container_name: None,
         })
     }
@@ -394,11 +455,33 @@ impl UpstreamResolver for UpstreamResolverImpl {
     }
 }
 
+/// The peer for a route's selected backend, or a 502 when the backend must
+/// not be dialled: a custom route upstream whose name currently has no
+/// allowed address. The peer is built from `selection.address`, which for such
+/// an upstream is the checked IP address, so no lookup happens here.
+pub(crate) fn peer_for_selection(
+    selection: temps_routes::BackendSelection,
+) -> Result<PeerSelection, Box<Error>> {
+    if let Some(reason) = selection.refused {
+        warn!("Refusing a request to a custom route upstream: {}", reason);
+        return Err(Error::explain(ErrorType::HTTPStatus(502), reason).into_up());
+    }
+    Ok(PeerSelection {
+        in_flight: selection.in_flight,
+        peer: Box::new(HttpPeer::new(selection.address, false, String::new())),
+        container_id: selection.container_id,
+        container_name: selection.container_name,
+        direct: selection.direct,
+    })
+}
+
 /// A plain-HTTP peer for one of the console's loopback listeners.
 fn console_peer(address: &str) -> PeerSelection {
     PeerSelection {
+        in_flight: None,
         peer: Box::new(HttpPeer::new(address.to_string(), false, "".to_string())),
         container_id: None,
+        direct: None,
         container_name: None,
     }
 }
@@ -469,9 +552,8 @@ impl ProjectContextResolver for ProjectContextResolverImpl {
     async fn get_redirect_info(&self, host: &str) -> Option<(String, u16)> {
         // Use cached redirect info from route table
         let route_info = self.route_table.get_route(host)?;
-        let redirect_to = route_info.redirect_to?;
-        let status_code = route_info.status_code? as u16;
-        Some((redirect_to, status_code))
+        let (redirect_to, status_code) = route_info.redirect_for(host)?;
+        Some((redirect_to.to_string(), status_code))
     }
 
     async fn get_static_path(&self, host: &str) -> Option<String> {
@@ -505,6 +587,14 @@ mod public_ingress_tests {
         temps_routes::RouteInfo {
             backend: temps_routes::BackendType::Upstream {
                 backends: vec![temps_routes::BackendEntry {
+                    compose_service: None,
+                    node_id: None,
+                    state: Default::default(),
+                    tier: 0,
+                    capacity: None,
+                    check_health: false,
+                    direct: None,
+                    pinned: None,
                     address: address.into(),
                     container_id: None,
                     container_name: None,
@@ -527,7 +617,7 @@ mod public_ingress_tests {
                 "repo_owner": "example", "directory": ".", "main_branch": "main",
                 "preset": "dockerfile", "created_at": chrono::Utc::now(),
                 "updated_at": chrono::Utc::now(), "pull_only_root_directory": false,
-                "is_deleted": false, "is_public_repo": false, "attack_mode": false,
+                "is_deleted": false, "is_public_repo": false, "attack_mode": false, "shield_mode": "log",
                 "ai_write_actions_enabled": false, "error_source_context_enabled": false,
                 "vulnerability_scanning_enabled": false, "enable_preview_environments": false,
                 "preview_envs_on_demand": false, "preview_envs_idle_timeout_seconds": 300,
@@ -810,9 +900,18 @@ mod dns_sync_tests {
         RouteInfo {
             backend: BackendType::Upstream {
                 backends: vec![BackendEntry {
+                    compose_service: None,
+                    direct: None,
+                    pinned: None,
                     address: "127.0.0.1:18080".into(),
                     container_id: Some("application-container".into()),
                     container_name: None,
+
+                    node_id: None,
+                    state: Default::default(),
+                    tier: 0,
+                    capacity: None,
+                    check_health: false,
                 }],
                 round_robin_counter: Arc::new(AtomicUsize::new(0)),
             },
@@ -843,6 +942,65 @@ mod dns_sync_tests {
             "/api/internal/nodes/1/dns/changes-extra",
         ] {
             assert!(!is_internal_dns_sync_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn worker_api_paths_are_exact() {
+        for path in [
+            "/api/internal/edge/routes",
+            "/api/internal/nodes/register",
+            "/api/internal/nodes/mesh-enroll",
+            "/api/internal/nodes/plane-identity",
+            "/api/internal/nodes/1/heartbeat",
+            "/api/internal/nodes/1/network/peers",
+            "/api/internal/nodes/1/network/wireguard/handshakes",
+            "/api/internal/nodes/1/routes/snapshot",
+            "/api/internal/nodes/1/dns/ack",
+            "/api/internal/nodes/1/shield/snapshot",
+            "/api/internal/nodes/1/gate/redeem",
+            "/api/internal/nodes/1/ingress/prewarm/2",
+            "/api/internal/nodes/1/network-policy",
+            "/api/internal/nodes/1/instances/4294967296/env",
+            "/api/internal/nodes/1/postgres/primary-endpoints",
+        ] {
+            assert!(is_worker_api_path(path), "{path}");
+        }
+        for path in [
+            // The console's own node routes.
+            "/api/internal/nodes",
+            "/api/internal/nodes/",
+            "/api/internal/nodes/1",
+            "/api/internal/nodes/1/drain",
+            "/api/internal/nodes/1/resources",
+            "/api/internal/nodes/1/containers",
+            "/api/internal/nodes/1/build-limits",
+            "/api/internal/nodes/1/labels/approve",
+            "/api/internal/nodes/1/public-ingress",
+            "/api/internal/nodes/1/public-ingress/lease",
+            "/api/internal/nodes/1/public-ingress/settings",
+            // Anything that is not exactly a worker's path.
+            "/api/internal/nodes/register/",
+            "/api/internal/nodes/registered",
+            "/api/internal/nodes/1/heartbeat/",
+            "/api/internal/nodes/1/heartbeat/../../../users",
+            "/api/internal/nodes/../users/heartbeat",
+            "/api/internal/nodes//heartbeat",
+            "/api/internal/nodes/%31/heartbeat",
+            "/api/internal/nodes/+1/heartbeat",
+            "/api/internal/nodes/-1/heartbeat",
+            "/api/internal/nodes/2147483648/heartbeat",
+            "/api/internal/nodes/1/instances/x/env",
+            "/api/internal/nodes/1/s3-credentials/3",
+            "/api/internal/nodes/1/ingress/prewarm/2/3",
+            "/api/internal/nodes/1/postgres",
+            "/api/internal/nodes/1/postgres/primary-endpoints/",
+            "/API/internal/nodes/register",
+            "/internal/nodes/register",
+            "/api/internal/edge/routes/",
+            "/api/users",
+        ] {
+            assert!(!is_worker_api_path(path), "{path}");
         }
     }
 
@@ -958,7 +1116,7 @@ mod path_route_tests {
                 "created_at": "2026-09-28T00:00:00Z", "updated_at": "2026-09-28T00:00:00Z",
                 "project_id": 1, "current_deployment_id": null, "branch": null,
                 "deleted_at": null, "deployment_config": null, "is_preview": false,
-                "protected": false, "sleeping": false, "attack_mode": null,
+                "protected": false, "sleeping": false, "attack_mode": null, "shield_exempt_paths": [],
                 "force_https": null, "last_activity_at": null
             }))
             .expect("environment fixture"),
@@ -1020,7 +1178,7 @@ mod unavailable_host_tests {
     use pingora_core::upstreams::peer::Peer;
     use pingora_core::ErrorSource;
     use sea_orm::{ActiveModelTrait, Set};
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
 
     const CONSOLE: &str = "127.0.0.1:18085";
     const STOPPED_HOST: &str = "stopped-app.example.com";
@@ -1039,9 +1197,7 @@ mod unavailable_host_tests {
         let database = match TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error)
-                if temps_database::test_utils::is_container_runtime_unavailable(
-                    &error.to_string(),
-                ) =>
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
             {
                 eprintln!("Skipping unavailable-host resolver test: Docker runtime unavailable");
                 return None;
@@ -1168,5 +1324,61 @@ mod unavailable_host_tests {
             .resolve_context("unknown.example.com")
             .await
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod peer_for_selection_tests {
+    use super::*;
+    use pingora_core::upstreams::peer::Peer;
+
+    fn selection(address: &str, refused: Option<&str>) -> temps_routes::BackendSelection {
+        temps_routes::BackendSelection {
+            in_flight: None,
+            address: address.to_string(),
+            container_id: None,
+            container_name: None,
+            refused: refused.map(str::to_string),
+            direct: None,
+        }
+    }
+
+    #[test]
+    fn a_refused_backend_fails_the_request_without_a_peer() {
+        let error = match peer_for_selection(selection(
+            "upstream.example.net:443",
+            Some("upstream upstream.example.net:443 is not served: resolves to 127.0.0.1"),
+        )) {
+            Ok(_) => panic!("a refused backend must not produce a peer"),
+            Err(error) => error,
+        };
+        assert_eq!(error.etype(), &ErrorType::HTTPStatus(502));
+    }
+
+    #[test]
+    fn peer_selection_retains_the_reservation_and_releases_it_on_refusal() {
+        use std::sync::atomic::Ordering;
+        use temps_routes::replica_policy::{InFlightGuard, ReplicaState};
+        let state = Arc::new(ReplicaState::default());
+        let mut backend = selection("127.0.0.1:8080", None);
+        backend.in_flight = Some(InFlightGuard::acquire(state.clone()));
+        let peer = peer_for_selection(backend).expect("allowed peer");
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+        drop(peer);
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), 0);
+
+        let mut backend = selection("upstream.example.net:80", Some("upstream refused"));
+        backend.in_flight = Some(InFlightGuard::acquire(state.clone()));
+        assert!(peer_for_selection(backend).is_err());
+        assert_eq!(state.in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_allowed_backend_is_dialled_at_the_selected_address() {
+        let peer = match peer_for_selection(selection("8.8.8.8:443", None)) {
+            Ok(peer) => peer,
+            Err(error) => panic!("allowed backend: {error}"),
+        };
+        assert_eq!(peer.peer.address().to_string(), "8.8.8.8:443");
     }
 }

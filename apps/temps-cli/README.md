@@ -16,6 +16,46 @@
 
 ---
 
+## Add a plugin to a self-hosted Temps server
+
+A plugin runs as an ordinary Temps service. The preferred way to add one is from its image. Sign in as a system administrator and run:
+
+```bash
+bunx --bun @temps-sdk/cli plugin add --image registry.example.com/acme/my-plugin:1.0.0
+```
+
+This creates a service named after the image, deploys the image the way `temps deploy:image` does, waits for it to be live and adds it as a plugin, pinned to that deployment. Name the image by digest (`repository@sha256:...`) to deploy exactly what you reviewed. To release a new version, run the command again with `--project <service>` and the new image: it is deployed and then waits for approval. Use `--name` to choose the service's name, `--port` for the port the plugin listens on and `--health-check-path` when its manifest does not use `/health`.
+
+No registry is needed for an image on your machine. Both upload it to the server the way `temps deploy:local-image` does:
+
+```bash
+# build the Dockerfile in the current directory, then upload and add it
+bunx --bun @temps-sdk/cli plugin add --build
+
+# upload an image your Docker already has
+bunx --bun @temps-sdk/cli plugin add --local-image my-plugin:dev
+```
+
+`--build` takes `--dockerfile` and `--context`, and names the service after the directory it builds. Pass exactly one of `--image`, `--local-image` and `--build`.
+
+Temps records the content each image resolved to and shows it next to the image, for the build a plugin is pinned to and for one that waits. A tag that was moved to other content is therefore visible as the same reference with another content ID, and it never changes a plugin that is already running: restarting or waking it starts the approved container again.
+
+A service that is already deployed, from an image or from a repository, is added by its ids:
+
+```bash
+bunx --bun @temps-sdk/cli plugin add-service --project 7 --environment 9
+```
+
+Use the numeric ids shown by `temps projects list` and `temps environments list`. In the console, **Settings → Plugins → Add plugin** does both: enter an image and it creates the service, deploys the image and adds it in one step, or pick a service that is already deployed. Temps connects to the service's running deployment; it does not run the plugin's code itself. A newly added plugin has no permissions.
+
+`temps plugin services` lists each plugin, the service it runs as and whether it is running, stopped while idle or unavailable, with the reason. It also lists plugins an earlier version of Temps installed as executables: those no longer run. Deploy such a plugin as a service, remove its entry with `temps plugin remove my-plugin`, then add the service. Removing a plugin revokes its permissions; its service and the files it stored are kept.
+
+A plugin is pinned to the build you approved when you added it. When its service is redeployed, the new build does not run as the plugin: `temps plugin update my-plugin` shows what waits and what it asks for beyond the approved build, and prints the command that approves it: `temps plugin approve-update my-plugin --deployment <id> --review <review>` approves exactly the build that was shown, and nothing if it changed since. Nothing is applied on its own, and approving allows no new permissions. To keep the approved build, roll the service back to it.
+
+`temps plugin disable my-plugin` cuts a plugin off at once: Temps sends it no request and no event and takes no call from it, while its service, its permissions and its approved build are kept. `temps plugin enable my-plugin` connects it again. A plugin's container runs with the memory and CPU limits of its service; `temps plugin limits my-plugin` shows them. Every change a plugin makes through the API is recorded in the audit log with both the plugin and the user it acted for.
+
+Review declared host permissions in the plugin's **Permissions** dialog or with `temps plugin grants get my-plugin`. Use `temps plugin grants set` to approve specific permissions. A permission to change things reaches nothing until you name what may change, and it can be limited to some services: `temps plugin grants set my-plugin --grant api_write --write deployments --write-project 42`. For plugins serving MCP at `/mcp`, connect the client to `/api/x/my-plugin/mcp` with its own Temps credentials. The plugin receives the authenticated caller through the usual proxy.
+
 ## Develop and test a plugin locally
 
 Run a compiled plugin with a simulated Temps host on macOS or Linux:
@@ -185,29 +225,21 @@ bun run typecheck
 bun run build
 ```
 
-## TypeScript plugin publishing
+## Plugin authoring
 
-Run plugin commands with Bun: `bunx --bun @temps-sdk/cli plugin init`,
-`plugin build --all`, and `plugin publish`. Bun compiles the native platform
-packages; `npm publish` handles npm's interactive browser/2FA approval, with
-lifecycle scripts disabled. Do not substitute a bypass token.
+`bunx --bun @temps-sdk/cli plugin init my-plugin --name my-plugin` writes a TypeScript
+plugin project; add `--rust` for a Rust one. Both include a `Dockerfile` and a
+`Publish image` GitHub workflow. Run it with a simulated host using `plugin dev`
+(`--exec bun -- run src/index.ts`, or `target/debug/my-plugin` after `cargo build`), and
+try it on a Temps instance with `plugin add --build`.
 
-Publication keeps a private, mode-0600 journal in `.temps-plugin/`. Preserve it
-until publication completes; do not commit or share it. Before the first remote
-create, the CLI durably records a metadata digest and random 256-bit recovery
-token. The publisher API must accept `recoveryToken` and replay the same draft,
-expiry, package IDs, and verification codes for that account and exact metadata.
-Different tokens or metadata must fail for an existing release, and another
-account must never retrieve its challenges. Deploy the companion API before
-releasing this CLI; do not retry an older API with the token removed.
+To publish, push a tag that names the version (`git tag v0.1.0 && git push origin
+v0.1.0` for a new project, whose version is `0.1.0`). The workflow pushes a multi-architecture image to `ghcr.io` and prints the
+`bunx --bun @temps-sdk/cli plugin add --image <image>@sha256:<digest>` line to share. `plugin publish` was
+removed: plugins are no longer published as npm packages. The full guide is
+[publishing.md](https://github.com/gotempsh/temps/blob/main/skills/temps-plugin/references/publishing.md).
 
-State writes use Bun file I/O through exclusively opened descriptors, then
-fsync, atomic rename, and directory fsync. Invalid state or mismatched responses
-stop publication instead of creating another draft. Existing valid
-`release.json` files resume without a create call. Orphaned drafts without a
-recovery journal require maintainer assistance or a new version. Publication to
-npm is separate from protected registry signing; check the publisher dashboard
-for catalog publication status.
+## Installation
 
 ```bash
 # npm
@@ -399,6 +431,20 @@ bunx @temps-sdk/cli deploy:local-image --tag my-app:latest
 ```bash
 bunx @temps-sdk/cli deployments
 ```
+
+## Exit Codes
+
+Every command exits non-zero when it fails, so a CI step or script can stop on it:
+
+| Code | Meaning |
+|------|---------|
+| `0` | The command did what was asked. Also `--help` and `--version`. |
+| `1` | It failed: an API or network error, an invalid flag, a missing project, environment or other resource, a prompt that could not be answered because stdin is not a terminal, or a declined confirmation (nothing was changed). |
+| `130` | Interrupted with Ctrl+C at an interactive prompt. |
+
+The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or does not finish before the wait times out (`--timeout` where the command has it). With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
+
+In CI, pass `--yes` and the flags a command would otherwise prompt for.
 
 ## Multi-Instance Management
 

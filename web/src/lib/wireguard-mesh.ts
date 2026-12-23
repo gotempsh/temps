@@ -12,6 +12,7 @@ import type {
   WireguardMeshNodeStatus,
   WireguardMeshStatusResponse,
 } from '@/api/client/types.gen'
+import { asRootTemps, shellWord } from '@/lib/worker-join-script'
 
 /** How a worker reaches this control plane when it joins. */
 export type JoinPath = 'private' | 'internet'
@@ -21,14 +22,45 @@ export type JoinPath = 'private' | 'internet'
  * is what a worker on another network can reach. The browser's own origin is
  * only a fallback — it is often `localhost` or an internal hostname, so the
  * caller is told when it is used.
+ *
+ * A configured `http://` URL is shown as `https://` when this console is
+ * served over HTTPS on the same host: a quick install stores `http://` while
+ * its console gets a certificate, and a join over plain HTTP would send the
+ * join token across the network in clear text.
  */
 export function joinUrl(
   mesh: Pick<WireguardMeshStatusResponse, 'join_url'> | undefined,
   browserOrigin: string
 ): { url: string; configured: boolean } {
   const configured = mesh?.join_url?.trim()
-  if (configured) return { url: configured, configured: true }
+  if (configured) {
+    return {
+      url: overHttpsLikeOrigin(configured, browserOrigin),
+      configured: true,
+    }
+  }
   return { url: browserOrigin, configured: false }
+}
+
+function overHttpsLikeOrigin(url: string, origin: string): string {
+  try {
+    const join = new URL(url)
+    const reached = new URL(origin)
+    if (
+      join.protocol === 'http:' &&
+      reached.protocol === 'https:' &&
+      join.hostname === reached.hostname
+    ) {
+      join.protocol = 'https:'
+      // The HTTPS port is the one that answered, not the HTTP one
+      // (`:8080` behind HTTPS on 443, or HTTPS on `:8443`); the path stays.
+      join.port = reached.port
+      return join.toString().replace(/\/$/, '')
+    }
+  } catch {
+    // Not a URL: show it as configured.
+  }
+  return url
 }
 
 export function joinCommand(
@@ -38,7 +70,9 @@ export function joinCommand(
 ): string {
   const address =
     path === 'internet' ? '<worker-public-ip>' : '<worker-private-ip>'
-  return `temps join ${url} ${token ?? '<join-token>'} --private-address ${address}`
+  return asRootTemps(
+    `join ${shellWord(url)} ${token ? shellWord(token) : '<join-token>'} --private-address ${address}`
+  )
 }
 
 /**
@@ -46,7 +80,9 @@ export function joinCommand(
  * WireGuard key over HTTPS and dials this server, so it needs no address.
  */
 export function outboundJoinCommand(url: string, token: string | null): string {
-  return `temps join ${url} ${token ?? '<join-token>'}`
+  return asRootTemps(
+    `join ${shellWord(url)} ${token ? shellWord(token) : '<join-token>'}`
+  )
 }
 
 /**
@@ -274,7 +310,7 @@ export function pairingProgress(pairing: NodePairingResponse): {
 
 /**
  * The steps of adding a server over SSH, in order, as the server names them
- * (`crates/temps-deployments/src/services/node_ssh.rs` and, for the last one,
+ * (`crates/temps-nodes/src/services/node_ssh.rs` and, for the last one,
  * `node_ssh_enrollment.rs`). Before the first step the server reports
  * `queued`, and `done` once it succeeded.
  */
@@ -407,4 +443,28 @@ export function hubCandidates(
       .filter((node) => node.mesh_address)
       .map((node) => ({ value: `node:${node.node_id}`, label: node.name })),
   ]
+}
+
+/**
+ * Whether the mesh can be turned off from here: already off, available, or
+ * refused for the reason the server gives (a node is on it, a pairing is in
+ * progress, the cluster network runs over it).
+ */
+export type MeshTurnOff =
+  { kind: 'off' } | { kind: 'available' } | { kind: 'blocked'; reason: string }
+
+export function meshTurnOff(
+  mesh: Pick<
+    WireguardMeshStatusResponse,
+    'state' | 'can_disable' | 'disable_blocker'
+  >
+): MeshTurnOff {
+  if (mesh.state === 'disabled') return { kind: 'off' }
+  if (mesh.can_disable) return { kind: 'available' }
+  return {
+    kind: 'blocked',
+    reason:
+      mesh.disable_blocker ??
+      'The server did not say why the mesh cannot be turned off.',
+  }
 }

@@ -16,11 +16,8 @@
 
 use std::sync::Arc;
 
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
-};
-use temps_entities::{monitoring_alert_rules, nodes};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use temps_entities::monitoring_alert_rules;
 
 /// Synthetic node ID of the control plane. It has no `nodes` row.
 pub(crate) const CONTROL_PLANE_NODE_ID: i32 = 0;
@@ -158,14 +155,11 @@ impl NodeAlertRuleService {
         validate(node_id, &rule)?;
         let db_err = |source| NodeAlertRuleError::Database { node_id, source };
 
-        if node_id != CONTROL_PLANE_NODE_ID {
-            let exists = nodes::Entity::find_by_id(node_id)
-                .count(self.db.as_ref())
-                .await
-                .map_err(db_err)?;
-            if exists == 0 {
-                return Err(NodeAlertRuleError::NodeNotFound { node_id });
-            }
+        if !crate::node_lookup::node_exists(self.db.as_ref(), node_id)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(NodeAlertRuleError::NodeNotFound { node_id });
         }
 
         if let Some(existing) = monitoring_alert_rules::Entity::find()
@@ -231,6 +225,20 @@ impl NodeAlertRuleService {
     ///
     /// Renaming the metric onto one the node already has a rule for is refused
     /// with `AlreadyExists`, the same answer `create` gives.
+    /// One rule of a node, or [`NodeAlertRuleError::RuleNotFound`].
+    pub(crate) async fn get(
+        &self,
+        node_id: i32,
+        rule_id: i32,
+    ) -> Result<monitoring_alert_rules::Model, NodeAlertRuleError> {
+        monitoring_alert_rules::Entity::find_by_id(rule_id)
+            .filter(monitoring_alert_rules::Column::NodeId.eq(node_id))
+            .one(self.db.as_ref())
+            .await
+            .map_err(|source| NodeAlertRuleError::Database { node_id, source })?
+            .ok_or(NodeAlertRuleError::RuleNotFound { node_id, rule_id })
+    }
+
     pub(crate) async fn update(
         &self,
         node_id: i32,
@@ -239,12 +247,7 @@ impl NodeAlertRuleService {
     ) -> Result<monitoring_alert_rules::Model, NodeAlertRuleError> {
         let db_err = |source| NodeAlertRuleError::Database { node_id, source };
 
-        let existing = monitoring_alert_rules::Entity::find_by_id(rule_id)
-            .filter(monitoring_alert_rules::Column::NodeId.eq(node_id))
-            .one(self.db.as_ref())
-            .await
-            .map_err(db_err)?
-            .ok_or(NodeAlertRuleError::RuleNotFound { node_id, rule_id })?;
+        let existing = self.get(node_id, rule_id).await?;
 
         if changes.is_empty() {
             return Ok(existing);

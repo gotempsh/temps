@@ -205,6 +205,11 @@ pub struct LocalIngress {
     /// whois. Without it the agent never opens tailscaled's socket.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tailscale_serve: bool,
+    /// `private` only: who counts as inside (ADR-115 D8), private ranges
+    /// such as `10.8.0.0/24`. Empty admits the listen interface's subnet,
+    /// or Tailscale's ranges on Tailscale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admit: Vec<String>,
 }
 
 fn default_http_port() -> u16 {
@@ -224,6 +229,7 @@ impl Default for LocalIngress {
             http_port: 80,
             https_port: 443,
             tailscale_serve: false,
+            admit: Vec::new(),
         }
     }
 }
@@ -268,6 +274,11 @@ pub struct ListenerReport {
     /// An agent that predates the field reports none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// `private` mode: the ranges the listener admits (ADR-115 D8), such as
+    /// `10.8.0.0/24`. Empty from agents that predate it, whose addresses
+    /// keep the listener's private block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admit: Vec<String>,
 }
 
 /// The port a private listener serves HTTPS on, always (ADR 064 D5): a
@@ -331,18 +342,21 @@ pub fn check_private_listen(ip: IpAddr) -> Result<&'static str, String> {
     })
 }
 
-/// Whether `ip` is inside `range` (`100.64.0.0/10`, or a bare address).
-/// `false` when the range does not parse, so a broken range admits nobody.
+/// Whether `ip` is inside `range`: one range (`100.64.0.0/10`, or a bare
+/// address) or several separated by commas (`10.8.0.0/24,fd00:1::/64`,
+/// ADR-115 D8). A part that does not parse admits nobody.
 pub fn ip_in_range(ip: IpAddr, range: &str) -> bool {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     };
-    let range = range.trim();
-    if let Ok(net) = range.parse::<ipnet::IpNet>() {
-        return net.contains(&ip);
-    }
-    range.parse::<IpAddr>().is_ok_and(|single| single == ip)
+    range.split(',').any(|part| {
+        let part = part.trim();
+        if let Ok(net) = part.parse::<ipnet::IpNet>() {
+            return net.contains(&ip);
+        }
+        part.parse::<IpAddr>().is_ok_and(|single| single == ip)
+    })
 }
 
 /// The id a private address goes by between the control plane and the
@@ -392,6 +406,84 @@ pub struct PrivateCheck {
     /// The HTTP status the listener answered with, when it answered.
     #[serde(default)]
     pub status: Option<u16>,
+    /// When the check ran, set only by the control plane for node `0`'s
+    /// own checks, which share its clock. A worker's report never sets it:
+    /// its checks are stamped with when they arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub checked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Most asset paths one pre-warm manifest lists (ADR-119 D3).
+pub const PREWARM_MAX_PATHS: usize = 1000;
+/// Most bytes one pre-warm manifest adds up to: what an edge's cache holds.
+/// Listing more would only evict what was just fetched.
+pub const PREWARM_MAX_BYTES: i64 = 64 * 1024 * 1024;
+/// Largest asset a manifest lists: the largest response an edge stores.
+pub const PREWARM_MAX_ASSET_BYTES: i64 = 8 * 1024 * 1024;
+
+/// One immutable asset of a deployment, as the browser requests it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmAsset {
+    /// URL path with a leading `/`.
+    pub path: String,
+    pub size_bytes: i64,
+}
+
+/// The immutable assets of one deployment, for an edge to fetch before
+/// visitors ask for them (ADR-119 D3). Paths and sizes only: the edge
+/// fetches each from the backend it already routes to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmManifest {
+    pub deployment_id: i32,
+    /// Smallest first, so the most assets fit the byte limit.
+    pub assets: Vec<PrewarmAsset>,
+    /// Whether the deployment has more assets than the limits allowed.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// How long an ingress node keeps serving its last snapshot without
+/// reaching the control plane, when the control plane does not say
+/// (ADR-080 D7): a control plane, or a node, that predates fail-static.
+pub const LEGACY_INGRESS_LEASE_SECS: u64 = 300;
+/// The lease the control plane grants (ADR-119 D4): seven days.
+pub const INGRESS_LEASE_SECS: u64 = 7 * 24 * 60 * 60;
+/// The longest lease a node accepts, whatever the control plane says:
+/// thirty days. A certificate renews well inside that.
+pub const MAX_INGRESS_LEASE_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// The shortest lease a node applies, and so the shortest an operator can
+/// set: a shorter one would drop routes between two ordinary syncs.
+pub const MIN_INGRESS_LEASE_SECS: u64 = LEGACY_INGRESS_LEASE_SECS;
+
+/// Whether `secs` is a lease an operator can set for a node: one every
+/// agent applies unchanged.
+pub fn is_ingress_lease_secs(secs: i64) -> bool {
+    u64::try_from(secs)
+        .is_ok_and(|secs| (MIN_INGRESS_LEASE_SECS..=MAX_INGRESS_LEASE_SECS).contains(&secs))
+}
+
+/// The lease the control plane grants a node: the node's own
+/// (`nodes.public_ingress_lease_secs`) when the operator set one, else
+/// [`INGRESS_LEASE_SECS`]. A stored value outside the bounds, which the API
+/// and the column both refuse, is brought inside them rather than sent.
+pub fn granted_ingress_lease_secs(configured: Option<i32>) -> u64 {
+    configured.map_or(INGRESS_LEASE_SECS, |secs| {
+        u64::try_from(secs)
+            .unwrap_or(MIN_INGRESS_LEASE_SECS)
+            .clamp(MIN_INGRESS_LEASE_SECS, MAX_INGRESS_LEASE_SECS)
+    })
+}
+
+/// The lease a node applies for what the control plane sent: the legacy
+/// five minutes when it sent none, never more than
+/// [`MAX_INGRESS_LEASE_SECS`], and never less than the legacy lease (a
+/// shorter one would drop routes between two ordinary syncs).
+pub fn effective_ingress_lease_secs(sent: Option<u64>) -> u64 {
+    sent.map_or(LEGACY_INGRESS_LEASE_SECS, |secs| {
+        secs.clamp(LEGACY_INGRESS_LEASE_SECS, MAX_INGRESS_LEASE_SECS)
+    })
 }
 
 #[cfg(test)]
@@ -471,6 +563,10 @@ mod private_tests {
         assert!(ip_in_range(ip("::ffff:100.90.1.2"), "100.64.0.0/10"));
         assert!(ip_in_range(ip("192.168.1.8"), "192.168.1.8"));
         assert!(!ip_in_range(ip("192.168.1.8"), "not a range"));
+        // ADR-115 D8: a node admits several ranges.
+        assert!(ip_in_range(ip("10.8.0.9"), "10.8.0.0/24, fd00:1::/64"));
+        assert!(ip_in_range(ip("fd00:1::9"), "10.8.0.0/24,fd00:1::/64"));
+        assert!(!ip_in_range(ip("10.9.0.9"), "10.8.0.0/24,fd00:1::/64"));
     }
 
     #[test]
@@ -489,5 +585,84 @@ mod private_tests {
         .unwrap();
         assert_eq!(old.interface, None);
         assert_eq!("private".parse::<IngressMode>(), Ok(IngressMode::Private));
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn a_control_plane_that_sends_no_lease_gets_the_legacy_five_minutes() {
+        assert_eq!(
+            effective_ingress_lease_secs(None),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn the_granted_lease_is_used_within_bounds() {
+        assert_eq!(
+            effective_ingress_lease_secs(Some(INGRESS_LEASE_SECS)),
+            INGRESS_LEASE_SECS
+        );
+        // Never shorter than two ordinary syncs apart, never past the cap.
+        assert_eq!(
+            effective_ingress_lease_secs(Some(0)),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+        assert_eq!(
+            effective_ingress_lease_secs(Some(1)),
+            LEGACY_INGRESS_LEASE_SECS
+        );
+        assert_eq!(
+            effective_ingress_lease_secs(Some(u64::MAX)),
+            MAX_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn a_node_without_its_own_lease_is_granted_seven_days() {
+        assert_eq!(granted_ingress_lease_secs(None), 7 * 24 * 60 * 60);
+    }
+
+    #[test]
+    fn a_nodes_own_lease_is_the_one_granted() {
+        assert_eq!(granted_ingress_lease_secs(Some(300)), 300);
+        assert_eq!(granted_ingress_lease_secs(Some(86_400)), 86_400);
+        assert_eq!(
+            granted_ingress_lease_secs(Some(30 * 24 * 60 * 60)),
+            MAX_INGRESS_LEASE_SECS
+        );
+        // What the column cannot hold is never sent as it is.
+        assert_eq!(granted_ingress_lease_secs(Some(-1)), MIN_INGRESS_LEASE_SECS);
+        assert_eq!(granted_ingress_lease_secs(Some(1)), MIN_INGRESS_LEASE_SECS);
+        assert_eq!(
+            granted_ingress_lease_secs(Some(i32::MAX)),
+            MAX_INGRESS_LEASE_SECS
+        );
+    }
+
+    #[test]
+    fn a_lease_can_be_set_from_five_minutes_to_thirty_days() {
+        for secs in [300, 301, 86_400, 604_800, 2_592_000] {
+            assert!(is_ingress_lease_secs(secs), "{secs}");
+            // What can be set is what an agent applies unchanged.
+            assert_eq!(effective_ingress_lease_secs(Some(secs as u64)), secs as u64);
+        }
+        for secs in [i64::MIN, -1, 0, 1, 299, 2_592_001, i64::MAX] {
+            assert!(!is_ingress_lease_secs(secs), "{secs}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_the_truncated_flag_parses() {
+        let manifest: PrewarmManifest = serde_json::from_str(
+            r#"{"deployment_id":7,"assets":[{"path":"/_next/static/a.js","size_bytes":12}]}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.deployment_id, 7);
+        assert!(!manifest.truncated);
+        assert_eq!(manifest.assets[0].path, "/_next/static/a.js");
     }
 }

@@ -24,6 +24,8 @@ export function registerTemplatesCommands(program: Command): void {
     .description("List available templates")
     .option("--json", "Output in JSON format")
     .option("--kind <kind>", "Filter by kind: starter or app")
+    .option("--featured", "Only featured templates")
+    .option("--tag <tag>", "Only templates with this tag (see: templates list-tags)")
     .action(listTemplatesAction);
 
   cmd
@@ -39,7 +41,9 @@ export function registerTemplatesCommands(program: Command): void {
     .option("--standalone", "Create a one-service template without a project (group); the default for one service")
     .option("--name <service=name...>", "Name a created service; a one-service template also takes a bare name")
     .option("--env <[service:]KEY=VALUE...>", "Set a variable; prefix the service when the template cannot tell")
-    .option("--secret <[service:]KEY=VALUE...>", "Set a secret variable (write-only once stored)")
+    .option("--secret <[service:]KEY=VALUE...>", "Set a secret variable (write-only once stored); the value is visible in shell history, so prefer --secret-file")
+    .option("--secret-file <[service:]KEY=PATH...>", "Set a secret variable from a file, byte-for-byte (PATH - reads stdin)")
+    .option("--trim-trailing-newline", "Drop exactly one trailing newline from each --secret-file value")
     .option("--database <type=new|type=new:name|type=id...>", "Create or link each database the template needs (default: create)")
     .option("--fork-connection <id>", "Starters only: copy the code into a new repository on this git connection")
     .option("--repo-name <name>", "Name of the new repository (with --fork-connection)")
@@ -47,6 +51,7 @@ export function registerTemplatesCommands(program: Command): void {
     .option("--public-repo", "Make the new repository public (private by default)")
     .option("--no-auto-deploy", "Do not deploy on push to the new repository")
     .option("--idempotency-key <key>", "Reuse a key to get the same result instead of creating twice")
+    .option("--runtime-overrides <json>", 'Image, command, port, health check or limits per image service, e.g. {"api":{"exposed_port":8080}}')
     .option("--no-wait", "Return right away instead of waiting until it finishes")
     .option("--timeout <minutes>", "Stop waiting after this long (default 30); it keeps running on the server")
     .option("--json", "Output in JSON format")
@@ -76,12 +81,20 @@ export function registerTemplatesCommands(program: Command): void {
 async function listTemplatesAction(options: {
   json?: boolean;
   kind?: string;
+  featured?: boolean;
+  tag?: string;
 }): Promise<void> {
   await requireAuth();
   await setupClient();
 
   const templatesData = await withSpinner("Fetching templates...", async () => {
-    const { data, error } = await listProjectTemplates({ client });
+    const { data, error } = await listProjectTemplates({
+      client,
+      query: {
+        ...(options.featured && { featured: true }),
+        ...(options.tag !== undefined && { tag: options.tag }),
+      },
+    });
     if (error) {
       throw new Error(getErrorMessage(error));
     }

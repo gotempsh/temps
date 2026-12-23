@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PageHeader } from '@/components/layout/PageContainer'
 import {
   deleteAlertRuleMutation,
+  getErrorSourceControlOptions,
   listAlertRulesOptions,
   updateAlertRuleMutation,
   getProjectsOptions,
@@ -40,19 +42,9 @@ import {
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
-
-const TRIGGER_TYPES = [
-  { value: 'new_issue', label: 'New Issue' },
-  { value: 'regression', label: 'Regression' },
-  { value: 'frequency', label: 'Frequency' },
-  { value: 'new_user', label: 'New User Affected' },
-  { value: 'user_count', label: 'User Count' },
-  { value: 'status_change', label: 'Status Change' },
-] as const
-
-function triggerTypeLabel(type: string): string {
-  return TRIGGER_TYPES.find((t) => t.value === type)?.label ?? type
-}
+import { ruleFilterBadges } from '@/components/error-tracking/alert-rule-actions'
+import { triggerTypeLabel } from '@/components/error-tracking/alert-rule-fires'
+import { LastFired } from '@/components/error-tracking/LastFired'
 
 function priorityVariant(
   priority: string
@@ -114,7 +106,7 @@ export function AlertRulesManagement({
   // even with a single project, to make that scope explicit.
   const showProjectSelector = !fixedProjectId && (projectList?.length ?? 0) > 0
 
-  const navigateToRule = (suffix: 'new' | `${number}/edit`) => {
+  const navigateToRule = (suffix: 'new' | `${number}` | `${number}/edit`) => {
     if (fixedProjectId) {
       navigate(suffix)
       return
@@ -130,6 +122,18 @@ export function AlertRulesManagement({
     }),
     enabled: !!projectId,
   })
+
+  // Only read when a rule opens issues, to flag the ones that cannot.
+  const opensIssues = rules?.some((rule) => rule.open_issue) ?? false
+  const sourceControl = useQuery({
+    ...getErrorSourceControlOptions({ path: { project_id: projectId! } }),
+    enabled: !!projectId && opensIssues,
+    staleTime: 60_000,
+  })
+  const repositoryMissing =
+    sourceControl.data !== undefined && !sourceControl.data.configured
+      ? (sourceControl.data.reason ?? 'No repository is connected')
+      : null
 
   const updateMutation = useMutation({
     ...updateAlertRuleMutation(),
@@ -204,51 +208,64 @@ export function AlertRulesManagement({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h3 className="text-lg font-medium">Error Alert Rules</h3>
-          <p className="text-sm text-muted-foreground">
-            Configure rules that trigger notifications when errors match certain
-            conditions. Rules apply to one project
-            {selectedProject && !fixedProjectId ? (
-              <>
-                ; showing{' '}
-                <span className="font-medium text-foreground">
-                  {selectedProject.name}
-                </span>
-              </>
-            ) : null}
-            .
-          </p>
-        </div>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          {showProjectSelector && (
-            <Select
-              value={String(projectId)}
-              onValueChange={(v) => setSelectedProjectId(Number(v))}
-            >
-              <SelectTrigger
-                className="w-full sm:w-[200px]"
-                aria-label="Service"
+      {fixedProjectId ? (
+        <PageHeader
+          title="Error alerts"
+          description="Get notified when this service's errors match a rule: a new issue, a regression, a spike."
+          actions={
+            <CreateActionButton
+              onClick={() => navigateToRule('new')}
+              label="Add rule"
+            />
+          }
+        />
+      ) : (
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h3 className="text-lg font-medium">Error alert rules</h3>
+            <p className="text-sm text-muted-foreground">
+              Configure rules that trigger notifications when errors match
+              certain conditions. Rules apply to one project
+              {selectedProject && !fixedProjectId ? (
+                <>
+                  ; showing{' '}
+                  <span className="font-medium text-foreground">
+                    {selectedProject.name}
+                  </span>
+                </>
+              ) : null}
+              .
+            </p>
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            {showProjectSelector && (
+              <Select
+                value={String(projectId)}
+                onValueChange={(v) => setSelectedProjectId(Number(v))}
               >
-                <SelectValue placeholder="Select service" />
-              </SelectTrigger>
-              <SelectContent>
-                {projectList!.map((p) => (
-                  <SelectItem key={p.id} value={String(p.id)}>
-                    {p.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          <CreateActionButton
-            onClick={() => navigateToRule('new')}
-            disabled={!projectId}
-            label="Add Rule"
-          />
+                <SelectTrigger
+                  className="w-full sm:w-[200px]"
+                  aria-label="Service"
+                >
+                  <SelectValue placeholder="Select service" />
+                </SelectTrigger>
+                <SelectContent>
+                  {projectList!.map((p) => (
+                    <SelectItem key={p.id} value={String(p.id)}>
+                      {p.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            <CreateActionButton
+              onClick={() => navigateToRule('new')}
+              disabled={!projectId}
+              label="Add rule"
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {rulesLoading ? (
         <RulesGridSkeleton />
@@ -260,7 +277,7 @@ export function AlertRulesManagement({
           action={
             <Button onClick={() => navigateToRule('new')}>
               <Plus className="h-4 w-4 mr-2" />
-              Add Rule
+              Add rule
             </Button>
           }
         />
@@ -270,7 +287,7 @@ export function AlertRulesManagement({
             <Card
               key={rule.id}
               className="cursor-pointer hover:border-primary/50 transition-colors"
-              onClick={() => navigateToRule(`${rule.id}/edit`)}
+              onClick={() => navigateToRule(`${rule.id}`)}
             >
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <div className="space-y-1 min-w-0 flex-1">
@@ -330,8 +347,36 @@ export function AlertRulesManagement({
                   {rule.error_level_filter && (
                     <Badge variant="secondary">{rule.error_level_filter}</Badge>
                   )}
+                  {ruleFilterBadges(rule).map((label) => (
+                    <Badge key={label} variant="secondary">
+                      {label}
+                    </Badge>
+                  ))}
+                  {rule.open_issue && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1"
+                      title={
+                        repositoryMissing
+                          ? `Cannot open issues: ${repositoryMissing}`
+                          : undefined
+                      }
+                    >
+                      {repositoryMissing && (
+                        <AlertTriangle
+                          className="h-3 w-3 text-amber-600"
+                          aria-label="Cannot open issues"
+                        />
+                      )}
+                      Opens issue
+                    </Badge>
+                  )}
                 </div>
                 <div className="space-y-1 text-xs text-muted-foreground">
+                  <p>
+                    {rule.last_fired_at ? 'Last fired ' : null}
+                    <LastFired rule={rule} />
+                  </p>
                   <p>Cooldown: {rule.cooldown_minutes} min</p>
                   {renderTriggerConfig(rule)}
                 </div>

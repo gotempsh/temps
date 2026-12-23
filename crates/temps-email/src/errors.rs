@@ -40,6 +40,18 @@ pub enum EmailError {
     #[error("Email domain '{domain}' is not authorized for project {project_id}")]
     DomainNotAuthorized { domain: String, project_id: i32 },
 
+    #[error(
+        "Email domain '{domain}' (id {domain_id}) uses a {provider_type} provider, which cannot \
+         check that project {project_id} controls it, so the project cannot verify it itself: an \
+         administrator who has confirmed the domain's owner verifies it under Settings > Email"
+    )]
+    DomainControlUnprovable {
+        domain_id: i32,
+        domain: String,
+        project_id: i32,
+        provider_type: String,
+    },
+
     #[error("Project not found: {0}")]
     ProjectNotFound(i32),
 
@@ -87,6 +99,21 @@ pub enum EmailError {
         email_id: uuid::Uuid,
         rejection: String,
         reason: String,
+    },
+
+    /// Deleting the record would cascade into the receiving domains set up on
+    /// it, deleting the mail they stored and leaving their SES receipt rules
+    /// accepting mail for a domain Temps no longer knows. Removing receiving
+    /// first runs the cleanup that removes those rules.
+    #[error(
+        "Cannot delete {resource} {id}: it still receives mail for {receiving_domains}. \
+         Remove receiving for that domain first (Email > Receiving), which also removes its \
+         AWS receipt rule; this deletion would otherwise delete the mail it stored"
+    )]
+    ReceivingStillConfigured {
+        resource: &'static str,
+        id: i32,
+        receiving_domains: String,
     },
 
     #[error("Invalid provider type: {0}")]
@@ -163,6 +190,18 @@ pub enum EmailError {
     ProviderUnreachable {
         provider_type: String,
         reason: String,
+    },
+
+    /// An external provider call exceeded its deadline. Kept separate from
+    /// `ProviderDeliveryUnknown` so the operator sees how long Temps waited
+    /// and on what, but carries the same "may have been accepted" caution:
+    /// a deadline that fires after the payload left this process cannot prove
+    /// the provider did not take it, so callers must never retry it.
+    #[error("{provider} did not respond within {timeout_secs}s while {operation}")]
+    ProviderTimeout {
+        provider: String,
+        operation: String,
+        timeout_secs: u64,
     },
 
     /// The provider has no API to perform this operation at all (e.g. SMTP

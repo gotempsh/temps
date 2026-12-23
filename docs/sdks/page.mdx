@@ -83,33 +83,37 @@ This mints a `pa_`-prefixed key. It's shown once in full and is safe to ship in 
 
 Route ingest calls through a same-origin API route on your frontend's own domain instead of calling the Temps backend directly. This keeps ingest same-origin from the browser's perspective (simpler CSP, no CORS surface to reason about) and gives beacon traffic a place to ride without headers.
 
+The example handles the SDK's default page views, custom events, engagement and speed metrics. Each endpoint maps to a fixed upstream URL. For optional features such as session replay, add explicit routes for the required POST endpoints. Keep the upstream path and query independent of the incoming URL.
+
 ```ts
-// app/api/_temps/[...path]/route.ts  (Next.js App Router)
-const TEMPS_BACKEND = 'https://api.your-domain.example.com/api/_temps';
+// app/api/%5Ftemps/[endpoint]/route.ts  (Next.js App Router)
+const TARGETS = new Map([
+  ['event', 'https://api.your-domain.example.com/api/_temps/event'],
+  ['speed', 'https://api.your-domain.example.com/api/_temps/speed'],
+]);
 const INGEST_KEY = process.env.TEMPS_ANALYTICS_INGEST_KEY!;
 
-async function handler(req: Request, { params }: { params: Promise<{ path: string[] }> }) {
-  const url = new URL(req.url);
-  const { path } = await params;
-  const target = `${TEMPS_BACKEND}/${path.join('/')}${url.search}`;
+export async function POST(req: Request, { params }: { params: Promise<{ endpoint: string }> }) {
+  const { endpoint } = await params;
+  const target = TARGETS.get(endpoint);
+  if (!target) return new Response(null, { status: 404 });
+
+  const origin = req.headers.get('origin');
+  if (!origin) return new Response(null, { status: 403 });
 
   const upstream = await fetch(target, {
-    method: req.method,
+    method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': req.headers.get('content-type') ?? 'application/json',
       'x-temps-analytics-key': INGEST_KEY,
-      // Forward the browser's real Origin -- required if the key has allowed_origins set.
-      origin: req.headers.get('origin') ?? url.origin,
+      origin,
     },
-    body: req.method === 'GET' ? undefined : await req.text(),
+    body: await req.text(),
   });
 
-  // Ingest returns 204 on success; a Response can't carry a body on 204.
-  if (upstream.status === 204) return new Response(null, { status: 204 });
-  return new Response(await upstream.text(), { status: upstream.status });
+  return new Response(null, { status: upstream.status });
 }
-
-export { handler as GET, handler as POST };
 ```
 
 ```tsx
@@ -121,7 +125,7 @@ export { handler as GET, handler as POST };
 With the proxy in place, drop `ingestKey` from the provider — the key stays server-side in `TEMPS_ANALYTICS_INGEST_KEY` and never ships to the browser.
 
 <Note>
-  **Next.js gotcha:** a literal `_temps` folder under `app/api/` is treated as a private folder and silently excluded from routing. Percent-encode the leading underscore in the directory name (`app/api/%5Ftemps/[...path]/route.ts`) so Next.js registers the route.
+  **Next.js gotcha:** a literal `_temps` folder under `app/api/` is treated as a private folder and silently excluded from routing. Percent-encode the leading underscore in the directory name (`app/api/%5Ftemps/[endpoint]/route.ts`) so Next.js registers the route.
 </Note>
 
 ### 4. Identity: visitor_id and session_id
@@ -134,7 +138,7 @@ On the Temps-hosted path, identity comes from encrypted `_temps_visitor_id` / `_
 - **`allowed_origins` requires an exact `Origin` match.** Requests with no `Origin` header (i.e. `curl`) or a foreign one are rejected with 403 once you've set `--allowed-origins`. Leave it unset while testing to allow any origin (the key is still rate-limited).
 - **Returning visitors need identity that outlives short-lived cookies.** If you bootstrap your own identity cookies in the proxy layer for server-side attribution, mirror them to `localStorage` too — the browser tab may outlive the cookie.
 
-For the full design and security rationale behind keyed ingest, see [ADR-040](https://github.com/gotempsh/temps/blob/main/docs/adr/040-analytics-ingest-keys.md).
+For the full design and security rationale behind keyed ingest, see [ADR-076](https://github.com/gotempsh/temps/blob/main/docs/adr/076-analytics-ingest-keys.md).
 
 ---
 
@@ -816,17 +820,15 @@ const client = new TempsClient({
 });
 ```
 
-**Environment Variables:**
-```bash
-TEMPS_API_URL=https://your-temps-instance.com
-TEMPS_API_KEY=your-api-key
-# or
-TEMPS_TOKEN=your-deployment-token
-```
+**From environment variables:** `TempsClient` does not read the environment
+itself; pass the values in. A deployment receives `TEMPS_API_URL` and
+`TEMPS_API_TOKEN`:
 
 ```typescript
-// Automatically uses environment variables
-const client = new TempsClient();
+const client = new TempsClient({
+  baseUrl: process.env.TEMPS_API_URL!,
+  apiKey: process.env.TEMPS_API_TOKEN,
+});
 ```
 
 ---
@@ -1134,7 +1136,7 @@ TEMPS_API_URL=https://your-temps-instance.com
 # Authentication (choose one)
 TEMPS_API_KEY=your-api-key
 # or
-TEMPS_TOKEN=your-deployment-token
+TEMPS_API_TOKEN=your-deployment-token
 
 # Optional (for API keys)
 TEMPS_PROJECT_ID=1

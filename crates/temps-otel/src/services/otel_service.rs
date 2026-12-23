@@ -14,10 +14,11 @@ use std::sync::{
 use std::time::Duration;
 use temps_core::retry::RetryConfig;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::error::{OtelError, StorageErrorKind};
 use crate::ingest::auth::{IngestAuth, OtelAuthService, ProjectAuth};
+use crate::ingest::metric_name::{is_storable_metric_name, rejection_reason};
 use crate::ingest::quota_cache::{QuotaCache, QUOTA_CACHE_TTL};
 use crate::ingest::rate_limit::RateLimiter;
 use crate::services::cloud_fidelity::{CloudPolicyCache, CloudTelemetryPolicy};
@@ -176,6 +177,11 @@ pub(crate) fn cloud_span(
 
 /// Total attempts (first try + retries) for a single ingest storage write.
 const STORAGE_WRITE_MAX_ATTEMPTS: u32 = 3;
+
+/// Batches that contained at least one metric name no store keeps, since start.
+static INVALID_NAME_BATCHES: AtomicU64 = AtomicU64::new(0);
+/// Log the first such batch and then one in this many.
+const INVALID_NAME_LOG_EVERY: u64 = 100;
 /// Backoff base for ingest storage retries. Doubles per attempt, so the
 /// worst case with [`STORAGE_WRITE_MAX_ATTEMPTS`] is 75 ms + 150 ms = 225 ms.
 const STORAGE_WRITE_BASE_DELAY: Duration = Duration::from_millis(75);
@@ -448,6 +454,31 @@ impl OtelService {
             .await
     }
 
+    /// Whether a path-based ingest route's environment belongs to its
+    /// project and, when given, its deployment to both.
+    pub async fn path_target_exists(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: Option<i32>,
+    ) -> Result<bool, OtelError> {
+        self.auth_service
+            .path_target_exists(project_id, environment_id, deployment_id)
+            .await
+    }
+
+    /// The name of a live environment of `project_id`, or `None` when
+    /// `environment_id` is not one (another project's, or deleted).
+    pub async fn live_environment_name(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<String>, OtelError> {
+        self.auth_service
+            .live_environment_name(project_id, environment_id)
+            .await
+    }
+
     /// Authenticate any ingest token — project (`tk_`/`dt_`) or service (`si_`).
     ///
     /// Routes `si_` tokens to the service auth path; all others fall through
@@ -581,12 +612,52 @@ impl OtelService {
     /// instead — **no local write happens for those**. A batch mixing both is
     /// normal. Ingestion never blocks on Cloud: the enqueue is a local durable
     /// Postgres write, and shipping happens on a background worker.
+    /// Drop the points whose name no store keeps
+    /// ([`is_storable_metric_name`]), before they are routed anywhere, so
+    /// TimescaleDB, ClickHouse and the Cloud outbox agree on what is stored.
+    /// Every dropped point is counted in `metrics_dropped` (exported as
+    /// `otel.metrics_dropped`) and the batch is logged, sampled to the first
+    /// and every [`INVALID_NAME_LOG_EVERY`]th batch so a misbehaving producer
+    /// cannot flood the log.
+    fn drop_unstorable_metric_names(&self, mut points: Vec<MetricPoint>) -> Vec<MetricPoint> {
+        let before = points.len();
+        let mut example: Option<(i32, &'static str, String)> = None;
+        points.retain(|p| {
+            let keep = is_storable_metric_name(&p.metric_name);
+            if !keep && example.is_none() {
+                let prefix: String = p.metric_name.chars().take(64).collect();
+                example = Some((p.project_id, rejection_reason(&p.metric_name), prefix));
+            }
+            keep
+        });
+        let dropped = before - points.len();
+        if let Some((project_id, reason, name_prefix)) = example {
+            self.stats
+                .metrics_dropped
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+            let batches = INVALID_NAME_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if batches == 1 || batches.is_multiple_of(INVALID_NAME_LOG_EVERY) {
+                warn!(
+                    project_id,
+                    dropped,
+                    reason,
+                    name_prefix = ?name_prefix,
+                    batches_with_invalid_names = batches,
+                    "Dropping OTLP metric points whose name is not a valid instrument name \
+                     ([A-Za-z0-9_.:/-], at most 255 bytes); counted in otel.metrics_dropped"
+                );
+            }
+        }
+        points
+    }
+
     pub async fn ingest_metrics(&self, points: Vec<MetricPoint>) -> Result<u64, OtelError> {
         let count = points.len() as u64;
         self.stats
             .metrics_received
             .fetch_add(count, Ordering::Relaxed);
 
+        let points = self.drop_unstorable_metric_names(points);
         if points.is_empty() {
             return Ok(0);
         }
@@ -1003,14 +1074,42 @@ impl OtelService {
     /// Stores all severities in queryable storage and attempts S3 archival.
     /// The legacy native transport acknowledges receipt even if the DB fails;
     /// adapters requiring durable confirmation use `ingest_logs_confirmed`.
-    pub async fn ingest_logs(&self, records: Vec<LogRecord>) -> Result<u64, OtelError> {
+    ///
+    /// Records come from workloads: any attribute in the platform-only
+    /// namespace ([`crate::platform_logs`]) is removed first, so a workload
+    /// cannot pass its own records off as platform-observed.
+    pub async fn ingest_logs(&self, mut records: Vec<LogRecord>) -> Result<u64, OtelError> {
+        Self::strip_workload_claims(&mut records);
         self.ingest_logs_inner(records, false).await
+    }
+
+    /// Ingest records the platform itself observed (the egress proxy's
+    /// connection records), keeping their platform-only attributes. Storage
+    /// must confirm the batch, so the caller can tell its source that it
+    /// was not stored. Never call this with records a workload supplied.
+    pub async fn ingest_platform_logs(&self, records: Vec<LogRecord>) -> Result<u64, OtelError> {
+        self.ingest_logs_inner(records, true).await
+    }
+
+    fn strip_workload_claims(records: &mut [LogRecord]) {
+        let removed = crate::platform_logs::strip_platform_attributes(records);
+        if removed > 0 {
+            debug!(
+                removed,
+                prefix = crate::platform_logs::PLATFORM_ATTRIBUTE_PREFIX,
+                "removed platform-only attributes from workload log records"
+            );
+        }
     }
 
     /// Require queryable storage confirmation, using the same retry, archival,
     /// routing and diagnostics as native ingestion. Compatibility transports must
     /// not acknowledge a dropped batch as stored. Archival is still attempted.
-    pub async fn ingest_logs_confirmed(&self, records: Vec<LogRecord>) -> Result<u64, OtelError> {
+    pub async fn ingest_logs_confirmed(
+        &self,
+        mut records: Vec<LogRecord>,
+    ) -> Result<u64, OtelError> {
+        Self::strip_workload_claims(&mut records);
         self.ingest_logs_inner(records, true).await
     }
 
@@ -1277,14 +1376,25 @@ impl OtelService {
         if let Some(filter) = &query.attribute_filter {
             filter.validate()?;
             // Attribute comparisons are control-plane queries. Default to a
-            // bounded window unless correlation already selects one trace.
-            if query.start_time.is_none() && query.trace_id.is_none() {
+            // bounded window unless correlation already selects one trace
+            // or the query is one sandbox's records, which its own index
+            // bounds.
+            if query.start_time.is_none() && query.trace_id.is_none() && query.workload.is_none() {
                 query.start_time = Some(
                     query.end_time.unwrap_or_else(chrono::Utc::now) - chrono::Duration::hours(24),
                 );
             }
         }
         self.storage.query_logs(query).await
+    }
+
+    /// How many records [`Self::query_logs`] would match, ignoring its
+    /// limit and offset.
+    pub async fn count_logs(&self, query: LogQuery) -> Result<u64, OtelError> {
+        if let Some(filter) = &query.attribute_filter {
+            filter.validate()?;
+        }
+        self.storage.count_logs(query).await
     }
 
     pub async fn query_genai_trace_summaries(
@@ -1419,9 +1529,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn confirmed_logs_use_native_retries_archival_and_failure_accounting() {
         let log = LogRecord {
+            workload: None,
             ingest_identity: None,
             attribute_types: Default::default(),
-            project_id: 1,
+            project_id: Some(1),
             deployment_id: None,
             resource: ResourceInfo::default(),
             timestamp: chrono::Utc::now(),
@@ -2048,6 +2159,76 @@ mod tests {
         assert_eq!(stats.ingest_errors, 0);
     }
 
+    /// A counter whose name uses `/` (allowed by the OpenTelemetry
+    /// instrument-name grammar) is stored like any other, whatever its type
+    /// or temporality: a CUMULATIVE Sum is kept as-is with its temporality.
+    #[tokio::test]
+    async fn test_ingest_metrics_keeps_every_valid_instrument_name_and_type() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let mut counter =
+            test_support::metric_point(1, "app/auth.failures", chrono::Utc::now(), &[]);
+        counter.metric_type = MetricType::Sum;
+        counter.temporality = Some(AggregationTemporality::Cumulative);
+        counter.is_monotonic = Some(true);
+        counter.value = Some(3.0);
+        let prom = test_support::metric_point(1, "job:requests:rate5m", chrono::Utc::now(), &[]);
+
+        let stored = svc
+            .ingest_metrics(vec![counter, prom])
+            .await
+            .expect("ingest");
+
+        assert_eq!(stored, 2);
+        let names: Vec<String> = storage
+            .stored_metrics()
+            .into_iter()
+            .map(|p| p.metric_name)
+            .collect();
+        assert_eq!(names, vec!["app/auth.failures", "job:requests:rate5m"]);
+        let stats = svc.pipeline_stats();
+        assert_eq!(
+            (
+                stats.metrics_received,
+                stats.metrics_stored,
+                stats.metrics_dropped
+            ),
+            (2, 2, 0)
+        );
+    }
+
+    /// A name no store keeps is dropped before routing and counted as
+    /// dropped; the rest of the batch is still stored.
+    #[tokio::test]
+    async fn test_ingest_metrics_counts_points_with_invalid_names_as_dropped() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let now = chrono::Utc::now();
+        let points = vec![
+            test_support::metric_point(1, "auth failures", now, &[]),
+            test_support::metric_point(1, &"x".repeat(256), now, &[]),
+            test_support::metric_point(1, "app.auth.failures", now, &[]),
+        ];
+
+        let stored = svc.ingest_metrics(points).await.expect("ingest");
+
+        assert_eq!(stored, 1);
+        assert_eq!(storage.stored_metrics().len(), 1);
+        let stats = svc.pipeline_stats();
+        assert_eq!(stats.metrics_received, 3);
+        assert_eq!(stats.metrics_stored, 1);
+        assert_eq!(stats.metrics_dropped, 2, "both invalid names are counted");
+    }
+
+    /// A batch with nothing storable never reaches the store.
+    #[tokio::test]
+    async fn test_ingest_metrics_with_only_invalid_names_skips_the_store() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        let point = test_support::metric_point(1, "", chrono::Utc::now(), &[]);
+
+        assert_eq!(svc.ingest_metrics(vec![point]).await.expect("ingest"), 0);
+        assert_eq!(storage.store_metrics_call_count(), 0);
+        assert_eq!(svc.pipeline_stats().metrics_dropped, 1);
+    }
+
     /// A terminal error must fail the metrics write on the very first
     /// attempt — no sleeping, no second call.
     #[tokio::test(start_paused = true)]
@@ -2165,6 +2346,83 @@ mod tests {
         assert_eq!(recorded[0].error_class, "clickhouse_network");
     }
 
+    // ── Platform-observed logs ──────────────────────────────────────────
+
+    fn platform_log(body: &str) -> LogRecord {
+        let now = chrono::Utc::now();
+        let mut resource = ResourceInfo::default();
+        resource.attributes.insert(
+            crate::platform_logs::PLATFORM_SOURCE_ATTRIBUTE.into(),
+            crate::types::AttributeValue::String("egress-proxy".into()),
+        );
+        LogRecord {
+            workload: None,
+            ingest_identity: None,
+            attribute_types: Default::default(),
+            project_id: Some(1),
+            deployment_id: None,
+            resource,
+            timestamp: now,
+            observed_timestamp: now,
+            severity: LogSeverity::Info,
+            severity_text: "INFO".into(),
+            body: body.to_string(),
+            trace_id: None,
+            span_id: None,
+            attributes: [(
+                crate::platform_logs::PLATFORM_SOURCE_ATTRIBUTE.to_string(),
+                "egress-proxy".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_logs_lose_platform_only_attributes() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        svc.ingest_logs(vec![platform_log("forged")]).await.unwrap();
+        svc.ingest_logs_confirmed(vec![platform_log("forged too")])
+            .await
+            .unwrap();
+        let stored = storage.stored_logs();
+        assert_eq!(stored.len(), 2);
+        for record in stored {
+            assert!(record.attributes.is_empty(), "{:?}", record.attributes);
+            assert!(record.resource.attributes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn platform_logs_keep_their_marker() {
+        let (svc, storage) = make_service(MockOtelStorage::new());
+        assert_eq!(
+            svc.ingest_platform_logs(vec![platform_log("observed")])
+                .await
+                .unwrap(),
+            1
+        );
+        let stored = storage.stored_logs();
+        assert_eq!(
+            stored[0]
+                .attributes
+                .get(crate::platform_logs::PLATFORM_SOURCE_ATTRIBUTE)
+                .map(String::as_str),
+            Some("egress-proxy")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn platform_logs_report_a_failed_store() {
+        let mock = MockOtelStorage::new();
+        mock.fail_store_logs_fatally("schema mismatch");
+        let (svc, _storage) = make_service(mock);
+        assert!(svc
+            .ingest_platform_logs(vec![platform_log("observed")])
+            .await
+            .is_err());
+    }
+
     // ── Logs ingest: the DB write is non-fatal to the overall result ────
 
     /// `ingest_logs` deliberately diverges from `ingest_spans`/`ingest_metrics`:
@@ -2181,9 +2439,10 @@ mod tests {
 
         let now = chrono::Utc::now();
         let make_log = |severity: LogSeverity, body: &str| LogRecord {
+            workload: None,
             ingest_identity: None,
             attribute_types: Default::default(),
-            project_id: 1,
+            project_id: Some(1),
             deployment_id: None,
             resource: ResourceInfo::default(),
             timestamp: now,
@@ -2725,9 +2984,10 @@ mod tests {
 
         let now = chrono::Utc::now();
         let make_log = |severity: LogSeverity, body: &str| LogRecord {
+            workload: None,
             ingest_identity: None,
             attribute_types: Default::default(),
-            project_id: 1,
+            project_id: Some(1),
             deployment_id: None,
             resource: ResourceInfo::default(),
             timestamp: now,
@@ -3299,6 +3559,7 @@ mod tests {
             sort_order: SortOrder::default(),
             limit: None,
             offset: None,
+            apdex_threshold_ms: None,
         }
     }
 

@@ -96,7 +96,7 @@ test('monitor-only creation is discoverable, persists, and never requests deploy
   ])
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   for (const [feature, skill] of [
-    ['Analytics', 'add-react-analytics'],
+    ['Analytics', 'temps'],
     ['Error tracking', 'add-error-tracking'],
     ['OpenTelemetry', 'temps-best-practices'],
   ]) {

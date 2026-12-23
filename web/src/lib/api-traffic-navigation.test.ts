@@ -24,10 +24,7 @@ describe('API traffic Proxy Logs navigation', () => {
       method: 'GET',
       path_exact: '/api/users/a b?source=admin',
       exclude_synthetic: 'true',
-      start_date: '2026-08-14T10:15:00.000Z',
-      end_date: '2026-08-15T10:15:00.000Z',
-      time_range: 'custom',
-      filters: 'open',
+      time_range: 'custom:2026-08-14T10:15:00.000Z/2026-08-15T10:15:00.000Z',
       environment_id: '7',
     })
   })

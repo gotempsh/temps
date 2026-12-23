@@ -309,7 +309,13 @@ pub struct Ingress {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IngressSpec {
+    /// Which controller serves it; the legacy annotation is
+    /// `kubernetes.io/ingress.class`
+    pub ingress_class_name: Option<String>,
+    /// Where rules without paths send their traffic
+    pub default_backend: Option<IngressBackend>,
     #[serde(default)]
     pub rules: Vec<IngressRule>,
 }
@@ -327,7 +333,11 @@ pub struct HttpIngressRuleValue {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpIngressPath {
+    pub path: Option<String>,
+    /// `Prefix`, `Exact` or `ImplementationSpecific`
+    pub path_type: Option<String>,
     pub backend: IngressBackend,
 }
 

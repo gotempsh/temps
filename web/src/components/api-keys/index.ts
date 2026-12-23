@@ -2,6 +2,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 export { ApiKeyTable } from './ApiKeyTable'
-export { ApiKeyCreateModal } from './ApiKeyCreateModal'
 export { ApiKeyEditModal } from './ApiKeyEditModal'
 export { useApiKeyPermissions } from './useApiKeyPermissions'

@@ -160,6 +160,29 @@ pub struct AcmeOrder {
     pub expires_at: Option<UtcDateTime>,
 }
 
+impl From<temps_entities::acme_orders::Model> for AcmeOrder {
+    fn from(row: temps_entities::acme_orders::Model) -> Self {
+        Self {
+            id: row.id,
+            order_url: row.order_url,
+            domain_id: row.domain_id,
+            email: row.email,
+            status: row.status,
+            identifiers: row.identifiers,
+            authorizations: row.authorizations,
+            finalize_url: row.finalize_url,
+            certificate_url: row.certificate_url,
+            error: row.error,
+            error_type: row.error_type,
+            token: row.token,
+            key_authorization: row.key_authorization,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChallengeType {
     Http01,
@@ -365,7 +388,9 @@ mod tests {
             domain: "example.com".to_string(),
             certificate_pem: String::new(),
             private_key_pem: String::new(),
-            expiration_time: chrono::Utc::now() + Duration::days(45),
+            // Stay away from the day boundary so clock resolution cannot
+            // change the expected number of whole days remaining.
+            expiration_time: chrono::Utc::now() + Duration::hours(44 * 24 + 12),
             last_renewed: None,
             is_wildcard: false,
             verification_method: "tls-alpn-01".to_string(),
@@ -374,7 +399,7 @@ mod tests {
 
         assert!(!cert.is_expired());
         assert!(!cert.needs_renewal());
-        assert_eq!(cert.days_until_expiry(), 44); // Roughly 44-45 days
+        assert_eq!(cert.days_until_expiry(), 44);
 
         // Test needs renewal (< 30 days)
         cert.expiration_time = chrono::Utc::now() + Duration::days(25);

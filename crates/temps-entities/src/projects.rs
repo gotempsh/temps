@@ -7,10 +7,12 @@ use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
+use super::analytics_identity_mode::AnalyticsIdentityMode;
 use super::cloud_analytics_write_mode::CloudAnalyticsWriteMode;
 use super::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use super::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 use super::deployment_config::DeploymentConfig;
+use super::identical_build_mode::{IdenticalBuildMode, IdenticalBuildScope};
 use super::preset::{Preset, PresetConfig};
 use super::source_type::SourceType;
 use super::types::ProjectType;
@@ -51,6 +53,11 @@ pub struct Model {
     pub git_provider_connection_id: Option<i32>,
     /// Attack mode - when enabled, requires CAPTCHA verification for all visitors
     pub attack_mode: bool,
+    /// ADR 066 D1: how Shield acts on verdicts for the project's
+    /// environments: `off`, `log`, `selective` or `attack`. Replaces
+    /// `attack_mode`, which the API keeps writing for one release.
+    #[serde(default = "default_shield_mode")]
+    pub shield_mode: String,
     /// ADR-021 Tier 2: opt-in AI summarization of metric alert notifications for
     /// this project. NULL/false = off (the deterministic Tier-1 text is used);
     /// true = enrich with the configured AI provider when one is available.
@@ -254,6 +261,16 @@ pub struct Model {
     /// `project_telemetry_write_intervals` (signal_group = 'analytics').
     #[sea_orm(default_value = "local")]
     pub cloud_analytics_write_mode: CloudAnalyticsWriteMode,
+    /// ADR 109 D3: how this project's visitors are told apart. `persistent`
+    /// keeps an id in a first-party cookie or `localStorage`; `cookieless`
+    /// (the column default for new projects, so nothing is set before
+    /// consent unless the operator opts in) stores nothing on the device and
+    /// counts visitors by a hash with a daily salt. Projects created before
+    /// that default keep `persistent`. On the project row so the proxy reads
+    /// it from its route table with no lookup per request.
+    #[sea_orm(default_value = "cookieless")]
+    #[serde(default)]
+    pub analytics_identity_mode: AnalyticsIdentityMode,
     /// Container log ingestion budget for this project's containers, in
     /// lines per second. NULL inherits the platform budget
     /// (`AppSettings.container_logs.ingest_lines_per_sec`); 0 disables it.
@@ -270,6 +287,88 @@ pub struct Model {
     /// ownership marker: never serialized in API responses.
     #[serde(skip_serializing)]
     pub instantiation_token: Option<String>,
+    /// Container security: the Linux capabilities this project's containers
+    /// get back after `cap_drop: ALL`, as Docker names (`NET_BIND_SERVICE`).
+    /// Empty (the default for every existing and new project) is fully
+    /// hardened. A CHECK constraint limits it to the allow-list in
+    /// `temps_workload::ContainerCapability`; read it through
+    /// [`Model::container_capabilities`], never directly. Changed only by
+    /// `PUT /projects/{id}/container-security`, which is audited.
+    #[sea_orm(default_value = "{}")]
+    #[serde(default)]
+    pub allowed_capabilities: Vec<String>,
+    /// Container security: NULL (the default for every existing and new
+    /// project) gives this project's containers a writable root filesystem.
+    /// A list makes it read-only except for these folders; read it through
+    /// [`Model::read_only_root`], never directly. Changed only by
+    /// `PUT /projects/{id}/container-security/read-only-root`, which is
+    /// audited.
+    #[serde(default)]
+    pub read_only_root_paths: Option<Vec<String>>,
+    /// ADR 114: what this project's builds do when an identical build is
+    /// already running. `parallel` (the default for every existing and new
+    /// project) builds every time, as before. Changed only by
+    /// `PUT /projects/{id}/identical-builds`, which is audited.
+    #[sea_orm(default_value = "parallel")]
+    #[serde(default)]
+    pub identical_build_mode: IdenticalBuildMode,
+    /// ADR 114: which builds count as identical for queueing: every build of
+    /// the same repository and path (the default) or only builds with the
+    /// same full fingerprint. Image reuse always requires the full fingerprint.
+    #[sea_orm(default_value = "source")]
+    #[serde(default)]
+    pub identical_build_scope: IdenticalBuildScope,
+}
+
+impl Model {
+    /// The project's allowed capabilities as typed values, sorted. A stored
+    /// value this build does not know (written by a newer version before a
+    /// downgrade) is dropped, never passed on: unknown fails closed.
+    pub fn container_capabilities(&self) -> Vec<temps_workload::ContainerCapability> {
+        // The CHECK constraint keeps unknown values out; only a downgrade
+        // under a newer schema can leave one, and it is dropped here.
+        let (kept, _dropped) =
+            temps_workload::ContainerCapability::from_stored(&self.allowed_capabilities);
+        kept.into_iter().collect()
+    }
+
+    /// The project's read-only root filesystem opt-in; `None` is a writable
+    /// one. A stored folder this build refuses stays read-only.
+    pub fn read_only_root(&self) -> Option<temps_workload::ReadOnlyRoot> {
+        self.read_only_root_paths
+            .as_deref()
+            .map(temps_workload::ReadOnlyRoot::from_stored)
+    }
+}
+
+/// Whether a live project with this id exists: present and not soft-deleted.
+///
+/// The check project-scoped API endpoints run before they list or create
+/// children, so a missing (or mistyped) project is a 404 rather than an
+/// empty list or a foreign-key violation surfaced as a 500. One indexed
+/// primary-key read.
+pub async fn live_project_exists<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+) -> Result<bool, DbErr> {
+    use sea_orm::QuerySelect;
+
+    /// Read by column name, so a row carrying more columns decodes too.
+    #[derive(sea_orm::FromQueryResult)]
+    struct ProjectId {
+        #[allow(dead_code, reason = "only the row's presence is used")]
+        id: i32,
+    }
+
+    let found = Entity::find_by_id(project_id)
+        .filter(Column::IsDeleted.eq(false))
+        .filter(Column::DeletedAt.is_null())
+        .select_only()
+        .column(Column::Id)
+        .into_model::<ProjectId>()
+        .one(db)
+        .await?;
+    Ok(found.is_some())
 }
 
 /// The ownership token stored in [`Model::instantiation_token`] for the
@@ -298,6 +397,12 @@ pub fn pending_instantiation_token(token: &str) -> String {
 /// Whether `token` is a value produced by [`pending_instantiation_token`].
 pub fn is_pending_instantiation_token(token: &str) -> bool {
     token.starts_with("pending:")
+}
+
+/// The mode a project without one runs in (ADR 066 D1), for rows
+/// serialised before the column existed.
+fn default_shield_mode() -> String {
+    "log".to_string()
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

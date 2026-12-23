@@ -80,6 +80,7 @@ impl LogMetadataService {
             bloom_len: Set(meta.bloom_len as i32),
             deleted_at: Set(None),
             indexed_at: Set(None),
+            merged_from: Set(None),
         };
 
         model.insert(self.db.as_ref()).await?;
@@ -467,7 +468,7 @@ fn model_to_chunk_meta(m: temps_entities::log_chunks::Model) -> ChunkMeta {
 mod tests {
     use super::*;
     use chrono::Duration;
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
 
     /// Insert a chunk_meta directly into the DB for testing.
     async fn insert_test_chunk(

@@ -13,6 +13,8 @@ pub mod mock;
 
 pub(crate) use scaleway::verify_scaleway_credentials;
 pub use scaleway::{ScalewayCredentials, ScalewayProvider};
+#[cfg(test)]
+pub(crate) use ses::ses_test_endpoint;
 pub(crate) use ses::verify_ses_credentials;
 pub(crate) use ses::DEFAULT_CONFIGURATION_SET;
 pub use ses::{SesCredentials, SesProvider};

@@ -34,6 +34,9 @@ describe('Wizard', () => {
       'aria-current="step" aria-label="Select repository"'
     )
     expect(markup).toContain('Where code lives')
+    // Unboxed, and in a narrow column only the current step is named on screen.
+    expect(markup).not.toMatch(/<ol[^>]*rounded-lg border/)
+    expect(markup.match(/@max-3xl:sr-only/g)).toHaveLength(steps.length - 1)
     expect(markup).toContain('Help')
     expect(markup).toContain('name="repository"')
   })
@@ -61,4 +64,21 @@ describe('Wizard', () => {
       markup.indexOf('form="setup"')
     )
   })
+})
+
+test('standalone wizards center the form without constraining full-width selections', () => {
+  expect(
+    renderToStaticMarkup(
+      <Wizard title="Setup" currentStep="provider" steps={steps}>
+        Fields
+      </Wizard>
+    )
+  ).toContain('mx-auto max-w-5xl')
+  expect(
+    renderToStaticMarkup(
+      <Wizard fullWidth title="Catalog" currentStep="provider" steps={steps}>
+        Choices
+      </Wizard>
+    )
+  ).not.toContain('max-w-5xl')
 })

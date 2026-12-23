@@ -9,7 +9,8 @@ use temps_core::{DockerHandle, DockerUnavailable};
 use tracing::{debug, error, info};
 
 use crate::types::{
-    NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerMode,
+    NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
+    ServerMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,7 +60,11 @@ impl From<DockerUnavailable> for PlatformInfoError {
 struct CachedNetworkInfo {
     pub public_ip: Option<String>,
     pub private_ip: Option<String>,
-    pub last_updated: Instant,
+    /// When `public_ip` was last looked up. Each address keeps its own
+    /// time: refreshing one never makes the other look fresh.
+    pub public_updated: Option<Instant>,
+    /// When `private_ip` was last looked up.
+    pub private_updated: Option<Instant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -76,6 +81,7 @@ pub struct PlatformInfoService {
     network_cache: Arc<RwLock<Option<CachedNetworkInfo>>>,
     cache_duration: Duration,
     features: PlatformFeatures,
+    version: PlatformVersion,
 }
 
 impl PlatformInfoService {
@@ -100,6 +106,7 @@ impl PlatformInfoService {
             network_cache: Arc::new(RwLock::new(None)),
             cache_duration: Duration::from_secs(600), // Cache for 10 minutes
             features: crate::types::PlatformFeatures::full(docker_present),
+            version: PlatformVersion::from_build(""),
         }
     }
 
@@ -127,6 +134,20 @@ impl PlatformInfoService {
         self
     }
 
+    /// Report `version` as the version this server runs. Called once at
+    /// startup with the build the host registered; without it the service
+    /// reports this crate's version.
+    pub fn with_version(mut self, version: PlatformVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The version this server runs, as served by `GET /platform/version`.
+    /// A compile-time value: no Docker, database or network call.
+    pub fn version(&self) -> &PlatformVersion {
+        &self.version
+    }
+
     /// Capabilities of this process, as served by `GET /platform/features`.
     pub fn features(&self) -> &PlatformFeatures {
         &self.features
@@ -149,14 +170,7 @@ impl PlatformInfoService {
         let os_type = info.os_type.unwrap_or_else(|| "unknown".to_string());
         let architecture = info.architecture.unwrap_or_else(|| "unknown".to_string());
 
-        // Construct platform string in the format "os/arch"
-        let platform = format!("{}/{}", os_type.to_lowercase(), architecture.to_lowercase());
-
-        Ok(PlatformInfo {
-            os_type,
-            architecture,
-            platforms: vec![platform],
-        })
+        Ok(PlatformInfo::for_daemon(os_type, architecture))
     }
 
     pub async fn get_public_ip(&self) -> PublicIpInfo {
@@ -174,7 +188,7 @@ impl PlatformInfoService {
         info!("Fetching public IP address from external service");
 
         // Create HTTP client with timeout to prevent hanging
-        let client = match reqwest::Client::builder()
+        let client = match temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
@@ -372,46 +386,57 @@ impl PlatformInfoService {
         }
     }
 
-    /// Get cached network information or None if expired
+    /// Cached network information with every address whose own lookup has
+    /// expired left out; `None` when neither is still fresh.
     fn get_cached_network_info(&self) -> Option<CachedNetworkInfo> {
         let cache_read = self.network_cache.read();
-        if let Some(ref cached) = *cache_read {
-            if cached.last_updated.elapsed() < self.cache_duration {
-                debug!("Using cached network info");
-                return Some(cached.clone());
-            }
+        let cached = cache_read.as_ref()?;
+        let fresh = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() < self.cache_duration);
+        let public_fresh = fresh(cached.public_updated);
+        let private_fresh = fresh(cached.private_updated);
+        if !public_fresh && !private_fresh {
+            return None;
         }
-        None
+        debug!("Using cached network info");
+        Some(CachedNetworkInfo {
+            public_ip: cached.public_ip.clone().filter(|_| public_fresh),
+            private_ip: cached.private_ip.clone().filter(|_| private_fresh),
+            public_updated: cached.public_updated.filter(|_| public_fresh),
+            private_updated: cached.private_updated.filter(|_| private_fresh),
+        })
     }
 
     /// Update cached public IP
     fn update_cache_public_ip(&self, public_ip: Option<String>) {
         let mut cache_write = self.network_cache.write();
-        if let Some(ref mut cached) = *cache_write {
-            cached.public_ip = public_ip;
-            cached.last_updated = Instant::now();
-        } else {
-            *cache_write = Some(CachedNetworkInfo {
-                public_ip,
-                private_ip: None,
-                last_updated: Instant::now(),
-            });
-        }
+        let cached = cache_write.get_or_insert_with(|| CachedNetworkInfo {
+            public_ip: None,
+            private_ip: None,
+            public_updated: None,
+            private_updated: None,
+        });
+        cached.public_ip = public_ip;
+        cached.public_updated = Some(Instant::now());
     }
 
     /// Update cached private IP
     fn update_cache_private_ip(&self, private_ip: Option<String>) {
         let mut cache_write = self.network_cache.write();
-        if let Some(ref mut cached) = *cache_write {
-            cached.private_ip = private_ip;
-            cached.last_updated = Instant::now();
-        } else {
-            *cache_write = Some(CachedNetworkInfo {
-                public_ip: None,
-                private_ip,
-                last_updated: Instant::now(),
-            });
-        }
+        let cached = cache_write.get_or_insert_with(|| CachedNetworkInfo {
+            public_ip: None,
+            private_ip: None,
+            public_updated: None,
+            private_updated: None,
+        });
+        cached.private_ip = private_ip;
+        cached.private_updated = Some(Instant::now());
+    }
+
+    /// Seed both cached addresses, so a test reads them without a lookup.
+    #[cfg(test)]
+    pub(crate) fn seed_network_cache(&self, public_ip: &str, private_ip: &str) {
+        self.update_cache_public_ip(Some(public_ip.to_string()));
+        self.update_cache_private_ip(Some(private_ip.to_string()));
     }
 
     /// Force refresh the cached information.
@@ -515,6 +540,18 @@ fn is_private_ip(ip: &str) -> bool {
     }
 }
 
+/// The control plane's public address for whoever must not guess it from
+/// DNS (*Make it reachable*): the address the public-IP lookup found,
+/// cached like every other read of it.
+#[async_trait::async_trait]
+impl temps_core::server_public_address::ServerPublicAddress for PlatformInfoService {
+    async fn detected_public_ip(&self) -> Option<IpAddr> {
+        self.get_public_ip_with_fallback()
+            .await
+            .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +643,14 @@ mod tests {
     // get_platform_info — typed error for missing daemon
     // ------------------------------------------------------------------
 
+    #[test]
+    fn platform_info_carries_the_server_version() {
+        let info = PlatformInfo::for_daemon("Linux".into(), "x86_64".into());
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.version.is_empty());
+        assert_eq!(info.platforms, vec!["linux/x86_64".to_string()]);
+    }
+
     #[tokio::test]
     async fn platform_info_without_a_daemon_returns_typed_error() {
         let handle = Arc::new(DockerHandle::disabled(
@@ -630,5 +675,42 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("control-plane"), "{rendered}");
         assert!(rendered.contains("temps join"), "{rendered}");
+    }
+
+    // ------------------------------------------------------------------
+    // Network cache
+    // ------------------------------------------------------------------
+
+    /// Refreshing the private address must not make an expired public one
+    /// look fresh: *Make it reachable* points DNS at the public address.
+    #[test]
+    fn a_private_ip_refresh_never_revives_an_expired_public_ip() {
+        let service = PlatformInfoService::without_docker();
+        service.update_cache_public_ip(Some("203.0.113.5".into()));
+        assert_eq!(
+            service.get_cached_public_ip().as_deref(),
+            Some("203.0.113.5")
+        );
+
+        // The public lookup expires.
+        let expired = Instant::now()
+            .checked_sub(service.cache_duration + Duration::from_secs(1))
+            .expect("the monotonic clock is past one cache period");
+        if let Some(cached) = service.network_cache.write().as_mut() {
+            cached.public_updated = Some(expired);
+        }
+        assert_eq!(service.get_cached_public_ip(), None);
+
+        // A private-address refresh afterwards keeps it expired.
+        service.update_cache_private_ip(Some("10.0.0.5".into()));
+        assert_eq!(service.get_cached_public_ip(), None);
+        assert_eq!(service.get_cached_private_ip().as_deref(), Some("10.0.0.5"));
+
+        // A fresh public lookup is served again.
+        service.update_cache_public_ip(Some("203.0.113.6".into()));
+        assert_eq!(
+            service.get_cached_public_ip().as_deref(),
+            Some("203.0.113.6")
+        );
     }
 }

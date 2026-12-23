@@ -44,8 +44,8 @@ const provider: NotificationProviderResponse = {
   provider_type: 'email',
   config: {},
   enabled: true,
-  created_at: 0,
-  updated_at: 0,
+  created_at: '1970-01-01T00:00:00Z',
+  updated_at: '1970-01-01T00:00:00Z',
 }
 
 function signedIn(role: string): UserResponse {
@@ -100,7 +100,7 @@ test('no providers: asks for a destination first and links to Add Provider', () 
   client.setQueryData(providersKey, [] as NotificationProviderResponse[])
   const html = render(client)
   expect(html).toContain('Add a destination first')
-  expect(html).toContain('Add Provider')
+  expect(html).toContain('Add provider')
   expect(html).toContain('min-h-60')
   expect(html).not.toContain('min-h-[400px]')
   client.clear()
@@ -129,7 +129,7 @@ test('empty states offer no mutating action to a non-administrator', () => {
   client.setQueryData(providersKey, [] as NotificationProviderResponse[])
   const withoutProvider = render(client, 'reader')
   expect(withoutProvider).toContain('Add a destination first')
-  expect(withoutProvider).not.toContain('Add Provider')
+  expect(withoutProvider).not.toContain('Add provider')
   client.clear()
 })
 

@@ -4,8 +4,8 @@
 use super::types::AppState;
 use crate::services::service::{
     GroupBy, GroupedPageMetric, GroupedPageMetricsResponse, MetricsOverTimeResponse,
-    PerformanceMetricsResponse, RecordPerformanceMetricsConfig, SpeedSegmentFilters,
-    UpdatePerformanceMetricsConfig,
+    PerformanceError, PerformanceMetricsResponse, RecordPerformanceMetricsConfig,
+    SpeedSegmentFilters, UpdatePerformanceMetricsConfig,
 };
 use axum::http::header::{self, HeaderMap};
 use axum::Extension;
@@ -23,9 +23,11 @@ use temps_analytics::ingest_keys::{
     stamp_retry_after_on_rate_limited, wildcard_ingest_cors, IngestBranch, IngestJson,
     KeyedIngestCors,
 };
-use temps_auth::{project_access_guard, AuthContext, Permission, RequireAuth};
+use temps_analytics_events::VisitorBudget;
+use temps_authz::{project_access_guard, AuthContext, Permission, RequireAuth};
 use temps_core::problemdetails::Problem;
 use temps_core::DateTime;
+use temps_entities::analytics_identity_mode::AnalyticsIdentityMode;
 use tracing::{error, info};
 use utoipa::{OpenApi, ToSchema};
 
@@ -185,6 +187,12 @@ pub struct SpeedMetricsPayload {
     pub pathname: Option<String>,
     /// Query string
     pub query: Option<String>,
+    /// The referrer of the page measured (`document.referrer` when it
+    /// loaded, `""` when it had none), so the project's referrer rules and
+    /// the spam list apply to its samples as they apply to its page view.
+    /// Older SDKs omit it; their samples follow the session's latest page
+    /// view of the same path instead.
+    pub referrer: Option<String>,
     /// Client-generated visitor id, used only when the request carries no
     /// Temps-issued `_temps_visitor_id` cookie — i.e. Temps is used purely as
     /// an analytics backend for an app it doesn't deploy/proxy (gotempsh/temps#848).
@@ -570,6 +578,97 @@ impl From<temps_analytics::ResolvedIngestScope> for MetricScope {
     }
 }
 
+/// The session and visitor a speed sample, or its late update, belongs to.
+///
+/// A cookieless project's (ADR 109 D3) come from the request alone, derived
+/// exactly as event ingest derives them, and any id the browser sent is
+/// ignored as event ingest ignores it. The sample then carries the session
+/// its page view was recorded under, so the referrer-exclusion lookup finds
+/// that page view's decision, and a late update finds the visitor's own
+/// sample. `route_mode` is the mode on the routed project row; the keyed
+/// path has none and reads the cached mode instead. The third value is the
+/// budget a visitor row created for the sample is charged to.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "both speed handlers pass the same request parts; a struct would only rename them"
+)]
+async fn sample_identity(
+    state: &AppState,
+    project_id: i32,
+    route_mode: Option<AnalyticsIdentityMode>,
+    metadata: &temps_core::RequestMetadata,
+    user_agent: Option<&str>,
+    payload_session: Option<String>,
+    payload_visitor: Option<String>,
+    branch: IngestBranch,
+) -> Result<
+    (Option<String>, Option<String>, VisitorBudget),
+    temps_analytics::cookieless::CookielessIdentityError,
+> {
+    let mode = match route_mode {
+        Some(mode) => mode,
+        None => state.cookieless_identity.identity_mode(project_id).await?,
+    };
+    if mode.is_cookieless() {
+        let visit = state
+            .cookieless_identity
+            .visit(
+                project_id,
+                &metadata.ip_address,
+                user_agent.unwrap_or_default(),
+            )
+            .await?;
+        return Ok((
+            Some(visit.session_id),
+            Some(visit.visitor_id),
+            VisitorBudget::for_derived_id(branch),
+        ));
+    }
+    Ok((
+        resolve_client_identity(metadata.session_id_cookie.clone(), payload_session, branch),
+        resolve_client_identity(metadata.visitor_id_cookie.clone(), payload_visitor, branch),
+        VisitorBudget::Client,
+    ))
+}
+
+/// 503 when a cookieless project's visitor cannot be derived: storing the
+/// sample under no identity would hide it from its session and visitor.
+fn identity_unavailable(
+    project_id: i32,
+    error: &temps_analytics::cookieless::CookielessIdentityError,
+) -> axum::response::Response {
+    error!(
+        project_id,
+        "Could not derive the cookieless visitor of a speed sample: {}", error
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: "Visitor identity unavailable".to_string(),
+            details: None,
+        }),
+    )
+        .into_response()
+}
+
+/// What a speed sample is matched against in the project's traffic filters.
+/// `referrer_host` is the canonical host of the measured page's referrer,
+/// when the SDK sent one. Datacenter traffic is left out at read time instead.
+fn speed_traffic_attributes<'a>(
+    client_ip: &str,
+    ip_info: Option<&'a temps_geo::IpAddressInfo>,
+    referrer_host: Option<&'a str>,
+) -> temps_analytics_events::traffic_settings::TrafficAttributes<'a> {
+    temps_analytics_events::traffic_settings::TrafficAttributes {
+        referrer_host,
+        ip: client_ip.parse().ok(),
+        asn_number: ip_info
+            .and_then(|info| info.asn_number)
+            .and_then(|asn| u32::try_from(asn).ok()),
+        country_code: ip_info.and_then(|info| info.country_code.as_deref()),
+    }
+}
+
 /// Record performance metrics from client
 #[utoipa::path(
     tag = "Performance",
@@ -584,7 +683,8 @@ impl From<temps_analytics::ResolvedIngestScope> for MetricScope {
         (status = 204, description = "Metrics recorded successfully"),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 404, description = "Host not found in route table", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 503, description = "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried", body = ErrorResponse)
     )
 )]
 pub async fn record_speed_metrics(
@@ -605,81 +705,90 @@ pub async fn record_speed_metrics(
     // ADR-040 §3. A presented ingest key resolves the scope outright; `Host` is
     // never consulted for resolution in that branch, and an unresolvable key is
     // a 401 rather than a silent fall-through to `Host`.
-    let (scope, branch) = if let Some(key) = extract_analytics_key(&headers, raw_query.as_deref()) {
-        let origin = headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        match resolve_keyed_ingest_scope(
-            state.ingest_key_service.as_ref(),
-            state.ingest_rate_limiter.as_ref(),
-            &key,
-            origin,
-        )
-        .await
-        {
-            Ok(resolved) => {
-                info!(
-                    "Resolved analytics ingest key {} to project={}, env={:?}, deploy={:?}",
-                    resolved.key_id,
-                    resolved.project_id,
-                    resolved.environment_id,
-                    resolved.deployment_id
-                );
-                (MetricScope::from(resolved), IngestBranch::keyed(&headers))
-            }
-            Err(problem) => return problem.into_response(),
-        }
-    } else {
-        if host.is_empty() {
-            error!("Missing Host header");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Missing Host header"
-                })),
+    let (scope, branch, route_mode) =
+        if let Some(key) = extract_analytics_key(&headers, raw_query.as_deref()) {
+            let origin = headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok());
+            match resolve_keyed_ingest_scope(
+                state.ingest_key_service.as_ref(),
+                state.ingest_rate_limiter.as_ref(),
+                &key,
+                origin,
             )
-                .into_response();
-        }
-
-        // Look up project/environment/deployment from route table
-        match state.route_table.get_route(&host) {
-            Some(route_info) => {
-                let Some(scope) = metric_scope_from_route(&route_info) else {
+            .await
+            {
+                Ok(resolved) => {
                     info!(
-                        "Dropping performance event for host {} — no associated project",
-                        host
+                        "Resolved analytics ingest key {} to project={}, env={:?}, deploy={:?}",
+                        resolved.key_id,
+                        resolved.project_id,
+                        resolved.environment_id,
+                        resolved.deployment_id
                     );
-                    return StatusCode::NO_CONTENT.into_response();
-                };
-
-                info!(
-                    "Resolved host {} to project={}, env={:?}, deploy={:?}",
-                    host, scope.project_id, scope.environment_id, scope.deployment_id
-                );
-
-                (scope, IngestBranch::HostResolved)
+                    (
+                        MetricScope::from(resolved),
+                        IngestBranch::keyed(&headers),
+                        None,
+                    )
+                }
+                Err(problem) => return problem.into_response(),
             }
-            None => {
-                error!("Host {} not found in route table", host);
+        } else {
+            if host.is_empty() {
+                error!("Missing Host header");
                 return (
-                    StatusCode::NOT_FOUND,
+                    StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
-                        "error": format!("Host {} not found", host)
+                        "error": "Missing Host header"
                     })),
                 )
                     .into_response();
             }
-        }
-    };
+
+            // Look up project/environment/deployment from route table
+            match state.route_table.get_route(&host) {
+                Some(route_info) => {
+                    let Some(scope) = metric_scope_from_route(&route_info) else {
+                        info!(
+                            "Dropping performance event for host {} — no associated project",
+                            host
+                        );
+                        return StatusCode::NO_CONTENT.into_response();
+                    };
+
+                    info!(
+                        "Resolved host {} to project={}, env={:?}, deploy={:?}",
+                        host, scope.project_id, scope.environment_id, scope.deployment_id
+                    );
+
+                    let route_mode = route_info
+                        .project
+                        .as_ref()
+                        .map(|project| project.analytics_identity_mode);
+                    (scope, IngestBranch::HostResolved, route_mode)
+                }
+                None => {
+                    error!("Host {} not found in route table", host);
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "error": format!("Host {} not found", host)
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        };
 
     // Lookup IP geolocation
-    let ip_address_id = if !metadata.ip_address.is_empty() {
+    let ip_info = if !metadata.ip_address.is_empty() {
         match state
             .ip_address_service
             .get_or_create_ip(&metadata.ip_address)
             .await
         {
-            Ok(ip_info) => Some(ip_info.id),
+            Ok(ip_info) => Some(ip_info),
             Err(e) => {
                 error!(
                     "Failed to lookup IP geolocation for {}: {}",
@@ -691,6 +800,44 @@ pub async fn record_speed_metrics(
     } else {
         None
     };
+    let ip_address_id = ip_info.as_ref().map(|info| info.id);
+
+    // The project's traffic filters and the spam list apply to speed samples
+    // as to events, so an excluded visit leaves every report. Both are
+    // in-memory cache reads; the settings only when the spam list matches.
+    let referrer_host = payload
+        .referrer
+        .as_deref()
+        .and_then(temps_analytics::extract_referrer_hostname);
+    let referrer_host = referrer_host
+        .as_deref()
+        .map(temps_analytics_events::traffic_settings::canonical_referrer_host);
+    let referrer_host = referrer_host.as_deref();
+    let mut excluded = state
+        .traffic_filters
+        .compiled(scope.project_id)
+        .await
+        .matching_kind(&speed_traffic_attributes(
+            &metadata.ip_address,
+            ip_info.as_ref(),
+            referrer_host,
+        ))
+        .is_some()
+        || (referrer_host.is_some_and(temps_analytics_events::traffic_settings::is_spam_referrer)
+            && state
+                .traffic_settings
+                .exclude_spam_referrers(scope.project_id)
+                .await);
+
+    // Datacenter exclusion is applied when Speed is read; here it only
+    // keeps the sample from creating a visitor row. A settings read only for
+    // a hosting-provider address (an in-memory cache).
+    let datacenter_excluded = ip_info.as_ref().and_then(|info| info.is_hosting_provider)
+        == Some(true)
+        && state
+            .traffic_settings
+            .exclude_datacenter_traffic(scope.project_id)
+            .await;
 
     // Extract User-Agent header
     let user_agent = headers
@@ -698,16 +845,35 @@ pub async fn record_speed_metrics(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let session_id = resolve_client_identity(
-        metadata.session_id_cookie,
+    let (session_id, visitor_id, visitor_budget) = match sample_identity(
+        &state,
+        scope.project_id,
+        route_mode,
+        &metadata,
+        user_agent.as_deref(),
         payload.session_id.clone(),
-        branch,
-    );
-    let visitor_id = resolve_client_identity(
-        metadata.visitor_id_cookie,
         payload.visitor_id.clone(),
         branch,
-    );
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(e) => return identity_unavailable(scope.project_id, &e),
+    };
+
+    // An SDK that sends no referrer at all predates the field: follow the
+    // session's latest page view of this path, which event ingest matched
+    // against the referrer. One in-memory lookup.
+    if !excluded && payload.referrer.is_none() {
+        if let (Some(session_id), Some(pathname)) =
+            (session_id.as_deref(), payload.pathname.as_deref())
+        {
+            excluded =
+                state
+                    .referrer_excluded_page_views
+                    .contains(scope.project_id, session_id, pathname);
+        }
+    }
 
     match state
         .performance_service
@@ -736,18 +902,24 @@ pub async fn record_speed_metrics(
             viewport_width: payload.viewport_width,
             viewport_height: payload.viewport_height,
             language: payload.language,
+            excluded,
+            referrer_checked: payload.referrer.is_some(),
+            datacenter_excluded,
+            visitor_budget,
         })
         .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             error!("Failed to record speed metrics: {:?}", e);
+            // The error stays in the log: this route is public, and the
+            // database's own message is no business of the browser (#2492).
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Failed to record speed metrics",
-                    "details": format!("{:?}", e)
-                })),
+                Json(ErrorResponse {
+                    error: "Failed to record speed metrics".to_string(),
+                    details: None,
+                }),
             )
                 .into_response()
         }
@@ -768,7 +940,8 @@ pub async fn record_speed_metrics(
         (status = 204, description = "Metrics updated successfully"),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 404, description = "Host not found or metrics not found", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
+        (status = 500, description = "Internal server error", body = ErrorResponse),
+        (status = 503, description = "The project counts visitors without cookies and this request's visitor could not be derived; nothing was stored and the request can be retried", body = ErrorResponse)
     )
 )]
 pub async fn update_speed_metrics(
@@ -789,90 +962,108 @@ pub async fn update_speed_metrics(
     // ADR-040 §3. This route is called via `navigator.sendBeacon`, which cannot
     // set headers — so the `?temps_key=` fallback is the only way a keyed
     // client can authenticate here, and `extract_analytics_key` accepts both.
-    let (scope, branch) = if let Some(key) = extract_analytics_key(&headers, raw_query.as_deref()) {
-        let origin = headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        match resolve_keyed_ingest_scope(
-            state.ingest_key_service.as_ref(),
-            state.ingest_rate_limiter.as_ref(),
-            &key,
-            origin,
-        )
-        .await
-        {
-            Ok(resolved) => {
-                info!(
-                    "Resolved analytics ingest key {} to project={}, env={:?}, deploy={:?}",
-                    resolved.key_id,
-                    resolved.project_id,
-                    resolved.environment_id,
-                    resolved.deployment_id
-                );
-                (MetricScope::from(resolved), IngestBranch::keyed(&headers))
-            }
-            Err(problem) => return problem.into_response(),
-        }
-    } else {
-        if host.is_empty() {
-            error!("Missing Host header");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Missing Host header"
-                })),
+    let (scope, branch, route_mode) =
+        if let Some(key) = extract_analytics_key(&headers, raw_query.as_deref()) {
+            let origin = headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok());
+            match resolve_keyed_ingest_scope(
+                state.ingest_key_service.as_ref(),
+                state.ingest_rate_limiter.as_ref(),
+                &key,
+                origin,
             )
-                .into_response();
-        }
-
-        // Look up project/environment/deployment from route table. The update must
-        // resolve to the same scope the original insert used — including when that
-        // scope was NULL — so it goes through the same helper.
-        match state.route_table.get_route(&host) {
-            Some(route_info) => {
-                let Some(scope) = metric_scope_from_route(&route_info) else {
+            .await
+            {
+                Ok(resolved) => {
                     info!(
-                        "Dropping performance update for host {} — no associated project",
-                        host
+                        "Resolved analytics ingest key {} to project={}, env={:?}, deploy={:?}",
+                        resolved.key_id,
+                        resolved.project_id,
+                        resolved.environment_id,
+                        resolved.deployment_id
                     );
-                    return StatusCode::NO_CONTENT.into_response();
-                };
-
-                info!(
-                    "Resolved host {} to project={}, env={:?}, deploy={:?}",
-                    host, scope.project_id, scope.environment_id, scope.deployment_id
-                );
-
-                (scope, IngestBranch::HostResolved)
+                    (
+                        MetricScope::from(resolved),
+                        IngestBranch::keyed(&headers),
+                        None,
+                    )
+                }
+                Err(problem) => return problem.into_response(),
             }
-            None => {
-                error!("Host {} not found in route table", host);
+        } else {
+            if host.is_empty() {
+                error!("Missing Host header");
                 return (
-                    StatusCode::NOT_FOUND,
+                    StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
-                        "error": format!("Host {} not found", host)
+                        "error": "Missing Host header"
                     })),
                 )
                     .into_response();
             }
-        }
-    };
+
+            // Look up project/environment/deployment from route table. The update must
+            // resolve to the same scope the original insert used — including when that
+            // scope was NULL — so it goes through the same helper.
+            match state.route_table.get_route(&host) {
+                Some(route_info) => {
+                    let Some(scope) = metric_scope_from_route(&route_info) else {
+                        info!(
+                            "Dropping performance update for host {} — no associated project",
+                            host
+                        );
+                        return StatusCode::NO_CONTENT.into_response();
+                    };
+
+                    info!(
+                        "Resolved host {} to project={}, env={:?}, deploy={:?}",
+                        host, scope.project_id, scope.environment_id, scope.deployment_id
+                    );
+
+                    let route_mode = route_info
+                        .project
+                        .as_ref()
+                        .map(|project| project.analytics_identity_mode);
+                    (scope, IngestBranch::HostResolved, route_mode)
+                }
+                None => {
+                    error!("Host {} not found in route table", host);
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "error": format!("Host {} not found", host)
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        };
 
     // On the keyed path there is never a Temps cookie (ADR-040 §3), so
     // identity has to come from the payload — resolving it the same way
     // `record_speed_metrics` does. Without this, both filters below would be
     // `None` and the update would silently land on whichever row is newest
     // for the project/env/deployment scope, i.e. a different visitor's data.
-    let session_id = resolve_client_identity(
-        metadata.session_id_cookie,
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    // An update creates no visitor row, so it has no budget to charge.
+    let (session_id, visitor_id, _) = match sample_identity(
+        &state,
+        scope.project_id,
+        route_mode,
+        &metadata,
+        user_agent,
         payload.session_id.clone(),
-        branch,
-    );
-    let visitor_id = resolve_client_identity(
-        metadata.visitor_id_cookie,
         payload.visitor_id.clone(),
         branch,
-    );
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(e) => return identity_unavailable(scope.project_id, &e),
+    };
 
     if branch.is_keyed() && session_id.is_none() && visitor_id.is_none() {
         error!(
@@ -901,14 +1092,38 @@ pub async fn update_speed_metrics(
         .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        // No sample of this session or visitor: nothing is updated rather
+        // than another visitor's newest sample.
+        Err(PerformanceError::UnattributableUpdate {
+            project_id,
+            session_id,
+            visitor_id,
+        }) => {
+            info!(
+                project_id,
+                ?session_id,
+                ?visitor_id,
+                "Late speed update matches no sample of its session or visitor; ignored"
+            );
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "No speed sample of this session or visitor to update".to_string(),
+                    details: None,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => {
             error!("Failed to update speed metrics: {:?}", e);
+            // The error stays in the log: this route is public, and the
+            // database's own message is no business of the browser (#2492).
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Failed to update speed metrics",
-                    "details": format!("{:?}", e)
-                })),
+                Json(ErrorResponse {
+                    error: "Failed to update speed metrics".to_string(),
+                    details: None,
+                }),
             )
                 .into_response()
         }
@@ -919,7 +1134,7 @@ pub async fn update_speed_metrics(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use temps_auth::Role;
+    use temps_authz::Role;
     use temps_core::ProjectAccessChecker;
     use temps_entities::deployments::Model as DeploymentModel;
 
@@ -946,6 +1161,7 @@ mod tests {
             git_url: None,
             git_provider_connection_id: None,
             attack_mode: false,
+            shield_mode: "log".to_string(),
             ai_alert_summaries_enabled: None,
             ai_debug_chat_enabled: None,
             ai_write_actions_enabled: false,
@@ -982,8 +1198,13 @@ mod tests {
                 temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode::Local,
             cloud_analytics_write_mode:
                 temps_entities::cloud_analytics_write_mode::CloudAnalyticsWriteMode::Local,
+            analytics_identity_mode: Default::default(),
             instantiation_token: None,
             cloud_telemetry_attribute_allowlist: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            read_only_root_paths: None,
+            identical_build_mode: Default::default(),
+            identical_build_scope: Default::default(),
         }
     }
 
@@ -1008,8 +1229,13 @@ mod tests {
             protected: false,
             sleeping: false,
             attack_mode: None,
+            shield_mode: None,
+            shield_exempt_paths: Default::default(),
             force_https: None,
             last_activity_at: None,
+            ingress_mode: Default::default(),
+            egress_recording: false,
+            workload_mode: Default::default(),
         }
     }
 
@@ -1043,6 +1269,8 @@ mod tests {
             promoted_from_deployment_id: None,
             upload_request_id: None,
             docker_socket_mounted: false,
+            runs_as_root: false,
+            image_user: None,
         }
     }
 
@@ -1162,7 +1390,7 @@ mod tests {
     }
 
     /// A mock [`ProjectAccessChecker`] that returns a fixed outcome, mirroring
-    /// `temps_auth::permission_guard::tests::MockChecker`.
+    /// `temps_authz::permission_guard::tests::MockChecker`.
     struct MockChecker {
         allow: bool,
     }
@@ -1271,9 +1499,11 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::middleware;
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    };
     use temps_analytics::ingest_keys::{AnalyticsIngestKeyService, AnalyticsIngestRateLimiter};
-    use temps_database::test_utils::TestDatabase;
+    use temps_test_utils::TestDatabase;
     use tower::ServiceExt;
 
     /// A syntactically valid key that is guaranteed not to exist.
@@ -1282,7 +1512,24 @@ mod tests {
     async fn insert_db_project(
         db: &sea_orm::DatabaseConnection,
     ) -> temps_entities::projects::Model {
+        // These tests bind samples by the ids the client sends, which only a
+        // persistent project reads; a new project would otherwise start
+        // cookieless. The cookieless tests use `insert_cookieless_project`.
+        insert_project_with_mode(db, AnalyticsIdentityMode::Persistent).await
+    }
+
+    async fn insert_cookieless_project(
+        db: &sea_orm::DatabaseConnection,
+    ) -> temps_entities::projects::Model {
+        insert_project_with_mode(db, AnalyticsIdentityMode::Cookieless).await
+    }
+
+    async fn insert_project_with_mode(
+        db: &sea_orm::DatabaseConnection,
+        mode: AnalyticsIdentityMode,
+    ) -> temps_entities::projects::Model {
         temps_entities::projects::ActiveModel {
+            analytics_identity_mode: Set(mode),
             name: Set("test-project".to_string()),
             repo_name: Set("test-repo".to_string()),
             repo_owner: Set("test-owner".to_string()),
@@ -1307,6 +1554,7 @@ mod tests {
         Arc::new(AppState {
             performance_service: Arc::new(crate::services::service::PerformanceService::new(
                 db.clone(),
+                Arc::default(),
             )),
             route_table: Arc::new(temps_routes::CachedPeerTable::new(db.clone())),
             ip_address_service: Arc::new(temps_geo::IpAddressService::new(
@@ -1316,6 +1564,26 @@ mod tests {
             project_access_checker: None,
             ingest_key_service: Arc::new(AnalyticsIngestKeyService::new(db.clone())),
             ingest_rate_limiter: Arc::new(AnalyticsIngestRateLimiter::new()),
+            traffic_filters: Arc::new(
+                temps_analytics_events::traffic_settings::TrafficFilterService::new(db.clone()),
+            ),
+            traffic_settings: Arc::new(
+                temps_analytics_events::traffic_settings::ProjectAnalyticsSettingsService::new(
+                    db.clone(),
+                ),
+            ),
+            referrer_excluded_page_views: Arc::new(
+                temps_analytics_events::traffic_settings::ReferrerExcludedPageViews::new(),
+            ),
+            cookieless_identity: Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                    .expect("valid test key"),
+                ),
+            )),
         })
     }
 
@@ -1325,8 +1593,15 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
+        // Tests set the client address with `x-test-client-ip`; the real
+        // server derives it from the connection and proxy headers.
+        let ip_address = headers
+            .get("x-test-client-ip")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
         temps_core::RequestMetadata {
-            ip_address: String::new(),
+            ip_address,
             user_agent: String::new(),
             headers: headers.clone(),
             visitor_id_cookie: None,
@@ -1378,6 +1653,515 @@ mod tests {
             .all(db)
             .await
             .expect("Failed to query performance metrics")
+    }
+
+    /// The visitor row event ingest creates on a page view. A late speed
+    /// update finds its sample through it; without one it updates nothing.
+    async fn insert_visitor(db: &sea_orm::DatabaseConnection, project_id: i32, visitor_id: &str) {
+        let now = chrono::Utc::now();
+        temps_entities::visitor::ActiveModel {
+            visitor_id: Set(visitor_id.to_string()),
+            project_id: Set(project_id),
+            first_seen: Set(now),
+            last_seen: Set(now),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("inserting the visitor must succeed");
+    }
+
+    #[tokio::test]
+    async fn speed_samples_from_an_excluded_ip_are_kept_out_of_speed_reports() {
+        use temps_analytics_events::traffic_settings::{NewTrafficFilter, TrafficFilterKind};
+
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        state
+            .traffic_filters
+            .create(
+                project.id,
+                NewTrafficFilter {
+                    kind: TrafficFilterKind::Ip,
+                    value: "203.0.113.0/24".to_string(),
+                    note: None,
+                },
+                None,
+            )
+            .await
+            .expect("creating the IP filter must succeed");
+
+        let app = setup_public_app(state);
+        for (client_ip, pathname) in [("203.0.113.9", "/excluded"), ("198.51.100.4", "/counted")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/speed")
+                        .header("host", "app.not-deployed-by-temps.test")
+                        .header("content-type", "application/json")
+                        .header("x-temps-analytics-key", &key.public_key)
+                        .header("x-test-client-ip", client_ip)
+                        .body(Body::from(
+                            serde_json::json!({ "ttfb": 120.0, "pathname": pathname }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{client_ip}");
+        }
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let excluded = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| m.is_crawler)
+        };
+        assert_eq!(
+            excluded("/excluded"),
+            Some(true),
+            "a sample from an excluded IP is stored but left out of Speed reports"
+        );
+        assert_eq!(
+            excluded("/counted"),
+            Some(false),
+            "other visitors still count"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// A Speed sample from a hosting-provider address, on a project that
+    /// excludes datacenter traffic, creates no visitor row; the same sample
+    /// from a home address does.
+    #[tokio::test]
+    async fn excluded_datacenter_speed_traffic_creates_no_visitor_row() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        // The address's stored verdict: a hosting provider, classified by
+        // the current rules, so the lookup keeps it.
+        let now = chrono::Utc::now();
+        temps_entities::ip_geolocations::ActiveModel {
+            ip_address: Set("203.0.113.50".to_string()),
+            country: Set("Testland".to_string()),
+            is_eu: Set(false),
+            is_hosting_provider: Set(Some(true)),
+            hosting_classifier_version: Set(Some(temps_geo::HOSTING_CLASSIFIER_VERSION)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("inserting the hosting-provider address must succeed");
+        let state = build_state(db.clone());
+        assert!(
+            state
+                .traffic_settings
+                .exclude_datacenter_traffic(project.id)
+                .await,
+            "datacenter traffic is excluded by default"
+        );
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        // A cookieless sample is what creates its visitor's row when the
+        // sample arrives first; a datacenter address must not get one.
+        let app = setup_public_app(state.clone());
+        for client_ip in ["203.0.113.50", "198.51.100.4"] {
+            let response = app
+                .clone()
+                .oneshot(cookieless_speed_request(
+                    "/_temps/speed",
+                    &key.public_key,
+                    client_ip,
+                    serde_json::json!({ "ttfb": 120.0, "pathname": "/" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{client_ip}");
+        }
+
+        let home_visitor = state
+            .cookieless_identity
+            .visitor_id(
+                project.id,
+                "198.51.100.4",
+                "Mozilla/5.0 (cookieless speed test)",
+            )
+            .await
+            .expect("deriving the cookieless visitor must succeed");
+        let visitors: Vec<String> = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("visitors")
+            .into_iter()
+            .map(|v| v.visitor_id)
+            .collect();
+        assert_eq!(visitors, vec![home_visitor]);
+        assert_eq!(
+            stored_metrics(db.as_ref()).await.len(),
+            2,
+            "both samples are stored; reports drop the datacenter one at read time"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// On a cookieless project's own host the visitors are created by ingest
+    /// alone, so a spike of first visits whose Speed samples arrive before
+    /// their page views must not stop at the budget for ids a client can
+    /// choose: a sample beyond it would be stored with no visitor and take
+    /// no late update.
+    #[tokio::test]
+    async fn a_cookieless_projects_own_host_links_every_first_sample_of_a_spike() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let project_id = project.id;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+
+        let spike = temps_analytics_events::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE + 5;
+        let app = setup_public_app(state.clone());
+        for n in 0..spike {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/speed")
+                        .header("host", "app.example.test")
+                        .header("content-type", "application/json")
+                        .header("user-agent", "Mozilla/5.0 (cookieless speed test)")
+                        // Each address is another first visit.
+                        .header("x-test-client-ip", format!("198.51.100.{}", n + 1))
+                        .body(Body::from(speed_payload().to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "sample {n}");
+        }
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        assert_eq!(metrics.len(), spike as usize);
+        assert_eq!(
+            metrics
+                .iter()
+                .filter(|metric| metric.visitor_id.is_none())
+                .count(),
+            0,
+            "a first sample beyond the client budget was stored without its visitor"
+        );
+        let visitors = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project_id))
+            .all(db.as_ref())
+            .await
+            .expect("visitors");
+        assert_eq!(visitors.len(), spike as usize);
+        test_db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn speed_samples_from_a_filter_hidden_visitor_are_kept_out_of_speed_reports() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let environment = temps_entities::environments::ActiveModel {
+            name: Set("Production".to_string()),
+            slug: Set("production".to_string()),
+            subdomain: Set("speed-test".to_string()),
+            host: Set("speed-test.example.com".to_string()),
+            upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            project_id: Set(project.id),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("Failed to insert test environment");
+        // Hidden by a referrer rule (older SDKs send no referrer), by
+        // datacenter exclusion (left to the read-time hosting check), and a
+        // bot user agent, which this change leaves as it was.
+        for (visitor_id, crawler_name) in [
+            ("visitor-hidden-by-filter", "rule:referrer"),
+            ("visitor-hidden-as-datacenter", "datacenter"),
+            ("visitor-flagged-as-a-bot", "Googlebot"),
+        ] {
+            temps_entities::visitor::ActiveModel {
+                visitor_id: Set(visitor_id.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(Some(environment.id)),
+                first_seen: Set(chrono::Utc::now()),
+                last_seen: Set(chrono::Utc::now()),
+                is_crawler: Set(true),
+                crawler_name: Set(Some(crawler_name.to_string())),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("Failed to insert test visitor");
+        }
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        let app = setup_public_app(state);
+        // Samples from an older SDK, which sends no referrer, and one from a
+        // current SDK whose page was opened directly (`referrer: ""`).
+        for (visitor_id, pathname, referrer) in [
+            ("visitor-hidden-by-filter", "/hidden", None),
+            ("visitor-hidden-as-datacenter", "/datacenter", None),
+            ("visitor-flagged-as-a-bot", "/bot", None),
+            ("visitor-hidden-by-filter", "/came-back-directly", Some("")),
+        ] {
+            let mut body = serde_json::json!({
+                "ttfb": 120.0,
+                "pathname": pathname,
+                "visitorId": visitor_id,
+            });
+            if let Some(referrer) = referrer {
+                body["referrer"] = serde_json::json!(referrer);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/speed")
+                        .header("host", "app.not-deployed-by-temps.test")
+                        .header("content-type", "application/json")
+                        .header("x-temps-analytics-key", &key.public_key)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{visitor_id}");
+        }
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let sample = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.visitor_id.is_some(), m.is_crawler))
+        };
+        assert_eq!(
+            sample("/hidden"),
+            Some((true, true)),
+            "a visitor a filter hid is left out of Speed reports"
+        );
+        assert_eq!(
+            sample("/came-back-directly"),
+            Some((true, false)),
+            "a sample that carries its referrer is judged by it, not by the \
+             visitor's earlier visit, which a page view still in flight may \
+             be about to clear"
+        );
+        assert_eq!(
+            sample("/datacenter"),
+            Some((true, false)),
+            "datacenter exclusion is applied when Speed is read, so turning it \
+             off must be able to show the sample again"
+        );
+        assert_eq!(
+            sample("/bot"),
+            Some((true, false)),
+            "bot-flagged visitors keep today's behaviour"
+        );
+        test_db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn speed_samples_from_an_excluded_referrer_are_kept_out_of_speed_reports() {
+        use temps_analytics_events::traffic_settings::{
+            NewTrafficFilter, ProjectAnalyticsSettingsPatch, TrafficFilterKind,
+        };
+
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        state
+            .traffic_filters
+            .create(
+                project.id,
+                NewTrafficFilter {
+                    kind: TrafficFilterKind::Referrer,
+                    value: "excluded-referrer.test".to_string(),
+                    note: None,
+                },
+                None,
+            )
+            .await
+            .expect("creating the referrer filter must succeed");
+
+        let app = setup_public_app(state.clone());
+        let send = |pathname: &'static str, referrer: Option<&'static str>| {
+            let app = app.clone();
+            let key = key.public_key.clone();
+            async move {
+                // The same returning visitor and session for every sample:
+                // only the referrer of the page measured decides.
+                let mut body = serde_json::json!({
+                    "ttfb": 120.0,
+                    "pathname": pathname,
+                    "visitorId": "visitor-returning",
+                    "sessionId": "session-shared-by-tabs",
+                });
+                if let Some(referrer) = referrer {
+                    body["referrer"] = serde_json::json!(referrer);
+                }
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/_temps/speed")
+                            .header("host", "app.not-deployed-by-temps.test")
+                            .header("content-type", "application/json")
+                            .header("x-temps-analytics-key", &key)
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT, "{pathname}");
+            }
+        };
+        send("/rule", Some("https://Excluded-Referrer.test./landing")).await;
+        send("/spam", Some("https://www.0-0.fr/")).await;
+        send("/search", Some("https://search.example/?q=pricing")).await;
+        send("/direct", Some("")).await;
+
+        // Older SDKs send no referrer: their samples follow the session's
+        // latest page view of the path, which event ingest matched.
+        state
+            .referrer_excluded_page_views
+            .note_page_view(project.id, "session-shared-by-tabs", "/landing", true)
+            .await;
+        send("/landing", None).await;
+        send("/old-sdk-counted", None).await;
+        // A current SDK says which referrer its own page had, so a tab opened
+        // directly is counted even when another tab's view was excluded.
+        send("/landing", Some("")).await;
+
+        // A project that turned the spam list off counts spam referrers.
+        state
+            .traffic_settings
+            .update(
+                project.id,
+                ProjectAnalyticsSettingsPatch {
+                    exclude_spam_referrers: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("turning the spam list off must succeed");
+        send("/spam-allowed", Some("https://www.0-0.fr/")).await;
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let excluded = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| m.is_crawler)
+        };
+        assert_eq!(
+            excluded("/rule"),
+            Some(true),
+            "a referrer rule matches the referrer's host in any case"
+        );
+        assert_eq!(excluded("/spam"), Some(true), "the spam list applies");
+        assert_eq!(
+            excluded("/search"),
+            Some(false),
+            "a page from another referrer in the same session still counts"
+        );
+        assert_eq!(
+            excluded("/direct"),
+            Some(false),
+            "no referrer, nothing to match"
+        );
+        let mut landing: Vec<(i32, bool)> = metrics
+            .iter()
+            .filter(|m| m.pathname.as_deref() == Some("/landing"))
+            .map(|m| (m.id, m.is_crawler))
+            .collect();
+        landing.sort_unstable();
+        assert_eq!(
+            landing
+                .iter()
+                .map(|(_, excluded)| *excluded)
+                .collect::<Vec<_>>(),
+            vec![true, false],
+            "an old-SDK sample follows the excluded page view; a current \
+             SDK's sample is judged by its own page's referrer"
+        );
+        assert_eq!(
+            excluded("/old-sdk-counted"),
+            Some(false),
+            "an old-SDK sample of a page view that was counted still counts"
+        );
+        assert_eq!(
+            excluded("/spam-allowed"),
+            Some(false),
+            "the project's spam-list choice is honoured"
+        );
+        test_db.cleanup().await;
     }
 
     #[tokio::test]
@@ -1452,6 +2236,7 @@ mod tests {
         // The keyed path never carries a Temps cookie, so `visitorId` in the
         // payload is the only way to bind the update to the row the insert
         // created — see `resolve_client_identity`.
+        insert_visitor(db.as_ref(), project.id, "keyed-update-test-visitor").await;
         let mut seed_payload = speed_payload();
         seed_payload["visitorId"] = serde_json::json!("keyed-update-test-visitor");
 
@@ -1543,6 +2328,415 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(stored_metrics(db.as_ref()).await.len(), 0);
 
+        test_db.cleanup().await;
+    }
+
+    /// The keyed speed requests the cookieless tests send: one client
+    /// (address and browser), a body that also carries ids the server must
+    /// ignore for a cookieless project.
+    fn cookieless_speed_request(
+        uri: &str,
+        key: &str,
+        client_ip: &str,
+        body: serde_json::Value,
+    ) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "app.not-deployed-by-temps.test")
+            .header("content-type", "application/json")
+            .header("user-agent", "Mozilla/5.0 (cookieless speed test)")
+            .header("x-temps-analytics-key", key)
+            .header("x-test-client-ip", client_ip)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// A cookieless project's page view is recorded under the session event
+    /// ingest derives from the request, never under an id the browser sent.
+    /// An older SDK's speed sample, which carries no referrer, has to follow
+    /// that same session to find the page view's referrer decision.
+    #[tokio::test]
+    async fn cookieless_old_sdk_sample_follows_its_excluded_page_view() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        // What event ingest does for the page view: derive the visit from
+        // the request and note the referrer exclusion under its session.
+        let visit = state
+            .cookieless_identity
+            .visit(
+                project.id,
+                "203.0.113.7",
+                "Mozilla/5.0 (cookieless speed test)",
+            )
+            .await
+            .expect("deriving the cookieless visit must succeed");
+        state
+            .referrer_excluded_page_views
+            .note_page_view(project.id, &visit.session_id, "/landing", true)
+            .await;
+
+        for pathname in ["/landing", "/counted"] {
+            let response = setup_public_app(state.clone())
+                .oneshot(cookieless_speed_request(
+                    "/_temps/speed",
+                    &key.public_key,
+                    "203.0.113.7",
+                    serde_json::json!({
+                        "ttfb": 120.0,
+                        "pathname": pathname,
+                        // A tracker left in persistent mode still sends its
+                        // stored ids; a cookieless project ignores them.
+                        "visitorId": "browser-stored-visitor",
+                        "sessionId": "browser-stored-session",
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{pathname}");
+        }
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let excluded = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| m.is_crawler)
+        };
+        assert_eq!(
+            excluded("/landing"),
+            Some(true),
+            "the sample follows the page view excluded under the derived session"
+        );
+        assert_eq!(
+            excluded("/counted"),
+            Some(false),
+            "a page view nobody excluded still counts"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// Two cookieless visitors measure different pages; the first one's late
+    /// CLS/INP arrives after the second one's sample. It must land on the
+    /// first visitor's own sample, found by the visitor derived from the
+    /// request, and a client that cannot be told apart updates nothing.
+    #[tokio::test]
+    async fn cookieless_late_update_lands_on_its_own_visitors_sample() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        // Event ingest creates each visitor's row on its page view.
+        for client_ip in ["203.0.113.10", "203.0.113.20"] {
+            let visitor_id = state
+                .cookieless_identity
+                .visitor_id(project.id, client_ip, "Mozilla/5.0 (cookieless speed test)")
+                .await
+                .expect("deriving the cookieless visitor must succeed");
+            insert_visitor(db.as_ref(), project.id, &visitor_id).await;
+        }
+
+        for (client_ip, pathname) in [("203.0.113.10", "/page-a"), ("203.0.113.20", "/page-b")] {
+            let response = setup_public_app(state.clone())
+                .oneshot(cookieless_speed_request(
+                    "/_temps/speed",
+                    &key.public_key,
+                    client_ip,
+                    serde_json::json!({ "ttfb": 120.0, "pathname": pathname }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{pathname}");
+        }
+
+        let response = setup_public_app(state.clone())
+            .oneshot(cookieless_speed_request(
+                "/_temps/speed/update",
+                &key.public_key,
+                "203.0.113.10",
+                serde_json::json!({
+                    "cls": 0.31,
+                    "inp": 480.0,
+                    // Ignored for a cookieless project, as on event ingest.
+                    "visitorId": "browser-stored-visitor",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // A third client with no visitor row: nothing identifies a sample.
+        let response = setup_public_app(state.clone())
+            .oneshot(cookieless_speed_request(
+                "/_temps/speed/update",
+                &key.public_key,
+                "203.0.113.30",
+                serde_json::json!({ "cls": 0.9, "inp": 2000.0, "visitorId": "anything" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let late = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.cls, m.inp))
+        };
+        assert_eq!(
+            late("/page-a"),
+            Some((Some(0.31), Some(480.0))),
+            "the late update lands on its own visitor's sample"
+        );
+        assert_eq!(
+            late("/page-b"),
+            Some((None, None)),
+            "the newer sample of another visitor is untouched"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// A first page's sample can be stored before the page view's ingest
+    /// creates the visitor row, leaving its foreign keys NULL. The late
+    /// CLS/INP update, sent once that row exists, still lands on it instead
+    /// of failing; a later sample of the visitor's next page, stored with its
+    /// row, then takes the following update.
+    #[tokio::test]
+    async fn cookieless_late_update_finds_a_sample_stored_before_its_page_view() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        let client_ip = "203.0.113.40";
+        // The sample and its late update reach different servers (or one
+        // that restarted in between): nothing may be kept in memory.
+        let recording = state.clone();
+        let updating = build_state(db.clone());
+        let send = |uri: &'static str, body: serde_json::Value| {
+            let state = if uri == "/_temps/speed" {
+                recording.clone()
+            } else {
+                updating.clone()
+            };
+            setup_public_app(state).oneshot(cookieless_speed_request(
+                uri,
+                &key.public_key,
+                client_ip,
+                body,
+            ))
+        };
+
+        // The sample wins the race: no visitor row exists yet. It creates a
+        // placeholder (no attribution, no activity yet) that the page view's
+        // ingest completes, and is linked to it.
+        let response = send(
+            "/_temps/speed",
+            serde_json::json!({ "ttfb": 120.0, "pathname": "/first-page" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let visitor_id = state
+            .cookieless_identity
+            .visitor_id(project.id, client_ip, "Mozilla/5.0 (cookieless speed test)")
+            .await
+            .expect("deriving the cookieless visitor must succeed");
+        let placeholder = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::VisitorId.eq(&visitor_id))
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project.id))
+            .one(db.as_ref())
+            .await
+            .expect("visitor lookup")
+            .expect("the sample created its visitor's row");
+        assert!(!placeholder.has_activity, "{placeholder:?}");
+        assert_eq!(placeholder.first_channel, None, "{placeholder:?}");
+        assert_eq!(
+            stored_metrics(db.as_ref()).await[0].visitor_id,
+            Some(placeholder.id)
+        );
+
+        let response = send(
+            "/_temps/speed/update",
+            serde_json::json!({ "cls": 0.12, "inp": 210.0 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // The next page's sample is stored with the visitor row.
+        let response = send(
+            "/_temps/speed",
+            serde_json::json!({ "ttfb": 90.0, "pathname": "/second-page" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = send(
+            "/_temps/speed/update",
+            serde_json::json!({ "cls": 0.02, "inp": 40.0 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let late = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.cls, m.inp))
+        };
+        assert_eq!(
+            late("/first-page"),
+            Some((Some(0.12), Some(210.0))),
+            "another server's late update finds the sample stored before the page view"
+        );
+        assert_eq!(
+            late("/second-page"),
+            Some((Some(0.02), Some(40.0))),
+            "the newest sample takes the next update"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// A returning visitor starts a new session whose row is not saved yet.
+    /// Its page's late update keeps to that session: it lands on that page's
+    /// sample, from any server, and an update of a session with no sample is
+    /// refused instead of overwriting the previous session's CLS/INP.
+    #[tokio::test]
+    async fn a_late_update_of_an_unsaved_session_never_lands_on_an_earlier_one() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        let visitor = "returning-visitor";
+        insert_visitor(db.as_ref(), project.id, visitor).await;
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO request_sessions (session_id, started_at, last_accessed_at, data) \
+             VALUES ('earlier-session', now(), now(), '{}')",
+            [],
+        ))
+        .await
+        .expect("earlier session row");
+        let request = |uri: String, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "app.not-deployed-by-temps.test")
+                .header("content-type", "application/json")
+                .header("x-temps-analytics-key", &key.public_key)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let send = |state: Arc<AppState>, uri: &str, body: serde_json::Value| {
+            setup_public_app(state).oneshot(request(uri.to_string(), body))
+        };
+
+        for (session, pathname) in [("earlier-session", "/earlier"), ("new-session", "/new")] {
+            let response = send(
+                state.clone(),
+                "/_temps/speed",
+                serde_json::json!({
+                    "ttfb": 100.0,
+                    "pathname": pathname,
+                    "visitorId": visitor,
+                    "sessionId": session,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{pathname}");
+        }
+
+        // A session with no sample (its page's sample never arrived).
+        let response = send(
+            state.clone(),
+            "/_temps/speed/update",
+            serde_json::json!({
+                "cls": 0.9,
+                "inp": 2000.0,
+                "visitorId": visitor,
+                "sessionId": "session-without-sample",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // The new session's update, through another server.
+        let response = send(
+            build_state(db.clone()),
+            "/_temps/speed/update",
+            serde_json::json!({
+                "cls": 0.15,
+                "inp": 300.0,
+                "visitorId": visitor,
+                "sessionId": "new-session",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let late = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.cls, m.inp))
+        };
+        assert_eq!(late("/earlier"), Some((None, None)), "untouched");
+        assert_eq!(late("/new"), Some((Some(0.15), Some(300.0))));
         test_db.cleanup().await;
     }
 
@@ -1911,6 +3105,7 @@ mod tests {
                 .unwrap()
         };
 
+        insert_visitor(db.as_ref(), project.id, "text-plain-speed-visitor").await;
         let mut seed_payload = speed_payload();
         seed_payload["visitorId"] = serde_json::json!("text-plain-speed-visitor");
         let response = setup_public_app(state.clone())
@@ -1985,6 +3180,91 @@ mod tests {
 
         test_db.cleanup().await;
     }
+    async fn post_speed(app: axum::Router, body: String) -> (StatusCode, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_temps/speed")
+                    .header("host", "app.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #2492: PostgreSQL cannot store a NUL. A sample carrying one is refused
+    /// with a 400 naming the field, before anything is written.
+    #[tokio::test]
+    async fn a_nul_in_a_speed_sample_is_a_400_naming_the_field() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+
+        let (status, body) = post_speed(
+            setup_public_app(state),
+            r#"{"ttfb":1,"pathname":"/a\u0000b","query":""}"#.to_string(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("Problem Details");
+        assert_eq!(problem["field"], "pathname");
+        assert!(stored_metrics(db.as_ref()).await.is_empty());
+
+        test_db.cleanup().await;
+    }
+
+    /// #2492: a failed insert answers 500 without the database's message,
+    /// which stays in the server log.
+    #[tokio::test]
+    async fn a_failed_speed_insert_does_not_return_the_database_error() {
+        use sea_orm::ConnectionTrait;
+
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+        // Make the insert fail: the test's own isolated schema.
+        db.execute_unprepared("DROP TABLE performance_metrics CASCADE")
+            .await
+            .expect("drop table");
+
+        let (status, body) = post_speed(setup_public_app(state), speed_payload().to_string()).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let lowered = body.to_ascii_lowercase();
+        for leaked in ["performance_metrics", "database", "relation", "query"] {
+            assert!(
+                !lowered.contains(leaked),
+                "500 body leaks {leaked:?}: {body}"
+            );
+        }
+
+        test_db.cleanup().await;
+    }
 }
 
 #[cfg(test)]
@@ -2037,5 +3317,30 @@ mod query_tests {
             .unwrap();
         let Query(q) = Query::<PerformanceMetricsQuery>::try_from_uri(&uri).unwrap();
         assert_eq!(q.segment.filter_path.as_deref(), Some("/pricing"));
+    }
+
+    /// A cookieless project whose visitor cannot be derived answers 503
+    /// (`identity_unavailable`); the contract, and the clients generated
+    /// from it, must list it for both Speed ingest endpoints.
+    #[test]
+    fn speed_ingest_endpoints_declare_the_identity_unavailable_503() {
+        use utoipa::OpenApi;
+
+        let doc = PerformanceApiDoc::openapi();
+        for path in ["/_temps/speed", "/_temps/speed/update"] {
+            let item = doc
+                .paths
+                .paths
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} is documented"));
+            let post = item
+                .post
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path} documents POST"));
+            assert!(
+                post.responses.responses.contains_key("503"),
+                "{path} lists the 503 it returns when the visitor cannot be derived"
+            );
+        }
     }
 }
