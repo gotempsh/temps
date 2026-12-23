@@ -180,6 +180,10 @@ impl ImageReconciler {
         // must not occupy a slot another registry's scan could use. The
         // semaphore is never closed.
         let _slot = self.slots.acquire().await.ok();
+        // The host's other scan may have been told to stay away meanwhile.
+        if let Some(wait) = self.host_limits.wait_left(&source.registry_host) {
+            return self.deferred(source, wait).await;
+        }
         let resolved =
             match tokio::time::timeout(SCAN_DEADLINE, self.resolve(source, &repository)).await {
                 Ok(Ok(resolved)) => resolved,

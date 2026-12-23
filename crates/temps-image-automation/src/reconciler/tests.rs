@@ -1013,6 +1013,39 @@ async fn a_scan_a_registry_held_back_runs_when_the_wait_ends_not_an_interval_lat
     );
 }
 
+/// The registry answers its other scan with a 429 while this one waits.
+#[tokio::test]
+async fn a_scan_waiting_for_a_slot_leaves_a_registry_that_asked_for_quiet_alone() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    let all_slots = h
+        .reconciler
+        .slots
+        .acquire_many(SCAN_CONCURRENCY as u32)
+        .await
+        .unwrap();
+
+    let told_while_waiting = async {
+        // The scan has its registry's turn once the host is known here.
+        while h.reconciler.host_limits.is_idle("ghcr.io") {
+            tokio::task::yield_now().await;
+        }
+        h.reconciler
+            .host_limits
+            .defer("ghcr.io", Duration::from_secs(600));
+        drop(all_slots);
+    };
+    let (outcome, ()) = tokio::join!(h.reconciler.scan(&source), told_while_waiting);
+
+    assert_eq!(outcome, ScanOutcome::Deferred);
+    assert!(h.registry.calls().is_empty());
+}
+
 /// Never answers for `slow.example`; every other registry answers at once.
 struct OneRegistryHangs {
     answered: tokio::sync::mpsc::Sender<String>,

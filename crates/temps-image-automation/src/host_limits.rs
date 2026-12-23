@@ -57,16 +57,19 @@ impl HostLimits {
         };
         // The semaphore is never closed.
         let permit = permits.acquire_owned().await.map_err(|_| Duration::ZERO)?;
-        let left = self
-            .hosts()
-            .get(host)
-            .and_then(|host| host.waiting_until)
-            .map(|until| until.saturating_duration_since(Instant::now()))
-            .filter(|left| !left.is_zero());
-        match left {
+        match self.wait_left(host) {
             Some(left) => Err(left),
             None => Ok(permit),
         }
+    }
+
+    /// How much longer `host` asked callers to stay away, if it did.
+    pub(crate) fn wait_left(&self, host: &str) -> Option<Duration> {
+        self.hosts()
+            .get(host)
+            .and_then(|host| host.waiting_until)
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
     }
 
     /// `host` asked callers to stay away for `wait`.
@@ -74,6 +77,13 @@ impl HostLimits {
         if let Some(host) = self.hosts().get_mut(host) {
             host.waiting_until = Instant::now().checked_add(wait);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self, host: &str) -> bool {
+        self.hosts()
+            .get(host)
+            .is_none_or(|host| host.permits.available_permits() == SCANS_PER_HOST)
     }
 
     /// A panic while the map was held cannot leave it inconsistent: every
