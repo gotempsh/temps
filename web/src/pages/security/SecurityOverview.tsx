@@ -39,6 +39,12 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { useEffect, type ReactNode } from 'react'
 import { getErrorMessage } from '@/utils/errorHandling'
+import {
+  STALE_DATABASE_LABEL,
+  scanCompletedToast,
+  scanFindingsTotal,
+  staleDatabaseReason,
+} from '@/lib/scan-verdict'
 
 interface SecurityOverviewProps {
   project: ProjectResponse
@@ -79,11 +85,23 @@ function getScanStatusBadge(scan: ScanResponse | undefined) {
   return null
 }
 
-function getVulnerabilitySeverityBadge(scan: ScanResponse | undefined) {
-  if (!scan) return null
+/** A settled scan's verdict, as the badge beside its environment's name. */
+export function ScanSeverityBadge({ scan }: { scan: ScanResponse }) {
+  const total = scanFindingsTotal(scan)
+  const staleDatabase = staleDatabaseReason(scan)
 
-  const total =
-    scan.critical_count + scan.high_count + scan.medium_count + scan.low_count
+  if (total === 0 && staleDatabase) {
+    return (
+      <Badge
+        variant="outline"
+        title={staleDatabase}
+        className="bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20"
+      >
+        <AlertTriangle className="h-3 w-3 mr-1" />
+        {STALE_DATABASE_LABEL}
+      </Badge>
+    )
+  }
 
   if (total === 0) {
     return (
@@ -171,23 +189,8 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
 
         // Only show toast if scan completed in the last 10 seconds (recently completed)
         if (secondsSinceComplete < 10) {
-          const total =
-            scan.critical_count +
-            scan.high_count +
-            scan.medium_count +
-            scan.low_count
-          if (total > 0) {
-            toast.warning(
-              `Scan #${scan.id} completed with ${total} vulnerabilities found`,
-              {
-                description: `${scan.critical_count} critical, ${scan.high_count} high, ${scan.medium_count} medium, ${scan.low_count} low`,
-              }
-            )
-          } else {
-            toast.success(
-              `Scan #${scan.id} completed with no vulnerabilities found`
-            )
-          }
+          const { tone, title, description } = scanCompletedToast(scan)
+          toast[tone](title, { description })
         }
       }
     })
@@ -276,9 +279,8 @@ export function SecurityOverview({ project }: SecurityOverviewProps) {
           {environments.map((env) => {
             const scan = scansByEnvironment.get(env.id)
             const statusBadge = getScanStatusBadge(scan)
-            const severityBadge = statusBadge
-              ? null
-              : getVulnerabilitySeverityBadge(scan)
+            const severityBadge =
+              statusBadge || !scan ? null : <ScanSeverityBadge scan={scan} />
 
             return (
               <TabsTrigger

@@ -26,6 +26,14 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { VulnerabilityList } from '@/components/vulnerabilities/VulnerabilityList'
+import { StaleDatabaseNotice } from '@/components/vulnerabilities/StaleDatabaseNotice'
+import {
+  scanDatabaseFacts,
+  scanFindingsTotal,
+  scanVerdict,
+  staleDatabaseReason,
+  type ScanSummary,
+} from '@/lib/scan-verdict'
 import { Input } from '@/components/ui/input'
 import {
   Button,
@@ -37,7 +45,6 @@ import {
   useUrlSearchText,
   useUrlState,
   type DetailFact,
-  type StatusTone,
 } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -250,38 +257,12 @@ function ScanLoadError({ slug, retry }: { slug?: string; retry: () => void }) {
   )
 }
 
-function scanVerdict(scan: {
-  status: string
-  critical_count: number
-  high_count: number
-  medium_count: number
-  low_count: number
-}): { tone: StatusTone; label: string } {
-  if (scan.status === 'running' || scan.status === 'pending') {
-    return { tone: 'running', label: 'Scanning…' }
-  }
-  if (scan.status === 'failed') {
-    return { tone: 'error', label: 'Scan failed' }
-  }
-  const total =
-    scan.critical_count + scan.high_count + scan.medium_count + scan.low_count
-  if (total === 0) return { tone: 'ok', label: 'Clean' }
-  if (scan.critical_count > 0 || scan.high_count > 0) {
-    return { tone: 'error', label: `${total} vulnerabilities found` }
-  }
-  return { tone: 'warn', label: `${total} vulnerabilities found` }
-}
-
 function scanFacts(
-  scan: {
+  scan: ScanSummary & {
     scanner_type: string
     scanner_version?: string | null
     branch?: string | null
     commit_hash?: string | null
-    critical_count: number
-    high_count: number
-    medium_count: number
-    low_count: number
   },
   environmentName: string | undefined
 ): DetailFact[] {
@@ -292,6 +273,7 @@ function scanFacts(
         ? `${scan.scanner_type} v${scan.scanner_version}`
         : scan.scanner_type,
     },
+    ...scanDatabaseFacts(scan),
     { label: 'Environment', value: environmentName ?? '—' },
     { label: 'Branch', value: scan.branch ?? '—' },
     {
@@ -305,12 +287,12 @@ function scanFacts(
     {
       label: 'Severity',
       value:
-        scan.critical_count +
-          scan.high_count +
-          scan.medium_count +
-          scan.low_count ===
-        0 ? (
-          'Clean'
+        scanFindingsTotal(scan) === 0 ? (
+          staleDatabaseReason(scan) ? (
+            'None found'
+          ) : (
+            'Clean'
+          )
         ) : (
           <span className="inline-flex flex-wrap items-center gap-1">
             {scan.critical_count > 0 && (
@@ -525,9 +507,13 @@ function ScanDetailContent() {
     )
   }
 
-  const totalVulnerabilities =
-    scan.critical_count + scan.high_count + scan.medium_count + scan.low_count
+  const totalVulnerabilities = scanFindingsTotal(scan)
   const verdict = scanVerdict(scan)
+  // A scan that could not refresh its database gets the notice instead.
+  const isClean =
+    scan.status === 'completed' &&
+    totalVulnerabilities === 0 &&
+    !staleDatabaseReason(scan)
 
   return (
     <Detail
@@ -629,6 +615,9 @@ function ScanDetailContent() {
               </div>
             </Callout>
           )}
+
+          {/* In place of a clean verdict when the database was not refreshed */}
+          <StaleDatabaseNotice scan={scan} showReason />
 
           {/* Vulnerabilities Section */}
           {scan.status === 'completed' && totalVulnerabilities > 0 && (
@@ -871,7 +860,7 @@ function ScanDetailContent() {
           )}
 
           {/* No vulnerabilities message */}
-          {scan.status === 'completed' && totalVulnerabilities === 0 && (
+          {isClean && (
             <Card>
               <CardContent className="flex flex-col items-center justify-center py-12">
                 <Shield className="h-12 w-12 text-green-500 mb-4" />
