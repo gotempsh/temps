@@ -4,6 +4,7 @@
 import type {
   CreateOidcProviderRequest,
   OidcProviderResponse,
+  UpdateOidcProviderRequest,
 } from '@/api/client/types.gen'
 import type { OidcProviderFormValues } from '@/components/settings/OidcProviderForm'
 
@@ -190,6 +191,44 @@ export function providerToFormValues(
     jit_provisioning: provider.jit_provisioning,
     trust_idp_email: provider.trust_idp_email,
   }
+}
+
+function formToUpdate(form: OidcProviderFormValues) {
+  return {
+    name: form.name.trim(),
+    issuer_url: form.issuer_url.trim(),
+    client_id: form.client_id.trim(),
+    ...(form.client_secret.trim().length > 0
+      ? { client_secret: form.client_secret }
+      : {}),
+    scopes: form.scopes.trim(),
+    enabled: form.enabled,
+    jit_provisioning: form.jit_provisioning,
+    template: form.template,
+    group_claim: form.group_claim.trim(),
+    role_claim: form.role_claim.trim(),
+    default_role: form.default_role,
+    trust_idp_email: form.trust_idp_email,
+  }
+}
+
+/**
+ * What saving the edit form sends. Disabling a provider and changing nothing
+ * else is sent as only that: the server runs it at once, while a request that
+ * sets anything more can wait for a second person.
+ */
+export function oidcProviderUpdate(
+  provider: OidcProviderResponse,
+  form: OidcProviderFormValues
+): UpdateOidcProviderRequest {
+  const update = formToUpdate(form)
+  const disabled = {
+    ...formToUpdate(providerToFormValues(provider)),
+    enabled: false,
+  }
+  const onlyDisables =
+    provider.enabled && JSON.stringify(update) === JSON.stringify(disabled)
+  return onlyDisables ? { enabled: false } : update
 }
 
 export function isOidcEditFormValid(form: OidcProviderFormValues): boolean {

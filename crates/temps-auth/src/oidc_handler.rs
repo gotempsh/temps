@@ -1025,15 +1025,18 @@ pub async fn update_oidc_provider(
 ) -> Result<Json<OidcProviderResponse>, Problem> {
     permission_guard!(auth, SettingsWrite);
     let current = state.oidc_service.get_provider(provider_id).await?;
+    // Containing a compromised provider must not wait for a second person,
+    // as deleting it does not. A request approved as an update stays one.
+    let action = if approved.is_none() && request.only_disables() {
+        SensitiveAction::DisableOidcProvider { provider_id }
+    } else {
+        SensitiveAction::UpdateOidcProvider { provider_id }
+    };
     state
         .approval_gate
-        .require(
-            &auth,
-            &metadata,
-            approved.as_deref(),
-            SensitiveAction::UpdateOidcProvider { provider_id },
-            || approval::update_provider(&current, &request, held.clone()),
-        )
+        .require(&auth, &metadata, approved.as_deref(), action, || {
+            approval::update_provider(&current, &request, held.clone())
+        })
         .await?;
 
     // Capture which fields the PATCH touched *before* moving the

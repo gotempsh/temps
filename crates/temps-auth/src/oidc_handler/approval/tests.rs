@@ -148,6 +148,65 @@ async fn every_change_to_who_may_sign_in_waits_for_a_second_person() {
 }
 
 #[tokio::test]
+async fn only_a_request_that_disables_and_changes_nothing_else_is_not_an_update() {
+    for (body, action) in [
+        (json!({ "enabled": false }), "disable_oidc_provider"),
+        (json!({ "enabled": true }), "update_oidc_provider"),
+        (json!({}), "update_oidc_provider"),
+        (
+            json!({ "enabled": false, "default_role": "admin" }),
+            "update_oidc_provider",
+        ),
+        (
+            json!({ "enabled": false, "client_secret": "s3cret-value" }),
+            "update_oidc_provider",
+        ),
+        (
+            json!({ "enabled": false, "trust_idp_email": true }),
+            "update_oidc_provider",
+        ),
+        (
+            json!({ "enabled": false, "jit_provisioning": true }),
+            "update_oidc_provider",
+        ),
+    ] {
+        let app = gated(mock().append_query_results([vec![provider()]]));
+
+        // The authorizer stops both: what matters is what it was asked.
+        app.send(
+            "PATCH",
+            "/admin/oidc/providers/2",
+            administrators_key(),
+            None,
+            Some(body.clone()),
+        )
+        .await;
+
+        let asked = app.authorizer.asked();
+        assert_eq!(asked.len(), 1, "{body}");
+        assert_eq!(asked[0].0, action, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_disable_held_as_an_update_still_runs_as_the_approved_update() {
+    let app = gated(mock().append_query_results([vec![provider()]]));
+    let approved = ApprovedChange::new(41, "update_oidc_provider")
+        .with_precondition(Some(super::fingerprint(&provider())));
+
+    app.send(
+        "PATCH",
+        "/admin/oidc/providers/2",
+        session_of(ADMIN, Role::Admin),
+        Some(approved.clone()),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+
+    assert!(approved.was_claimed());
+}
+
+#[tokio::test]
 async fn an_approved_change_to_a_provider_changed_since_is_refused() {
     let mut now = provider();
     now.issuer_url = "https://somewhere-else.example.net".to_string();

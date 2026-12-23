@@ -13,12 +13,14 @@ import type {
   OidcProviderResponse,
   OidcProviderUserResponse,
   OidcTestConnectionResponse,
+  UpdateOidcProviderRequest,
 } from '@/api/client/types.gen'
 import { OidcProviderForm } from '@/components/settings/OidcProviderForm'
 import { OidcRoleMappingsCard } from '@/components/settings/OidcRoleMappingsCard'
 import {
   getOidcRedirectUri,
   isOidcEditFormValid,
+  oidcProviderUpdate,
   problemMessage,
   providerToFormValues,
 } from '@/components/settings/oidc-provider-constants'
@@ -335,20 +337,7 @@ function ProviderEditor({
 }: {
   provider: OidcProviderResponse
   redirectUri: string
-  onSave: (body: {
-    name: string
-    issuer_url: string
-    client_id: string
-    client_secret?: string
-    scopes: string
-    enabled: boolean
-    jit_provisioning: boolean
-    template: string
-    group_claim: string
-    role_claim: string
-    default_role: string
-    trust_idp_email: boolean
-  }) => void
+  onSave: (body: UpdateOidcProviderRequest) => void
   saving: boolean
   onTest: () => void
   testing: boolean
@@ -369,22 +358,7 @@ function ProviderEditor({
       toast.error('Fill in name, issuer URL, and client ID')
       return
     }
-    onSave({
-      name: form.name.trim(),
-      issuer_url: form.issuer_url.trim(),
-      client_id: form.client_id.trim(),
-      ...(form.client_secret.trim().length > 0
-        ? { client_secret: form.client_secret }
-        : {}),
-      scopes: form.scopes.trim(),
-      enabled: form.enabled,
-      jit_provisioning: form.jit_provisioning,
-      template: form.template,
-      group_claim: form.group_claim.trim(),
-      role_claim: form.role_claim.trim(),
-      default_role: form.default_role,
-      trust_idp_email: form.trust_idp_email,
-    })
+    onSave(oidcProviderUpdate(provider, form))
   }
 
   return (

@@ -393,7 +393,8 @@ credential asks:
 
 Taking access away is not held, so that an account can be contained at once:
 deleting a user, removing a role, ending sessions, deleting an identity
-provider, turning Cloud sign-in off. The console (and `temps users role
+provider or only disabling it, turning Cloud sign-in off. An update that
+disables a provider and sets anything else waits whole. The console (and `temps users role
 --set`) changes a role by replacing it in one request (`replace_other_roles`),
 which waits whole: the account keeps the role it has until somebody approves
 the new one. To take an administrator's access away at once, remove the role

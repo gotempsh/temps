@@ -301,6 +301,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::RemoveNode { .. }
         | SensitiveAction::EnableWireguardMesh
         | SensitiveAction::DisableWireguardMesh
+        | SensitiveAction::DisableOidcProvider { .. }
         | SensitiveAction::CreateNodePairing
         | SensitiveAction::AddNodeOverSsh
         | SensitiveAction::SetWireguardMeshHub
@@ -943,6 +944,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn disabling_an_identity_provider_asks_for_step_up_and_never_a_second_person() {
+        let action = SensitiveAction::DisableOidcProvider { provider_id: 2 };
+        // Only the session is there to read: asking whether approvals are on
+        // would get a database error.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![session(None)]])
+            .into_connection();
+        assert_eq!(
+            DefaultSensitiveActionAuthorizer::new(Arc::new(db))
+                .authorize(&action, &browser_principal(true))
+                .await
+                .unwrap(),
+            SensitiveActionDecision::RequireVerification {
+                mfa_setup_required: false
+            }
+        );
+        let nothing_to_read = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        assert_eq!(
+            DefaultSensitiveActionAuthorizer::new(Arc::new(nothing_to_read))
+                .authorize(
+                    &action,
+                    &SensitiveActionPrincipal::ApiKey {
+                        user_id: 7,
+                        key_id: 9,
+                    },
+                )
+                .await
+                .unwrap(),
+            SensitiveActionDecision::Allow
+        );
     }
 
     #[tokio::test]

@@ -69,6 +69,11 @@ pub enum SensitiveAction {
     UpdateOidcProvider {
         provider_id: i32,
     },
+    /// Disable an identity provider and change nothing else about it. It only
+    /// takes access away, so it never waits for a second person (ADR-136).
+    DisableOidcProvider {
+        provider_id: i32,
+    },
     CreateOidcRoleMapping {
         provider_id: i32,
     },
@@ -269,6 +274,7 @@ impl SensitiveAction {
             Self::EvictNodeSandboxes { .. } => "evict_node_sandboxes",
             Self::CreateOidcProvider => "create_oidc_provider",
             Self::UpdateOidcProvider { .. } => "update_oidc_provider",
+            Self::DisableOidcProvider { .. } => "disable_oidc_provider",
             Self::CreateOidcRoleMapping { .. } => "create_oidc_role_mapping",
             Self::DeleteOidcRoleMapping { .. } => "delete_oidc_role_mapping",
             Self::AssignRole { .. } => "assign_role",
@@ -449,6 +455,10 @@ mod tests {
         assert_eq!(
             SensitiveAction::UpdateOidcProvider { provider_id: 1 }.as_str(),
             "update_oidc_provider"
+        );
+        assert_eq!(
+            SensitiveAction::DisableOidcProvider { provider_id: 1 }.as_str(),
+            "disable_oidc_provider"
         );
         assert_eq!(
             SensitiveAction::CreateOidcRoleMapping { provider_id: 1 }.as_str(),

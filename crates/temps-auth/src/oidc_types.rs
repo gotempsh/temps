@@ -153,6 +153,45 @@ pub struct UpdateOidcProviderRequest {
     pub trust_idp_email: Option<bool>,
 }
 
+impl UpdateOidcProviderRequest {
+    /// Whether this disables the provider and asks for nothing else, so that
+    /// it only takes access away. Decided from the request alone: a field sent
+    /// with the value it has now could still undo a change made meanwhile.
+    pub fn only_disables(&self) -> bool {
+        // No `..`: a new field does not compile until it is counted here.
+        let Self {
+            name,
+            issuer_url,
+            client_id,
+            client_secret,
+            scopes,
+            jit_provisioning,
+            enabled,
+            template,
+            group_claim,
+            role_claim,
+            default_role,
+            trust_idp_email,
+        } = self;
+        *enabled == Some(false)
+            && client_secret.is_none()
+            && jit_provisioning.is_none()
+            && trust_idp_email.is_none()
+            && [
+                name,
+                issuer_url,
+                client_id,
+                scopes,
+                template,
+                group_claim,
+                role_claim,
+                default_role,
+            ]
+            .into_iter()
+            .all(Option::is_none)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OidcTestConnectionResponse {
     pub success: bool,
