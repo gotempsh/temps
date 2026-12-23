@@ -258,16 +258,22 @@ impl VisitorCreationCap {
     /// Count one more row against the derived-id budget of the minute `now`
     /// is in, unless that minute is full. Lock-free: a lost compare-and-swap
     /// is another request's admission, so the loop ends within the budget.
+    ///
+    /// The stored minute only moves forward. A request that read the clock
+    /// just before the minute turned and lost the processor is charged to the
+    /// minute already running; writing its own, older minute would erase that
+    /// minute's count and let the next request start it again from zero.
     fn admit_derived(&self, project_id: i32, now: u32) -> bool {
-        let minute = now / WINDOW_SECS;
+        let requested = now / WINDOW_SECS;
         let window = self.window(project_id);
         let counter = &window.derived;
         let mut current = counter.load(Ordering::SeqCst);
         loop {
-            let admitted = if (current >> 32) as u32 == minute {
-                current as u32
+            let stored = (current >> 32) as u32;
+            let (minute, admitted) = if stored >= requested {
+                (stored, current as u32)
             } else {
-                0
+                (requested, 0)
             };
             if admitted >= MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
                 return false;
@@ -655,6 +661,42 @@ mod tests {
             assert!(speed.admit_derived(1, WINDOW_SECS));
         }
         assert!(!cap.admit_derived(1, WINDOW_SECS));
+    }
+
+    /// A request that read the clock in the minute before, and reaches the
+    /// counter after newer requests began the next one, must not reset it:
+    /// that would hand the running minute a second budget.
+    #[test]
+    fn a_request_from_the_minute_before_does_not_erase_the_running_minutes_count() {
+        let cap = VisitorCreationCap::new();
+        let running = 2 * WINDOW_SECS;
+        let stale = running - 1;
+        for n in 0..10 {
+            assert!(cap.admit_derived(1, running), "derived row {n}");
+        }
+        assert!(
+            cap.admit_derived(1, stale),
+            "the late request is charged to the running minute"
+        );
+        for n in 11..MAX_NEW_DERIVED_VISITORS_PER_PROJECT_PER_MINUTE {
+            assert!(cap.admit_derived(1, running), "derived row {n}");
+        }
+        assert!(
+            !cap.admit_derived(1, running),
+            "the running minute is full, the late request included"
+        );
+        assert!(
+            !cap.admit_derived(1, stale),
+            "a late request finds the running minute full"
+        );
+        assert!(
+            !cap.admit_derived(1, running),
+            "and leaves it full for the requests after it"
+        );
+        assert!(
+            cap.admit_derived(1, running + WINDOW_SECS),
+            "the next minute"
+        );
     }
 
     /// Every page view the Host-resolved ingest accepts can be a new
