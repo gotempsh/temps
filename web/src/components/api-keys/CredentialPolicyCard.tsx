@@ -26,6 +26,7 @@ import { useState } from 'react'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -40,7 +41,9 @@ import {
   DEFAULT_CREDENTIAL_POLICY,
   POLICY_MAX_DAYS,
   policyChanged,
+  policySummary,
   policyUnreadable,
+  samePolicy,
 } from '@/lib/credential-policy'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { extractProblemDetails } from '@/utils/errorHandling'
@@ -115,18 +118,41 @@ function CredentialPolicyForm({
     resetOptions: { keepDirtyValues: true },
   })
   const { errors, isDirty } = form.formState
-  const maxLifetime = useWatch({
-    control: form.control,
-    name: 'maxLifetimeDays',
-  })
-  const hasMaximum = maxLifetime.trim() !== ''
+  // The stored limits this form was last brought in line with. When a newer
+  // read arrives while nothing is typed, the form simply follows it. When
+  // something is typed, the form keeps it over the field another
+  // administrator may just have changed, so their change would be replaced
+  // without ever having been on screen: the base stays, and for as long as
+  // the stored limits differ from it the form names them above the button.
+  //
+  // "Something is typed" is read from the fields against the base, not from
+  // the form's dirty flag, which drops for a moment each time the form takes
+  // refreshed values.
+  const [draftBase, setDraftBase] = useState(policy)
+  const [lastRead, setLastRead] = useState(policy)
+  const shown = useWatch({ control: form.control })
+  const base = policyFormValues(draftBase ?? DEFAULT_CREDENTIAL_POLICY)
+  const typed =
+    shown.maxLifetimeDays !== base.maxLifetimeDays ||
+    shown.unusedWarningDays !== base.unusedWarningDays ||
+    shown.requireExpiry !== base.requireExpiry
+  if (lastRead !== policy) {
+    setLastRead(policy)
+    if (!typed) setDraftBase(policy)
+  }
+  const overtaken =
+    draftBase !== undefined &&
+    policy !== undefined &&
+    !samePolicy(draftBase, policy)
+  const hasMaximum = (shown.maxLifetimeDays ?? '').trim() !== ''
 
   const update = useMutation({
     ...updateCredentialPolicyMutation(),
     meta: { errorTitle: 'Failed to save the key limits' },
     onSuccess: (saved) => {
-      form.reset(policyFormValues(saved))
       queryClient.setQueryData(getCredentialPolicyOptions().queryKey, saved)
+      form.reset(policyFormValues(saved))
+      setDraftBase(saved)
       void queryClient.invalidateQueries({
         queryKey: getCredentialPolicyReportQueryKey(),
       })
@@ -135,15 +161,14 @@ function CredentialPolicyForm({
     },
     onError: (error, _variables, _onMutateResult, context) => {
       // Someone stored other limits after these were read, and nothing was
-      // written. Theirs are fetched and reach the fields not edited here;
-      // what was typed stays, to be checked and saved again.
+      // written. Theirs are fetched: the form then names them above the
+      // button, and what was typed stays, to be checked and saved again.
       if (policyChanged(error)) {
         void queryClient.invalidateQueries({
           queryKey: getCredentialPolicyQueryKey(),
         })
         toast.error('Key limits changed meanwhile', {
-          description:
-            'Nothing was saved. Check the limits shown now, then save again.',
+          description: 'Nothing was saved. Check them, then save again.',
         })
         return
       }
@@ -206,6 +231,14 @@ function CredentialPolicyForm({
           )}
         />
       </fieldset>
+      {overtaken && (
+        <Alert aria-live="polite">
+          <AlertDescription>
+            Someone else changed the limits while you were editing. They are
+            now: {policySummary(policy)}. Check your changes before saving.
+          </AlertDescription>
+        </Alert>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         <Button
           type="submit"

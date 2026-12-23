@@ -8,7 +8,9 @@ import {
   expiryRequired,
   latestExpiryDate,
   policyChanged,
+  policySummary,
   policyUnreadable,
+  samePolicy,
   withinLifetime,
 } from './credential-policy'
 
@@ -85,4 +87,19 @@ test('only a save refused over newer limits counts as changed', () => {
     })
   ).toBe(false)
   expect(policyChanged(undefined)).toBe(false)
+})
+
+test('limits are compared by what they say and named in one line', () => {
+  expect(samePolicy(policy(), policy())).toBe(true)
+  expect(samePolicy(policy(), policy({ max_lifetime_days: 30 }))).toBe(false)
+  expect(samePolicy(policy(), policy({ require_expiry: true }))).toBe(false)
+  expect(samePolicy(policy(), policy({ unused_warning_days: null }))).toBe(
+    false
+  )
+  expect(policySummary(policy({ max_lifetime_days: 30 }))).toBe(
+    'longest lifetime 30 days, an expiry required, a warning after 90 days unused'
+  )
+  expect(policySummary(policy({ unused_warning_days: null }))).toBe(
+    'no longest lifetime, no expiry required, no warning for unused keys'
+  )
 })

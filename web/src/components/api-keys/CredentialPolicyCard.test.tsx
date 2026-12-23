@@ -104,6 +104,69 @@ test('an unsaved edit survives a refresh that brings another change', async () =
   api.restore()
 })
 
+const overtaken = (view: ReturnType<typeof render>) =>
+  view.queryByText(/Someone else changed the limits while you were editing/)
+
+test('a refresh that brings another change under an edit says so before it is replaced', async () => {
+  // Being edited from 90 to 60 days while another administrator stores 30.
+  const theirs: CredentialPolicy = { ...STORED, max_lifetime_days: 30 }
+  let stored = STORED
+  let sent: Record<string, unknown> | undefined
+  const api = mockApi({
+    'GET /api-keys/policy': () => jsonResponse(stored),
+    'GET /api-keys/policy/report': () => jsonResponse(NOTHING_REPORTED),
+    'PUT /api-keys/policy': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      stored = { ...STORED, max_lifetime_days: 60 }
+      return jsonResponse(stored)
+    },
+  })
+  const { client, view } = renderCard()
+  await waitFor(() => expect(maxLifetime(view).value).toBe('90'))
+  expect(overtaken(view)).toBeNull()
+
+  fireEvent.input(maxLifetime(view), { target: { value: '60' } })
+  const save = view.getByRole('button', { name: 'Save limits' })
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false))
+  expect(overtaken(view)).toBeNull()
+  stored = theirs
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: getCredentialPolicyQueryKey() })
+  })
+
+  // The field keeps the 60 being typed, so their 30 would never be seen:
+  // the form names what is stored now, above the button that replaces it.
+  await waitFor(() => expect(overtaken(view)).toBeTruthy())
+  expect(overtaken(view)?.textContent).toContain('longest lifetime 30 days')
+  expect(maxLifetime(view).value).toBe('60')
+
+  await act(async () => {
+    fireEvent.click(save)
+  })
+  await waitFor(() => expect(sent?.replaces).toEqual(theirs))
+  // Saved: nothing is being edited any more, and nothing was overtaken.
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(true))
+  expect(overtaken(view)).toBeNull()
+  api.restore()
+})
+
+test('a refresh with nothing being edited just shows the new limits', async () => {
+  let stored = STORED
+  const api = mockApi({
+    'GET /api-keys/policy': () => jsonResponse(stored),
+    'GET /api-keys/policy/report': () => jsonResponse(NOTHING_REPORTED),
+  })
+  const { client, view } = renderCard()
+  await waitFor(() => expect(maxLifetime(view).value).toBe('90'))
+  stored = { ...STORED, max_lifetime_days: 30 }
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: getCredentialPolicyQueryKey() })
+  })
+  await waitFor(() => expect(maxLifetime(view).value).toBe('30'))
+  expect(overtaken(view)).toBeNull()
+  api.restore()
+})
+
 test('an unsaved edit survives a refresh that fails', async () => {
   let fail = false
   const api = mockApi({
@@ -204,10 +267,11 @@ test('a save over limits someone else changed meanwhile writes nothing and keeps
     fireEvent.click(save)
   })
 
-  // Refused: their limit arrives in the field nobody edited here, and the
-  // edit is still there to save.
+  // Refused: their limit arrives in the field nobody edited here and is
+  // named above the button, and the edit is still there to save.
   await waitFor(() => expect(maxLifetime(view).value).toBe('30'))
   expect(unusedWarning(view).value).toBe('45')
+  expect(overtaken(view)?.textContent).toContain('longest lifetime 30 days')
   expect(sent[0].replaces).toEqual(STORED)
   expect(stored).toEqual(theirs)
 

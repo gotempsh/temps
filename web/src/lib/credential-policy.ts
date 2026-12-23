@@ -70,3 +70,25 @@ const CHANGED_POLICY = 'https://temps.sh/probs/credential-policy-changed'
 export function policyChanged(error: unknown): boolean {
   return extractProblemDetails(error)?.type === CHANGED_POLICY
 }
+
+/** Whether two sets of limits say the same. */
+export function samePolicy(a: CredentialPolicy, b: CredentialPolicy): boolean {
+  return (
+    (a.max_lifetime_days ?? null) === (b.max_lifetime_days ?? null) &&
+    a.require_expiry === b.require_expiry &&
+    (a.unused_warning_days ?? null) === (b.unused_warning_days ?? null)
+  )
+}
+
+/** The limits in one line, to name them in a message. */
+export function policySummary(policy: CredentialPolicy): string {
+  const lifetime =
+    policy.max_lifetime_days == null
+      ? 'no longest lifetime'
+      : `longest lifetime ${dayCount(policy.max_lifetime_days)}`
+  const unused =
+    policy.unused_warning_days == null
+      ? 'no warning for unused keys'
+      : `a warning after ${dayCount(policy.unused_warning_days)} unused`
+  return `${lifetime}, ${expiryRequired(policy) ? 'an expiry required' : 'no expiry required'}, ${unused}`
+}
