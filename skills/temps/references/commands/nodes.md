@@ -7,6 +7,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 ## Contents
 
 - [`nodes capability`](#nodes-capability)
+- [`nodes transport`](#nodes-transport)
 - [`nodes mesh`](#nodes-mesh)
 - [`nodes pair`](#nodes-pair)
 - [`nodes ssh`](#nodes-ssh)
@@ -30,6 +31,7 @@ Worker nodes and workload placement
 **Subcommands:**
 
 - `capability` - Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+- `transport` - Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
@@ -49,6 +51,16 @@ Worker nodes and workload placement
 ### `nodes capability`
 
 Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes transport`
+
+Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 
 **Options:**
 
