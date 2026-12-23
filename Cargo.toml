@@ -137,6 +137,7 @@ members = [
     "crates/temps-edge",
     "crates/temps-preview-gateway",
     "crates/temps-external-plugins",
+    "crates/temps-registry-logins",
     "crates/temps-revenue",
     "crates/temps-observability",
     "crates/temps-metrics",

@@ -1576,7 +1576,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_cleanup_removes_only_this_directorys_containers() {
+    async fn orphan_cleanup_removes_only_containers_of_this_directory() {
         let (_data_dir, dir) = backup_dir();
         let identity = backup_dir_identity(&dir);
         let runtime = FakeRuntime {

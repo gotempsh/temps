@@ -5,8 +5,9 @@ use crate::resolve_installation_secrets;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -1930,6 +1931,28 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         })
     }
 
+    /// Load only the registry login from the authoritative settings row, for
+    /// the same reasons as [`Self::get_agent_sandbox_settings`]: a document
+    /// that does not decode must not read as a login that was removed.
+    ///
+    /// Takes the connection to read on: a caller inside a transaction must
+    /// not wait for a second one from a pool that may have no other.
+    pub async fn get_docker_registry_settings_in<C: sea_orm::ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError> {
+        let record = settings::Entity::find_by_id(1).one(db).await?;
+        let section = record
+            .and_then(|row| row.data.get("docker_registry").cloned())
+            .filter(|section| !section.is_null());
+        let Some(section) = section else {
+            return Ok(crate::DockerRegistrySettings::default());
+        };
+        serde_json::from_value(section).map_err(|_| ConfigServiceError::MalformedSettingsSection {
+            section: "docker_registry",
+        })
+    }
+
     /// Load only the retention inputs the analytics sweep deletes by, straight
     /// from the authoritative settings row.
     ///
@@ -2949,6 +2972,33 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         .await
     }
 
+    /// Change only the `docker_registry` section, under the settings-row lock.
+    pub async fn update_docker_registry_settings<F>(
+        &self,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.update_settings_section("docker_registry", update_fn)
+            .await
+    }
+
+    /// [`Self::update_docker_registry_settings`] as part of the caller's own
+    /// transaction. The caller commits, and then calls
+    /// [`Self::invalidate_settings_cache`].
+    pub async fn update_docker_registry_settings_in<F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        update_fn: F,
+    ) -> Result<crate::DockerRegistrySettings, ConfigServiceError>
+    where
+        F: FnOnce(&mut crate::DockerRegistrySettings),
+    {
+        self.write_settings_section(transaction, "docker_registry", update_fn)
+            .await
+    }
+
     /// Read-modify-write one top-level section of the settings document under
     /// the settings-row lock. A missing section starts from its default; a
     /// stored section that does not parse is reported rather than replaced, so
@@ -2962,17 +3012,35 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         T: Default + serde::Serialize + serde::de::DeserializeOwned,
         F: FnOnce(&mut T),
     {
+        let transaction = self.db.begin().await?;
+        let value = self
+            .write_settings_section(&transaction, section_name, update_fn)
+            .await?;
+        transaction.commit().await?;
+        self.invalidate_settings_cache().await;
+        Ok(value)
+    }
+
+    async fn write_settings_section<T, F>(
+        &self,
+        transaction: &DatabaseTransaction,
+        section_name: &'static str,
+        update_fn: F,
+    ) -> Result<T, ConfigServiceError>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T),
+    {
         let malformed = || ConfigServiceError::MalformedSettingsSection {
             section: section_name,
         };
-        let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
             query.lock_exclusive()
         } else {
             query
         };
-        let existing = query.one(&transaction).await?;
+        let existing = query.one(transaction).await?;
         let now = Utc::now();
 
         let mut document = existing
@@ -2996,7 +3064,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             let mut active: settings::ActiveModel = model.into();
             active.data = Set(document);
             active.updated_at = Set(now);
-            active.update(&transaction).await?;
+            active.update(transaction).await?;
         } else {
             settings::ActiveModel {
                 id: Set(1),
@@ -3004,12 +3072,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 created_at: Set(now),
                 updated_at: Set(now),
             }
-            .insert(&transaction)
+            .insert(transaction)
             .await?;
         }
 
-        transaction.commit().await?;
-        self.invalidate_settings_cache().await;
         Ok(value)
     }
 
