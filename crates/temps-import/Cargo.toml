@@ -23,6 +23,7 @@ temps-import-caprover = { path = "../temps-import-caprover" }
 temps-import-portainer = { path = "../temps-import-portainer" }
 temps-import-kamal = { path = "../temps-import-kamal" }
 temps-core = { path = "../temps-core" }
+temps-image-pins = { path = "../temps-image-pins" }
 temps-entities = { path = "../temps-entities" }
 temps-deployments = { path = "../temps-deployments" }
 temps-projects = { path = "../temps-projects" }

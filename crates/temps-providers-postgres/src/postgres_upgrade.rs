@@ -34,6 +34,9 @@ use thiserror::Error;
 
 use super::postgres::{project_login::ProjectLoginAccess, shell_escape, validate_pg_username};
 
+/// Runs the copy and probe sidecars of an upgrade.
+const BUSYBOX_IMAGE: &str = temps_image_pins::BUSYBOX.reference;
+
 /// Pre-upgrade backup provider trait.
 ///
 /// Implemented by `temps-backup::BackupService` to avoid a circular dep
@@ -1493,7 +1496,7 @@ impl PostgresUpgradeOrchestrator {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some("busybox:latest".to_string()),
+            image: Some(BUSYBOX_IMAGE.to_string()),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -1725,13 +1728,13 @@ impl PostgresUpgradeOrchestrator {
             .unwrap_or(-1))
     }
 
-    /// Pull `busybox:latest` for copy/init sidecars. Idempotent — Docker
-    /// returns fast if the image is already present.
+    /// Pull busybox for copy/init sidecars. Idempotent — Docker returns fast
+    /// if the image is already present.
     async fn ensure_busybox_pulled(
         &self,
         row: &postgres_major_upgrades::Model,
     ) -> Result<(), PostgresUpgradeError> {
-        crate::utils::pull_image_with_retry(&self.docker, "busybox:latest", None)
+        crate::utils::pull_image_with_retry(&self.docker, BUSYBOX_IMAGE, None)
             .await
             .map_err(|e| PostgresUpgradeError::Docker {
                 upgrade_id: row.id,
@@ -1787,7 +1790,7 @@ impl PostgresUpgradeOrchestrator {
         );
 
         let cfg = bollard::models::ContainerCreateBody {
-            image: Some("busybox:latest".to_string()),
+            image: Some(BUSYBOX_IMAGE.to_string()),
             entrypoint: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),

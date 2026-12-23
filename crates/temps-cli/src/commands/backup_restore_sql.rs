@@ -338,9 +338,10 @@ pub(super) async fn run_tool_in_container(
             )
         })?;
     let image = format!("postgres:{server_major}");
-    temps_backup::engines::image_pull::ensure_image_pulled_v2(&image, "cli-restore")
+    let image = temps_backup::engines::image_pull::ensure_image_pulled_v2(&image, "cli-restore")
         .await
-        .map_err(|error| anyhow::anyhow!("Failed to pull {}: {}", image, error))?;
+        .map_err(|error| anyhow::anyhow!("Failed to pull {}: {}", image, error))?
+        .into_reference();
 
     let name = format!("temps-restore-tool-{}", uuid::Uuid::new_v4());
     let container_input = format!("{CONTAINER_INPUT_DIR}/{CONTAINER_INPUT_NAME}");
@@ -765,9 +766,11 @@ ALTER ROLE temps_reader WITH LOGIN PASSWORD 'SCRAM-reader';
 
         const MAJOR: u32 = 17;
         let image = format!("postgres:{MAJOR}");
-        temps_backup::engines::image_pull::ensure_image_pulled_v2(&image, "cli-restore-test")
-            .await
-            .expect("pull the server image");
+        let image =
+            temps_backup::engines::image_pull::ensure_image_pulled_v2(&image, "cli-restore-test")
+                .await
+                .expect("pull the server image")
+                .into_reference();
         let run = uuid::Uuid::new_v4().simple().to_string();
         let port = 20_000 + u16::from_str_radix(&run[..4], 16).expect("hex") % 20_000;
         let name = format!("temps-restore-tls-test-{run}");

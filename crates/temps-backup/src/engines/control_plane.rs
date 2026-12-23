@@ -201,9 +201,11 @@ impl BackupEngine for ControlPlaneEngine {
         let target =
             ControlPlaneTarget::from_database_url(&deps.config_service.get_database_url())?;
 
-        let image_tag = format!("postgres:{}", server_major);
+        let mut image_tag = format!("postgres:{}", server_major);
         if runner == DumpRunner::Docker {
-            super::image_pull::ensure_image_pulled_v2(&image_tag, ENGINE_KEY).await?;
+            image_tag = super::image_pull::ensure_image_pulled_v2(&image_tag, ENGINE_KEY)
+                .await?
+                .into_reference();
         }
 
         // ── Attempt-scoped working dir + container command ───────────────────

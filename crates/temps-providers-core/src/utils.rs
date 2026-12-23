@@ -174,6 +174,11 @@ fn is_terminal_pull_attempt(error: &DockerUtilError) -> bool {
 /// is failing, which the warning makes visible. A digest-pinned reference is
 /// only found locally when the digest matches, so pinning still holds.
 ///
+/// An image Temps pins (`temps-image-pins`) is pulled at the digest of this
+/// release, and its tag then names that digest on this host. The local-copy
+/// fallback above applies to it too: with the registry down, a service keeps
+/// starting from the build the host already has.
+///
 /// A pull never waits forever: an attempt that reports no progress for
 /// `PULL_IDLE_TIMEOUT`, or runs past `PULL_ATTEMPT_TIMEOUT`, is abandoned and
 /// handled like any other transient failure (retried, then the local-copy
@@ -188,13 +193,23 @@ pub async fn pull_image_with_retry(
         .with_max_delay(Duration::from_secs(15));
 
     for attempt in 0..retry.max_attempts {
-        let spec = PullSpec::new(image)
-            .credentials(registry_credentials.clone())
-            .timeouts(PullTimeouts {
-                idle: PULL_IDLE_TIMEOUT,
-                total: PULL_ATTEMPT_TIMEOUT,
-            });
-        let attempt_error = match pull_image(docker, spec).await {
+        let timeouts = PullTimeouts {
+            idle: PULL_IDLE_TIMEOUT,
+            total: PULL_ATTEMPT_TIMEOUT,
+        };
+        let pulled = match &registry_credentials {
+            // A login means the operator's own registry, never a pinned image.
+            Some(credentials) => {
+                let spec = PullSpec::new(image)
+                    .credentials(Some(credentials.clone()))
+                    .timeouts(timeouts);
+                pull_image(docker, spec).await
+            }
+            None => temps_image_pins::pull(docker, image, Some(timeouts))
+                .await
+                .map(|_| ()),
+        };
+        let attempt_error = match pulled {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };

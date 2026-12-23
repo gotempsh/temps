@@ -40,7 +40,7 @@ use crate::externalsvc::ServiceConfig;
 const RESP_SCRIPT: &str = include_str!("data_import_resp.py");
 
 /// Official Python image; the script uses the standard library only.
-const HELPER_IMAGE: &str = "python:3.13-slim";
+const HELPER_IMAGE: &str = temps_image_pins::PYTHON.reference;
 
 /// Bound on each control-plane step.
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
