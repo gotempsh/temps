@@ -40,8 +40,9 @@ pub(super) const SECURITY_DESTINATION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
 /// Longest the last notice through Temps Cloud holds up the change that
-/// switches it off.
-const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// switches it off, whether that change or a removed approval sends it.
+pub(super) const LAST_CLOUD_NOTICE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
 
 /// Most messages of one email provider in flight at once, each on a
 /// connection of its own. Mail services limit the connections of one account;
@@ -595,7 +596,15 @@ impl CloudSecurityDestination for NotificationService {
         actor: &str,
         ip_address: Option<&str>,
     ) {
-        match self.approved_destinations().await {
+        // An approval being removed holds this until its own last notice
+        // through Temps Cloud was attempted. The caller holds Cloud's lock,
+        // which no channel change takes, so the two cannot wait for each
+        // other.
+        let approved = {
+            let _channel_change = self.lock_channel_changes().await;
+            self.approved_destinations().await
+        };
+        match approved {
             Ok(approved) if approved.temps_cloud => {}
             Ok(_) => return,
             Err(error) => {

@@ -781,7 +781,9 @@ pub trait CloudSecurityDestination: Send + Sync {
     /// [`describe_account`]) is about to do `operation`, which takes security
     /// notifications away from it. Called before the
     /// change: afterwards nothing can be sent there. Does nothing when it
-    /// does not receive them, and gives up after a short time.
+    /// does not receive them, and gives up after a short time. When its
+    /// approval is being removed at that moment, waits until the notice
+    /// about that was attempted.
     async fn tell_before_leaving(
         &self,
         operation: &'static str,

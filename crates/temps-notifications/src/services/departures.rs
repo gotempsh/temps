@@ -10,7 +10,8 @@
 //! email provider reaching them.
 
 use super::security_delivery::{
-    Administrators, Sent, SECURITY_DESTINATION_TIMEOUT, SECURITY_SEND_CONCURRENCY,
+    Administrators, Sent, LAST_CLOUD_NOTICE_TIMEOUT, SECURITY_DESTINATION_TIMEOUT,
+    SECURITY_SEND_CONCURRENCY,
 };
 use super::*;
 
@@ -281,8 +282,9 @@ impl NotificationService {
 
     /// Right after a change to who receives security notifications
     /// (`operation`) succeeded, before anything else is awaited: work out,
-    /// still holding its lock, which destinations it took away, release the
-    /// lock and send them `notice`. On a task of its own, which owns all of
+    /// still holding its lock, which destinations it took away and send them
+    /// `notice` (see [`Self::tell_departed`] for when the lock is
+    /// released). On a task of its own, which owns all of
     /// it, so the request does not wait for it and a client that disconnects
     /// cannot drop the notice.
     pub fn tell_departed_in_background(
@@ -294,9 +296,7 @@ impl NotificationService {
     ) {
         let service = self.clone();
         tokio::spawn(async move {
-            let departures = service.departed_since(before).await;
-            drop(channel_change);
-            let departures = match departures {
+            let departures = match service.departed_since(before).await {
                 Ok(departures) if departures.is_empty() => return,
                 Ok(departures) => departures,
                 Err(error) => {
@@ -310,7 +310,9 @@ impl NotificationService {
             };
             // Each destination and each carrier of the administrators' notice
             // has its own time limit, so this ends.
-            let told = service.tell_departed(departures, &notice).await;
+            let told = service
+                .tell_departed(departures, &notice, channel_change)
+                .await;
             if told > 0 {
                 info!(
                     operation,
@@ -330,13 +332,25 @@ impl NotificationService {
     /// removed provider also lists is told as an administrator, not by that
     /// provider's own notice). Failures are logged per
     /// destination. Returns how many destinations accepted it.
+    ///
+    /// `channel_change` is the change's [`Self::lock_channel_changes`]
+    /// guard. It is released at once, or, when Temps Cloud was taken away,
+    /// once Cloud's notice was attempted: Cloud is reached through the link
+    /// as it is now, so a change that switches it off waits for that notice
+    /// (see `CloudSecurityDestination::tell_before_leaving`).
     pub async fn tell_departed(
         &self,
         departures: Departures,
         notification: &Notification,
+        channel_change: tokio::sync::OwnedMutexGuard<()>,
     ) -> usize {
-        self.tell_departed_within(departures, notification, SECURITY_DESTINATION_TIMEOUT)
-            .await
+        self.tell_departed_within(
+            departures,
+            notification,
+            channel_change,
+            SECURITY_DESTINATION_TIMEOUT,
+        )
+        .await
     }
 
     /// [`Self::tell_departed`] with the time limit of a security
@@ -346,6 +360,7 @@ impl NotificationService {
         &self,
         departures: Departures,
         notification: &Notification,
+        channel_change: tokio::sync::OwnedMutexGuard<()>,
         within: std::time::Duration,
     ) -> usize {
         let Departures {
@@ -353,6 +368,7 @@ impl NotificationService {
             tell_administrators,
             temps_cloud,
         } = departures;
+        let until_cloud_is_told = temps_cloud.then_some(channel_change);
         let carriers: Vec<&DepartedDestination> = if tell_administrators {
             destinations
                 .iter()
@@ -405,7 +421,13 @@ impl NotificationService {
                 self.tell_one_departed(destination, &administrator_mailboxes, notification, within)
                     .await
             })),
-            async { temps_cloud && self.tell_temps_cloud_departed(notification, within).await },
+            async {
+                let Some(_channel_change) = until_cloud_is_told else {
+                    return false;
+                };
+                self.tell_temps_cloud_departed(notification, within.min(LAST_CLOUD_NOTICE_TIMEOUT))
+                    .await
+            },
         )
         .await;
         let mut accepted: std::collections::HashSet<i32> = destinations
@@ -580,10 +602,11 @@ impl NotificationService {
 mod tests {
     use super::*;
     use crate::services::tests::{
-        refused_smtp_port, smtp_test_provider, start_recording_smtp_server,
-        start_smtp_server_allowing, user_with_email,
+        refused_smtp_port, service_with_managed_sender, smtp_test_provider,
+        start_recording_smtp_server, start_smtp_server_allowing, user_with_email,
     };
     use sea_orm::MockDatabase;
+    use temps_core::security_events::CloudSecurityDestination;
     use temps_test_utils::TestDatabase;
 
     /// An email provider row sending through the fake server at `port` to
@@ -813,6 +836,102 @@ mod tests {
         )
     }
 
+    /// Temps Cloud whose sends wait until they are let through.
+    struct HeldCloud {
+        sending: tokio::sync::Notify,
+        let_through: tokio::sync::Notify,
+        accepted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ManagedNotificationSender for HeldCloud {
+        fn notifications_enabled(&self) -> bool {
+            true
+        }
+
+        fn notifications_available(&self) -> bool {
+            true
+        }
+
+        fn pseudonymize_notification_id(
+            &self,
+            notification_id: &str,
+        ) -> std::result::Result<String, CloudNotificationError> {
+            Ok(notification_id.to_string())
+        }
+
+        async fn send_managed_notification(
+            &self,
+            _request: &ManagedNotificationRequest,
+        ) -> std::result::Result<(), CloudNotificationError> {
+            self.sending.notify_one();
+            self.let_through.notified().await;
+            self.accepted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Temps Cloud loses its approval while another administrator switches
+    /// its notifications off. The switch waits until the approval's last
+    /// notice was attempted, as nothing can be sent there afterwards, and
+    /// then has nothing of its own to tell.
+    #[tokio::test]
+    async fn switching_cloud_off_waits_for_the_notice_of_its_removed_approval() {
+        let cloud = Arc::new(HeldCloud {
+            sending: tokio::sync::Notify::new(),
+            let_through: tokio::sync::Notify::new(),
+            accepted: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let no_approvals = || {
+            Vec::<(
+                temps_entities::security_notification_destinations::Model,
+                Option<notification_providers::Model>,
+            )>::new()
+        };
+        let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([no_approvals(), no_approvals()]);
+        let service = Arc::new(service_with_managed_sender(
+            Arc::new(db.into_connection()),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "departed-cloud-test",
+            )),
+            cloud.clone(),
+        ));
+        service.tell_departed_in_background(
+            service.lock_channel_changes().await,
+            DestinationSnapshot {
+                providers: Vec::new(),
+                temps_cloud: true,
+            },
+            Notification::new("Notification channel changed or removed", "Notice"),
+            "SECURITY_NOTIFICATION_SETTINGS_UPDATED",
+        );
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, cloud.sending.notified())
+            .await
+            .expect("Temps Cloud is told that its approval was removed");
+
+        let leaving = service.tell_before_leaving(
+            temps_core::security_events::CLOUD_FEATURES_OPERATION,
+            "Ada",
+            None,
+        );
+        tokio::pin!(leaving);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut leaving)
+                .await
+                .is_err(),
+            "Temps Cloud was switched off before its last notice was sent"
+        );
+
+        cloud.let_through.notify_one();
+        tokio::time::timeout(limit, leaving)
+            .await
+            .expect("the switch goes on once the notice was attempted");
+        assert_eq!(cloud.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// An administrator a removed email provider also lists is told once,
     /// as an administrator; the provider's other recipients are told by its
     /// own notice.
@@ -831,7 +950,9 @@ mod tests {
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let told = service.tell_departed(departures, &notice).await;
+        let told = service
+            .tell_departed(departures, &notice, service.lock_channel_changes().await)
+            .await;
 
         assert_eq!(told, 1);
         let mut recipients = delivered.lock().unwrap().clone();
@@ -855,7 +976,9 @@ mod tests {
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let told = service.tell_departed(departures, &notice).await;
+        let told = service
+            .tell_departed(departures, &notice, service.lock_channel_changes().await)
+            .await;
 
         // Neither accepted a notice of its own (the first is down, the second
         // lists nobody but the administrators); the second carried theirs.
@@ -884,7 +1007,12 @@ mod tests {
             };
             let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-            assert_eq!(service.tell_departed(departures, &notice).await, 1);
+            assert_eq!(
+                service
+                    .tell_departed(departures, &notice, service.lock_channel_changes().await)
+                    .await,
+                1
+            );
 
             let mut told = delivered.lock().unwrap().clone();
             told.sort();
@@ -931,8 +1059,14 @@ mod tests {
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let told = service_with_one_administrator()
-            .tell_departed_within(departures, &notice, std::time::Duration::from_secs(5))
+        let service = service_with_one_administrator();
+        let told = service
+            .tell_departed_within(
+                departures,
+                &notice,
+                service.lock_channel_changes().await,
+                std::time::Duration::from_secs(5),
+            )
             .await;
 
         assert_eq!(told, 1);
@@ -989,7 +1123,9 @@ mod tests {
         };
         let notice = Notification::new("Notification channel changed or removed", "Notice");
 
-        let told = service.tell_departed(departures, &notice).await;
+        let told = service
+            .tell_departed(departures, &notice, service.lock_channel_changes().await)
+            .await;
 
         assert_eq!(told, 1);
         assert_eq!(*delivered.lock().unwrap(), vec!["ops@example.test"]);
@@ -1075,7 +1211,12 @@ mod tests {
         let started = std::time::Instant::now();
 
         let told = service
-            .tell_departed_within(departures, &notice, std::time::Duration::from_secs(2))
+            .tell_departed_within(
+                departures,
+                &notice,
+                service.lock_channel_changes().await,
+                std::time::Duration::from_secs(2),
+            )
             .await;
 
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -1307,7 +1448,12 @@ mod tests {
         rewritten.update(db.as_ref()).await.unwrap();
         let departures = service.departed_since(before).await.unwrap();
         assert!(departures.provider_ids().is_empty(), "{departures:?}");
-        assert_eq!(service.tell_departed(departures, &notice).await, 0);
+        assert_eq!(
+            service
+                .tell_departed(departures, &notice, service.lock_channel_changes().await)
+                .await,
+            0
+        );
         assert!(delivered.lock().unwrap().is_empty());
 
         // A provider is given a new address.
@@ -1316,7 +1462,9 @@ mod tests {
         redirected.config = Set(stored_email_config(&service, port, "new@example.test"));
         redirected.update(db.as_ref()).await.unwrap();
         let departures = service.departed_since(before).await.unwrap();
-        let told = service.tell_departed(departures, &notice).await;
+        let told = service
+            .tell_departed(departures, &notice, service.lock_channel_changes().await)
+            .await;
 
         assert_eq!(told, 1);
         assert_eq!(*delivered.lock().unwrap(), vec!["old@example.test"]);
@@ -1330,7 +1478,9 @@ mod tests {
             .await
             .unwrap();
         let departures = service.departed_since(before).await.unwrap();
-        let told = service.tell_departed(departures, &notice).await;
+        let told = service
+            .tell_departed(departures, &notice, service.lock_channel_changes().await)
+            .await;
 
         // No email provider reaches the administrators any more, so they
         // are told too, once; while one still did (the steps above) they
