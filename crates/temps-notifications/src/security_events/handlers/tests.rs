@@ -434,6 +434,16 @@ async fn without_a_provider_the_settings_are_listed_with_what_is_missing() {
         event(&body, NOTIFICATION_SETTINGS_RULE_KEY)["can_be_turned_off"],
         false
     );
+    // What the page and the CLI show under the key alert: a key made with a
+    // command on the server is outside it, and outside the audit log too.
+    let key_created = event(&body, "administrator_api_key_created")["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        key_created.contains("Not covered, and not in the audit log")
+            && key_created.contains("temps api-key"),
+        "{key_created}"
+    );
     assert_eq!(body["destinations"], serde_json::json!([]));
     assert_eq!(body["partly_delivered_events"], 0);
     assert_eq!(body["dropped_events"], 0);

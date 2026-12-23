@@ -13,6 +13,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { newline, header, json, colors, success, keyValue, warning, info } from '../../ui/output.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 
 interface ShowOptions {
   json?: boolean
@@ -158,6 +159,15 @@ export function describeLosses(settings: SecurityNotificationsResponse): string 
   return parts.length > 0 ? `Since the server started: ${parts.join(', ')}` : null
 }
 
+/**
+ * What `show` prints under a notification: the server's description of what
+ * it reports and what it leaves out, or `null` when the server sent none.
+ */
+export function describeCoverage(event: Pick<SecurityNotificationEventResponse, 'description'>): string | null {
+  const description = event.description.trim()
+  return description.length > 0 ? description : null
+}
+
 async function fetchSettings(): Promise<SecurityNotificationsResponse> {
   const { data, error } = await getSecurityNotifications({ client })
   if (error || !data) {
@@ -195,6 +205,10 @@ async function showAction(options: ShowOptions): Promise<void> {
     const state = event.enabled ? colors.success('on') : colors.muted('off')
     const always = event.can_be_turned_off ? '' : colors.muted(' (always on)')
     keyValue(event.key, `${state}${always}  ${event.label} [${event.severity}]`)
+    const coverage = describeCoverage(event)
+    if (coverage) {
+      console.log(`    ${colors.muted(sanitizeTerminalText(coverage))}`)
+    }
   }
 
   header('Who receives them')

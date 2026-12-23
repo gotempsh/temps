@@ -261,7 +261,10 @@ pub const SECURITY_EVENT_RULES: &[SecurityEventRule] = &[
         label: "Administrator API key created or rotated",
         description: "An API key with an administrator role, or with the \
                       system:admin, users:manage or settings:write permission, \
-                      is created or gets a new secret.",
+                      is created or gets a new secret through the console, the \
+                      API or a CLI sign-in. Not covered, and not in the audit \
+                      log: a key created with a command on the server itself, \
+                      such as temps api-key.",
         severity: SecurityEventSeverity::Critical,
         operations: &[
             op(
@@ -833,6 +836,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `temps api-key` writes the key from a process of its own on the server
+    /// host, which the running server's notifier does not see and which
+    /// records no audit entry. The description shown in settings, the console
+    /// and the CLI says so, and promises no other record of it.
+    #[test]
+    fn the_api_key_rule_says_that_keys_created_on_the_server_are_not_covered() {
+        let description = security_event_rule("administrator_api_key_created")
+            .expect("the rule exists")
+            .description;
+        assert!(
+            description.contains(
+                "Not covered, and not in the audit log: a key created with a command on \
+                 the server itself, such as temps api-key."
+            ),
+            "{description}"
+        );
     }
 
     #[test]

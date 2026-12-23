@@ -10,6 +10,7 @@ import type {
 import {
   buildDestinationsRequest,
   buildToggleRequest,
+  describeCoverage,
   describeDisabled,
   describeLosses,
   describeSetup,
@@ -137,6 +138,18 @@ describe('describeDisabled', () => {
       'Disabled or not connected, so nothing is sent there until it is turned on: provider:3',
     )
     expect(describeDisabled([{ key: 'provider:3' }], DESTINATIONS)).toBeNull()
+  })
+})
+
+describe('describeCoverage', () => {
+  test('shows what the server says a notification covers and leaves out', () => {
+    const description =
+      'An API key with an administrator role is created. Not covered, and not in the audit log: a key created with a command on the server itself, such as temps api-key.'
+    expect(describeCoverage({ description: `  ${description}\n` })).toBe(description)
+  })
+
+  test('prints nothing for a notification without a description', () => {
+    expect(describeCoverage({ description: '  ' })).toBeNull()
   })
 })
 
