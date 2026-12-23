@@ -448,7 +448,7 @@ pub(super) fn container_body(spec: &OneShotSpec) -> bollard::models::ContainerCr
             Some(spec.env.clone())
         },
         user: spec.user.clone(),
-        labels: Some(labels),
+        labels: Some(temps_workload::labels::pinned(labels)),
         host_config: Some(host_config(spec)),
         // We want stdout/stderr so we can capture the log tail.
         attach_stdout: Some(true),

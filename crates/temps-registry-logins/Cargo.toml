@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-registry-logins"
+version.workspace = true
+edition.workspace = true
+description = "Container registry logins: which account pulls an image for which project, whether it still works, and a warning before it expires"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Internal crates
+temps-core = { path = "../temps-core" }
+temps-config = { path = "../temps-config" }
+temps-authz = { path = "../temps-authz" }
+temps-docker-util = { path = "../temps-docker-util" }
+temps-entities = { path = "../temps-entities" }
+
+# Web framework
+axum.workspace = true
+
+# Asking a registry whether a login works
+reqwest.workspace = true
+url.workspace = true
+
+# Serialization
+serde.workspace = true
+
+# Error handling & logging
+thiserror.workspace = true
+tracing.workspace = true
+
+# API Documentation
+utoipa = { workspace = true, features = ["chrono"] }
+
+# Data access
+async-trait.workspace = true
+chrono.workspace = true
+sea-orm.workspace = true
+tokio = { workspace = true, features = ["time", "rt"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+temps-test-utils = { path = "../temps-test-utils" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tower = { workspace = true }
+
+[lints]
+workspace = true

@@ -6,7 +6,9 @@
 //! reuse completion, and the failure paths.
 
 use super::*;
+use crate::jobs::pull_external_image::remote_pull_credentials;
 use temps_config::deployment_config::DeploymentConfigExt;
+use temps_entities::deployment_jobs;
 
 fn resolve_reused_health(
     build_outputs: Option<&serde_json::Value>,
@@ -467,44 +469,21 @@ impl DeploymentService {
                 settings.container_logs.max_size.clone(),
                 settings.container_logs.max_file,
             ));
-            let registry = &settings.docker_registry;
-            if registry.enabled {
-                if let (Some(username), Some(password), Some(registry_url)) = (
-                    registry.username.clone(),
-                    registry.password.clone(),
-                    registry.registry_url.clone(),
-                ) {
-                    let image_registry =
-                        crate::jobs::PullExternalImageJob::registry_from_image_ref(image_name);
-                    let configured_registry =
-                        crate::jobs::PullExternalImageJob::registry_host_from_url(&registry_url);
-                    if matches!(
-                        (&image_registry, &configured_registry),
-                        (Some(image_registry), Some(configured_registry))
-                            if image_registry == configured_registry
-                    ) {
-                        builder = builder.registry_credentials(
-                            temps_deployer::remote::RemotePullCredentials {
-                                username: Some(username),
-                                password: Some(password),
-                                identity_token: None,
-                                server_address: Some(registry_url),
-                            },
-                        );
-                    } else {
-                        warn!(
-                            image_registry = ?image_registry,
-                            configured_registry = ?configured_registry,
-                            "Skipping Docker registry credentials for reused image because the registry does not match"
-                        );
-                    }
-                }
-            }
+        }
+        if let Some(credentials) = self
+            .registry_logins
+            .credentials(project.id, image_name)
+            .await
+        {
+            builder = builder.registry_credentials(remote_pull_credentials(credentials));
         }
 
         builder
     }
 
+    /// End a rollback or promotion that cannot go on: the deployment becomes
+    /// `failed` unless it already ended another way, and the job rows it
+    /// leaves unfinished are closed, because nothing else runs or closes them.
     pub(super) async fn fail_reuse_deployment(
         &self,
         deployment_id: i32,
@@ -529,6 +508,20 @@ impl DeploymentService {
             .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
             .exec(self.db.as_ref())
             .await;
+
+        if let Err(error) = crate::services::job_tracker::close_unfinished_jobs_of_ended_deployment(
+            self.db.as_ref(),
+            deployment_id,
+            &reason,
+        )
+        .await
+        {
+            error!(
+                deployment_id,
+                %error,
+                "Failed to close the unfinished jobs of a rollback or promotion that ended"
+            );
+        }
 
         match update {
             Ok(result) if result.rows_affected == 1 => DeploymentError::Other(reason),
@@ -577,32 +570,43 @@ impl DeploymentService {
         }
     }
 
-    /// The config recorded on a rollback's or promotion's deploy job: the
-    /// variables its containers were started with, sealed as the planner seals
-    /// a normal deployment's. The cron scheduler reads the `CRON_SECRET` to
-    /// send from there.
+    /// Record on a rollback's or promotion's deploy job the variables its
+    /// containers are about to be started with, sealed as the planner seals a
+    /// normal deployment's. The cron scheduler reads the `CRON_SECRET` to send
+    /// from there.
     ///
-    /// `None` when there are none, or they cannot be sealed: the containers
-    /// already run, and a cron then falls back to the current token.
-    pub(super) fn sealed_reuse_variables(
+    /// Call it before anything is started: an app whose variables were not
+    /// recorded compares its crons with a secret the scheduler cannot know, so
+    /// a failure here fails the rollback or promotion while the environment's
+    /// current deployment keeps running.
+    pub(super) async fn record_reuse_variables(
         &self,
-        deployment_id: i32,
+        deploy_job: deployment_jobs::Model,
         variables: &HashMap<String, String>,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<deployment_jobs::Model, DeploymentError> {
+        let deployment_id = deploy_job.deployment_id;
         let mut config = serde_json::Map::new();
-        if let Err(error) = crate::services::sensitive_envelope::write_sealed(
+        crate::services::sensitive_envelope::write_sealed(
             &mut config,
             self.encryption_service.as_ref(),
             "environment_variables",
             variables,
-        ) {
-            warn!(
-                deployment_id,
-                error = %error,
-                "Could not record the variables this deployment was started with"
-            );
-        }
-        (!config.is_empty()).then_some(serde_json::Value::Object(config))
+        )
+        .map_err(|error| {
+            DeploymentError::Other(format!(
+                "Failed to seal the variables deployment {deployment_id} starts with: {error}"
+            ))
+        })?;
+        let mut active_job: deployment_jobs::ActiveModel = deploy_job.into();
+        active_job.job_config = Set(Some(serde_json::Value::Object(config)));
+        active_job
+            .update(self.db.as_ref())
+            .await
+            .map_err(|error| DeploymentError::DatabaseError {
+                reason: format!(
+                    "Failed to record the variables deployment {deployment_id} starts with: {error}"
+                ),
+            })
     }
 
     pub(super) async fn complete_static_reuse(

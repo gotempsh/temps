@@ -107,6 +107,8 @@ fn unrelated_database_errors_are_not_treated_as_a_unique_violation() {
     )));
 }
 
+use temps_entities::deployment_jobs;
+use temps_entities::types::JobStatus;
 use temps_entities::{
     deployment_config::DeploymentConfig, deployments, env_vars, environments, preset::Preset,
     projects, upstream_config::UpstreamList,
@@ -914,6 +916,7 @@ pub(super) fn create_deployment_service_for_test_with(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -1004,6 +1007,7 @@ pub(crate) fn create_cleanup_service_for_test(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -3136,7 +3140,9 @@ async fn test_rollback_to_deployment() -> Result<(), Box<dyn std::error::Error>>
 
 /// A rollback and a promotion record the variables their containers were
 /// started with, as a normal deployment does: that is where a cron finds the
-/// `CRON_SECRET` the app compares with.
+/// `CRON_SECRET` the app compares with. It is the deployment's own secret,
+/// not its API token, so an environment whose token was deactivated still
+/// gets one and its crons stay authenticated.
 #[tokio::test]
 async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3183,6 +3189,27 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
         },
     ));
 
+    // The promotion target's token is deactivated: its deployments get no
+    // API token, but still a cron secret.
+    let withheld = tokens
+        .get_or_create_deployment_token(project.id, Some(target_environment.id), None)
+        .await?;
+    let crate::services::deployment_token_service::DeploymentTokenForDeploy::Issued(withheld) =
+        withheld
+    else {
+        return Err("the new token is issued".into());
+    };
+    tokens
+        .update_token(
+            project.id,
+            withheld.token_id,
+            crate::services::deployment_token_service::UpdateDeploymentTokenRequest {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+
     let rolled_back = service
         .rollback_to_deployment(project.id, source.id)
         .await?;
@@ -3191,9 +3218,15 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
         .await?;
 
     let mut recorded = Vec::new();
-    for (deployment_id, environment_id) in [
-        (rolled_back.id, environment.id),
-        (promoted.id, target_environment.id),
+    for (deployment_id, api_token) in [
+        (
+            rolled_back.id,
+            tokens
+                .get_or_create_deployment_token(project.id, Some(environment.id), None)
+                .await?
+                .into_token(),
+        ),
+        (promoted.id, None),
     ] {
         let config = temps_entities::deployment_jobs::Entity::find()
             .filter(temps_entities::deployment_jobs::Column::DeploymentId.eq(deployment_id))
@@ -3202,23 +3235,28 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
             .await?
             .and_then(|job| job.job_config)
             .ok_or("the deploy job records no variables")?;
-        let secret = crate::services::sensitive_envelope::read_sealed(
+        let mut variables = crate::services::sensitive_envelope::read_sealed(
             &config,
             Some(&encryption_service),
             "environment_variables",
-        )?
-        .remove("CRON_SECRET")
-        .ok_or("no CRON_SECRET among the recorded variables")?;
+        )?;
+        let secret = variables
+            .remove("CRON_SECRET")
+            .ok_or("no CRON_SECRET among the recorded variables")?;
         assert_eq!(
             secret,
-            tokens
-                .get_or_create_deployment_token(project.id, Some(environment_id), None)
-                .await?
+            crate::services::env_resolver::cron_secret(&encryption_service, deployment_id)
         );
+        assert_eq!(
+            variables.remove("TEMPS_API_TOKEN"),
+            api_token,
+            "the API token is injected only where it is not withheld"
+        );
+        assert_ne!(Some(&secret), api_token.as_ref(), "it is not the API token");
         assert!(!config.to_string().contains(&secret), "stored sealed");
         recorded.push(secret);
     }
-    assert_ne!(recorded[0], recorded[1], "each environment has its own");
+    assert_ne!(recorded[0], recorded[1], "each deployment has its own");
 
     Ok(())
 }
@@ -3633,6 +3671,95 @@ async fn static_pre_completion_error_restores_previous_selected_release(
     Ok(())
 }
 
+/// The variables are recorded before anything is started: when they cannot be,
+/// a rollback and a promotion fail and leave the environment's current
+/// deployment alone, instead of running an app whose crons cannot authenticate.
+#[tokio::test]
+async fn a_reuse_whose_variables_cannot_be_recorded_starts_nothing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, source) = setup_test_data(&db).await?;
+    let mut active_environment: environments::ActiveModel = environment.into();
+    active_environment.current_deployment_id = Set(Some(source.id));
+    let environment = active_environment.update(db.as_ref()).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    // Every write that records variables fails; the others still work.
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_job_config() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no room for variables'; END $$; \
+         CREATE TRIGGER refuse_job_config BEFORE UPDATE ON deployment_jobs FOR EACH ROW \
+         WHEN (NEW.job_config::text IS DISTINCT FROM OLD.job_config::text) \
+         EXECUTE FUNCTION refuse_job_config();",
+    )
+    .await?;
+
+    let rollback = service.rollback_to_deployment(project.id, source.id).await;
+    let promotion = service
+        .promote_deployment(project.id, source.id, environment.id)
+        .await;
+    for (action, outcome) in [("rollback", rollback), ("promotion", promotion)] {
+        let Err(error) = outcome else {
+            return Err(format!("the {action} went ahead without its variables").into());
+        };
+        assert!(
+            error.to_string().contains("Failed to record the variables"),
+            "{action}: {error}"
+        );
+    }
+
+    let attempts = deployments::Entity::find()
+        .filter(deployments::Column::Id.ne(source.id))
+        .all(db.as_ref())
+        .await?;
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        assert_eq!(attempt.state, "failed");
+        let containers = temps_entities::deployment_containers::Entity::find()
+            .filter(temps_entities::deployment_containers::Column::DeploymentId.eq(attempt.id))
+            .all(db.as_ref())
+            .await?;
+        assert!(containers.is_empty(), "nothing was started");
+
+        let jobs = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(attempt.id))
+            .order_by_asc(deployment_jobs::Column::ExecutionOrder)
+            .all(db.as_ref())
+            .await?;
+        assert_eq!(
+            jobs.iter()
+                .map(|job| (job.job_id.as_str(), job.status.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("deploy_container", JobStatus::Failure),
+                ("mark_deployment_complete", JobStatus::Cancelled),
+            ],
+            "no job is left for the console to wait for"
+        );
+        for job in jobs {
+            assert!(job.finished_at.is_some(), "{}", job.job_id);
+            assert!(job
+                .error_message
+                .is_some_and(|message| message.contains("Failed to record the variables")));
+        }
+    }
+    let environment = environments::Entity::find_by_id(environment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("the environment disappeared")?;
+    assert_eq!(environment.current_deployment_id, Some(source.id));
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuse_setup_failure_persists_terminal_deployment_state(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3667,6 +3794,120 @@ async fn reuse_setup_failure_persists_terminal_deployment_state(
             |reason| reason.contains("Failed to configure remote worker")
                 && reason.contains("worker registry pull failed")
         ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_reuse_closes_only_its_own_unfinished_jobs(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, neighbour) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+
+    let planned = [
+        JobStatus::Success,
+        JobStatus::Skipped,
+        JobStatus::Running,
+        JobStatus::Waiting,
+        JobStatus::Pending,
+    ];
+    let add_jobs = |deployment_id: i32| {
+        let db = db.clone();
+        let planned = planned.clone();
+        async move {
+            for (order, status) in (0_i32..).zip(planned) {
+                deployment_jobs::ActiveModel {
+                    deployment_id: Set(deployment_id),
+                    job_id: Set(format!("job-{order}")),
+                    job_type: Set("TestJob".to_string()),
+                    name: Set(format!("Job {order}")),
+                    status: Set(status),
+                    log_id: Set(format!("log-{deployment_id}-{order}")),
+                    execution_order: Set(Some(order)),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?;
+            }
+            Ok::<(), sea_orm::DbErr>(())
+        }
+    };
+    let statuses = |deployment_id: i32| {
+        let db = db.clone();
+        async move {
+            Ok::<Vec<JobStatus>, sea_orm::DbErr>(
+                deployment_jobs::Entity::find()
+                    .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+                    .order_by_asc(deployment_jobs::Column::ExecutionOrder)
+                    .all(db.as_ref())
+                    .await?
+                    .into_iter()
+                    .map(|job| job.status)
+                    .collect(),
+            )
+        }
+    };
+
+    add_jobs(neighbour.id).await?;
+    for (state, state_after, jobs_after) in [
+        (
+            "running",
+            "failed",
+            [
+                JobStatus::Success,
+                JobStatus::Skipped,
+                JobStatus::Failure,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+            ],
+        ),
+        (
+            "cancelled",
+            "cancelled",
+            [
+                JobStatus::Success,
+                JobStatus::Skipped,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+                JobStatus::Cancelled,
+            ],
+        ),
+        ("completed", "completed", planned.clone()),
+    ] {
+        let attempt = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set(format!("attempt-{state}")),
+            state: Set(state.to_string()),
+            metadata: Set(Some(
+                temps_entities::deployments::DeploymentMetadata::default(),
+            )),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        add_jobs(attempt.id).await?;
+
+        service
+            .fail_reuse_deployment(attempt.id, "Rollback failed", "the worker went away")
+            .await;
+
+        let ended = deployments::Entity::find_by_id(attempt.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("the attempt disappeared")?;
+        assert_eq!(ended.state, state_after);
+        assert_eq!(statuses(attempt.id).await?, jobs_after, "{state}");
+    }
+    assert_eq!(statuses(neighbour.id).await?, planned);
     Ok(())
 }
 
@@ -4278,6 +4519,7 @@ fn create_deployment_service_for_rebuild(
         deployer,
         image_builder: Arc::new(NoopImageBuilder),
         encryption_service: create_test_encryption_service(),
+        registry_logins: temps_registry_logins::NoRegistryLogins::source(),
         telemetry: std::sync::OnceLock::new(),
         environment_addresses: std::sync::OnceLock::new(),
         env_resolver: std::sync::OnceLock::new(),
@@ -5938,11 +6180,13 @@ async fn test_rollback_to_multiple_deployments_with_deleted_containers(
 
 /// A worker's `/agent/*` API clears a container's variables, so a job
 /// run beside a container on a worker must get them recomputed from its
-/// deployment, never an empty import.
+/// deployment, never an empty import. Recomputing them never mints a
+/// deployment token.
 #[tokio::test]
 async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::services::workflow_planner::WorkflowPlanner;
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
     use temps_entities::{env_var_environments, env_vars};
 
     const SEEDED: &str = "seeded-job-import-value-5f1c";
@@ -6033,6 +6277,43 @@ async fn a_job_beside_a_worker_container_gets_its_deployments_variables(
     assert_eq!(vars.get("APP_SECRET").map(String::as_str), Some(SEEDED));
     assert_eq!(vars.get("HOST").map(String::as_str), Some("0.0.0.0"));
     assert!(vars.contains_key("TEMPS_ASSET_PREFIX"), "{:?}", vars.keys());
+
+    // #2585: a job's import is not a deploy, so it never mints a token. The
+    // API address is resolved, so the token was looked up, and with none
+    // injected the job gets no TEMPS_API_TOKEN and no token is created.
+    let token_rows = || async {
+        temps_entities::deployment_tokens::Entity::find()
+            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await
+    };
+    assert!(vars.contains_key("TEMPS_API_URL"), "{:?}", vars.keys());
+    assert!(!vars.contains_key("TEMPS_API_TOKEN"));
+    assert_eq!(token_rows().await?, 0);
+    // An injected token that exists is passed on; once it is deleted, the
+    // next import gets none and no replacement is minted.
+    let tokens = crate::services::deployment_token_service::DeploymentTokenService::new(
+        db.clone(),
+        create_test_encryption_service(),
+    );
+    let issued = tokens
+        .get_or_create_deployment_token(project.id, Some(environment.id), None)
+        .await?;
+    let crate::services::deployment_token_service::DeploymentTokenForDeploy::Issued(issued) =
+        issued
+    else {
+        return Err("a new token is issued".into());
+    };
+    let import = || async {
+        service
+            .job_import_env_variables(project.id, environment.id, container.container_id.clone())
+            .await
+            .map(|vars| vars.into_iter().collect::<HashMap<String, String>>())
+    };
+    assert_eq!(import().await?.get("TEMPS_API_TOKEN"), Some(&issued.token));
+    tokens.delete_token(project.id, issued.token_id).await?;
+    assert!(!import().await?.contains_key("TEMPS_API_TOKEN"));
+    assert_eq!(token_rows().await?, 0, "the import minted no token");
 
     // An unknown container is not found, by name.
     let other = service
@@ -7316,6 +7597,82 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
         .await,
         RecordedEgress::NotServing
     );
+}
+
+/// A rollback or promotion that lands on a worker pulls with the login of the
+/// project it belongs to.
+#[tokio::test]
+async fn a_reused_registry_image_is_pulled_with_the_projects_login() {
+    use temps_registry_logins::{RegistryCredentialSource, RegistryCredentials};
+
+    struct OneLogin(i32);
+
+    #[async_trait::async_trait]
+    impl RegistryCredentialSource for OneLogin {
+        async fn credentials(&self, project_id: i32, image: &str) -> Option<RegistryCredentials> {
+            (project_id == self.0 && image == "registry.example.com/app:1").then(|| {
+                RegistryCredentials {
+                    login_id: 1,
+                    server_address: "registry.example.com".to_string(),
+                    username: "robot".to_string(),
+                    password: "s3cret-one".into(),
+                }
+            })
+        }
+
+        async fn credentials_for_builds(&self, _project_id: i32) -> Vec<RegistryCredentials> {
+            Vec::new()
+        }
+    }
+
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return;
+        }
+        Err(error) => panic!("failed to prepare test database: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, _) = setup_test_data(&db).await.expect("test data");
+    let service = DeploymentService {
+        registry_logins: Arc::new(OneLogin(project.id)),
+        ..create_deployment_service_for_test(db.clone())
+    };
+    for (image, expected) in [
+        ("registry.example.com/app:1", Some("s3cret-one")),
+        ("nginx:1", None),
+    ] {
+        let builder = crate::jobs::DeployImageJobBuilder::new(
+            project.slug.clone(),
+            temps_core::docker_socket_grant::DeployCaller::Platform,
+        )
+        .job_id("deploy".to_string())
+        .build_job_id("build".to_string())
+        .target(crate::jobs::DeploymentTarget::Docker {
+            registry_url: "local".to_string(),
+            network: None,
+        })
+        .service_name(project.slug.clone());
+        let job = service
+            .configure_reuse_deploy_builder(
+                builder,
+                &project,
+                &environment,
+                image,
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .build(Arc::new(MockContainerDeployer::new()))
+            .expect("valid deploy job");
+        assert_eq!(
+            job.registry_credentials
+                .and_then(|login| login.password)
+                .as_deref(),
+            expected,
+            "{image}"
+        );
+    }
 }
 
 /// Set the stop timeout of `environment`, or of its project when

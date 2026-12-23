@@ -774,9 +774,12 @@ pub fn deployment_workload_spec(
         },
         lifetime: Lifetime::LongRunning { restart },
         security: None,
+        // The plane stamps the kind and owner itself, from the spec's owner,
+        // and refuses a spec that brings them.
         labels: request
             .labels
             .iter()
+            .filter(|(key, _)| !temps_workload_plane::labels::RESERVED.contains(&key.as_str()))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>(),
     })

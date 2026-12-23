@@ -11,6 +11,7 @@ import {
   isTerminalDeployStatus,
   lastDeploymentOf,
   pollUntil,
+  setAnalyticsIdentityMode,
   waitForAppUnavailable,
   waitForHttpReady,
   waitForTlsAppReady,
@@ -242,5 +243,41 @@ describe('app readiness', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('setAnalyticsIdentityMode', () => {
+  // A disposable project starts cookieless; the analytics and replay
+  // scenarios need the proxy's visitor cookie, so they switch it first.
+  test('puts the mode on the project identity endpoint', async () => {
+    const calls: unknown[] = []
+    const client = {
+      put: async (options: unknown) => {
+        calls.push(options)
+        return { data: { mode: 'persistent' }, response: new Response(null, { status: 200 }) }
+      },
+    }
+    await setAnalyticsIdentityMode(client as never, 42, 'persistent')
+    expect(calls).toEqual([
+      {
+        url: '/projects/{project_id}/analytics/identity',
+        path: { project_id: 42 },
+        body: { mode: 'persistent' },
+        headers: { 'Content-Type': 'application/json' },
+      },
+    ])
+  })
+
+  test('fails the step when the server refuses or keeps another mode', async () => {
+    const refused = {
+      put: async () => ({ error: { title: 'Forbidden' }, response: new Response(null, { status: 403 }) }),
+    }
+    await expect(setAnalyticsIdentityMode(refused as never, 42, 'persistent')).rejects.toThrow('HTTP 403')
+    const unchanged = {
+      put: async () => ({ data: { mode: 'cookieless' }, response: new Response(null, { status: 200 }) }),
+    }
+    await expect(setAnalyticsIdentityMode(unchanged as never, 42, 'persistent')).rejects.toThrow(
+      'reports identity mode "cookieless"',
+    )
   })
 })
