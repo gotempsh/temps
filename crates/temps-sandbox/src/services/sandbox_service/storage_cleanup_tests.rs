@@ -2614,6 +2614,8 @@ async fn a_blank_base_url_generic_connection_seeds_its_own_repository() {
         .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider.clone()]])
+        // Unchanged once the token is read.
+        .append_query_results([vec![connection.clone()]])
         .into_connection();
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
     let (_, password) = service
@@ -3935,12 +3937,14 @@ async fn a_project_seed_resolves_the_token_of_an_organization_level_connection()
     let data_root = unique_data_root("project-org-connection");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // The connection and its provider for authorization, then
-        // get_connection_token's connection, provider and provider service.
+        // get_connection_token's connection, provider and provider service,
+        // and the unchanged connection once the token is read.
         .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
-        .append_query_results([vec![connection]])
+        .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider]])
+        .append_query_results([vec![connection]])
         .into_connection();
 
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
@@ -3953,6 +3957,48 @@ async fn a_project_seed_resolves_the_token_of_an_organization_level_connection()
     assert_eq!(username, "x-access-token");
     assert_eq!(password, "org-token");
     token_check.assert_async().await;
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// The owner of a shared token replaces it and stops sharing it while a
+/// teammate's clone reads it: the token read is the new one, which was never
+/// shared, so the clone is refused instead of given it.
+#[tokio::test]
+async fn a_token_replaced_and_taken_back_during_a_clone_is_not_used() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", "/rate_limit")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"resources":{"core":{"remaining":4999}}}"#)
+        .create_async()
+        .await;
+    let provider = github_provider_at(&server.url());
+    let mut shared = git_connection(Some(99), "shared-token");
+    shared.scope = temps_entities::git_provider_connections::GitConnectionScope::Team;
+    let mut taken_back = git_connection(Some(99), "private-token");
+    taken_back.credential_generation = shared.credential_generation + 1;
+    let data_root = unique_data_root("shared-token-taken-back");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // Authorized on the shared row, then the token of the replaced one.
+        .append_query_results([vec![shared]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![taken_back.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![provider]])
+        .append_query_results([vec![taken_back.clone()]])
+        // Read again from the start: refused before any credential.
+        .append_query_results([vec![taken_back.clone()]])
+        .append_query_results([vec![taken_back]])
+        .append_query_results([Vec::<temps_entities::users::Model>::new()])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let err = service
+        .resolve_connection_creds(1, 3, PROJECT_URL, None)
+        .await
+        .expect_err("a token that was never shared");
+    assert!(err.to_string().contains("is not shared"), "{err}");
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
@@ -4028,11 +4074,13 @@ async fn a_seed_uses_the_replacement_pat_when_the_grant_changes_during_the_mint(
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![replaced.clone()]])
         // Second read: the replacement and its provider, then
-        // get_connection_token's connection and provider.
+        // get_connection_token's connection and provider, and the unchanged
+        // connection once the token is read.
         .append_query_results([vec![replaced.clone()]])
         .append_query_results([vec![provider.clone()]])
-        .append_query_results([vec![replaced]])
+        .append_query_results([vec![replaced.clone()]])
         .append_query_results([vec![provider]])
+        .append_query_results([vec![replaced]])
         .into_connection();
 
     let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());

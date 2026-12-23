@@ -77,19 +77,34 @@ impl GitProviderManager {
             .await?;
         // The token is read by connection id, after the check above: an App
         // replaced by someone's own token in between would hand this caller
-        // that person's token. The caller must still be allowed now that the
-        // token is in hand, and the credential must be the one they were
-        // first allowed to use: it may have been replaced twice, and the last
-        // one shared, while the token in hand is the one between.
-        let generation = connection.credential_generation;
-        let connection = self
-            .authorize(caller, connection_id, super::ConnectionAccess::Write)
+        // that person's token.
+        let connection = self.still_usable(caller, &connection).await?;
+        Ok((connection, provider_service, access_token))
+    }
+
+    /// `connection` as it is now, if `caller` may still write through it with
+    /// the credential they were first allowed to use. That credential may have
+    /// been replaced twice, and the last one shared, while the token in hand
+    /// is the one between, so being allowed is not enough.
+    ///
+    /// Checked again right before the provider is asked to change anything:
+    /// looking up the repository takes round trips, during which the owner may
+    /// take the connection back.
+    async fn still_usable(
+        &self,
+        caller: &super::ConnectionCaller,
+        connection: &git_provider_connections::Model,
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+        let current = self
+            .authorize(caller, connection.id, super::ConnectionAccess::Write)
             .await?
             .connection;
-        if connection.credential_generation != generation {
-            return Err(GitProviderManagerError::ConnectionGrantReplaced { connection_id });
+        if current.credential_generation != connection.credential_generation {
+            return Err(GitProviderManagerError::ConnectionGrantReplaced {
+                connection_id: connection.id,
+            });
         }
-        Ok((connection, provider_service, access_token))
+        Ok(current)
     }
 
     /// Look up `owner/repo` through a provider. A repository that does not
@@ -180,6 +195,8 @@ impl GitProviderManager {
             provider.base_url.as_deref(),
         )
         .await?;
+
+        self.still_usable(caller, &connection).await?;
 
         let clone_url = repository.clone_url.clone();
         let clone_username =
@@ -296,7 +313,7 @@ impl GitProviderManager {
                 "Pull request for '{repository_ref}' (connection {connection_id}) needs a title of 1-{MAX_PULL_REQUEST_TITLE_LEN} characters with no control characters and a body of at most {MAX_PULL_REQUEST_BODY_LEN} bytes"
             )));
         }
-        let (_, provider_service, access_token) =
+        let (connection, provider_service, access_token) =
             self.usable_connection(caller, connection_id).await?;
         let repository =
             Self::existing_repository(&provider_service, &access_token, connection_id, owner, repo)
@@ -309,6 +326,7 @@ impl GitProviderManager {
                 "Pull request for '{repository_ref}' (connection {connection_id}) must come from a branch other than its base '{base}'"
             )));
         }
+        self.still_usable(caller, &connection).await?;
         provider_service
             .create_pull_request(&access_token, owner, repo, title, body, head_branch, &base)
             .await
@@ -742,6 +760,99 @@ mod tests {
                 "{error:?}"
             );
             request.assert_async().await;
+        }
+    }
+
+    /// The owner takes the connection back, or replaces its credential, while
+    /// the repository is being looked up. Nothing is written with the token.
+    #[tokio::test]
+    async fn a_connection_taken_back_during_the_lookup_writes_nothing() {
+        let mut shared = connection_fixture(11, Some(5));
+        shared.scope = GitConnectionScope::Team;
+        let mut taken_back = shared.clone();
+        taken_back.scope = GitConnectionScope::Personal;
+        let mut replaced = shared.clone();
+        replaced.credential_generation += 1;
+        let refused = |error: &GitProviderManagerError, was_replaced: bool| {
+            if was_replaced {
+                matches!(
+                    error,
+                    GitProviderManagerError::ConnectionGrantReplaced { connection_id: 11 }
+                )
+            } else {
+                matches!(
+                    error,
+                    GitProviderManagerError::ConnectionAccess(
+                        crate::services::git_provider_manager::ConnectionAccessError::NotShared {
+                            connection_id: 11,
+                            ..
+                        }
+                    )
+                )
+            }
+        };
+
+        for (now, was_replaced) in [(taken_back, false), (replaced, true)] {
+            let after_lookup = now.clone();
+            let (manager, mut server, lookup) = manager_with_repository(
+                "https://8.8.8.8/owner/repository.git",
+                shared.clone(),
+                |database, _| {
+                    database
+                        .append_query_results([[after_lookup]])
+                        .append_query_results([Vec::<temps_entities::users::Model>::new()])
+                },
+            )
+            .await;
+            let opened = server
+                .mock("POST", "/repos/owner/repository/pulls")
+                .expect(0)
+                .create_async()
+                .await;
+            let error = manager
+                .open_pull_request_for_user(
+                    11,
+                    &writer(8),
+                    "owner",
+                    "repository",
+                    "Title",
+                    "",
+                    "feature",
+                    None,
+                )
+                .await
+                .expect_err("the connection is no longer the caller's to use");
+            assert!(refused(&error, was_replaced), "{error:?}");
+            lookup.assert_async().await;
+            opened.assert_async().await;
+
+            let (manager, _server, lookup) = manager_with_repository(
+                "https://8.8.8.8/owner/repository.git",
+                shared.clone(),
+                |database, provider| {
+                    database
+                        .append_query_results([[provider]])
+                        .append_query_results([[now]])
+                        .append_query_results([Vec::<temps_entities::users::Model>::new()])
+                },
+            )
+            .await;
+            let error = manager
+                .commit_files_for_user(
+                    11,
+                    &writer(8),
+                    "owner",
+                    "repository",
+                    None,
+                    None,
+                    None,
+                    one_file("README.md"),
+                    "Update readme",
+                )
+                .await
+                .expect_err("the connection is no longer the caller's to use");
+            assert!(refused(&error, was_replaced), "{error:?}");
+            lookup.assert_async().await;
         }
     }
 

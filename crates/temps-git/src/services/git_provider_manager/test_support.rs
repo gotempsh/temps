@@ -149,6 +149,23 @@ pub(super) fn create_test_config_service(
 pub(super) async fn manager_with_clone_url(
     clone_url: &str,
 ) -> (GitProviderManager, mockito::ServerGuard, mockito::Mock) {
+    manager_with_repository(
+        clone_url,
+        connection_fixture(11, Some(5)),
+        |database, provider| database.append_query_results([[provider]]),
+    )
+    .await
+}
+
+/// A manager for `connection` whose provider serves `owner/repository`,
+/// cloned from `clone_url`. The database answers what
+/// [`GitProviderManager::usable_connection`] reads; `then_reads` queues what is
+/// read after it.
+pub(super) async fn manager_with_repository(
+    clone_url: &str,
+    mut connection: git_provider_connections::Model,
+    then_reads: impl FnOnce(sea_orm::MockDatabase, git_providers::Model) -> sea_orm::MockDatabase,
+) -> (GitProviderManager, mockito::ServerGuard, mockito::Mock) {
     use sea_orm::{DatabaseBackend, MockDatabase};
 
     let mut server = mockito::Server::new_async().await;
@@ -176,23 +193,19 @@ pub(super) async fn manager_with_clone_url(
         )
         .unwrap(),
     );
-    let mut connection = connection_fixture(11, Some(5));
     connection.access_token = Some(encryption.encrypt_string("synthetic-token").unwrap());
     let mut provider = github_provider_fixture();
     provider.auth_config = serde_json::to_value(AuthMethod::PersonalAccessToken {
         token: "unused".to_string(),
     })
     .unwrap();
-    let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([[connection.clone()]])
-            .append_query_results([[provider.clone()]])
-            .append_query_results([[connection.clone()]])
-            .append_query_results([[provider.clone()]])
-            .append_query_results([[connection]])
-            .append_query_results([[provider]])
-            .into_connection(),
-    );
+    let database = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([[connection.clone()]])
+        .append_query_results([[provider.clone()]])
+        .append_query_results([[connection.clone()]])
+        .append_query_results([[provider.clone()]])
+        .append_query_results([[connection]]);
+    let db = Arc::new(then_reads(database, provider).into_connection());
     let manager = GitProviderManager::new(
         db.clone(),
         encryption,

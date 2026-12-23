@@ -1541,28 +1541,40 @@ impl SandboxService {
             {
                 return Ok(ConnectionCreds::GrantReplaced);
             }
-            // Equal credentials do not prove nothing happened: a rotation to
-            // another credential and a restore of this one, both between the
-            // reads, leave the provider's credential as it was while the
-            // password read is the other credential's. Every password
-            // rotation advances the connection's `credential_generation` in
-            // the same transaction, so the pair is one credential's only if
-            // that generation is still the one read before the username.
-            let reread = self
-                .git_provider_manager
-                .get_connection(connection_id)
-                .await
-                .map_err(|e| SandboxError::Validation {
-                    message: format!("Git connection {} not available: {}", connection_id, e),
-                })?;
-            require_active_connection(&reread)?;
-            if reread.credential_generation != connection.credential_generation {
-                return Ok(ConnectionCreds::GrantReplaced);
-            }
             username
         } else {
             None
         };
+        // The token was read by connection id, after the caller was authorized
+        // on the row read first. Its owner may have replaced it with another
+        // one and stopped sharing it in between, and the caller was never
+        // allowed that one: the generation, which every replacement advances
+        // in the same transaction, must be the one they were authorized on,
+        // and they must still be allowed. A project keeps its own repository
+        // whoever the connection is shared with.
+        //
+        // The generation also settles what the comparison of the provider's
+        // credential above cannot: a rotation and a restore, both between the
+        // reads, leave the username as it was while the password read is the
+        // other credential's.
+        let reread = self
+            .git_provider_manager
+            .get_connection(connection_id)
+            .await
+            .map_err(|e| SandboxError::Validation {
+                message: format!("Git connection {} not available: {}", connection_id, e),
+            })?;
+        require_active_connection(&reread)?;
+        let still_allowed = project_repository.is_some()
+            || temps_git::services::git_provider_manager::decide_connection_access(
+                &reread,
+                &caller,
+                temps_git::ConnectionAccess::Read,
+            )
+            .is_ok();
+        if !still_allowed || reread.credential_generation != connection.credential_generation {
+            return Ok(ConnectionCreds::GrantReplaced);
+        }
         Ok(ConnectionCreds::Resolved(connection_clone_credentials(
             &provider.provider_type,
             basic_username.as_deref(),
