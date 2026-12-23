@@ -20392,8 +20392,9 @@ export type GeoDatabaseStatusResponse = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt; `null` when none
-     * has run yet
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -20567,7 +20568,9 @@ export type GeoSettingsMasked = {
      */
     last_check_at?: string | null;
     /**
-     * `ok` or `error` for the most recent refresh attempt.
+     * The most recent refresh attempt: `ok`, `error`, or why it downloaded
+     * nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+     * when none has run yet
      */
     last_check_status?: string | null;
     /**
@@ -29819,11 +29822,44 @@ export type OtelS3ArchiveSettingsMasked = {
 /**
  * One declared destination and whether it can be contacted now.
  */
-export type OutboundConnection = OutboundDestination & {
+export type OutboundConnection = {
+    /**
+     * Hostnames contacted. A `*` stands for any one label.
+     */
+    hosts: Array<string>;
+    /**
+     * Stable name.
+     */
+    id: string;
+    /**
+     * Ports and protocol, e.g. `443/tcp`.
+     */
+    ports: Array<string>;
+    /**
+     * Why, and what is lost without it.
+     */
+    purpose: string;
     /**
      * The private server setting is on and stops this one.
      */
     stopped: boolean;
+    /**
+     * What stops it.
+     */
+    stopped_by: string;
+    /**
+     * Whether the private server setting stops it.
+     */
+    stopped_by_private_server: boolean;
+    /**
+     * What Temps does there.
+     */
+    title: string;
+    trigger: OutboundTrigger;
+    /**
+     * When it happens.
+     */
+    when: string;
 };
 
 /**
@@ -29842,47 +29878,6 @@ export type OutboundConnectionsResponse = {
      * The address entered for this server, when one is.
      */
     public_address?: string | null;
-};
-
-/**
- * One declared destination.
- */
-export type OutboundDestination = {
-    /**
-     * Hostnames (or addresses) contacted, as a firewall needs them. A leading
-     * `*.` stands for any one label.
-     */
-    hosts: Array<string>;
-    /**
-     * Stable name. For a call the private server setting stops, the
-     * [`OutboundCall`]'s name.
-     */
-    id: string;
-    /**
-     * Ports and protocol, e.g. `443/tcp`.
-     */
-    ports: Array<string>;
-    /**
-     * Why, and what is lost without it.
-     */
-    purpose: string;
-    /**
-     * What stops it.
-     */
-    stopped_by: string;
-    /**
-     * Whether the private server setting stops it.
-     */
-    stopped_by_private_server: boolean;
-    /**
-     * What Temps does there.
-     */
-    title: string;
-    trigger: OutboundTrigger;
-    /**
-     * When it happens.
-     */
-    when: string;
 };
 
 /**

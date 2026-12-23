@@ -33208,7 +33208,11 @@ export const getOutboundConnectionsQueryKey = (options?: Options<GetOutboundConn
 
 /**
  * Every address Temps contacts by itself or for something connected to it:
- * what for, when, and what stops it. Usable as a firewall allow-list.
+ * what for, when, and what stops it.
+ *
+ * The starting point of a firewall allow-list: add the addresses you entered
+ * yourself (a self-hosted Git server, an S3 endpoint, an SMTP server,
+ * webhooks), which are not listed.
  */
 export const getOutboundConnectionsOptions = (options?: Options<GetOutboundConnectionsData>) => queryOptions<GetOutboundConnectionsResponse, DefaultError, GetOutboundConnectionsResponse, ReturnType<typeof getOutboundConnectionsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -33313,8 +33317,10 @@ export const putPrivateIngressMutation = (options?: Partial<Options<PutPrivateIn
  *
  * While it is on, Temps does not check for updates, send usage statistics,
  * download lists and databases, or ask a third party for its own address.
- * It applies at once in every control-plane process, and on a worker with
- * its next heartbeat. What an operator connected keeps working.
+ * It applies at once in the process that answers. Other control-plane
+ * processes apply it when they hear of the change, normally within a second,
+ * and a worker with its next heartbeat. A request already sent is not
+ * cancelled. What an operator connected keeps working.
  */
 export const updatePrivateServerMutation = (options?: Partial<Options<UpdatePrivateServerData>>): UseMutationOptions<UpdatePrivateServerResponse, DefaultError, Options<UpdatePrivateServerData>> => {
     const mutationOptions: UseMutationOptions<UpdatePrivateServerResponse, DefaultError, Options<UpdatePrivateServerData>> = {
